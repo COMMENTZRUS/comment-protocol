@@ -2,15 +2,16 @@ import { PrismaClient } from "@prisma/client";
 
 const prisma = new PrismaClient();
 
+/** Test / demo domains first; run `npm run db:seed` with DATABASE_URL set (e.g. Neon). */
 const SEED_DOMAINS = [
-  "commentprotocol.com",
+  "nike.com",
   "theblockcrypto.com",
+  "commentprotocol.com",
   "harvard.edu",
   "toscanlicecream.com",
   "solana.com",
   "sugarfish.com",
   "pump.fun",
-  "nike.com",
   "uniswap.com",
 ];
 
