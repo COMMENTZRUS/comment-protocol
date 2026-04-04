@@ -9,13 +9,12 @@ export const dynamic = "force-dynamic";
 
 export default function Home() {
   return (
-    <AppShell>
+    <AppShell wide>
       <SiteHeader />
       <NavPills active="domains" />
       <HowItWorks />
       <AddDomainForm />
-      <section id="domains" className="space-y-3">
-        <h2 className="section-heading">Domains</h2>
+      <section id="domains" className="space-y-2">
         <DomainTable />
       </section>
     </AppShell>

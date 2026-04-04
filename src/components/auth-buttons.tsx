@@ -33,45 +33,45 @@ export function AuthButtons() {
   if (!ready) {
     return (
       <div className="flex gap-2">
-        <span className="h-9 w-24 animate-pulse rounded bg-zinc-300" />
-        <span className="h-9 w-24 animate-pulse rounded bg-zinc-300" />
+        <span className="btn-mock-auth animate-pulse bg-zinc-300" />
+        <span className="btn-mock-auth animate-pulse bg-zinc-300" />
       </div>
     );
   }
 
   if (!authenticated) {
     return (
-      <div className="flex flex-shrink-0 flex-wrap justify-end gap-2">
+      <div className="flex flex-shrink-0 gap-2">
         <button
           type="button"
+          className="btn-mock-auth btn-mock-auth--purple"
+          aria-label="Log in"
+          title="Log in"
           onClick={() => login()}
-          className="btn-auth btn-auth--outline"
-        >
-          Log in
-        </button>
+        />
         <button
           type="button"
+          className="btn-mock-auth btn-mock-auth--green"
+          aria-label="Connect wallet"
+          title="Connect"
           onClick={() => login()}
-          className="btn-auth btn-auth--lime"
-        >
-          Connect
-        </button>
+        />
       </div>
     );
   }
 
   return (
-    <div className="flex flex-shrink-0 flex-wrap items-center justify-end gap-3">
+    <div className="flex flex-shrink-0 flex-wrap items-center justify-end gap-2">
       {karma !== null ? (
-        <span className="text-sm text-zinc-700">
+        <span className="mr-1 text-xs font-bold text-zinc-700">
           <span className="text-zinc-500">karma</span>{" "}
-          <span className="font-bold text-emerald-700">{karma}</span>
+          <span className="text-green-600">{karma}</span>
         </span>
       ) : null}
       <button
         type="button"
         onClick={() => logout()}
-        className="btn-auth btn-auth--outline"
+        className="rounded-md border-2 border-zinc-900 bg-white px-3 py-1.5 text-xs font-bold text-zinc-900 hover:bg-zinc-100"
       >
         Sign out
       </button>

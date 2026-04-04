@@ -2,6 +2,21 @@ import Link from "next/link";
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 
+function formatUsd(cents: number) {
+  return (cents / 100).toLocaleString(undefined, {
+    style: "currency",
+    currency: "USD",
+    maximumFractionDigits: 2,
+  });
+}
+
+function pctFromBps(bps: number) {
+  return (bps / 100).toLocaleString(undefined, {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 2,
+  });
+}
+
 function schemaMissingMessage() {
   return (
     <div className="card card-warn text-center">
@@ -54,50 +69,58 @@ export async function DomainTable() {
   }
 
   return (
-    <div className="space-y-3">
-      <div className="hidden grid-cols-[1fr_auto_auto_auto] gap-4 border-b border-zinc-400/50 pb-2 text-xs font-bold uppercase tracking-wider text-zinc-200 md:grid">
-        <span className="flex items-center gap-1">
-          <span aria-hidden>🌐</span> Domains
-        </span>
-        <span className="flex items-center gap-1">
-          <span aria-hidden>📍</span> Locations
-        </span>
-        <span className="flex items-center gap-1">
-          <span aria-hidden>✨</span> Stars
-        </span>
-        <span className="text-right">Pool</span>
-      </div>
-      <ul className="space-y-3">
-        {domains.map((d) => (
+    <ul className="domain-table-mock">
+      {domains.map((d) => {
+        const p = d.pool;
+        return (
           <li key={d.id}>
             <Link
               href={`/thread/${encodeURIComponent(d.hostname)}`}
-              className="card block text-inherit no-underline transition hover:-translate-y-0.5 hover:shadow-[0_10px_28px_rgba(0,0,0,0.28)]"
+              className="domain-row-mock"
             >
-              <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-                <span className="font-bold text-zinc-900">{d.hostname}</span>
-                <span className="text-xs text-zinc-500 md:hidden">Open thread →</span>
-              </div>
-              {d.pool ? (
-                <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-zinc-600">
-                  <span>{d.pool.memberCount.toLocaleString()} members</span>
-                  <span>{d.pool.commentCount.toLocaleString()} comments</span>
-                  <span className="font-semibold text-zinc-900">
-                    {(d.pool.dailyDistributionBps / 100).toLocaleString()}% daily
-                  </span>
-                  <span className="font-bold text-emerald-700">
-                    {(d.pool.prizePoolCents / 100).toLocaleString(undefined, {
-                      style: "currency",
-                      currency: "USD",
-                    })}{" "}
-                    prize pool
-                  </span>
-                </div>
-              ) : null}
+              <span className="domain-row-host">{d.hostname}</span>
+              {p ? (
+                <>
+                  <div className="col-span-full flex flex-wrap gap-x-3 gap-y-1 text-xs text-zinc-700 md:hidden">
+                    <span>{p.memberCount.toLocaleString()} members</span>
+                    <span>{p.commentCount.toLocaleString()} comments</span>
+                    <span>{pctFromBps(p.dailyDistributionBps)}% daily</span>
+                    <span className="font-extrabold uppercase tracking-wide text-green-600">
+                      {formatUsd(p.prizePoolCents)} prize pool
+                    </span>
+                  </div>
+                  <div className="hidden md:contents">
+                    <span className="text-zinc-800">
+                      {p.memberCount.toLocaleString()} members
+                    </span>
+                    <span className="text-zinc-800">
+                      {p.commentCount.toLocaleString()} comments
+                    </span>
+                    <span className="text-zinc-800">
+                      {pctFromBps(p.dailyDistributionBps)}% daily
+                    </span>
+                    <span className="domain-row-prize">
+                      {formatUsd(p.prizePoolCents)} prize pool
+                    </span>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <p className="col-span-full text-sm text-zinc-500 md:hidden">
+                    Pool not configured
+                  </p>
+                  <div className="hidden md:contents">
+                    <span className="text-zinc-400">—</span>
+                    <span className="text-zinc-400">—</span>
+                    <span className="text-zinc-400">—</span>
+                    <span className="domain-row-prize !text-zinc-500">Pool n/a</span>
+                  </div>
+                </>
+              )}
             </Link>
           </li>
-        ))}
-      </ul>
-    </div>
+        );
+      })}
+    </ul>
   );
 }
