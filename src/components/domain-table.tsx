@@ -1,20 +1,56 @@
 import Link from "next/link";
+import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 
+function schemaMissingMessage() {
+  return (
+    <p className="rounded border border-amber-600/50 bg-amber-950/60 px-4 py-6 text-center text-sm text-amber-100">
+      Database tables are missing (Prisma{" "}
+      <code className="rounded bg-black/30 px-1 font-mono text-xs">P2021</code>
+      ). Apply the schema, then redeploy:
+      <br />
+      <span className="mt-3 block font-mono text-xs text-white/90">
+        npx prisma migrate deploy
+      </span>
+      <span className="mt-2 block text-xs text-amber-200/80">
+        Best: set <code className="rounded bg-black/30 px-1">DATABASE_URL</code> and run the
+        command locally or let Vercel build run it (
+        <code className="rounded bg-black/30 px-1">prisma migrate deploy</code> in{" "}
+        <code className="rounded bg-black/30 px-1">npm run build</code>
+        ). If you already ran the SQL in Neon, mark it applied with{" "}
+        <code className="rounded bg-black/30 px-1 text-[10px] sm:text-xs">
+          npx prisma migrate resolve --applied 20260404140000_init
+        </code>
+        .
+      </span>
+    </p>
+  );
+}
+
 export async function DomainTable() {
-  const domains = await prisma.domain.findMany({
-    orderBy: { hostname: "asc" },
-    include: { pool: true },
-  });
+  let domains: Awaited<
+    ReturnType<typeof prisma.domain.findMany<{ include: { pool: true } }>>
+  >;
+  try {
+    domains = await prisma.domain.findMany({
+      orderBy: { hostname: "asc" },
+      include: { pool: true },
+    });
+  } catch (e) {
+    if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === "P2021") {
+      return schemaMissingMessage();
+    }
+    throw e;
+  }
 
   if (domains.length === 0) {
     return (
       <p className="rounded border border-white/20 bg-black/40 px-4 py-6 text-center text-sm text-white/80">
         No domains yet. Run{" "}
         <code className="rounded bg-white/10 px-1 font-mono text-xs">
-          npm run db:push
+          npx prisma migrate deploy
         </code>{" "}
-        and{" "}
+        then{" "}
         <code className="rounded bg-white/10 px-1 font-mono text-xs">
           npm run db:seed
         </code>
