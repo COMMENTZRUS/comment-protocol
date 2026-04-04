@@ -1,0 +1,23 @@
+import { SiteHeader } from "@/components/site-header";
+import { NavPills } from "@/components/nav-pills";
+import { HowItWorks } from "@/components/how-it-works";
+import { DomainTable } from "@/components/domain-table";
+import { AddDomainForm } from "@/components/add-domain-form";
+import { AppShell } from "@/components/app-shell";
+
+export const dynamic = "force-dynamic";
+
+export default function Home() {
+  return (
+    <AppShell>
+      <SiteHeader />
+      <NavPills active="domains" />
+      <HowItWorks />
+      <AddDomainForm />
+      <section id="domains" className="space-y-3">
+        <h2 className="section-heading">Domains</h2>
+        <DomainTable />
+      </section>
+    </AppShell>
+  );
+}

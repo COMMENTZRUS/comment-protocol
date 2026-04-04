@@ -33,26 +33,26 @@ export function AuthButtons() {
   if (!ready) {
     return (
       <div className="flex gap-2">
-        <span className="h-9 w-24 animate-pulse rounded bg-white/20" />
-        <span className="h-9 w-24 animate-pulse rounded bg-white/20" />
+        <span className="h-9 w-24 animate-pulse rounded bg-zinc-300" />
+        <span className="h-9 w-24 animate-pulse rounded bg-zinc-300" />
       </div>
     );
   }
 
   if (!authenticated) {
     return (
-      <div className="flex gap-2">
+      <div className="flex flex-shrink-0 flex-wrap justify-end gap-2">
         <button
           type="button"
           onClick={() => login()}
-          className="rounded-md bg-violet-600 px-4 py-2 text-sm font-medium text-white shadow hover:bg-violet-500"
+          className="btn-auth btn-auth--outline"
         >
           Log in
         </button>
         <button
           type="button"
           onClick={() => login()}
-          className="rounded-md bg-lime-400 px-4 py-2 text-sm font-medium text-zinc-900 shadow hover:bg-lime-300"
+          className="btn-auth btn-auth--lime"
         >
           Connect
         </button>
@@ -61,17 +61,17 @@ export function AuthButtons() {
   }
 
   return (
-    <div className="flex flex-wrap items-center justify-end gap-3">
+    <div className="flex flex-shrink-0 flex-wrap items-center justify-end gap-3">
       {karma !== null ? (
-        <span className="text-sm text-white/80">
-          <span className="text-white/50">karma</span>{" "}
-          <span className="font-semibold text-lime-300">{karma}</span>
+        <span className="text-sm text-zinc-700">
+          <span className="text-zinc-500">karma</span>{" "}
+          <span className="font-bold text-emerald-700">{karma}</span>
         </span>
       ) : null}
       <button
         type="button"
         onClick={() => logout()}
-        className="rounded-md border border-white/30 bg-white/10 px-4 py-2 text-sm font-medium text-white hover:bg-white/15"
+        className="btn-auth btn-auth--outline"
       >
         Sign out
       </button>

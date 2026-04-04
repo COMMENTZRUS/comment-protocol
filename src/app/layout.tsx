@@ -3,9 +3,9 @@ import { Providers } from "@/components/providers";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Comment Protocol",
+  title: "Comment Protocol – A Universal Comment Layer for the Universe",
   description:
-    "A universal comment layer for the web — domain threads, shared pools, Privy auth.",
+    "Comment Protocol landing with Privy authentication, deployable on Vercel.",
 };
 
 export default function RootLayout({
@@ -15,7 +15,7 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en" className="h-full antialiased">
-      <body className="cp-sky min-h-full font-sans text-zinc-100">
+      <body className="min-h-full font-sans">
         <Providers>{children}</Providers>
       </body>
     </html>

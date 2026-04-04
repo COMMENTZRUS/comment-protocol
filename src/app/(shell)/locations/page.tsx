@@ -1,4 +1,5 @@
 import { SiteHeader } from "@/components/site-header";
+import { AppShell } from "@/components/app-shell";
 import { NavPills } from "@/components/nav-pills";
 import { CommentThreadClient } from "@/components/comment-thread-client";
 import { CommentForm } from "@/components/comment-form";
@@ -63,29 +64,24 @@ export default async function LocationsPage({
   const googleMaps = isGoogleMapsConfigured();
 
   return (
-    <div className="flex min-h-full flex-col">
+    <AppShell wide>
       <SiteHeader />
-      <main className="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-6 px-4 py-8">
-        <NavPills active="locations" />
-        <div className="border border-white/80 bg-white px-4 py-3 text-zinc-900 shadow-[4px_4px_0_0_rgba(255,255,255,0.12)]">
-          <h1 className="text-sm font-bold uppercase tracking-wide text-zinc-800">
-            Locations
-          </h1>
-          <p className="mt-1 text-sm text-zinc-700">
-            Search for any address or coordinates, then discuss what&apos;s happening
-            there — same threads and karma as the rest of Comment Protocol.
-          </p>
-        </div>
-        <div className="border border-white/80 bg-white p-4 shadow-[4px_4px_0_0_rgba(255,255,255,0.12)]">
-          <LocationsSearch />
-        </div>
+      <NavPills active="locations" />
+      <div className="card">
+        <h1 className="info-heading text-base">Locations</h1>
+        <p className="info-text mt-2">
+          Search for any address or coordinates, then discuss what&apos;s happening
+          there — same threads and karma as the rest of Comment Protocol.
+        </p>
+      </div>
+      <div className="card p-4">
+        <LocationsSearch />
+      </div>
 
         {coords && threadContext ? (
           <div className="grid gap-4 lg:grid-cols-2 lg:items-start">
             <div className="space-y-2">
-              <h2 className="text-xs font-semibold uppercase tracking-wider text-white/60">
-                Map
-              </h2>
+              <h2 className="section-heading">Map</h2>
               <LocationsMapDynamic
                 place={{
                   lat: placeLat,
@@ -131,9 +127,7 @@ export default async function LocationsPage({
                 </span>
               </div>
               <section className="space-y-2">
-                <h2 className="text-xs font-semibold uppercase tracking-wider text-white/60">
-                  Thread
-                </h2>
+                <h2 className="section-heading">Thread</h2>
                 <CommentThreadClient
                   nodes={tree}
                   context={threadContext}
@@ -148,12 +142,11 @@ export default async function LocationsPage({
             </div>
           </div>
         ) : (
-          <p className="rounded border border-white/20 bg-black/40 px-4 py-6 text-center text-sm text-white/75">
+          <p className="panel-dark">
             Use the search box above to pick a place. You can type an address, a
             landmark, or decimal coordinates.
           </p>
         )}
-      </main>
-    </div>
+    </AppShell>
   );
 }

@@ -68,37 +68,35 @@ export function ProfileUsernameBanner() {
   }
 
   return (
-    <div className="border border-white/80 bg-white px-4 py-3 text-zinc-900 shadow-[4px_4px_0_0_rgba(255,255,255,0.12)]">
-      <h2 className="text-sm font-bold uppercase tracking-wide text-zinc-800">
-        Choose your username
-      </h2>
-      <p className="mt-1 text-sm text-zinc-700">
+    <div className="card card--info w-full max-w-[28rem]">
+      <h2 className="info-heading text-base">Choose your username</h2>
+      <p className="info-text">
         Pick a public name for threads (3–20 characters: letters, numbers, _ or -).
       </p>
       <form
         onSubmit={onSubmit}
-        className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-end"
+        className="flex flex-col gap-2 sm:flex-row sm:items-end"
       >
-        <label className="flex-1 text-xs font-medium uppercase tracking-wide text-zinc-500">
+        <label className="flex-1 text-xs font-bold uppercase tracking-wide text-zinc-500">
           Username
           <input
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             maxLength={20}
             autoComplete="username"
-            className="mt-1 w-full rounded border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 focus:border-violet-500 focus:outline-none"
+            className="cp-input"
             placeholder="comment-hero"
           />
         </label>
         <button
           type="submit"
           disabled={pending || draft.trim().length < 3}
-          className="rounded-md bg-lime-400 px-4 py-2 text-sm font-medium text-zinc-900 shadow hover:bg-lime-300 disabled:cursor-not-allowed disabled:opacity-50"
+          className="cta cta-inline disabled:cursor-not-allowed disabled:opacity-50"
         >
           {pending ? "Saving…" : "Save"}
         </button>
       </form>
-      {msg ? <p className="mt-2 text-sm text-red-600">{msg}</p> : null}
+      {msg ? <p className="text-sm text-red-600">{msg}</p> : null}
     </div>
   );
 }

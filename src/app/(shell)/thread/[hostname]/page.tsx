@@ -2,6 +2,7 @@ import { notFound } from "next/navigation";
 import { SiteHeader } from "@/components/site-header";
 import { NavPills } from "@/components/nav-pills";
 import { HowItWorks } from "@/components/how-it-works";
+import { AppShell } from "@/components/app-shell";
 import { PoolStrip } from "@/components/pool-strip";
 import { CommentThreadClient } from "@/components/comment-thread-client";
 import { CommentForm } from "@/components/comment-form";
@@ -39,26 +40,24 @@ export default async function ThreadPage({
     replyId && rows.some((r) => r.id === replyId) ? replyId : null;
 
   return (
-    <div className="flex min-h-full flex-col">
+    <AppShell>
       <SiteHeader />
-      <main className="mx-auto flex w-full max-w-3xl flex-1 flex-col gap-6 px-4 py-8">
-        <NavPills active="domains" />
-        <HowItWorks />
-        <PoolStrip hostname={domain.hostname} pool={domain.pool} />
-        <section className="space-y-4">
-          <h2 className="text-xs font-semibold uppercase tracking-wider text-white/60">
-            Discussion
-          </h2>
-          <CommentThreadClient
-            nodes={tree}
-            context={{ mode: "domain", hostname: domain.hostname }}
-          />
-        </section>
-        <CommentForm
+      <NavPills active="domains" />
+      <HowItWorks />
+      <PoolStrip hostname={domain.hostname} pool={domain.pool} />
+      <section className="space-y-4">
+        <h2 className="section-heading">Discussion</h2>
+        <CommentThreadClient
+          nodes={tree}
           context={{ mode: "domain", hostname: domain.hostname }}
-          parentId={parentId}
+          visualStyle="hn"
         />
-      </main>
-    </div>
+      </section>
+      <CommentForm
+        context={{ mode: "domain", hostname: domain.hostname }}
+        parentId={parentId}
+        visualStyle="hn"
+      />
+    </AppShell>
   );
 }
