@@ -3,6 +3,7 @@
 import { usePrivy } from "@privy-io/react-auth";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
+import { PrivyConfigPlaceholder } from "@/components/privy-config-placeholder";
 
 export function AddDomainForm() {
   const { ready, authenticated, login, getAccessToken } = usePrivy();
@@ -12,7 +13,14 @@ export function AddDomainForm() {
   const [msg, setMsg] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
 
-  if (!appId) return null;
+  if (!appId) {
+    return (
+      <PrivyConfigPlaceholder
+        title="Add domain requires sign-in"
+        description="Privy auth is not configured, so new domains cannot be registered from the UI."
+      />
+    );
+  }
 
   async function onSubmit(e: React.FormEvent) {
     e.preventDefault();

@@ -44,20 +44,26 @@ export default async function ThreadPage({
       <SiteHeader />
       <NavPills active="domains" />
       <HowItWorks />
-      <PoolStrip hostname={domain.hostname} pool={domain.pool} />
-      <section className="space-y-4">
-        <h2 className="section-heading">Discussion</h2>
-        <CommentThreadClient
-          nodes={tree}
-          context={{ mode: "domain", hostname: domain.hostname }}
-          visualStyle="hn"
-        />
-      </section>
-      <CommentForm
-        context={{ mode: "domain", hostname: domain.hostname }}
-        parentId={parentId}
-        visualStyle="hn"
-      />
+      <div className="card !bg-white !p-0 overflow-hidden">
+        <PoolStrip hostname={domain.hostname} pool={domain.pool} embedded />
+        <div className="border-b-2 border-zinc-900 bg-[#f6f6ef] px-4 py-4">
+          <h2 className="mb-3 text-xs font-bold uppercase tracking-wider text-zinc-600">
+            Discussion
+          </h2>
+          <CommentThreadClient
+            nodes={tree}
+            context={{ mode: "domain", hostname: domain.hostname }}
+            visualStyle="hn"
+          />
+        </div>
+        <div className="bg-[#f6f6ef] px-4 py-4">
+          <CommentForm
+            context={{ mode: "domain", hostname: domain.hostname }}
+            parentId={parentId}
+            visualStyle="hn"
+          />
+        </div>
+      </div>
     </AppShell>
   );
 }

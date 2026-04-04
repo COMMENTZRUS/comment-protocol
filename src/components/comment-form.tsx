@@ -6,6 +6,7 @@ import { useState } from "react";
 import Link from "next/link";
 import type { ThreadContext } from "@/lib/comment-navigation";
 import { threadBaseUrl } from "@/lib/comment-navigation";
+import { PrivyConfigPlaceholder } from "@/components/privy-config-placeholder";
 
 export function CommentForm({
   context,
@@ -96,7 +97,13 @@ export function CommentForm({
   }
 
   if (!appId) {
-    return null;
+    return (
+      <PrivyConfigPlaceholder
+        title="Comments require sign-in"
+        description="Configure Privy to post comments on this thread."
+        visualStyle={visualStyle === "hn" ? "hn" : "default"}
+      />
+    );
   }
 
   const shell =
