@@ -50,18 +50,23 @@ export function AddDomainForm() {
 
   return (
     <section id="add-domain" className="space-y-2">
-      <h2 className="section-heading">Add a domain</h2>
+      <h2 className="section-heading">Start a discussion</h2>
       <div className="card">
-        <p className="info-text">
-          Register a new site namespace (e.g.{" "}
-          <code className="font-mono text-xs">mysite.com</code>). You must be signed in.
+        <p className="info-text font-semibold text-zinc-900">
+          Add a domain to open its thread
+        </p>
+        <p className="info-text-secondary !mt-2 !text-zinc-600">
+          Each hostname gets its own comment space and pool (e.g.{" "}
+          <code className="font-mono text-xs">mysite.com</code>). Sign in, enter the site
+          you want to discuss, then post on{" "}
+          <code className="font-mono text-xs">/thread/&lt;hostname&gt;</code>.
         </p>
         <form
           onSubmit={onSubmit}
-          className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-end"
+          className="mt-4 flex flex-col gap-2 sm:flex-row sm:items-end"
         >
           <label className="flex-1 text-xs font-bold uppercase tracking-wide text-zinc-500">
-            Hostname
+            Domain / hostname
             <input
               value={host}
               onChange={(e) => setHost(e.target.value)}

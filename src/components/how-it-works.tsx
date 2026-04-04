@@ -1,5 +1,3 @@
-import { AirdropCta } from "@/components/airdrop-cta";
-
 export function HowItWorks() {
   return (
     <div className="card card--info">
@@ -13,7 +11,6 @@ export function HowItWorks() {
           </p>
         </div>
       </div>
-      <AirdropCta />
     </div>
   );
 }

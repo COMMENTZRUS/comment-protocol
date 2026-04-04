@@ -12,9 +12,10 @@ export default function Home() {
     <AppShell wide>
       <SiteHeader />
       <NavPills active="domains" />
-      <HowItWorks />
       <AddDomainForm />
+      <HowItWorks />
       <section id="domains" className="space-y-2">
+        <h2 className="section-heading">Active domains</h2>
         <DomainTable />
       </section>
     </AppShell>
