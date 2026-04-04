@@ -1,0 +1,118 @@
+import { NextRequest, NextResponse } from "next/server";
+import { prisma } from "@/lib/prisma";
+import { getAuthedDbUser } from "@/lib/auth-user";
+import { bumpDomainCommentCount } from "@/lib/redis";
+import { buildCommentTree } from "@/lib/comments";
+
+function normalizeHostname(raw: string) {
+  return decodeURIComponent(raw).toLowerCase();
+}
+
+export async function GET(
+  _req: NextRequest,
+  context: { params: Promise<{ hostname: string }> }
+) {
+  const { hostname: raw } = await context.params;
+  const hostname = normalizeHostname(raw);
+  const domain = await prisma.domain.findUnique({
+    where: { hostname },
+    include: { pool: true },
+  });
+  if (!domain) {
+    return NextResponse.json({ error: "Domain not found" }, { status: 404 });
+  }
+  const rows = await prisma.comment.findMany({
+    where: { domainId: domain.id, mapPlaceId: null, starObjectId: null },
+    include: { user: true },
+    orderBy: { createdAt: "asc" },
+  });
+  return NextResponse.json({
+    domain: {
+      id: domain.id,
+      hostname: domain.hostname,
+      pool: domain.pool,
+    },
+    comments: buildCommentTree(rows),
+  });
+}
+
+const MAX_BODY = 8000;
+
+export async function POST(
+  req: NextRequest,
+  context: { params: Promise<{ hostname: string }> }
+) {
+  const { hostname: raw } = await context.params;
+  const hostname = normalizeHostname(raw);
+  const authedUser = await getAuthedDbUser(req.headers.get("authorization"));
+  if (!authedUser) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+
+  let body: unknown;
+  try {
+    body = await req.json();
+  } catch {
+    return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
+  }
+  if (
+    typeof body !== "object" ||
+    body === null ||
+    typeof (body as { body?: unknown }).body !== "string"
+  ) {
+    return NextResponse.json({ error: "Expected { body: string }" }, { status: 400 });
+  }
+  const text = (body as { body: string; parentId?: unknown }).body.trim();
+  const parentIdRaw = (body as { parentId?: unknown }).parentId;
+  const parentId =
+    typeof parentIdRaw === "string" && parentIdRaw.length > 0 ? parentIdRaw : null;
+
+  if (text.length === 0 || text.length > MAX_BODY) {
+    return NextResponse.json(
+      { error: `Body must be 1–${MAX_BODY} characters` },
+      { status: 400 }
+    );
+  }
+
+  const domain = await prisma.domain.findUnique({ where: { hostname } });
+  if (!domain) {
+    return NextResponse.json({ error: "Domain not found" }, { status: 404 });
+  }
+
+  if (parentId) {
+    const parent = await prisma.comment.findFirst({
+      where: {
+        id: parentId,
+        domainId: domain.id,
+        mapPlaceId: null,
+        starObjectId: null,
+      },
+    });
+    if (!parent) {
+      return NextResponse.json({ error: "Parent comment not found" }, { status: 400 });
+    }
+  }
+
+  const comment = await prisma.$transaction(async (tx) => {
+    const created = await tx.comment.create({
+      data: {
+        domainId: domain.id,
+        mapPlaceId: null,
+        starObjectId: null,
+        userId: authedUser.id,
+        parentId,
+        body: text,
+        score: 1,
+      },
+    });
+    await tx.rewardPool.updateMany({
+      where: { domainId: domain.id },
+      data: { commentCount: { increment: 1 } },
+    });
+    return created;
+  });
+
+  void bumpDomainCommentCount(domain.id);
+
+  return NextResponse.json({ id: comment.id }, { status: 201 });
+}

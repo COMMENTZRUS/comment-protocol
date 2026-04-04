@@ -1,0 +1,103 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id         String        @id @default(cuid())
+  privyDid   String        @unique
+  username   String?       @unique
+  karma      Int           @default(0)
+  createdAt  DateTime      @default(now())
+  comments   Comment[]
+  votes      CommentVote[]
+
+  @@index([username])
+}
+
+model Domain {
+  id        String      @id @default(cuid())
+  hostname  String      @unique
+  createdAt DateTime    @default(now())
+  pool      RewardPool?
+  comments  Comment[]
+
+  @@index([hostname])
+}
+
+model MapPlace {
+  id        String    @id @default(cuid())
+  placeKey  String    @unique
+  lat       Float
+  lng       Float
+  label     String    @default("")
+  createdAt DateTime  @default(now())
+  comments  Comment[]
+
+  @@index([placeKey])
+}
+
+model StarObject {
+  id         String    @id @default(cuid())
+  simbadOid  String    @unique
+  mainId     String
+  raDeg      Float
+  decDeg     Float
+  otype      String    @default("")
+  label      String    @default("")
+  createdAt  DateTime  @default(now())
+  comments   Comment[]
+
+  @@index([simbadOid])
+}
+
+model RewardPool {
+  id                   String   @id @default(cuid())
+  domainId             String   @unique
+  domain               Domain   @relation(fields: [domainId], references: [id], onDelete: Cascade)
+  memberCount          Int      @default(0)
+  commentCount         Int      @default(0)
+  dailyDistributionBps Int      @default(100)
+  prizePoolCents       Int      @default(0)
+  updatedAt            DateTime @updatedAt
+}
+
+model Comment {
+  id           String        @id @default(cuid())
+  domainId     String?
+  domain       Domain?       @relation(fields: [domainId], references: [id], onDelete: Cascade)
+  mapPlaceId   String?
+  mapPlace     MapPlace?     @relation(fields: [mapPlaceId], references: [id], onDelete: Cascade)
+  starObjectId String?
+  starObject   StarObject?   @relation(fields: [starObjectId], references: [id], onDelete: Cascade)
+  userId       String
+  user         User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  parentId     String?
+  parent       Comment?      @relation("Thread", fields: [parentId], references: [id], onDelete: Cascade)
+  replies      Comment[]     @relation("Thread")
+  body         String        @db.Text
+  score        Int           @default(1)
+  createdAt    DateTime      @default(now())
+  votes        CommentVote[]
+
+  @@index([domainId])
+  @@index([mapPlaceId])
+  @@index([starObjectId])
+  @@index([parentId])
+}
+
+model CommentVote {
+  id        String   @id @default(cuid())
+  userId    String
+  commentId String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  comment   Comment  @relation(fields: [commentId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+
+  @@unique([userId, commentId])
+  @@index([commentId])
+}
