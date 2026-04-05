@@ -55,6 +55,29 @@ model StarObject {
   @@index([simbadOid])
 }
 
+model KalshiMarket {
+  id           String    @id @default(cuid())
+  ticker       String    @unique
+  title        String    @default("")
+  eventTicker  String    @default("")
+  createdAt    DateTime  @default(now())
+  comments     Comment[]
+
+  @@index([ticker])
+}
+
+model ChainTransaction {
+  id        String    @id @default(cuid())
+  chainId   Int
+  txHash    String
+  label     String    @default("")
+  createdAt DateTime  @default(now())
+  comments  Comment[]
+
+  @@unique([chainId, txHash])
+  @@index([chainId, txHash])
+}
+
 model RewardPool {
   id                   String   @id @default(cuid())
   domainId             String   @unique
@@ -67,26 +90,32 @@ model RewardPool {
 }
 
 model Comment {
-  id           String        @id @default(cuid())
-  domainId     String?
-  domain       Domain?       @relation(fields: [domainId], references: [id], onDelete: Cascade)
-  mapPlaceId   String?
-  mapPlace     MapPlace?     @relation(fields: [mapPlaceId], references: [id], onDelete: Cascade)
-  starObjectId String?
-  starObject   StarObject?   @relation(fields: [starObjectId], references: [id], onDelete: Cascade)
-  userId       String
-  user         User          @relation(fields: [userId], references: [id], onDelete: Cascade)
-  parentId     String?
-  parent       Comment?      @relation("Thread", fields: [parentId], references: [id], onDelete: Cascade)
-  replies      Comment[]     @relation("Thread")
-  body         String        @db.Text
-  score        Int           @default(1)
-  createdAt    DateTime      @default(now())
-  votes        CommentVote[]
+  id              String         @id @default(cuid())
+  domainId        String?
+  domain          Domain?        @relation(fields: [domainId], references: [id], onDelete: Cascade)
+  mapPlaceId      String?
+  mapPlace        MapPlace?      @relation(fields: [mapPlaceId], references: [id], onDelete: Cascade)
+  starObjectId    String?
+  starObject      StarObject?    @relation(fields: [starObjectId], references: [id], onDelete: Cascade)
+  kalshiMarketId      String?
+  kalshiMarket        KalshiMarket?      @relation(fields: [kalshiMarketId], references: [id], onDelete: Cascade)
+  chainTransactionId  String?
+  chainTransaction    ChainTransaction?  @relation(fields: [chainTransactionId], references: [id], onDelete: Cascade)
+  userId              String
+  user            User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  parentId        String?
+  parent          Comment?       @relation("Thread", fields: [parentId], references: [id], onDelete: Cascade)
+  replies         Comment[]      @relation("Thread")
+  body            String         @db.Text
+  score           Int            @default(1)
+  createdAt       DateTime       @default(now())
+  votes           CommentVote[]
 
   @@index([domainId])
   @@index([mapPlaceId])
   @@index([starObjectId])
+  @@index([kalshiMarketId])
+  @@index([chainTransactionId])
   @@index([parentId])
 }
 

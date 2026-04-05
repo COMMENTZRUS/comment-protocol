@@ -1,0 +1,160 @@
+import { SiteHeader } from "@/components/site-header";
+import { AppShell } from "@/components/app-shell";
+import { NavPills } from "@/components/nav-pills";
+import { CommentThreadClient } from "@/components/comment-thread-client";
+import { CommentForm } from "@/components/comment-form";
+import { TxsSearch } from "@/components/txs-search";
+import { TxsDetailPanel } from "@/components/txs-detail-panel";
+import { ChainTxThreadStrip } from "@/components/context-thread-strip";
+import { prisma } from "@/lib/prisma";
+import { buildCommentTree } from "@/lib/comments";
+import { isValidTxHash, normalizeTxHash } from "@/lib/chain-tx";
+import { EVM_CHAIN_OPTIONS, isSupportedChainId } from "@/lib/evm-chains";
+
+export const dynamic = "force-dynamic";
+
+export default async function TxsPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ chain?: string; hash?: string; reply?: string }>;
+}) {
+  const sp = await searchParams;
+  const chainRaw = typeof sp.chain === "string" ? sp.chain.trim() : "";
+  const hashRaw = typeof sp.hash === "string" ? sp.hash.trim() : "";
+  const replyId =
+    typeof sp.reply === "string" && sp.reply.length > 0 ? sp.reply : null;
+
+  const chainParsed = chainRaw ? Number.parseInt(chainRaw, 10) : NaN;
+  const chainId =
+    Number.isFinite(chainParsed) && isSupportedChainId(chainParsed)
+      ? chainParsed
+      : EVM_CHAIN_OPTIONS[0].chainId;
+
+  const hashNorm = normalizeTxHash(hashRaw);
+  const hash = isValidTxHash(hashNorm) ? hashNorm : "";
+  const invalidHash = Boolean(hashRaw) && !hash;
+  const invalidChain = Boolean(chainRaw) && !isSupportedChainId(chainParsed);
+
+  const chainMeta = EVM_CHAIN_OPTIONS.find((c) => c.chainId === chainId);
+
+  let tree: ReturnType<typeof buildCommentTree> = [];
+  let parentId: string | null = null;
+  let dbLabel = "";
+
+  if (hash) {
+    const ct = await prisma.chainTransaction.findUnique({
+      where: { chainId_txHash: { chainId, txHash: hash } },
+    });
+    if (ct) {
+      dbLabel = ct.label;
+      const rows = await prisma.comment.findMany({
+        where: {
+          chainTransactionId: ct.id,
+          domainId: null,
+          mapPlaceId: null,
+          starObjectId: null,
+          kalshiMarketId: null,
+        },
+        include: { user: true },
+        orderBy: { createdAt: "asc" },
+      });
+      tree = buildCommentTree(rows);
+      parentId =
+        replyId && rows.some((r) => r.id === replyId) ? replyId : null;
+    }
+  }
+
+  const threadContext =
+    hash && chainMeta
+      ? ({
+          mode: "chainTx" as const,
+          chainId,
+          txHash: hash,
+        })
+      : null;
+
+  return (
+    <AppShell wide>
+      <SiteHeader />
+      <NavPills active="txs" />
+      <div className="card">
+        <h1 className="info-heading text-base">TXS</h1>
+        <p className="info-text mt-2">
+          Look up an EVM transaction via public{" "}
+          <strong className="font-semibold">JSON-RPC</strong> (same data a wallet uses),
+          then discuss it in HN-style threads — separate from domains, places, stars,
+          and markets.
+        </p>
+        <p className="info-text-secondary !mt-2 !text-zinc-600">
+          Commentary only; not financial advice. Override RPC per chain with{" "}
+          <span className="font-mono text-[11px]">CHAIN_RPC_&lt;chainId&gt;</span> in
+          env if needed.
+        </p>
+      </div>
+      <div className="card p-4">
+        <TxsSearch
+          key={`${chainRaw}|${hashRaw}`}
+          initialChainId={chainId}
+          initialHash={hashRaw}
+        />
+      </div>
+
+      {invalidChain ? (
+        <div className="card card-warn text-left">
+          Unsupported chain <span className="font-mono">{chainRaw}</span>. Pick a chain
+          from the list.
+        </div>
+      ) : null}
+      {invalidHash ? (
+        <div className="card card-warn text-left">
+          Invalid transaction hash{" "}
+          <span className="font-mono">{hashRaw.slice(0, 42)}…</span>. Use a full
+          0x + 64 hex chars hash.
+        </div>
+      ) : null}
+
+      {threadContext && chainMeta ? (
+        <div className="card !bg-white !p-0 overflow-hidden">
+          <ChainTxThreadStrip
+            chainId={chainId}
+            chainName={chainMeta.name}
+            txHash={hash}
+            summary={dbLabel || undefined}
+          />
+          <div className="grid gap-0 border-t-2 border-zinc-900 lg:grid-cols-2">
+            <div className="border-b-2 border-zinc-900 bg-zinc-950 p-4 lg:border-b-0 lg:border-r-2">
+              <h3 className="mb-3 text-xs font-bold uppercase tracking-wider text-zinc-400">
+                RPC (live)
+              </h3>
+              <TxsDetailPanel chainId={chainId} txHash={hash} />
+            </div>
+            <div className="flex min-h-0 flex-col bg-[#f6f6ef]">
+              <div className="flex-1 border-b-2 border-zinc-900 px-4 py-4">
+                <h2 className="mb-3 text-xs font-bold uppercase tracking-wider text-zinc-600">
+                  Discussion
+                </h2>
+                <CommentThreadClient
+                  nodes={tree}
+                  context={threadContext}
+                  visualStyle="hn"
+                />
+              </div>
+              <div className="px-4 py-4">
+                <CommentForm
+                  context={threadContext}
+                  parentId={parentId}
+                  visualStyle="hn"
+                />
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : !hash ? (
+        <p className="panel-dark">
+          Choose a chain, paste a transaction hash, and load to open the detail panel
+          and comment thread.
+        </p>
+      ) : null}
+    </AppShell>
+  );
+}

@@ -43,7 +43,13 @@ export default async function LocationsPage({
     placeLat = place.lat;
     placeLng = place.lng;
     const rows = await prisma.comment.findMany({
-      where: { mapPlaceId: place.id, domainId: null, starObjectId: null },
+      where: {
+        mapPlaceId: place.id,
+        domainId: null,
+        starObjectId: null,
+        kalshiMarketId: null,
+        chainTransactionId: null,
+      },
       include: { user: true },
       orderBy: { createdAt: "asc" },
     });

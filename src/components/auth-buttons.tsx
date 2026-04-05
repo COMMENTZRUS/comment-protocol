@@ -32,7 +32,7 @@ export function AuthButtons() {
 
   if (!ready) {
     return (
-      <div className="flex gap-2">
+      <div className="header-auth-dock" role="status" aria-label="Loading sign-in">
         <span className="btn-mock-auth animate-pulse bg-zinc-300" />
         <span className="btn-mock-auth animate-pulse bg-zinc-300" />
       </div>
@@ -41,7 +41,7 @@ export function AuthButtons() {
 
   if (!authenticated) {
     return (
-      <div className="flex flex-shrink-0 gap-2">
+      <div className="header-auth-dock">
         <button
           type="button"
           className="btn-mock-auth btn-mock-auth--purple"
@@ -61,17 +61,17 @@ export function AuthButtons() {
   }
 
   return (
-    <div className="flex flex-shrink-0 flex-wrap items-center justify-end gap-2">
+    <div className="header-auth-dock">
       {karma !== null ? (
-        <span className="mr-1 text-xs font-bold text-zinc-700">
-          <span className="text-zinc-500">karma</span>{" "}
-          <span className="text-green-600">{karma}</span>
+        <span className="rounded border border-white/40 bg-black/50 px-2 py-1 text-xs font-bold text-white backdrop-blur-sm">
+          <span className="text-white/70">karma</span>{" "}
+          <span className="text-lime-300">{karma}</span>
         </span>
       ) : null}
       <button
         type="button"
         onClick={() => logout()}
-        className="rounded-md border-2 border-zinc-900 bg-white px-3 py-1.5 text-xs font-bold text-zinc-900 hover:bg-zinc-100"
+        className="rounded-md border-2 border-white/80 bg-white/95 px-3 py-1.5 text-xs font-bold text-zinc-900 shadow-sm hover:bg-white"
       >
         Sign out
       </button>

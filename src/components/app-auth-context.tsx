@@ -14,7 +14,12 @@ import {
 
 type AppAuthContextValue = Pick<
   PrivyInterface,
-  "ready" | "authenticated" | "login" | "logout" | "getAccessToken"
+  | "ready"
+  | "authenticated"
+  | "login"
+  | "logout"
+  | "getAccessToken"
+  | "user"
 > & {
   /** `NEXT_PUBLIC_PRIVY_APP_ID` is set and `PrivyProvider` is mounted. */
   privyClientConfigured: boolean;
@@ -25,6 +30,7 @@ const AppAuthContext = createContext<AppAuthContextValue | null>(null);
 const stubAuth: AppAuthContextValue = {
   ready: true,
   authenticated: false,
+  user: null,
   login: () => {},
   logout: async () => {},
   getAccessToken: async () => null,
@@ -37,6 +43,7 @@ function PrivyBridge({ children }: { children: ReactNode }) {
     () => ({
       ready: privy.ready,
       authenticated: privy.authenticated,
+      user: privy.user,
       login: privy.login,
       logout: privy.logout,
       getAccessToken: privy.getAccessToken,
@@ -45,6 +52,7 @@ function PrivyBridge({ children }: { children: ReactNode }) {
     [
       privy.ready,
       privy.authenticated,
+      privy.user,
       privy.login,
       privy.logout,
       privy.getAccessToken,

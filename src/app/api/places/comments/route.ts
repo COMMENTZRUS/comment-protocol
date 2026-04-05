@@ -20,7 +20,13 @@ export async function GET(req: NextRequest) {
   const label = req.nextUrl.searchParams.get("label") ?? undefined;
   const place = await upsertMapPlace(parsed.lat, parsed.lng, label ?? undefined);
   const rows = await prisma.comment.findMany({
-    where: { mapPlaceId: place.id, domainId: null, starObjectId: null },
+    where: {
+      mapPlaceId: place.id,
+      domainId: null,
+      starObjectId: null,
+      kalshiMarketId: null,
+      chainTransactionId: null,
+    },
     include: { user: true },
     orderBy: { createdAt: "asc" },
   });
@@ -91,6 +97,8 @@ export async function POST(req: NextRequest) {
         mapPlaceId: place.id,
         domainId: null,
         starObjectId: null,
+        kalshiMarketId: null,
+        chainTransactionId: null,
       },
     });
     if (!parent) {
@@ -103,6 +111,8 @@ export async function POST(req: NextRequest) {
       mapPlaceId: place.id,
       domainId: null,
       starObjectId: null,
+      kalshiMarketId: null,
+      chainTransactionId: null,
       userId: authedUser.id,
       parentId,
       body: text,

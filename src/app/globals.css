@@ -395,6 +395,20 @@ body {
   min-height: 2.5rem;
 }
 
+/* Privy mock login / wallet rects — fixed top-right over starfield (mock layout) */
+.header-auth-dock {
+  position: fixed;
+  top: clamp(1rem, 4vw, 2.5rem);
+  right: clamp(1rem, 4vw, 2.5rem);
+  z-index: 5;
+  display: flex;
+  max-width: calc(100vw - 2 * clamp(1rem, 4vw, 2.5rem));
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.5rem;
+}
+
 .btn-mock-auth {
   width: 2.5rem;
   height: 2.5rem;

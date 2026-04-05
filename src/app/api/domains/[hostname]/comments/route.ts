@@ -22,7 +22,13 @@ export async function GET(
     return NextResponse.json({ error: "Domain not found" }, { status: 404 });
   }
   const rows = await prisma.comment.findMany({
-    where: { domainId: domain.id, mapPlaceId: null, starObjectId: null },
+    where: {
+      domainId: domain.id,
+      mapPlaceId: null,
+      starObjectId: null,
+      kalshiMarketId: null,
+      chainTransactionId: null,
+    },
     include: { user: true },
     orderBy: { createdAt: "asc" },
   });
@@ -86,6 +92,8 @@ export async function POST(
         domainId: domain.id,
         mapPlaceId: null,
         starObjectId: null,
+        kalshiMarketId: null,
+        chainTransactionId: null,
       },
     });
     if (!parent) {
@@ -99,6 +107,8 @@ export async function POST(
         domainId: domain.id,
         mapPlaceId: null,
         starObjectId: null,
+        kalshiMarketId: null,
+        chainTransactionId: null,
         userId: authedUser.id,
         parentId,
         body: text,

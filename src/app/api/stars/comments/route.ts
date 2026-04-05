@@ -22,6 +22,8 @@ export async function GET(req: NextRequest) {
       starObjectId: star.id,
       domainId: null,
       mapPlaceId: null,
+      kalshiMarketId: null,
+      chainTransactionId: null,
     },
     include: { user: true },
     orderBy: { createdAt: "asc" },
@@ -90,6 +92,8 @@ export async function POST(req: NextRequest) {
         starObjectId: star.id,
         domainId: null,
         mapPlaceId: null,
+        kalshiMarketId: null,
+        chainTransactionId: null,
       },
     });
     if (!parent) {
@@ -102,6 +106,8 @@ export async function POST(req: NextRequest) {
       starObjectId: star.id,
       domainId: null,
       mapPlaceId: null,
+      kalshiMarketId: null,
+      chainTransactionId: null,
       userId: authedUser.id,
       parentId,
       body: text,

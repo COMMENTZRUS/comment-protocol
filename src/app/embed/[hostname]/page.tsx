@@ -26,7 +26,13 @@ export default async function EmbedThreadPage({
   if (!domain) notFound();
 
   const rows = await prisma.comment.findMany({
-    where: { domainId: domain.id, mapPlaceId: null, starObjectId: null },
+    where: {
+      domainId: domain.id,
+      mapPlaceId: null,
+      starObjectId: null,
+      kalshiMarketId: null,
+      chainTransactionId: null,
+    },
     include: { user: true },
     orderBy: { createdAt: "asc" },
   });

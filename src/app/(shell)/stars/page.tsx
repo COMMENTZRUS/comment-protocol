@@ -34,6 +34,8 @@ export default async function StarsPage({
         starObjectId: star.id,
         domainId: null,
         mapPlaceId: null,
+        kalshiMarketId: null,
+        chainTransactionId: null,
       },
       include: { user: true },
       orderBy: { createdAt: "asc" },

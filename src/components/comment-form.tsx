@@ -66,7 +66,7 @@ export function CommentForm({
             ...(parentId ? { parentId } : {}),
           }),
         });
-      } else {
+      } else if (context.mode === "star") {
         res = await fetch("/api/stars/comments", {
           method: "POST",
           headers: {
@@ -75,6 +75,33 @@ export function CommentForm({
           },
           body: JSON.stringify({
             oid: context.simbadOid,
+            body: text,
+            ...(parentId ? { parentId } : {}),
+          }),
+        });
+      } else if (context.mode === "kalshi") {
+        res = await fetch("/api/markets/kalshi/comments", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify({
+            ticker: context.ticker,
+            body: text,
+            ...(parentId ? { parentId } : {}),
+          }),
+        });
+      } else {
+        res = await fetch("/api/txs/comments", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify({
+            chainId: context.chainId,
+            hash: context.txHash,
             body: text,
             ...(parentId ? { parentId } : {}),
           }),
@@ -169,7 +196,11 @@ export function CommentForm({
           ? "to comment on this domain thread."
           : context.mode === "place"
             ? "to comment on this place."
-            : "to comment on this star."}
+            : context.mode === "star"
+              ? "to comment on this star."
+              : context.mode === "kalshi"
+                ? "to comment on this market."
+                : "to comment on this transaction."}
       </div>
     );
   }
@@ -209,7 +240,11 @@ export function CommentForm({
             ? "Share context, questions, or signal for this domain…"
             : context.mode === "place"
               ? "Notes about this address or what’s happening here…"
-              : "Observations, facts, or discussion about this SIMBAD object…"
+              : context.mode === "star"
+                ? "Observations, facts, or discussion about this SIMBAD object…"
+                : context.mode === "kalshi"
+                  ? "Odds, thesis, resolution takes — discussion only, not financial advice…"
+                  : "Transfer context, protocol notes, or mempool gossip — not financial advice…"
         }
       />
       {error ? (

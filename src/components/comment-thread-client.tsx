@@ -30,7 +30,11 @@ export function CommentThreadClient({
       ? `d:${context.hostname}`
       : context.mode === "place"
         ? `p:${context.lat},${context.lng}`
-        : `s:${context.simbadOid}`;
+        : context.mode === "star"
+          ? `s:${context.simbadOid}`
+          : context.mode === "kalshi"
+            ? `k:${context.ticker}`
+            : `t:${context.chainId}:${context.txHash}`;
 
   useEffect(() => {
     if (!ready || !authenticated) return;
@@ -79,7 +83,11 @@ export function CommentThreadClient({
       ? "No comments yet. Sign in and leave the first note for this domain."
       : context.mode === "place"
         ? "No comments yet for this place. Sign in and start the thread."
-        : "No comments for this object yet. Sign in and start the thread.");
+        : context.mode === "star"
+          ? "No comments for this object yet. Sign in and start the thread."
+          : context.mode === "kalshi"
+            ? "No commentary on this market yet. Sign in and start the thread."
+            : "No notes on this tx yet. Sign in and start the thread.");
 
   if (nodes.length === 0) {
     if (visualStyle === "hn") {
