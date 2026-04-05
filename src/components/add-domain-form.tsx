@@ -27,7 +27,10 @@ export function AddDomainForm() {
     e.preventDefault();
     setMsg(null);
     if (!authenticated) {
-      login();
+      void login();
+      return;
+    }
+    if (!host.trim()) {
       return;
     }
     setPending(true);
@@ -92,7 +95,11 @@ export function AddDomainForm() {
           </label>
           <button
             type="submit"
-            disabled={pending || !host.trim() || !ready}
+            disabled={
+              pending ||
+              !ready ||
+              (authenticated && !host.trim())
+            }
             className="cta cta-inline disabled:cursor-not-allowed disabled:opacity-50"
           >
             {!authenticated

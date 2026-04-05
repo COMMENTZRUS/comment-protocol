@@ -3,6 +3,13 @@ export function roundCoord(n: number, decimals = 6): number {
   return Math.round(n * f) / f;
 }
 
+/** When `/locations` has no `lat`/`lng`, center the map here (lower Manhattan / Civic Center). */
+export const LOCATIONS_DEFAULT_CENTER = {
+  lat: 40.7127753,
+  lng: -74.0059728,
+  label: "New York City",
+} as const;
+
 /** Canonical key for deduping map threads (6 dp ≈ 0.1 m). */
 export function formatPlaceKey(lat: number, lng: number): string {
   return `${roundCoord(lat)},${roundCoord(lng)}`;

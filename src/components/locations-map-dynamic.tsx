@@ -2,7 +2,7 @@
 
 import dynamic from "next/dynamic";
 
-type MapPlace = { lat: number; lng: number; label?: string };
+type MapPlace = { lat: number; lng: number; label?: string; zoom?: number };
 
 const loadingShell = (
   <div className="flex h-[min(52vh,480px)] min-h-[320px] w-full items-center justify-center rounded border border-zinc-400 bg-zinc-300/80 text-sm text-zinc-600">

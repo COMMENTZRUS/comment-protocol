@@ -4,7 +4,7 @@ import { useEffect, useRef } from "react";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 
-type MapPlace = { lat: number; lng: number; label?: string };
+type MapPlace = { lat: number; lng: number; label?: string; zoom?: number };
 
 function fixLeafletIcons() {
   const proto = L.Icon.Default.prototype as unknown as { _getIconUrl?: unknown };
@@ -26,12 +26,13 @@ export function LocationsMap({ place }: { place: MapPlace }) {
 
   useEffect(() => {
     if (!elRef.current) return;
+    const z = place.zoom ?? 15;
     if (!mapRef.current) {
       fixLeafletIcons();
       const map = L.map(elRef.current, {
         zoomControl: true,
         scrollWheelZoom: true,
-      }).setView([place.lat, place.lng], 15);
+      }).setView([place.lat, place.lng], z);
       L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
         attribution: "&copy; OpenStreetMap contributors",
       }).addTo(map);
@@ -42,13 +43,13 @@ export function LocationsMap({ place }: { place: MapPlace }) {
     } else {
       const map = mapRef.current;
       const marker = markerRef.current;
-      map.setView([place.lat, place.lng], Math.max(map.getZoom(), 14));
+      map.setView([place.lat, place.lng], z);
       if (marker) {
         marker.setLatLng([place.lat, place.lng]);
         marker.setPopupContent(place.label || `${place.lat}, ${place.lng}`);
       }
     }
-  }, [place.lat, place.lng, place.label]);
+  }, [place.lat, place.lng, place.label, place.zoom]);
 
   useEffect(() => {
     return () => {

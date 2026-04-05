@@ -2,7 +2,7 @@
 
 import { GoogleMap, Marker, useJsApiLoader } from "@react-google-maps/api";
 
-type MapPlace = { lat: number; lng: number; label?: string };
+type MapPlace = { lat: number; lng: number; label?: string; zoom?: number };
 
 const containerStyle = {
   width: "100%",
@@ -44,13 +44,14 @@ export function LocationsGoogleMap({ place }: { place: MapPlace }) {
   }
 
   const center = { lat: place.lat, lng: place.lng };
+  const zoom = place.zoom ?? 15;
 
   return (
     <div className="overflow-hidden rounded border border-zinc-400">
       <GoogleMap
         mapContainerStyle={containerStyle}
         center={center}
-        zoom={15}
+        zoom={zoom}
         options={{
           mapTypeControl: true,
           streetViewControl: true,
