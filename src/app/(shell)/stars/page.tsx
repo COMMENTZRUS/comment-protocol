@@ -4,6 +4,7 @@ import { NavPills } from "@/components/nav-pills";
 import { CommentThreadClient } from "@/components/comment-thread-client";
 import { CommentForm } from "@/components/comment-form";
 import { StarsSearch } from "@/components/stars-search";
+import { StarsSkyViewCutout } from "@/components/stars-skyview-cutout";
 import { StarThreadStrip } from "@/components/context-thread-strip";
 import { prisma } from "@/lib/prisma";
 import { buildCommentTree } from "@/lib/comments";
@@ -101,22 +102,7 @@ export default async function StarsPage({
                 <h3 className="mb-3 text-xs font-bold uppercase tracking-wider text-zinc-400">
                   SkyView (DSS2)
                 </h3>
-                <div className="relative aspect-square w-full max-w-xl overflow-hidden border-2 border-zinc-700 bg-black shadow-[4px_4px_0_0_rgba(255,255,255,0.12)]">
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img
-                    src={skyUrl}
-                    alt={`DSS2 image of ${star.mainId}`}
-                    className="h-full w-full object-cover"
-                  />
-                  <div className="pointer-events-none absolute left-2 top-2 border border-white/80 bg-black/70 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-white">
-                    SIMBAD
-                  </div>
-                  <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-                    <span className="text-lime-400 drop-shadow-[0_0_2px_rgba(0,0,0,0.9)] text-2xl leading-none">
-                      +
-                    </span>
-                  </div>
-                </div>
+                <StarsSkyViewCutout skyUrl={skyUrl} objectLabel={star.mainId} />
                 <p className="mt-3 text-xs text-zinc-500">
                   Image credit:{" "}
                   <a
