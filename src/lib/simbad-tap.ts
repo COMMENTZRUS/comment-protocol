@@ -6,13 +6,20 @@ export type SimbadStarRow = {
   otype: string;
 };
 
-const TAP_SYNC =
-  "https://simbad.cds.unistra.fr/simbad/sim-tap/sync";
+/**
+ * SIMBAD TAP sync (CDS). Legacy host `simbad.cds.unistra.fr` can fail from some
+ * networks; default is the current SIMBAD site. Override with SIMBAD_TAP_SYNC_URL.
+ */
+const DEFAULT_TAP_SYNC = "https://simbad.unistra.fr/simbad/sim-tap/sync";
+
+function tapSyncUrl(): string {
+  return process.env.SIMBAD_TAP_SYNC_URL?.trim() || DEFAULT_TAP_SYNC;
+}
 
 function tapUserAgent(): string {
   return (
     process.env.SIMBAD_USER_AGENT?.trim() ||
-    "CommentProtocol/1.0 (educational; https://github.com/)"
+    "CommentProtocol/1.0 (SIMBAD TAP; https://github.com/commentz112/comment-protocol)"
   );
 }
 
@@ -63,21 +70,50 @@ function parseTapJson(text: string): SimbadStarRow[] {
 }
 
 async function runTapQuery(query: string): Promise<SimbadStarRow[]> {
-  const url = new URL(TAP_SYNC);
-  url.searchParams.set("REQUEST", "doQuery");
-  url.searchParams.set("LANG", "ADQL");
-  url.searchParams.set("FORMAT", "json");
-  url.searchParams.set("QUERY", query);
+  const url = tapSyncUrl();
+  const body = new URLSearchParams();
+  body.set("REQUEST", "doQuery");
+  body.set("LANG", "ADQL");
+  body.set("FORMAT", "json");
+  body.set("QUERY", query);
 
-  const res = await fetch(url.toString(), {
-    headers: { "User-Agent": tapUserAgent(), Accept: "application/json" },
-    next: { revalidate: 0 },
+  const res = await fetch(url, {
+    method: "POST",
+    headers: {
+      "User-Agent": tapUserAgent(),
+      Accept: "application/json, text/plain;q=0.9,*/*;q=0.8",
+      "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+    },
+    body: body.toString(),
+    cache: "no-store",
   });
-  if (!res.ok) {
-    throw new Error(`SIMBAD TAP HTTP ${res.status}`);
-  }
+
   const text = await res.text();
-  return parseTapJson(text);
+  if (!res.ok) {
+    const snippet = text.replace(/\s+/g, " ").trim().slice(0, 280);
+    throw new Error(
+      snippet
+        ? `SIMBAD TAP HTTP ${res.status}: ${snippet}`
+        : `SIMBAD TAP HTTP ${res.status}`
+    );
+  }
+
+  const trimmed = text.trim();
+  if (!trimmed.startsWith("{")) {
+    const snippet = trimmed.slice(0, 200).replace(/\s+/g, " ");
+    throw new Error(
+      snippet
+        ? `SIMBAD returned non-JSON: ${snippet}`
+        : "SIMBAD returned an empty or non-JSON response"
+    );
+  }
+
+  try {
+    return parseTapJson(trimmed);
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : "parse error";
+    throw new Error(`SIMBAD JSON parse failed (${msg})`);
+  }
 }
 
 /** Resolve a single object by SIMBAD internal oid. */
