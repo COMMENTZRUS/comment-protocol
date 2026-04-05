@@ -1,12 +1,12 @@
 "use client";
 
-import { PrivyProvider } from "@privy-io/react-auth";
+import { AppAuthProvider } from "@/components/app-auth-context";
 
 export function Providers({ children }: { children: React.ReactNode }) {
   const appId = process.env.NEXT_PUBLIC_PRIVY_APP_ID ?? "";
-  if (!appId) {
-    return (
-      <>
+  return (
+    <AppAuthProvider>
+      {!appId ? (
         <div className="privy-debug">
           Add{" "}
           <code className="rounded bg-black/30 px-1 font-mono text-xs">
@@ -16,11 +16,10 @@ export function Providers({ children }: { children: React.ReactNode }) {
           <code className="rounded bg-black/30 px-1 font-mono text-xs">
             PRIVY_APP_SECRET
           </code>{" "}
-          to enable Privy login.
+          to enable Privy login and server-verified comments.
         </div>
-        {children}
-      </>
-    );
-  }
-  return <PrivyProvider appId={appId}>{children}</PrivyProvider>;
+      ) : null}
+      {children}
+    </AppAuthProvider>
+  );
 }

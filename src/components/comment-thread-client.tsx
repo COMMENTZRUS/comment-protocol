@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { usePrivy } from "@privy-io/react-auth";
+import { useAppAuth } from "@/components/app-auth-context";
 import { useEffect, useState } from "react";
 import type { CommentNode } from "@/lib/comments";
 import type { ThreadContext } from "@/lib/comment-navigation";
@@ -19,7 +19,7 @@ export function CommentThreadClient({
   visualStyle?: "galaxy" | "hn";
   emptyHint?: string;
 }) {
-  const { ready, authenticated, getAccessToken } = usePrivy();
+  const { ready, authenticated, getAccessToken } = useAppAuth();
   const [viewerId, setViewerId] = useState<string | null>(null);
   const [voted, setVoted] = useState<Set<string>>(() => new Set());
   const [scoreOverride, setScoreOverride] = useState<Record<string, number>>({});

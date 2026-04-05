@@ -1,15 +1,15 @@
 "use client";
 
-import { usePrivy } from "@privy-io/react-auth";
 import { useEffect, useState } from "react";
+import { useAppAuth } from "@/components/app-auth-context";
 
 export function AuthButtons() {
-  const { ready, authenticated, login, logout, getAccessToken } = usePrivy();
-  const appId = process.env.NEXT_PUBLIC_PRIVY_APP_ID ?? "";
+  const { ready, authenticated, login, logout, getAccessToken, privyClientConfigured } =
+    useAppAuth();
   const [karma, setKarma] = useState<number | null>(null);
 
   useEffect(() => {
-    if (!ready || !appId || !authenticated) return;
+    if (!ready || !privyClientConfigured || !authenticated) return;
     let active = true;
     void (async () => {
       const token = await getAccessToken();
@@ -24,9 +24,9 @@ export function AuthButtons() {
     return () => {
       active = false;
     };
-  }, [ready, appId, authenticated, getAccessToken]);
+  }, [ready, privyClientConfigured, authenticated, getAccessToken]);
 
-  if (!appId) {
+  if (!privyClientConfigured) {
     return null;
   }
 

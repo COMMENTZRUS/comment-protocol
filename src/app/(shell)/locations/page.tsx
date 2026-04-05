@@ -5,6 +5,7 @@ import { CommentThreadClient } from "@/components/comment-thread-client";
 import { CommentForm } from "@/components/comment-form";
 import { LocationsSearch } from "@/components/locations-search";
 import { LocationsMapDynamic } from "@/components/locations-map-dynamic";
+import { PlaceThreadStrip } from "@/components/context-thread-strip";
 import { prisma } from "@/lib/prisma";
 import { buildCommentTree } from "@/lib/comments";
 import { upsertMapPlace } from "@/lib/map-place";
@@ -79,66 +80,73 @@ export default async function LocationsPage({
       </div>
 
         {coords && threadContext ? (
-          <div className="grid gap-4 lg:grid-cols-2 lg:items-start">
-            <div className="space-y-2">
-              <h2 className="section-heading">Map</h2>
-              <LocationsMapDynamic
-                place={{
-                  lat: placeLat,
-                  lng: placeLng,
-                  label: placeLabel,
-                }}
-              />
-              <p className="text-xs text-white/55">
-                {googleMaps ? (
-                  <>
-                    Map data © Google. Geocoding via{" "}
-                    <a
-                      href="https://developers.google.com/maps/documentation/geocoding"
-                      className="text-violet-300 underline"
-                      target="_blank"
-                      rel="noreferrer"
-                    >
-                      Google Geocoding API
-                    </a>{" "}
-                    (with Nominatim fallback when needed).
-                  </>
-                ) : (
-                  <>
-                    Tiles © OpenStreetMap contributors. Geocoding via{" "}
-                    <a
-                      href="https://nominatim.openstreetmap.org/"
-                      className="text-violet-300 underline"
-                      target="_blank"
-                      rel="noreferrer"
-                    >
-                      Nominatim
-                    </a>
-                    .
-                  </>
-                )}
-              </p>
-            </div>
-            <div className="space-y-4">
-              <div className="border border-white/30 bg-black/35 px-3 py-2 text-sm text-white/90">
-                <span className="text-white/50">Selected · </span>
-                <span className="font-medium text-lime-200">
-                  {placeLabel || `${placeLat}, ${placeLng}`}
-                </span>
-              </div>
-              <section className="space-y-2">
-                <h2 className="section-heading">Thread</h2>
-                <CommentThreadClient
-                  nodes={tree}
-                  context={threadContext}
-                  visualStyle="hn"
+          <div className="card !bg-white !p-0 overflow-hidden">
+            <PlaceThreadStrip
+              label={placeLabel}
+              lat={placeLat}
+              lng={placeLng}
+            />
+            <div className="grid gap-0 border-t-2 border-zinc-900 lg:grid-cols-2">
+              <div className="border-b-2 border-zinc-900 bg-white p-4 lg:border-b-0 lg:border-r-2">
+                <h3 className="mb-3 text-xs font-bold uppercase tracking-wider text-zinc-600">
+                  Map
+                </h3>
+                <LocationsMapDynamic
+                  place={{
+                    lat: placeLat,
+                    lng: placeLng,
+                    label: placeLabel,
+                  }}
                 />
-              </section>
-              <CommentForm
-                context={threadContext}
-                parentId={parentId}
-                visualStyle="hn"
-              />
+                <p className="mt-3 text-xs text-zinc-500">
+                  {googleMaps ? (
+                    <>
+                      Map data © Google. Geocoding via{" "}
+                      <a
+                        href="https://developers.google.com/maps/documentation/geocoding"
+                        className="font-semibold text-zinc-900 underline"
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        Google Geocoding API
+                      </a>{" "}
+                      (with Nominatim fallback when needed).
+                    </>
+                  ) : (
+                    <>
+                      Tiles © OpenStreetMap contributors. Geocoding via{" "}
+                      <a
+                        href="https://nominatim.openstreetmap.org/"
+                        className="font-semibold text-zinc-900 underline"
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        Nominatim
+                      </a>
+                      .
+                    </>
+                  )}
+                </p>
+              </div>
+              <div className="flex min-h-0 flex-col bg-[#f6f6ef]">
+                <div className="flex-1 border-b-2 border-zinc-900 px-4 py-4">
+                  <h2 className="mb-3 text-xs font-bold uppercase tracking-wider text-zinc-600">
+                    Discussion
+                  </h2>
+                  <CommentThreadClient
+                    nodes={tree}
+                    context={threadContext}
+                    visualStyle="hn"
+                  />
+                </div>
+                <div className="px-4 py-4">
+                  <CommentForm
+                    context={threadContext}
+                    parentId={parentId}
+                    visualStyle="hn"
+                  />
+                </div>
+              </div>
             </div>
           </div>
         ) : (

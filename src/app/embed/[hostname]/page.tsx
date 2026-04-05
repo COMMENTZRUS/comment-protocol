@@ -36,16 +36,27 @@ export default async function EmbedThreadPage({
 
   return (
     <div className="min-h-full bg-transparent px-2 py-3">
-      <div className="mx-auto max-w-lg space-y-4">
-        <PoolStrip hostname={domain.hostname} pool={domain.pool} />
-        <CommentThreadClient
-          nodes={tree}
-          context={{ mode: "domain", hostname: domain.hostname }}
-        />
-        <CommentForm
-          context={{ mode: "domain", hostname: domain.hostname }}
-          parentId={parentId}
-        />
+      <div className="mx-auto max-w-lg">
+        <div className="card !bg-white !p-0 overflow-hidden border-2 border-zinc-900 shadow-[4px_4px_0_0_rgba(0,0,0,0.12)]">
+          <PoolStrip hostname={domain.hostname} pool={domain.pool} embedded />
+          <div className="border-b-2 border-zinc-900 bg-[#f6f6ef] px-4 py-4">
+            <h2 className="mb-3 text-xs font-bold uppercase tracking-wider text-zinc-600">
+              Discussion
+            </h2>
+            <CommentThreadClient
+              nodes={tree}
+              context={{ mode: "domain", hostname: domain.hostname }}
+              visualStyle="hn"
+            />
+          </div>
+          <div className="bg-[#f6f6ef] px-4 py-4">
+            <CommentForm
+              context={{ mode: "domain", hostname: domain.hostname }}
+              parentId={parentId}
+              visualStyle="hn"
+            />
+          </div>
+        </div>
       </div>
     </div>
   );

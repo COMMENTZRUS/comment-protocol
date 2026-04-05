@@ -1,18 +1,18 @@
 "use client";
 
-import { usePrivy } from "@privy-io/react-auth";
 import { useEffect, useState } from "react";
+import { useAppAuth } from "@/components/app-auth-context";
 
 export function ProfileUsernameBanner() {
-  const { ready, authenticated, getAccessToken } = usePrivy();
-  const appId = process.env.NEXT_PUBLIC_PRIVY_APP_ID ?? "";
+  const { ready, authenticated, getAccessToken, privyClientConfigured } =
+    useAppAuth();
   const [phase, setPhase] = useState<"unknown" | "needs" | "done">("unknown");
   const [draft, setDraft] = useState("");
   const [msg, setMsg] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
 
   useEffect(() => {
-    if (!ready || !appId || !authenticated) {
+    if (!ready || !privyClientConfigured || !authenticated) {
       return;
     }
     let active = true;
@@ -30,9 +30,9 @@ export function ProfileUsernameBanner() {
     return () => {
       active = false;
     };
-  }, [ready, appId, authenticated, getAccessToken]);
+  }, [ready, privyClientConfigured, authenticated, getAccessToken]);
 
-  if (!appId || !ready || !authenticated) return null;
+  if (!privyClientConfigured || !ready || !authenticated) return null;
   if (phase === "unknown" || phase === "done") return null;
 
   async function onSubmit(e: React.FormEvent) {

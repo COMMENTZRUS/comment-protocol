@@ -63,7 +63,18 @@ export function PoolStrip({
 
   if (embedded) {
     return (
-      <div className="border-b-2 border-zinc-900 bg-white px-4 py-3">{row}</div>
+      <div className="border-b-2 border-zinc-900 bg-white px-4 py-3">
+        <div className="mb-2">
+          <span className="inline-flex w-fit items-center border-2 border-zinc-900 bg-lime-100 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-zinc-900">
+            Domain thread
+          </span>
+        </div>
+        {row}
+        <p className="mt-2 text-xs text-zinc-500">
+          Comments here attach to this hostname only — separate from map places and
+          star objects.
+        </p>
+      </div>
     );
   }
 

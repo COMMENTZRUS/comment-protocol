@@ -1,19 +1,20 @@
 "use client";
 
-import { usePrivy } from "@privy-io/react-auth";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
+import { useAppAuth } from "@/components/app-auth-context";
 import { PrivyConfigPlaceholder } from "@/components/privy-config-placeholder";
+import { getPrivyStatus, PRIVY_SERVER_SECRET_MISSING } from "@/lib/privy-status-client";
 
 export function AddDomainForm() {
-  const { ready, authenticated, login, getAccessToken } = usePrivy();
+  const { ready, authenticated, login, getAccessToken, privyClientConfigured } =
+    useAppAuth();
   const router = useRouter();
-  const appId = process.env.NEXT_PUBLIC_PRIVY_APP_ID ?? "";
   const [host, setHost] = useState("");
   const [msg, setMsg] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
 
-  if (!appId) {
+  if (!privyClientConfigured) {
     return (
       <PrivyConfigPlaceholder
         title="Add domain requires sign-in"
@@ -46,6 +47,13 @@ export function AddDomainForm() {
       });
       const j = (await res.json().catch(() => null)) as { error?: string; hostname?: string } | null;
       if (!res.ok) {
+        if (res.status === 401 && authenticated) {
+          const st = await getPrivyStatus();
+          if (st && !st.serverSecretConfigured) {
+            setMsg(PRIVY_SERVER_SECRET_MISSING);
+            return;
+          }
+        }
         setMsg(j?.error ?? "Could not add domain.");
         return;
       }

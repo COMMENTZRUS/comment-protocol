@@ -1,12 +1,13 @@
 "use client";
 
-import { usePrivy } from "@privy-io/react-auth";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 import Link from "next/link";
 import type { ThreadContext } from "@/lib/comment-navigation";
 import { threadBaseUrl } from "@/lib/comment-navigation";
+import { useAppAuth } from "@/components/app-auth-context";
 import { PrivyConfigPlaceholder } from "@/components/privy-config-placeholder";
+import { getPrivyStatus, PRIVY_SERVER_SECRET_MISSING } from "@/lib/privy-status-client";
 
 export function CommentForm({
   context,
@@ -17,12 +18,12 @@ export function CommentForm({
   parentId: string | null;
   visualStyle?: "galaxy" | "hn";
 }) {
-  const { ready, authenticated, login, getAccessToken } = usePrivy();
+  const { ready, authenticated, login, getAccessToken, privyClientConfigured } =
+    useAppAuth();
   const router = useRouter();
   const [body, setBody] = useState("");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const appId = process.env.NEXT_PUBLIC_PRIVY_APP_ID ?? "";
 
   const base = threadBaseUrl(context);
 
@@ -80,6 +81,13 @@ export function CommentForm({
         });
       }
       if (res.status === 401) {
+        if (authenticated) {
+          const st = await getPrivyStatus();
+          if (st && !st.serverSecretConfigured) {
+            setError(PRIVY_SERVER_SECRET_MISSING);
+            return;
+          }
+        }
         setError("Session expired or not signed in. Try logging in again.");
         return;
       }
@@ -96,7 +104,7 @@ export function CommentForm({
     }
   }
 
-  if (!appId) {
+  if (!privyClientConfigured) {
     return (
       <PrivyConfigPlaceholder
         title="Comments require sign-in"
