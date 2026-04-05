@@ -72,7 +72,7 @@ export function AddDomainForm() {
       <h2 className="section-heading">Start a discussion</h2>
       <div className="card">
         <p className="info-text font-semibold text-zinc-900">
-          Add a domain to open its thread
+          Add a prize pool to any domain
         </p>
         <p className="info-text-secondary !mt-2 !text-zinc-600">
           Each hostname gets its own comment space and pool (e.g.{" "}
