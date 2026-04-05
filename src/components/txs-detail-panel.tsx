@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { SOLANA_MAINNET_CHAIN_ID } from "@/lib/evm-chains";
 
 type TxDetail = {
   chainId: number;
@@ -13,6 +14,7 @@ type TxDetail = {
   gasUsed: string | null;
   isContractCreation: boolean;
   explorerUrl: string | null;
+  vm?: "evm" | "solana";
 };
 
 function shortAddr(a: string): string {
@@ -86,6 +88,9 @@ export function TxsDetailPanel({
     return <p className="text-sm text-red-600">{err ?? "Unknown error"}</p>;
   }
 
+  const isSolana =
+    data.vm === "solana" || data.chainId === SOLANA_MAINNET_CHAIN_ID;
+
   const dest = data.isContractCreation
     ? "Contract creation"
     : data.to
@@ -101,7 +106,7 @@ export function TxsDetailPanel({
         </div>
         {data.blockNumber != null ? (
           <div className="flex flex-wrap gap-x-2">
-            <span className="text-zinc-500">Block</span>
+            <span className="text-zinc-500">{isSolana ? "Slot" : "Block"}</span>
             <span className="font-mono text-zinc-200">{data.blockNumber}</span>
           </div>
         ) : null}
@@ -110,16 +115,22 @@ export function TxsDetailPanel({
           <span className="font-mono text-xs text-zinc-200">{data.from}</span>
         </div>
         <div className="flex flex-wrap gap-x-2">
-          <span className="text-zinc-500">To</span>
+          <span className="text-zinc-500">
+            {isSolana ? "Program (1st ix)" : "To"}
+          </span>
           <span className="font-mono text-xs text-zinc-200">{dest}</span>
         </div>
         <div className="flex flex-wrap gap-x-2">
-          <span className="text-zinc-500">Value</span>
+          <span className="text-zinc-500">
+            {isSolana ? "Fees" : "Value"}
+          </span>
           <span className="text-zinc-100">{data.valueLabel}</span>
         </div>
         {data.gasUsed ? (
           <div className="flex flex-wrap gap-x-2">
-            <span className="text-zinc-500">Gas used</span>
+            <span className="text-zinc-500">
+              {isSolana ? "Compute units" : "Gas used"}
+            </span>
             <span className="font-mono text-zinc-200">{data.gasUsed}</span>
           </div>
         ) : null}

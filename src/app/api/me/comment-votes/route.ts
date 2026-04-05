@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { getAuthedDbUser } from "@/lib/auth-user";
 import { prisma } from "@/lib/prisma";
 import { formatPlaceKey, parseLatLngQuery } from "@/lib/place-key";
+import { isValidTxId, normalizeTxId } from "@/lib/chain-tx";
+import { isSupportedTxChainId } from "@/lib/evm-chains";
 
 function normalizeHostname(raw: string) {
   return decodeURIComponent(raw).toLowerCase();
@@ -111,16 +113,18 @@ export async function GET(req: NextRequest) {
   }
 
   const txChainIdRaw = req.nextUrl.searchParams.get("txChainId");
-  const txHashRaw = (req.nextUrl.searchParams.get("txHash") ?? "").trim().toLowerCase();
+  const txHashParam = (req.nextUrl.searchParams.get("txHash") ?? "").trim();
   const txChainId =
     txChainIdRaw != null ? Number.parseInt(txChainIdRaw, 10) : NaN;
   if (
     Number.isFinite(txChainId) &&
-    /^0x[a-f0-9]{64}$/.test(txHashRaw)
+    isSupportedTxChainId(txChainId) &&
+    isValidTxId(txChainId, txHashParam)
   ) {
+    const txHash = normalizeTxId(txChainId, txHashParam);
     const ct = await prisma.chainTransaction.findUnique({
       where: {
-        chainId_txHash: { chainId: txChainId, txHash: txHashRaw },
+        chainId_txHash: { chainId: txChainId, txHash },
       },
     });
     if (!ct) {

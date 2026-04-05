@@ -3,13 +3,14 @@ import { prisma } from "@/lib/prisma";
 import { getAuthedDbUser } from "@/lib/auth-user";
 import { buildCommentTree } from "@/lib/comments";
 import {
+  defaultSolanaTxLabel,
   defaultTxLabel,
   ensureChainTransaction,
-  isValidTxHash,
-  normalizeTxHash,
+  isValidTxId,
+  normalizeTxId,
 } from "@/lib/chain-tx";
-import { fetchTransactionDetail } from "@/lib/eth-json-rpc";
-import { isSupportedChainId } from "@/lib/evm-chains";
+import { fetchTxDetail } from "@/lib/tx-fetch";
+import { isSupportedTxChainId, txChainVm } from "@/lib/evm-chains";
 
 export const dynamic = "force-dynamic";
 
@@ -18,20 +19,20 @@ const MAX_BODY = 8000;
 function parseChainId(raw: string | null): number | null {
   if (raw == null || raw === "") return null;
   const n = Number.parseInt(raw, 10);
-  if (!Number.isFinite(n) || !isSupportedChainId(n)) return null;
+  if (!Number.isFinite(n) || !isSupportedTxChainId(n)) return null;
   return n;
 }
 
 export async function GET(req: NextRequest) {
   const chainId = parseChainId(req.nextUrl.searchParams.get("chainId"));
   const hashRaw = (req.nextUrl.searchParams.get("hash") ?? "").trim();
-  const hash = normalizeTxHash(hashRaw);
   if (chainId == null) {
     return NextResponse.json({ error: "Invalid chainId" }, { status: 400 });
   }
-  if (!isValidTxHash(hash)) {
-    return NextResponse.json({ error: "Invalid transaction hash" }, { status: 400 });
+  if (!isValidTxId(chainId, hashRaw)) {
+    return NextResponse.json({ error: "Invalid transaction id" }, { status: 400 });
   }
+  const hash = normalizeTxId(chainId, hashRaw);
 
   const row = await prisma.chainTransaction.findUnique({
     where: { chainId_txHash: { chainId, txHash: hash } },
@@ -93,14 +94,14 @@ export async function POST(req: NextRequest) {
       : typeof b.chainId === "string"
         ? Number.parseInt(b.chainId, 10)
         : NaN;
-  if (!Number.isFinite(chainId) || !isSupportedChainId(chainId)) {
+  if (!Number.isFinite(chainId) || !isSupportedTxChainId(chainId)) {
     return NextResponse.json({ error: "Invalid chainId" }, { status: 400 });
   }
   const hashIn = typeof b.hash === "string" ? b.hash.trim() : "";
-  const hash = normalizeTxHash(hashIn);
-  if (!isValidTxHash(hash)) {
-    return NextResponse.json({ error: "Invalid transaction hash" }, { status: 400 });
+  if (!isValidTxId(chainId, hashIn)) {
+    return NextResponse.json({ error: "Invalid transaction id" }, { status: 400 });
   }
+  const hash = normalizeTxId(chainId, hashIn);
   if (typeof b.body !== "string") {
     return NextResponse.json({ error: "Expected body string" }, { status: 400 });
   }
@@ -118,7 +119,7 @@ export async function POST(req: NextRequest) {
 
   let detail;
   try {
-    detail = await fetchTransactionDetail(chainId, hash);
+    detail = await fetchTxDetail(chainId, hash);
   } catch (e: unknown) {
     const msg = e instanceof Error ? e.message : "RPC failed";
     return NextResponse.json({ error: msg }, { status: 502 });
@@ -130,11 +131,12 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const txRow = await ensureChainTransaction(
-    chainId,
-    hash,
-    defaultTxLabel(detail)
-  );
+  const autoLabel =
+    txChainVm(chainId) === "solana"
+      ? defaultSolanaTxLabel(detail)
+      : defaultTxLabel(detail);
+
+  const txRow = await ensureChainTransaction(chainId, hashIn, autoLabel);
 
   if (parentId) {
     const parent = await prisma.comment.findFirst({

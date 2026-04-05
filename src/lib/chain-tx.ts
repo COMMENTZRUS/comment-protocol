@@ -1,13 +1,35 @@
 import { prisma } from "@/lib/prisma";
+import { txChainVm } from "@/lib/evm-chains";
+import type { FetchedTxDetail } from "@/lib/eth-json-rpc";
 
-const TX_HASH_RE = /^0x[a-fA-F0-9]{64}$/;
+const EVM_TX_HASH_RE = /^0x[a-fA-F0-9]{64}$/;
+/** Base58 (Solana tx signatures are ~88 chars; allow a small range). */
+const SOLANA_SIG_RE = /^[1-9A-HJ-NP-Za-km-z]{86,90}$/;
 
 export function normalizeTxHash(raw: string): string {
   return raw.trim().toLowerCase();
 }
 
 export function isValidTxHash(raw: string): boolean {
-  return TX_HASH_RE.test(raw.trim());
+  return EVM_TX_HASH_RE.test(raw.trim());
+}
+
+export function isValidSolanaSignature(raw: string): boolean {
+  return SOLANA_SIG_RE.test(raw.trim());
+}
+
+export function normalizeTxId(chainId: number, raw: string): string {
+  const t = raw.trim();
+  if (txChainVm(chainId) === "solana") return t;
+  return t.toLowerCase();
+}
+
+export function isValidTxId(chainId: number, raw: string): boolean {
+  const t = raw.trim();
+  const vm = txChainVm(chainId);
+  if (vm === "solana") return isValidSolanaSignature(t);
+  if (vm === "evm") return EVM_TX_HASH_RE.test(t);
+  return false;
 }
 
 function shortAddr(a: string): string {
@@ -29,14 +51,20 @@ export function defaultTxLabel(detail: {
   return `${shortAddr(detail.from)} → ${dest} · ${detail.valueLabel}`;
 }
 
+export function defaultSolanaTxLabel(detail: FetchedTxDetail): string {
+  const slot =
+    detail.blockNumber != null ? `slot ${detail.blockNumber}` : "Solana";
+  return `${shortAddr(detail.from || "—")} · ${slot} · ${detail.valueLabel}`;
+}
+
 export async function ensureChainTransaction(
   chainId: number,
-  txHash: string,
+  txHashRaw: string,
   label?: string
 ) {
-  const hash = normalizeTxHash(txHash);
-  if (!isValidTxHash(hash)) {
-    throw new Error("Invalid transaction hash");
+  const hash = normalizeTxId(chainId, txHashRaw);
+  if (!isValidTxId(chainId, txHashRaw)) {
+    throw new Error("Invalid transaction id");
   }
   const lbl = (label ?? "").trim() || hash;
 

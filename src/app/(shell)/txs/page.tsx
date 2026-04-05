@@ -8,8 +8,12 @@ import { TxsDetailPanel } from "@/components/txs-detail-panel";
 import { ChainTxThreadStrip } from "@/components/context-thread-strip";
 import { prisma } from "@/lib/prisma";
 import { buildCommentTree } from "@/lib/comments";
-import { isValidTxHash, normalizeTxHash } from "@/lib/chain-tx";
-import { EVM_CHAIN_OPTIONS, isSupportedChainId } from "@/lib/evm-chains";
+import { isValidTxId, normalizeTxId } from "@/lib/chain-tx";
+import {
+  isSupportedTxChainId,
+  TX_CHAIN_OPTIONS,
+  txChainVm,
+} from "@/lib/evm-chains";
 
 export const dynamic = "force-dynamic";
 
@@ -26,16 +30,17 @@ export default async function TxsPage({
 
   const chainParsed = chainRaw ? Number.parseInt(chainRaw, 10) : NaN;
   const chainId =
-    Number.isFinite(chainParsed) && isSupportedChainId(chainParsed)
+    Number.isFinite(chainParsed) && isSupportedTxChainId(chainParsed)
       ? chainParsed
-      : EVM_CHAIN_OPTIONS[0].chainId;
+      : TX_CHAIN_OPTIONS[0].chainId;
 
-  const hashNorm = normalizeTxHash(hashRaw);
-  const hash = isValidTxHash(hashNorm) ? hashNorm : "";
+  const hash =
+    isValidTxId(chainId, hashRaw) ? normalizeTxId(chainId, hashRaw) : "";
   const invalidHash = Boolean(hashRaw) && !hash;
-  const invalidChain = Boolean(chainRaw) && !isSupportedChainId(chainParsed);
+  const invalidChain =
+    Boolean(chainRaw) && !isSupportedTxChainId(chainParsed);
 
-  const chainMeta = EVM_CHAIN_OPTIONS.find((c) => c.chainId === chainId);
+  const chainMeta = TX_CHAIN_OPTIONS.find((c) => c.chainId === chainId);
 
   let tree: ReturnType<typeof buildCommentTree> = [];
   let parentId: string | null = null;
@@ -73,6 +78,11 @@ export default async function TxsPage({
         })
       : null;
 
+  const invalidHashHint =
+    txChainVm(chainId) === "solana"
+      ? "Use a full Solana transaction signature (base58, typically ~88 characters)."
+      : "Use a full EVM hash: 0x plus 64 hex characters.";
+
   return (
     <AppShell wide>
       <SiteHeader />
@@ -80,15 +90,17 @@ export default async function TxsPage({
       <div className="card">
         <h1 className="info-heading text-base">TXS</h1>
         <p className="info-text mt-2">
-          Look up an EVM transaction via public{" "}
-          <strong className="font-semibold">JSON-RPC</strong> (same data a wallet uses),
-          then discuss it in HN-style threads — separate from domains, places, stars,
-          and markets.
+          Look up <strong className="font-semibold">EVM</strong> txs (Ethereum
+          L1 and major L2s) or <strong className="font-semibold">Solana</strong>{" "}
+          mainnet via public RPC, then discuss in HN-style threads — separate from
+          domains, places, stars, and markets.
         </p>
         <p className="info-text-secondary !mt-2 !text-zinc-600">
           Commentary only; not financial advice. Override RPC per chain with{" "}
-          <span className="font-mono text-[11px]">CHAIN_RPC_&lt;chainId&gt;</span> in
-          env if needed.
+          <span className="font-mono text-[11px]">CHAIN_RPC_&lt;chainId&gt;</span>{" "}
+          (EVM) or <span className="font-mono text-[11px]">SOLANA_RPC_URL</span> /
+          <span className="font-mono text-[11px]"> CHAIN_RPC_900000</span> for
+          Solana.
         </p>
       </div>
       <div className="card p-4">
@@ -101,15 +113,17 @@ export default async function TxsPage({
 
       {invalidChain ? (
         <div className="card card-warn text-left">
-          Unsupported chain <span className="font-mono">{chainRaw}</span>. Pick a chain
-          from the list.
+          Unsupported chain <span className="font-mono">{chainRaw}</span>. Pick a
+          chain from the list.
         </div>
       ) : null}
       {invalidHash ? (
         <div className="card card-warn text-left">
-          Invalid transaction hash{" "}
-          <span className="font-mono">{hashRaw.slice(0, 42)}…</span>. Use a full
-          0x + 64 hex chars hash.
+          Invalid transaction id{" "}
+          <span className="font-mono">
+            {hashRaw.length > 48 ? `${hashRaw.slice(0, 48)}…` : hashRaw}
+          </span>
+          . {invalidHashHint}
         </div>
       ) : null}
 
@@ -151,7 +165,7 @@ export default async function TxsPage({
         </div>
       ) : !hash ? (
         <p className="panel-dark">
-          Choose a chain, paste a transaction hash, and load to open the detail panel
+          Choose a chain, paste a transaction id, and load to open the detail panel
           and comment thread.
         </p>
       ) : null}

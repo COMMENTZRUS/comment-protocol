@@ -1,9 +1,9 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useState } from "react";
-import { EVM_CHAIN_OPTIONS } from "@/lib/evm-chains";
-import { isValidTxHash, normalizeTxHash } from "@/lib/chain-tx";
+import { useMemo, useState } from "react";
+import { TX_CHAIN_OPTIONS, txChainVm } from "@/lib/evm-chains";
+import { isValidTxId, normalizeTxId } from "@/lib/chain-tx";
 
 export function TxsSearch({
   initialChainId,
@@ -17,15 +17,27 @@ export function TxsSearch({
   const [hash, setHash] = useState(initialHash);
   const [localErr, setLocalErr] = useState<string | null>(null);
 
+  const placeholder = useMemo(
+    () =>
+      txChainVm(chainId) === "solana"
+        ? "Base58 transaction signature…"
+        : "0x…",
+    [chainId]
+  );
+
   function onSubmit(e: React.FormEvent) {
     e.preventDefault();
     setLocalErr(null);
-    const h = normalizeTxHash(hash);
-    if (!isValidTxHash(h)) {
-      setLocalErr("Enter a 0x-prefixed 64-hex-character transaction hash.");
+    if (!isValidTxId(chainId, hash)) {
+      setLocalErr(
+        txChainVm(chainId) === "solana"
+          ? "Enter a valid Solana signature (base58, typically ~88 characters)."
+          : "Enter a valid EVM hash: 0x + 64 hex characters."
+      );
       return;
     }
-    router.push(`/txs?chain=${chainId}&hash=${encodeURIComponent(h)}`);
+    const id = normalizeTxId(chainId, hash);
+    router.push(`/txs?chain=${chainId}&hash=${encodeURIComponent(id)}`);
   }
 
   return (
@@ -37,25 +49,31 @@ export function TxsSearch({
           </label>
           <select
             value={chainId}
-            onChange={(e) => setChainId(Number(e.target.value))}
+            onChange={(e) => {
+              setChainId(Number(e.target.value));
+              setLocalErr(null);
+            }}
             className="mt-1 w-full border border-zinc-400 bg-white px-3 py-2 text-sm text-zinc-900 shadow-inner focus:border-zinc-800 focus:outline-none"
           >
-            {EVM_CHAIN_OPTIONS.map((c) => (
+            {TX_CHAIN_OPTIONS.map((c) => (
               <option key={c.chainId} value={c.chainId}>
-                {c.name} ({c.chainId})
+                {c.name} ({c.chainId}
+                {c.vm === "solana" ? " · Solana" : ""})
               </option>
             ))}
           </select>
         </div>
         <div className="min-w-0 flex-[2]">
           <label className="block text-[11px] font-medium uppercase tracking-wide text-zinc-600">
-            Transaction hash
+            {txChainVm(chainId) === "solana"
+              ? "Transaction signature"
+              : "Transaction hash"}
           </label>
           <input
             type="text"
             value={hash}
             onChange={(e) => setHash(e.target.value)}
-            placeholder="0x…"
+            placeholder={placeholder}
             spellCheck={false}
             autoComplete="off"
             className="mt-1 w-full border border-zinc-400 bg-white px-3 py-2 font-mono text-sm text-zinc-900 shadow-inner focus:border-zinc-800 focus:outline-none"
