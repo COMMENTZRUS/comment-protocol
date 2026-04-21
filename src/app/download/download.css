@@ -1,0 +1,163 @@
+/* Standalone /download — full viewport, centered (mock-inspired) */
+
+.download-page {
+  position: relative;
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: clamp(1.25rem, 5vw, 3rem);
+  overflow: hidden;
+}
+
+.download-page__bg {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  background: #050510
+    radial-gradient(ellipse 120% 80% at 20% 20%, rgba(120, 80, 200, 0.25), transparent 50%),
+    radial-gradient(ellipse 100% 60% at 80% 70%, rgba(255, 180, 80, 0.18), transparent 45%),
+    radial-gradient(ellipse 80% 100% at 50% 100%, rgba(40, 100, 200, 0.2), transparent 55%),
+    url("/starfield-bg.png") 50% / cover no-repeat;
+}
+
+.download-page__bg::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(
+    165deg,
+    rgba(5, 5, 16, 0.35) 0%,
+    rgba(5, 5, 16, 0.55) 45%,
+    rgba(5, 5, 16, 0.75) 100%
+  );
+}
+
+.download-page__inner {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: clamp(2rem, 6vw, 3.5rem);
+  max-width: 52rem;
+  text-align: center;
+}
+
+.download-page__title {
+  margin: 0;
+  font-family:
+    ui-rounded,
+    "Trebuchet MS",
+    "Arial Rounded MT Bold",
+    "Hiragino Maru Gothic ProN",
+    system-ui,
+    sans-serif;
+  font-size: clamp(1.75rem, 5.5vw, 2.75rem);
+  font-weight: 900;
+  line-height: 1.05;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  color: #ff5cbc;
+  -webkit-text-stroke: 3px #fde047;
+  paint-order: stroke fill;
+  text-shadow:
+    3px 4px 0 rgba(180, 83, 9, 0.55),
+    0 0 40px rgba(255, 92, 188, 0.35);
+  filter: drop-shadow(0 2px 12px rgba(0, 0, 0, 0.45));
+}
+
+@media (min-width: 640px) {
+  .download-page__title {
+    -webkit-text-stroke-width: 4px;
+  }
+}
+
+.download-page__browsers {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: clamp(1.25rem, 4vw, 2.5rem);
+}
+
+.download-page__tile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.65rem;
+  text-decoration: none;
+  color: #fefce8;
+  font-size: 0.78rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  transition:
+    transform 0.15s ease,
+    opacity 0.15s ease;
+}
+
+.download-page__tile:hover {
+  transform: translateY(-3px);
+  opacity: 0.95;
+}
+
+.download-page__tile:focus-visible {
+  outline: 3px solid #fde047;
+  outline-offset: 4px;
+  border-radius: 4px;
+}
+
+.download-page__icon-wrap {
+  display: flex;
+  width: 5.5rem;
+  height: 5.5rem;
+  align-items: center;
+  justify-content: center;
+  border-radius: 10px;
+  background: #fff;
+  box-shadow:
+    0 8px 24px rgba(0, 0, 0, 0.45),
+    inset 0 1px 0 rgba(255, 255, 255, 0.85);
+}
+
+.download-page__icon-wrap--firefox {
+  width: 6.75rem;
+  height: 6.75rem;
+  background: transparent;
+  box-shadow: none;
+  border-radius: 0;
+}
+
+.download-page__tile--firefox {
+  transform: scale(1.05);
+}
+
+.download-page__tile--firefox:hover {
+  transform: scale(1.05) translateY(-3px);
+}
+
+.download-page__sr-hint {
+  margin: 0;
+  max-width: 28rem;
+  font-size: 0.75rem;
+  line-height: 1.45;
+  color: rgba(254, 252, 232, 0.55);
+}
+
+.download-page__back {
+  position: fixed;
+  bottom: 1rem;
+  left: 50%;
+  z-index: 2;
+  transform: translateX(-50%);
+  font-size: 0.8rem;
+  color: rgba(254, 252, 232, 0.65);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.download-page__back:hover {
+  color: #fefce8;
+}
