@@ -103,8 +103,9 @@ export default function DownloadPage() {
         <p className="download-page__sr-hint">
           Each <strong>Download</strong> opens the listing or source for that browser (same URL
           until separate store links are configured).{" "}
-          <strong>Chrome &amp; Brave</strong> use the side panel; <strong>Firefox</strong> uses the
-          toolbar popup with the same UI — always verify with an unpacked build for your browser.{" "}
+          <strong>Chrome, Brave, and Edge</strong> use the browser <strong>side panel</strong>;{" "}
+          <strong>Firefox</strong> uses the extension <strong>sidebar</strong> (same UI). Always verify
+          with an unpacked build for your browser.{" "}
           <Link href="/privacy" className="download-page__hint-link">
             Privacy policy
           </Link>
