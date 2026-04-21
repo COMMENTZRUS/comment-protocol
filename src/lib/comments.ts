@@ -7,6 +7,8 @@ export type CommentNode = {
   createdAt: string;
   parentId: string | null;
   authorLabel: string;
+  /** When set, links to `/user/{authorUsername}` (Hacker News–style profile). */
+  authorUsername: string | null;
   authorUserId: string;
   score: number;
   children: CommentNode[];
@@ -40,6 +42,7 @@ export function buildCommentTree(rows: Row[], now = new Date()): CommentNode[] {
       createdAt: row.createdAt.toISOString(),
       parentId: row.parentId,
       authorLabel: authorLabel(row.user),
+      authorUsername: row.user.username ?? null,
       authorUserId: row.userId,
       score: row.score,
       children: [],

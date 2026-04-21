@@ -8,6 +8,38 @@ import type { ThreadContext } from "@/lib/comment-navigation";
 import { commentVotesUrl, threadBaseUrl, threadReplyUrl } from "@/lib/comment-navigation";
 import { formatShortRelative } from "@/lib/relative-time";
 
+function CommentAuthorLink({
+  node,
+  visualStyle,
+}: {
+  node: CommentNode;
+  visualStyle: "galaxy" | "hn";
+}) {
+  const un = node.authorUsername;
+  if (un) {
+    const href = `/user/${encodeURIComponent(un)}`;
+    if (visualStyle === "hn") {
+      return (
+        <Link
+          href={href}
+          className="font-medium text-[#828282] underline decoration-[#828282]/50 hover:text-black"
+        >
+          {node.authorLabel}
+        </Link>
+      );
+    }
+    return (
+      <Link href={href} className="font-medium text-violet-200 hover:text-lime-200 hover:underline">
+        {node.authorLabel}
+      </Link>
+    );
+  }
+  if (visualStyle === "hn") {
+    return <span className="font-medium text-[#828282]">{node.authorLabel}</span>;
+  }
+  return <span className="font-medium text-violet-200">{node.authorLabel}</span>;
+}
+
 export function CommentThreadClient({
   nodes,
   context,
@@ -170,7 +202,7 @@ function CommentBranch({
           </div>
           <div className="min-w-0 flex-1">
             <div className="text-[11px] text-[#828282]">
-              <span className="font-medium text-[#828282]">{node.authorLabel}</span>
+              <CommentAuthorLink node={node} visualStyle="hn" />
               <span> {rel}</span>
               {isOwn ? <span> (you)</span> : null}
               {hasVoted ? <span> · voted</span> : null}
@@ -219,7 +251,7 @@ function CommentBranch({
   return (
     <li id={`c-${node.id}`} className="border-l-2 border-white/15 pl-4 text-sm">
       <div className="flex flex-wrap items-baseline gap-2 text-white/90">
-        <span className="font-medium text-violet-200">{node.authorLabel}</span>
+        <CommentAuthorLink node={node} visualStyle="galaxy" />
         <span className="text-white/40">· {time}</span>
         <span className="text-white/50">
           {score} {score === 1 ? "point" : "points"}

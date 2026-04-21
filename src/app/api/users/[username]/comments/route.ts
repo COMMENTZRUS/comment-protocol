@@ -1,0 +1,21 @@
+import { NextRequest, NextResponse } from "next/server";
+import { getUserPublicProfile } from "@/lib/user-comment-history";
+import { isValidUsername, normalizeUsername } from "@/lib/username";
+
+export async function GET(
+  _req: NextRequest,
+  context: { params: Promise<{ username: string }> }
+) {
+  const { username: raw } = await context.params;
+  const username = normalizeUsername(decodeURIComponent(raw));
+  if (!isValidUsername(username)) {
+    return NextResponse.json({ error: "Invalid username" }, { status: 400 });
+  }
+
+  const profile = await getUserPublicProfile(username);
+  if (!profile) {
+    return NextResponse.json({ error: "User not found" }, { status: 404 });
+  }
+
+  return NextResponse.json(profile);
+}

@@ -1,0 +1,156 @@
+import type {
+  ChainTransaction,
+  Comment,
+  Domain,
+  KalshiMarket,
+  MapPlace,
+  Meme,
+  StarObject,
+  User,
+} from "@prisma/client";
+import { prisma } from "@/lib/prisma";
+import { isValidUsername, normalizeUsername } from "@/lib/username";
+
+export type UserCommentHistoryItem = {
+  id: string;
+  body: string;
+  createdAt: string;
+  score: number;
+  parentId: string | null;
+  threadTitle: string;
+  threadUrl: string;
+};
+
+type CommentWithThreads = Comment & {
+  domain: Domain | null;
+  meme: Meme | null;
+  mapPlace: MapPlace | null;
+  starObject: StarObject | null;
+  kalshiMarket: KalshiMarket | null;
+  chainTransaction: ChainTransaction | null;
+};
+
+function threadMeta(row: CommentWithThreads): { threadTitle: string; threadUrl: string } | null {
+  const id = row.id;
+  if (row.domainId && row.domain) {
+    const hostname = row.domain.hostname;
+    return {
+      threadTitle: `On thread: ${hostname}`,
+      threadUrl: `/thread/${encodeURIComponent(hostname)}#c-${id}`,
+    };
+  }
+  if (row.memeId && row.meme) {
+    return {
+      threadTitle: `On meme: ${row.meme.title}`,
+      threadUrl: `/memes?meme=${encodeURIComponent(row.meme.id)}#c-${id}`,
+    };
+  }
+  if (row.mapPlaceId && row.mapPlace) {
+    const p = row.mapPlace;
+    const q = new URLSearchParams({
+      lat: String(p.lat),
+      lng: String(p.lng),
+    });
+    if (p.label?.trim()) q.set("label", p.label.trim());
+    const title = p.label?.trim() || `${p.lat.toFixed(5)}, ${p.lng.toFixed(5)}`;
+    return {
+      threadTitle: `On place: ${title}`,
+      threadUrl: `/locations?${q.toString()}#c-${id}`,
+    };
+  }
+  if (row.starObjectId && row.starObject) {
+    const s = row.starObject;
+    return {
+      threadTitle: `On star: ${s.mainId}`,
+      threadUrl: `/stars?oid=${encodeURIComponent(s.simbadOid)}#c-${id}`,
+    };
+  }
+  if (row.kalshiMarketId && row.kalshiMarket) {
+    const k = row.kalshiMarket;
+    const title = k.title?.trim() || k.ticker;
+    return {
+      threadTitle: `On market: ${title}`,
+      threadUrl: `/markets?ticker=${encodeURIComponent(k.ticker)}#c-${id}`,
+    };
+  }
+  if (row.chainTransactionId && row.chainTransaction) {
+    const t = row.chainTransaction;
+    const label = t.label?.trim() || `${t.chainId}:${t.txHash.slice(0, 10)}…`;
+    const q = new URLSearchParams({
+      chain: String(t.chainId),
+      hash: t.txHash,
+    });
+    return {
+      threadTitle: `On transaction: ${label}`,
+      threadUrl: `/txs?${q.toString()}#c-${id}`,
+    };
+  }
+  return null;
+}
+
+export type UserPublicProfile = {
+  id: string;
+  username: string;
+  karma: number;
+  createdAt: string;
+  comments: UserCommentHistoryItem[];
+};
+
+/**
+ * Returns public profile + comment history for users with a registered username.
+ * Username must already be normalized + valid per `isValidUsername`.
+ */
+export async function getUserPublicProfile(
+  rawUsername: string
+): Promise<UserPublicProfile | null> {
+  const username = normalizeUsername(rawUsername);
+  if (!isValidUsername(username)) return null;
+
+  const user = await prisma.user.findUnique({
+    where: { username },
+    select: {
+      id: true,
+      username: true,
+      karma: true,
+      createdAt: true,
+    },
+  });
+  if (!user || !user.username) return null;
+
+  const rows = await prisma.comment.findMany({
+    where: { userId: user.id },
+    include: {
+      domain: true,
+      meme: true,
+      mapPlace: true,
+      starObject: true,
+      kalshiMarket: true,
+      chainTransaction: true,
+    },
+    orderBy: { createdAt: "desc" },
+    take: 500,
+  });
+
+  const comments: UserCommentHistoryItem[] = [];
+  for (const row of rows) {
+    const meta = threadMeta(row);
+    if (!meta) continue;
+    comments.push({
+      id: row.id,
+      body: row.body,
+      createdAt: row.createdAt.toISOString(),
+      score: row.score,
+      parentId: row.parentId,
+      threadTitle: meta.threadTitle,
+      threadUrl: meta.threadUrl,
+    });
+  }
+
+  return {
+    id: user.id,
+    username: user.username,
+    karma: user.karma,
+    createdAt: user.createdAt.toISOString(),
+    comments,
+  };
+}
