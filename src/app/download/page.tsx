@@ -9,6 +9,7 @@ export const metadata: Metadata = {
     "Get the Comment Protocol browser extension for Chrome, Brave, or Firefox.",
 };
 
+/** Until store URLs are set in env, all three point at the GitHub repo (source + README). */
 function extUrl(kind: "chrome" | "firefox" | "brave"): string {
   const base = "https://github.com/COMMENTZRUS/comment-protocol-extensions";
   const chrome =
@@ -30,46 +31,60 @@ export default function DownloadPage() {
         <h1 className="download-page__title">Download Comment Protocol 💸</h1>
 
         <div className="download-page__browsers">
-          <a
-            className="download-page__tile"
-            href={extUrl("chrome")}
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            <span className="download-page__icon-wrap">
+          <div className="download-page__col">
+            <div className="download-page__icon-wrap" aria-hidden>
               <ChromeMark />
-            </span>
-            Chrome
-          </a>
+            </div>
+            <span className="download-page__browser-label">Chrome</span>
+            <a
+              className="download-page__dl-btn"
+              href={extUrl("chrome")}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              Download
+            </a>
+          </div>
 
-          <a
-            className="download-page__tile download-page__tile--firefox"
-            href={extUrl("firefox")}
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            <span className="download-page__icon-wrap download-page__icon-wrap--firefox">
+          <div className="download-page__col download-page__col--firefox">
+            <div
+              className="download-page__icon-wrap download-page__icon-wrap--firefox"
+              aria-hidden
+            >
               <FirefoxMark />
-            </span>
-            Firefox
-          </a>
+            </div>
+            <span className="download-page__browser-label">Firefox</span>
+            <a
+              className="download-page__dl-btn"
+              href={extUrl("firefox")}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              Download
+            </a>
+          </div>
 
-          <a
-            className="download-page__tile"
-            href={extUrl("brave")}
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            <span className="download-page__icon-wrap">
+          <div className="download-page__col">
+            <div className="download-page__icon-wrap" aria-hidden>
               <BraveMark />
-            </span>
-            Brave
-          </a>
+            </div>
+            <span className="download-page__browser-label">Brave</span>
+            <a
+              className="download-page__dl-btn"
+              href={extUrl("brave")}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              Download
+            </a>
+          </div>
         </div>
 
         <p className="download-page__sr-hint">
-          Store listings go here when ready. Until then, links open the extension repo (build
-          from source or load unpacked per README).{" "}
+          Each <strong>Download</strong> opens the listing or source for that browser (same URL
+          until separate store links are configured).{" "}
+          <strong>Chrome &amp; Brave</strong> use the side panel; <strong>Firefox</strong> uses the
+          toolbar popup with the same UI — always verify with an unpacked build for your browser.{" "}
           <Link href="/privacy" className="download-page__hint-link">
             Privacy policy (draft)
           </Link>

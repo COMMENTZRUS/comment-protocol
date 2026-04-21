@@ -77,36 +77,89 @@
 .download-page__browsers {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
+  align-items: flex-end;
   justify-content: center;
-  gap: clamp(1.25rem, 4vw, 2.5rem);
+  gap: clamp(1.25rem, 4vw, 2.75rem);
 }
 
-.download-page__tile {
+/* Same Comic Sans stack as commentprotocol.com homepage (globals.css body) */
+.download-page__col {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 0.65rem;
-  text-decoration: none;
-  color: #fefce8;
-  font-size: 0.78rem;
-  font-weight: 700;
-  letter-spacing: 0.06em;
+  gap: 0.55rem;
+  min-width: 7.5rem;
+  transition: transform 0.15s ease;
+}
+
+.download-page__col:hover {
+  transform: translateY(-2px);
+}
+
+.download-page__col--firefox {
+  transform: scale(1.06);
+}
+
+.download-page__col--firefox:hover {
+  transform: scale(1.06) translateY(-2px);
+}
+
+.download-page__browser-label {
+  font-family:
+    "Comic Sans MS",
+    "Comic Sans",
+    "Chalkboard SE",
+    cursive,
+    ui-sans-serif,
+    system-ui,
+    sans-serif;
+  font-size: 0.72rem;
+  font-weight: 800;
+  letter-spacing: 0.08em;
   text-transform: uppercase;
+  color: #fefce8;
+}
+
+.download-page__dl-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-top: 0.15rem;
+  padding: 0.55rem 1.1rem;
+  border: 2px solid #1a1a1a;
+  border-radius: 0;
+  background: #84cc16;
+  color: #1a1a1a;
+  font-family:
+    "Comic Sans MS",
+    "Comic Sans",
+    "Chalkboard SE",
+    cursive,
+    ui-sans-serif,
+    system-ui,
+    sans-serif;
+  font-size: 0.95rem;
+  font-weight: 800;
+  text-decoration: none;
+  cursor: pointer;
+  box-shadow: 0 2px 0 rgba(0, 0, 0, 0.2);
   transition:
-    transform 0.15s ease,
-    opacity 0.15s ease;
+    transform 0.12s ease,
+    box-shadow 0.12s ease;
 }
 
-.download-page__tile:hover {
-  transform: translateY(-3px);
-  opacity: 0.95;
+.download-page__dl-btn:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 4px 10px rgba(0, 0, 0, 0.25);
 }
 
-.download-page__tile:focus-visible {
+.download-page__dl-btn:active {
+  transform: translateY(0);
+}
+
+.download-page__dl-btn:focus-visible {
   outline: 3px solid #fde047;
-  outline-offset: 4px;
-  border-radius: 4px;
+  outline-offset: 3px;
 }
 
 .download-page__icon-wrap {
@@ -128,14 +181,6 @@
   background: transparent;
   box-shadow: none;
   border-radius: 0;
-}
-
-.download-page__tile--firefox {
-  transform: scale(1.05);
-}
-
-.download-page__tile--firefox:hover {
-  transform: scale(1.05) translateY(-3px);
 }
 
 .download-page__sr-hint {
