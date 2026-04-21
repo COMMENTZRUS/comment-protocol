@@ -3,9 +3,9 @@ import Link from "next/link";
 import "./privacy.css";
 
 export const metadata: Metadata = {
-  title: "Privacy Policy (draft) — Comment Protocol",
+  title: "Privacy Policy — Comment Protocol",
   description:
-    "Draft privacy policy for Comment Protocol web services and browser extension.",
+    "How Comment Protocol collects, uses, and shares information for commentprotocol.com and the browser extension.",
 };
 
 export default function PrivacyPage() {
@@ -13,151 +13,247 @@ export default function PrivacyPage() {
     <div className="privacy-page">
       <div className="privacy-page__bg" aria-hidden />
       <article className="privacy-page__inner">
-        <p className="privacy-page__banner">
-          <strong>Draft.</strong> This page is a working privacy description for engineering
-          and store listings. It is <strong>not legal advice</strong>. Have qualified counsel
-          review before you rely on it for compliance, contracts, or regulatory filings.
-        </p>
-
         <p className="privacy-page__meta">
-          URL: <strong>https://commentprotocol.com/privacy</strong>
+          <strong>Comment Protocol</strong>
           <br />
-          Last updated: <time dateTime="2026-04-22">22 April 2026</time>
+          Site: <a href="https://commentprotocol.com">https://commentprotocol.com</a>
+          <br />
+          Last updated: <time dateTime="2026-02-02">2 February 2026</time>
         </p>
 
-        <h1>Privacy policy (draft)</h1>
-
-        <h2>Who we are</h2>
+        <h1>Privacy Policy</h1>
         <p>
-          “Comment Protocol,” “we,” and “us” refer to the operators of the website at{" "}
-          <a href="https://commentprotocol.com">commentprotocol.com</a> (the “Site”) and
-          related browser extensions published by the project (the “Extension”). The Site and
-          Extension together are the “Services.”
+          This Privacy Policy describes how Comment Protocol (“<strong>we</strong>,” “
+          <strong>us</strong>,” or “<strong>our</strong>”) handles information when you use our
+          website at <a href="https://commentprotocol.com">commentprotocol.com</a> (the “
+          <strong>Site</strong>”) and our open-source browser extension that connects to the same
+          services (the “<strong>Extension</strong>”). Together, the Site and Extension are the “
+          <strong>Services</strong>.”
         </p>
-
-        <h2>What the Services do</h2>
         <p>
-          The Services let signed-in users read and write public comments tied to topics such as
-          internet domains and other supported contexts. The Extension shows a single comment
-          thread for the page open in your active browser tab and talks to the same backend as
-          the Site.
+          If you do not agree with this policy, please do not use the Services. We may update this
+          page from time to time; the “Last updated” date above will change when we do.
         </p>
 
-        <h2>Information we collect</h2>
+        <h2>1. Who is responsible</h2>
+        <p>
+          The Services are operated by the project team behind the{" "}
+          <a href="https://github.com/COMMENTZRUS" rel="noopener noreferrer">
+            COMMENTZRUS
+          </a>{" "}
+          GitHub organization. For privacy requests, use the contact section at the end of this
+          policy.
+        </p>
+
+        <h2>2. What the Services do</h2>
+        <p>
+          The Services let people read and post <strong>public comments</strong> and related
+          content in several contexts—for example internet <strong>domains</strong>,{" "}
+          <strong>memes</strong>, <strong>map places</strong>, <strong>astronomical objects</strong>,{" "}
+          <strong>prediction-market listings</strong>, and <strong>on-chain transactions</strong>
+          —depending on which parts of the product you use. The Extension shows a comment thread for
+          the site associated with your <strong>active browser tab</strong> and uses the same
+          backend APIs as the Site.
+        </p>
+
+        <h2>3. Information we collect</h2>
+        <h3>3.1 Account and profile</h3>
         <ul>
           <li>
-            <strong>Account and identity.</strong> We use{" "}
+            <strong>Authentication.</strong> We use{" "}
             <a href="https://www.privy.io/" rel="noopener noreferrer">
               Privy
             </a>{" "}
-            for authentication (for example wallet, email, or social sign-in, depending on
-            configuration). Privy processes credentials and session tokens according to its own
-            policies. We receive identifiers needed to recognize your account (such as a Privy
-            user id) and may store a public display name you choose for comments.
-          </li>
-          <li>
-            <strong>Content you submit.</strong> Comments you post, votes, and related metadata are
-            stored in our databases and are generally visible to other users as part of the
-            product.
-          </li>
-          <li>
-            <strong>Technical and usage data.</strong> Like most hosted sites, our infrastructure
-            (for example hosting on{" "}
-            <a href="https://vercel.com/legal/privacy-policy" rel="noopener noreferrer">
-              Vercel
+            to sign you in (for example with a wallet, email, or social login, depending on how the
+            app is configured). Privy processes login credentials and issues session tokens. Their
+            practices are described in{" "}
+            <a href="https://privy.io/privacy" rel="noopener noreferrer">
+              Privy’s privacy policy
             </a>
-            ) may log requests, IP addresses, user agents, timestamps, and error diagnostics for
-            security and reliability.
+            .
           </li>
           <li>
-            <strong>Extension — active tab.</strong> The Extension reads the active tab&apos;s URL
-            in your browser to decide which thread to show and to label the UI. That URL is used
-            in the Extension and sent to our APIs as needed (for example, to derive the site
-            hostname for domain threads). We do not sell this as a separate “browsing history”
-            product; it is part of operating the commenting feature you asked to use.
-          </li>
-          <li>
-            <strong>Optional maps or third-party APIs.</strong> If you use features that call
-            external providers (for example map or market data), those providers may process
-            requests under their own terms. We configure keys and referrers as appropriate for
-            production.
+            <strong>Identifiers we store.</strong> When you authenticate, we create or update a
+            user record tied to a Privy identifier and may store a <strong>public username</strong>{" "}
+            you choose, a <strong>karma</strong> score used in the product, and timestamps.
           </li>
         </ul>
 
-        <h2>Cookies, local storage, and similar technologies</h2>
-        <p>
-          The Site and Privy flows may use cookies or browser storage to keep you signed in and to
-          protect sessions. The Extension uses the storage APIs available to browser extensions for
-          the same purpose. You can clear extension data from your browser&apos;s extension
-          settings.
-        </p>
-
-        <h2>Why we use this information</h2>
-        <p>We use the data above to:</p>
+        <h3>3.2 Content you submit (public by design)</h3>
         <ul>
-          <li>Provide, secure, and improve the Services;</li>
-          <li>Authenticate users and prevent abuse;</li>
-          <li>Display public comments and related features;</li>
-          <li>Comply with law and enforce our terms when needed.</li>
+          <li>
+            <strong>Comments and votes.</strong> Text you post, votes on comments, and metadata
+            (such as time of submission and threading) are stored in our database and are visible to
+            other users as part of the Services.
+          </li>
+          <li>
+            <strong>Memes.</strong> If you submit memes, we store a title, a link to an image (
+            <code>imageUrl</code>), and may store an optional <strong>wallet address</strong> you
+            associate with the submission. Images may be hosted by us or by third-party URLs you
+            supply, depending on the link you provide.
+          </li>
         </ul>
 
-        <h2>Sharing</h2>
+        <h3>3.3 Extension: active tab URL</h3>
         <p>
-          We use service providers (such as hosting, database, authentication, and optionally
-          analytics or error reporting) who process data on our behalf under agreements. Public
-          content you post is visible to other users as designed. We do not sell your personal
-          information in the common “data broker” sense; if we ever use advertising partners that
-          trigger sale/opt-out rules in your jurisdiction, we will update this policy and controls
-          accordingly.
+          The Extension reads the <strong>URL of your active tab</strong> so it can show the
+          correct discussion and label the UI. Today, domain-level threads use the{" "}
+          <strong>hostname</strong> derived from that URL when calling our APIs (for example to
+          load comments for <code>example.com</code>). We do not use your open tabs to build a
+          separate advertising profile or sell browsing history; processing is tied to operating
+          the commenting feature.
         </p>
 
-        <h2>Retention</h2>
-        <p>
-          We keep account and comment data while your account exists and as needed for the
-          Services. Logs and backups may be retained for a limited period according to provider
-          defaults and our operational needs. You may ask us about deletion where applicable law
-          requires it, subject to legitimate interests such as fraud prevention and legal holds.
-        </p>
+        <h3>3.4 Technical, security, and operations data</h3>
+        <ul>
+          <li>
+            <strong>Server and edge logs.</strong> Our hosting provider and related infrastructure
+            may log data such as IP address, request path, user agent, timestamps, and error
+            diagnostics for security, debugging, and reliability.
+          </li>
+          <li>
+            <strong>Caching.</strong> We may use an in-memory or hosted cache (for example Redis) to
+            store short-lived counters or similar operational values.
+          </li>
+          <li>
+            <strong>Cookies and local storage.</strong> The Site and Privy may use cookies or
+            browser storage to maintain sessions. The Extension uses extension storage APIs for
+            authentication state as allowed by your browser.
+          </li>
+        </ul>
 
-        <h2>Your choices and rights</h2>
+        <h3>3.5 Third-party features on the Site</h3>
         <p>
-          Depending on where you live, you may have rights to access, correct, delete, export, or
-          restrict certain processing of your personal data, or to object to certain uses. To
-          exercise these rights, contact us using the email or form we publish for support (see
-          below). We may need to verify your request.
-        </p>
-
-        <h2>Children</h2>
-        <p>
-          The Services are not directed at children under 13 (or the age required in your
-          jurisdiction). If you believe we have collected a child&apos;s data in error, contact us
-          and we will take appropriate steps.
-        </p>
-
-        <h2>International transfers</h2>
-        <p>
-          We may process data in the United States and other countries where we or our providers
-          operate. Where required, we rely on appropriate safeguards for cross-border transfers.
-        </p>
-
-        <h2>Changes to this policy</h2>
-        <p>
-          We will update this page when practices change. The “Last updated” date at the top will
-          change; for material changes we may also post a notice on the Site or Extension listing.
-        </p>
-
-        <h2>Contact</h2>
-        <p>
-          For privacy questions or requests, contact the team at the support channel published on
-          the Site (for example a support email or form). Until a dedicated address is published,
-          you may use project contacts listed on the{" "}
+          Some features load data or scripts from other providers when you use them—for example{" "}
+          <strong>interactive maps</strong> may rely on Google Maps when a map API key is
+          configured. Those providers receive requests needed to render the feature and process data
+          under their own terms and policies (for example{" "}
           <a
-            href="https://github.com/COMMENTZRUS/comment-protocol"
+            href="https://policies.google.com/privacy"
             rel="noopener noreferrer"
           >
-            Comment Protocol GitHub organization
+            Google’s Privacy Policy
           </a>
-          .
+          ). Other integrations (such as public market or catalog APIs) similarly receive the
+          parameters needed to return results you request.
+        </p>
+
+        <h2>4. How we use information</h2>
+        <p>We use the information above to:</p>
+        <ul>
+          <li>Provide, operate, and improve the Services;</li>
+          <li>Authenticate users, prevent abuse, and protect security;</li>
+          <li>Display public threads, leaderboards, and related product features;</li>
+          <li>Comply with law and respond to lawful requests where required.</li>
+        </ul>
+
+        <h2>5. Legal bases (EEA, UK, and similar regions)</h2>
+        <p>
+          Where laws such as the GDPR apply, we rely on appropriate bases including{" "}
+          <strong>performance of a contract</strong> (providing the Services you ask for),{" "}
+          <strong>legitimate interests</strong> (securing and improving the Services, fraud
+          prevention), and, where required, <strong>consent</strong> (for example for certain
+          optional communications or non-essential cookies if we add them).
+        </p>
+
+        <h2>6. Sharing and subprocessors</h2>
+        <p>
+          We share information with <strong>service providers</strong> who help us run the
+          Services—for example <strong>Privy</strong> (authentication), <strong>Vercel</strong> (or
+          comparable hosting for the Site and APIs), and <strong>database</strong> and{" "}
+          <strong>caching</strong> vendors configured in our deployment. They process data on our
+          instructions and under contractual obligations appropriate to their role.
+        </p>
+        <p>
+          <strong>Public content</strong> you post is visible to other users and may be accessed
+          through our APIs or pages as designed. We do not sell your personal information in the
+          conventional “data broker” sense. If we introduce advertising or analytics that qualify as
+          a “sale” or “sharing” under U.S. state laws, we will update this policy and offer any
+          legally required opt-outs.
+        </p>
+
+        <h2>7. Retention</h2>
+        <p>
+          We retain account and content data for as long as needed to provide the Services and for
+          legitimate operational purposes (for example backups and dispute resolution). Server logs
+          are kept for limited periods according to provider defaults and our configuration. You may
+          request deletion where applicable law gives you that right, subject to exceptions (for
+          example information we must keep for legal compliance).
+        </p>
+
+        <h2>8. Security</h2>
+        <p>
+          We use reasonable technical and organizational measures appropriate to the nature of the
+          Services. No method of transmission or storage is completely secure; we cannot guarantee
+          absolute security.
+        </p>
+
+        <h2>9. Your choices and rights</h2>
+        <p>
+          Depending on where you live, you may have rights to <strong>access</strong>,{" "}
+          <strong>correct</strong>, <strong>delete</strong>, or <strong>export</strong> certain
+          personal data, or to <strong>object</strong> to or <strong>restrict</strong> certain
+          processing. You may also have the right to lodge a complaint with a supervisory authority.
+          To exercise rights, contact us as below. We may need to verify your identity before
+          fulfilling a request.
+        </p>
+        <p>
+          <strong>California residents:</strong> California law may grant you additional rights
+          (including to know, delete, and correct personal information, and to opt out of certain
+          “sales” or “sharing”). We describe categories of data we collect in sections 3–4 above.
+        </p>
+
+        <h2>10. Children</h2>
+        <p>
+          The Services are not directed at children under <strong>13</strong> (or the minimum age
+          required in your jurisdiction). We do not knowingly collect personal information from
+          children. If you believe we have collected such information, contact us and we will take
+          appropriate steps to delete it.
+        </p>
+
+        <h2>11. International transfers</h2>
+        <p>
+          We may process and store information in the <strong>United States</strong> and other
+          countries where we or our providers operate. If we transfer personal data from the EEA,
+          UK, or Switzerland, we use appropriate safeguards where required by law.
+        </p>
+
+        <h2>12. Changes to this policy</h2>
+        <p>
+          We may update this Privacy Policy to reflect changes to our practices or legal
+          requirements. We will revise the “Last updated” date and, where changes are material, we
+          may provide additional notice (for example on the Site or in release notes).
+        </p>
+
+        <h2>13. Contact</h2>
+        <p>
+          For privacy questions or requests (including data subject rights where applicable), open
+          an issue or discussion on our public repositories, or contact maintainers through GitHub:
+        </p>
+        <ul>
+          <li>
+            <a href="https://github.com/COMMENTZRUS/comment-protocol/issues" rel="noopener noreferrer">
+              Site and API — GitHub issues
+            </a>
+          </li>
+          <li>
+            <a
+              href="https://github.com/COMMENTZRUS/comment-protocol-extensions/issues"
+              rel="noopener noreferrer"
+            >
+              Browser extension — GitHub issues
+            </a>
+          </li>
+        </ul>
+        <p>
+          If you later publish a dedicated support email, we will add it here so store listings and
+          regulators have a single, stable contact channel.
+        </p>
+
+        <p className="privacy-page__disclaimer">
+          This policy is provided for transparency and store-review purposes. It is{" "}
+          <strong>not</strong> individualized legal advice; consult qualified counsel for your
+          entity and jurisdictions.
         </p>
 
         <footer className="privacy-page__footer">

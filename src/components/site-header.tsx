@@ -26,7 +26,7 @@ export function SiteHeader() {
               href="/privacy"
               className="whitespace-nowrap text-xs font-bold text-zinc-600 underline decoration-1 underline-offset-2 hover:text-zinc-900"
             >
-              Privacy (draft)
+              Privacy
             </Link>
           </span>
         </div>

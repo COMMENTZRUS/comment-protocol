@@ -106,7 +106,7 @@ export default function DownloadPage() {
           <strong>Chrome &amp; Brave</strong> use the side panel; <strong>Firefox</strong> uses the
           toolbar popup with the same UI — always verify with an unpacked build for your browser.{" "}
           <Link href="/privacy" className="download-page__hint-link">
-            Privacy policy (draft)
+            Privacy policy
           </Link>
           .
         </p>
