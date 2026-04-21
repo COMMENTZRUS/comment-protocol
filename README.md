@@ -20,7 +20,7 @@ Optional: **`download.commentprotocol.com`** (or `extensions.…`) if you want a
 
 **You already have (or should add on the main site, not new SaaS):**
 
-- **Privacy policy** URL (stores require it) — e.g. `commentprotocol.com/privacy`.
+- **Privacy policy** URL (stores require it) — **`https://commentprotocol.com/privacy`** (draft policy; have counsel review before relying on it for compliance).
 - **Support** contact or page — stores ask for maintainer/support info.
 - **[Privy](https://dashboard.privy.io/)** — allow `chrome-extension://…` and OAuth redirect hosts for the packaged extension id (already documented in the extension repo).
 

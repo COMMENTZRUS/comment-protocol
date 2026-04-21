@@ -69,13 +69,19 @@ export default function DownloadPage() {
 
         <p className="download-page__sr-hint">
           Store listings go here when ready. Until then, links open the extension repo (build
-          from source or load unpacked per README).
+          from source or load unpacked per README).{" "}
+          <Link href="/privacy" className="download-page__hint-link">
+            Privacy policy (draft)
+          </Link>
+          .
         </p>
       </div>
 
-      <Link href="/" className="download-page__back">
-        ← commentprotocol.com
-      </Link>
+      <div className="download-page__back">
+        <Link href="/">← commentprotocol.com</Link>
+        {" · "}
+        <Link href="/privacy">Privacy</Link>
+      </div>
     </main>
   );
 }

@@ -1,0 +1,106 @@
+/* Standalone /privacy — readable legal-style layout */
+
+.privacy-page {
+  position: relative;
+  min-height: 100vh;
+  padding: clamp(1.25rem, 4vw, 2.5rem);
+  background: #0a0a12;
+  color: #e5e7eb;
+}
+
+.privacy-page__bg {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  background: #050510
+    radial-gradient(ellipse 100% 80% at 50% 0%, rgba(60, 40, 120, 0.2), transparent 55%),
+    url("/starfield-bg.png") 50% / cover no-repeat;
+  opacity: 0.55;
+}
+
+.privacy-page__bg::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(180deg, rgba(5, 5, 16, 0.5), rgba(5, 5, 16, 0.92));
+}
+
+.privacy-page__inner {
+  position: relative;
+  z-index: 1;
+  max-width: 40rem;
+  margin: 0 auto;
+  padding: clamp(1.25rem, 3vw, 2rem);
+  border: 2px solid #1f2937;
+  background: rgba(17, 24, 39, 0.92);
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
+}
+
+.privacy-page__banner {
+  margin: 0 0 1.25rem;
+  padding: 0.75rem 1rem;
+  border: 1px solid #fbbf24;
+  background: rgba(120, 53, 15, 0.35);
+  color: #fef3c7;
+  font-size: 0.8125rem;
+  line-height: 1.45;
+}
+
+.privacy-page__meta {
+  margin: 0 0 1.5rem;
+  font-size: 0.8125rem;
+  color: #9ca3af;
+}
+
+.privacy-page__inner h1 {
+  margin: 0 0 0.5rem;
+  font-size: clamp(1.35rem, 3vw, 1.75rem);
+  font-weight: 800;
+  color: #f9fafb;
+  letter-spacing: -0.02em;
+}
+
+.privacy-page__inner h2 {
+  margin: 1.75rem 0 0.5rem;
+  font-size: 1.05rem;
+  font-weight: 800;
+  color: #fde047;
+}
+
+.privacy-page__inner h2:first-of-type {
+  margin-top: 0;
+}
+
+.privacy-page__inner p,
+.privacy-page__inner li {
+  margin: 0 0 0.65rem;
+  font-size: 0.9rem;
+  line-height: 1.55;
+  color: #d1d5db;
+}
+
+.privacy-page__inner ul {
+  margin: 0 0 0.75rem;
+  padding-left: 1.25rem;
+}
+
+.privacy-page__inner a {
+  color: #93c5fd;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.privacy-page__inner a:hover {
+  color: #bfdbfe;
+}
+
+.privacy-page__footer {
+  margin-top: 2rem;
+  padding-top: 1rem;
+  border-top: 1px solid #374151;
+  font-size: 0.8125rem;
+}
+
+.privacy-page__footer a {
+  color: #93c5fd;
+}

@@ -146,18 +146,37 @@
   color: rgba(254, 252, 232, 0.55);
 }
 
+.download-page__hint-link {
+  color: #fde68a;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.download-page__hint-link:hover {
+  color: #fef9c3;
+}
+
 .download-page__back {
   position: fixed;
   bottom: 1rem;
   left: 50%;
   z-index: 2;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem 0.65rem;
   transform: translateX(-50%);
   font-size: 0.8rem;
   color: rgba(254, 252, 232, 0.65);
+}
+
+.download-page__back a {
+  color: inherit;
   text-decoration: underline;
   text-underline-offset: 3px;
 }
 
-.download-page__back:hover {
+.download-page__back a:hover {
   color: #fefce8;
 }
