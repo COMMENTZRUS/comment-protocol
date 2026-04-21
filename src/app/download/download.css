@@ -175,6 +175,19 @@
     inset 0 1px 0 rgba(255, 255, 255, 0.85);
 }
 
+.download-page__browser-img {
+  display: block;
+  width: 3rem;
+  height: auto;
+  max-height: 3rem;
+  object-fit: contain;
+}
+
+.download-page__browser-img--firefox {
+  width: 3.5rem;
+  max-height: 3.5rem;
+}
+
 .download-page__icon-wrap--firefox {
   width: 6.75rem;
   height: 6.75rem;
@@ -189,6 +202,14 @@
   font-size: 0.75rem;
   line-height: 1.45;
   color: rgba(254, 252, 232, 0.55);
+}
+
+.download-page__tm {
+  margin: 0;
+  max-width: 36rem;
+  font-size: 0.62rem;
+  line-height: 1.4;
+  color: rgba(254, 252, 232, 0.38);
 }
 
 .download-page__hint-link {

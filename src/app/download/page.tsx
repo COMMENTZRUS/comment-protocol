@@ -1,6 +1,5 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { ChromeMark, FirefoxMark, BraveMark } from "./browser-icons";
 import "./download.css";
 
 export const metadata: Metadata = {
@@ -33,7 +32,14 @@ export default function DownloadPage() {
         <div className="download-page__browsers">
           <div className="download-page__col">
             <div className="download-page__icon-wrap" aria-hidden>
-              <ChromeMark />
+              <img
+                className="download-page__browser-img"
+                src="/download/chrome.svg"
+                alt=""
+                width={48}
+                height={48}
+                decoding="async"
+              />
             </div>
             <span className="download-page__browser-label">Chrome</span>
             <a
@@ -51,7 +57,14 @@ export default function DownloadPage() {
               className="download-page__icon-wrap download-page__icon-wrap--firefox"
               aria-hidden
             >
-              <FirefoxMark />
+              <img
+                className="download-page__browser-img download-page__browser-img--firefox"
+                src="/download/firefox.svg"
+                alt=""
+                width={56}
+                height={56}
+                decoding="async"
+              />
             </div>
             <span className="download-page__browser-label">Firefox</span>
             <a
@@ -66,7 +79,14 @@ export default function DownloadPage() {
 
           <div className="download-page__col">
             <div className="download-page__icon-wrap" aria-hidden>
-              <BraveMark />
+              <img
+                className="download-page__browser-img"
+                src="/download/brave.svg"
+                alt=""
+                width={48}
+                height={48}
+                decoding="async"
+              />
             </div>
             <span className="download-page__browser-label">Brave</span>
             <a
@@ -89,6 +109,12 @@ export default function DownloadPage() {
             Privacy policy (draft)
           </Link>
           .
+        </p>
+
+        <p className="download-page__tm">
+          Chrome and the Chrome logo are trademarks of Google LLC. Firefox and the Firefox logo are
+          trademarks of the Mozilla Foundation. Brave and the Brave logo are trademarks of Brave
+          Software, Inc. Use does not imply endorsement.
         </p>
       </div>
 

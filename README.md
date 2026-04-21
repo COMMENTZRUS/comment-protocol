@@ -2,7 +2,7 @@
 
 Cross-site comment layer: **Privy** auth, **Postgres** (via Prisma) for domains / threads / pools, optional **Redis** for hot counters, **Next.js** UI plus a minimal **`/embed/...`** route for iframe-style widgets.
 
-**Extension:** minimalist landing at **`/download`** (Chrome / Firefox / Brave tiles). Until store URLs are set, tiles link to the [GitHub extension repo](https://github.com/COMMENTZRUS/comment-protocol-extensions). Override with `NEXT_PUBLIC_EXTENSION_CHROME_WEBSTORE_URL`, `NEXT_PUBLIC_EXTENSION_FIREFOX_AMO_URL`, and `NEXT_PUBLIC_EXTENSION_BRAVE_WEBSTORE_URL` in `.env.local`.
+**Extension:** minimalist landing at **`/download`** (Chrome / Firefox / Brave tiles). Until store URLs are set, tiles link to the [GitHub extension repo](https://github.com/COMMENTZRUS/comment-protocol-extensions). Override with `NEXT_PUBLIC_EXTENSION_CHROME_WEBSTORE_URL`, `NEXT_PUBLIC_EXTENSION_FIREFOX_AMO_URL`, and `NEXT_PUBLIC_EXTENSION_BRAVE_WEBSTORE_URL` in `.env.local`. Official browser marks live in **`public/download/`** (`chrome.svg` from Google, `firefox.svg` from Wikimedia Commons, `brave.svg` from Brave — replace with your own mock assets if you prefer).
 
 ### Extension: subdomain vs path
 
