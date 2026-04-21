@@ -4,6 +4,30 @@ Cross-site comment layer: **Privy** auth, **Postgres** (via Prisma) for domains 
 
 **Extension:** minimalist landing at **`/download`** (Chrome / Firefox / Brave tiles). Until store URLs are set, tiles link to the [GitHub extension repo](https://github.com/COMMENTZRUS/comment-protocol-extensions). Override with `NEXT_PUBLIC_EXTENSION_CHROME_WEBSTORE_URL`, `NEXT_PUBLIC_EXTENSION_FIREFOX_AMO_URL`, and `NEXT_PUBLIC_EXTENSION_BRAVE_WEBSTORE_URL` in `.env.local`.
 
+### Extension: subdomain vs path
+
+You **do not** need a subdomain. **`commentprotocol.com/download`** is enough for the landing page, privacy policy links, and store “website” fields.
+
+Optional: **`download.commentprotocol.com`** (or `extensions.…`) if you want a short marketing URL — add a DNS **CNAME** to Vercel, attach the domain in the Vercel project, then either serve the same app or add a redirect to `/download`. No extra backend.
+
+### Extension: store sign-ups (Chrome / Firefox / Brave)
+
+| Item | What you need |
+|------|----------------|
+| **Chrome** | A [Chrome Web Store developer](https://chrome.google.com/webstore/devconsole) account (Google charges a **one-time registration fee**; check current pricing in their console). You upload a **.zip** of the `extension/` folder (built `ui/` included). |
+| **Firefox** | A free [Firefox Add-ons (AMO)](https://addons.mozilla.org/developers/) developer account. Submit the extension (Firefox build uses `manifest.firefox.json` / `web-ext` per the extension repo README). Review may require **source** or notes if the bundle is large/minified. |
+| **Brave** | Brave is Chromium-based: users usually install the **same package** from the **Chrome Web Store**. You do **not** need a separate paid “Brave store” for a typical MV3 extension. |
+
+**You already have (or should add on the main site, not new SaaS):**
+
+- **Privacy policy** URL (stores require it) — e.g. `commentprotocol.com/privacy`.
+- **Support** contact or page — stores ask for maintainer/support info.
+- **[Privy](https://dashboard.privy.io/)** — allow `chrome-extension://…` and OAuth redirect hosts for the packaged extension id (already documented in the extension repo).
+
+**No extra paid API** is required beyond what the web app already uses (Privy + your deployed `commentprotocol.com` APIs), unless you add analytics or error reporting later.
+
+Deployment: after pushing `main`, confirm **Vercel** (or your host) shows a **successful production deploy** so `/download` is not 404.
+
 ## Prerequisites
 
 - Node 20+
