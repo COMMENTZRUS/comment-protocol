@@ -6,6 +6,11 @@ export const metadata: Metadata = {
   title: "Comment Protocol – A Universal Comment Layer for the Universe",
   description:
     "Comment Protocol landing with Privy authentication, deployable on Vercel.",
+  icons: {
+    icon: [{ url: "/icon.svg", type: "image/svg+xml" }],
+    shortcut: ["/icon.svg"],
+    apple: ["/icon.svg"],
+  },
 };
 
 export default function RootLayout({
