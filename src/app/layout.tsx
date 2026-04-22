@@ -7,9 +7,9 @@ export const metadata: Metadata = {
   description:
     "Comment Protocol landing with Privy authentication, deployable on Vercel.",
   icons: {
-    icon: [{ url: "/icon.svg", type: "image/svg+xml" }],
-    shortcut: ["/icon.svg"],
-    apple: ["/icon.svg"],
+    icon: [{ url: "/comment-icon.svg", type: "image/svg+xml" }],
+    shortcut: ["/comment-icon.svg"],
+    apple: ["/comment-icon.svg"],
   },
 };
 

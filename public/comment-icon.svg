@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="Comment Protocol coin icon">
+  <defs>
+    <radialGradient id="bg" cx="35%" cy="30%" r="75%">
+      <stop offset="0%" stop-color="#ffe98a" />
+      <stop offset="55%" stop-color="#f7bf24" />
+      <stop offset="100%" stop-color="#cc8b00" />
+    </radialGradient>
+    <linearGradient id="inner" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#fff6c6" />
+      <stop offset="100%" stop-color="#e5b028" />
+    </linearGradient>
+  </defs>
+  <circle cx="128" cy="128" r="112" fill="url(#bg)" stroke="#9a6400" stroke-width="10" />
+  <circle cx="128" cy="128" r="84" fill="none" stroke="#ffe081" stroke-width="8" opacity="0.9" />
+  <path
+    d="M79 89c0-12 10-22 22-22h54c12 0 22 10 22 22v44c0 12-10 22-22 22h-22l-20 18c-3 3-9 1-9-4v-14h-3c-12 0-22-10-22-22z"
+    fill="url(#inner)"
+    stroke="#b97f00"
+    stroke-width="8"
+    stroke-linejoin="round"
+  />
+</svg>
