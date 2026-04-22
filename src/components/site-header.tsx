@@ -22,12 +22,6 @@ export function SiteHeader({
             </h1>
           </Link>
           <span className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1">
-            <Link
-              href="/download"
-              className="whitespace-nowrap text-sm font-extrabold text-blue-700 underline decoration-2 underline-offset-[3px] hover:text-blue-950"
-            >
-              Extension download
-            </Link>
             {topPrivacy ? (
               <Link
                 href="/privacy"

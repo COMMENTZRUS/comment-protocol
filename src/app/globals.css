@@ -631,16 +631,15 @@ body {
 }
 
 .meme-commentary {
-  border: 0;
-  background: transparent;
-  color: #e5e7eb;
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.65);
-  padding: 0.25rem 0.25rem 0.35rem;
+  border: 1px solid #e7e7eb;
+  background: rgba(255, 255, 255, 0.96);
+  color: #18181b;
+  padding: 0.8rem 0.9rem;
   width: 100%;
   font-size: 0.72rem;
   line-height: 1.35;
-  border-radius: 0;
-  box-shadow: none;
+  border-radius: 16px;
+  box-shadow: 0 8px 20px rgba(10, 10, 20, 0.14);
 }
 
 .meme-commentary p {
@@ -663,7 +662,7 @@ body {
 }
 
 .meme-commentary-meta {
-  color: #d1d5db;
+  color: #52525b;
   margin-bottom: 0.55rem !important;
 }
 
@@ -697,13 +696,13 @@ body {
 }
 
 .meme-comment-list {
-  border: 0;
-  border-radius: 0;
-  background: transparent;
+  border: 1px solid #ececf1;
+  border-radius: 12px;
+  background: #fbfbfd;
   min-height: 85px;
   max-height: 150px;
   overflow: auto;
-  padding: 0.2rem 0.15rem;
+  padding: 0.55rem 0.6rem;
   margin-bottom: 0.55rem;
 }
 
@@ -718,7 +717,7 @@ body {
 
 .meme-no-comments {
   margin: 0;
-  color: #d1d5db;
+  color: #71717a;
 }
 
 .meme-inline-comment-form {

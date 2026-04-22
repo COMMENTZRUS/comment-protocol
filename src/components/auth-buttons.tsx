@@ -55,7 +55,9 @@ export function AuthButtons() {
           className="btn-mock-auth btn-mock-auth--purple"
           aria-label="download"
           title="download"
-          onClick={() => login()}
+          onClick={() => {
+            window.location.href = "/download";
+          }}
         >
           download
         </button>
