@@ -2,9 +2,29 @@
 
 import { useRouter } from "next/navigation";
 import { useState } from "react";
+import {
+  Connection,
+  PublicKey,
+  SystemProgram,
+  Transaction,
+  clusterApiUrl,
+} from "@solana/web3.js";
 import { useAppAuth } from "@/components/app-auth-context";
 import { PrivyConfigPlaceholder } from "@/components/privy-config-placeholder";
 import { getPrivyStatus, PRIVY_SERVER_SECRET_MISSING } from "@/lib/privy-status-client";
+
+const DOMAIN_MINT_RECIPIENT = "6ZcvTkx4n2VKr24ce2AnKpo55iXKNudRdyLYwkZEVDEh";
+const DOMAIN_MINT_LAMPORTS = 420_690_000;
+
+type SolanaProvider = {
+  publicKey?: PublicKey;
+  isConnected?: boolean;
+  connect: (opts?: { onlyIfTrusted?: boolean }) => Promise<{ publicKey: PublicKey }>;
+  signAndSendTransaction: (
+    tx: Transaction,
+    options?: { skipPreflight?: boolean }
+  ) => Promise<{ signature: string }>;
+};
 
 export function AddDomainForm() {
   const { ready, authenticated, login, getAccessToken, privyClientConfigured } =
@@ -35,6 +55,11 @@ export function AddDomainForm() {
     }
     setPending(true);
     try {
+      const paymentSignature = await chargeDomainMint();
+      if (!paymentSignature) {
+        return;
+      }
+
       const token = await getAccessToken();
       if (!token) {
         setMsg("Could not read session.");
@@ -46,7 +71,7 @@ export function AddDomainForm() {
           Authorization: `Bearer ${token}`,
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ hostname: host }),
+        body: JSON.stringify({ hostname: host, paymentSignature }),
       });
       const j = (await res.json().catch(() => null)) as { error?: string; hostname?: string } | null;
       if (!res.ok) {
@@ -64,6 +89,57 @@ export function AddDomainForm() {
       router.refresh();
     } finally {
       setPending(false);
+    }
+  }
+
+  async function chargeDomainMint(): Promise<string | null> {
+    if (typeof window === "undefined") return null;
+    const provider = (window as Window & { solana?: SolanaProvider }).solana;
+    if (!provider) {
+      setMsg("Install or enable a Solana wallet (e.g. Phantom) to mint a thread.");
+      return null;
+    }
+
+    const rpc = process.env.NEXT_PUBLIC_SOLANA_RPC_URL?.trim() || clusterApiUrl("mainnet-beta");
+    const connection = new Connection(rpc, "confirmed");
+    try {
+      const connected = provider.publicKey
+        ? { publicKey: provider.publicKey }
+        : await provider.connect();
+      const from = connected.publicKey;
+      const to = new PublicKey(DOMAIN_MINT_RECIPIENT);
+      const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash(
+        "confirmed"
+      );
+
+      const tx = new Transaction({
+        feePayer: from,
+        blockhash,
+        lastValidBlockHeight,
+      }).add(
+        SystemProgram.transfer({
+          fromPubkey: from,
+          toPubkey: to,
+          lamports: DOMAIN_MINT_LAMPORTS,
+        })
+      );
+
+      const sent = await provider.signAndSendTransaction(tx, {
+        skipPreflight: false,
+      });
+      await connection.confirmTransaction(
+        {
+          signature: sent.signature,
+          blockhash,
+          lastValidBlockHeight,
+        },
+        "confirmed"
+      );
+      return sent.signature;
+    } catch (e) {
+      const m = e instanceof Error ? e.message : "Payment cancelled or failed.";
+      setMsg(m);
+      return null;
     }
   }
 
@@ -102,8 +178,8 @@ export function AddDomainForm() {
             {!authenticated
               ? "mint a thread"
               : pending
-                ? "Adding…"
-                : "Add domain"}
+                ? "Charging…"
+                : "mint a thread"}
           </button>
         </form>
         {msg ? <p className="mt-2 text-sm text-red-600">{msg}</p> : null}

@@ -3,14 +3,24 @@ import { buildSkyViewDssUrl } from "@/lib/skyview-url";
 import { simbadSearchMainId } from "@/lib/simbad-tap";
 
 export const dynamic = "force-dynamic";
+const SEARCH_CACHE_TTL_MS = 45_000;
+const searchCache = new Map<string, { expiresAt: number; results: unknown[] }>();
 
 export async function GET(req: NextRequest) {
   const q = req.nextUrl.searchParams.get("q") ?? "";
-  if (q.trim().length < 2) {
+  const qt = q.trim();
+  if (qt.length < 2) {
     return NextResponse.json({ results: [] });
   }
+  const cacheKey = qt.toLowerCase();
+  const now = Date.now();
+  const cached = searchCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    return NextResponse.json({ results: cached.results });
+  }
+
   try {
-    const rows = await simbadSearchMainId(q);
+    const rows = await simbadSearchMainId(qt);
     const results = rows.map((r) => ({
       simbadOid: r.simbadOid,
       mainId: r.mainId,
@@ -19,6 +29,7 @@ export async function GET(req: NextRequest) {
       otype: r.otype,
       skyViewUrl: buildSkyViewDssUrl(r.raDeg, r.decDeg),
     }));
+    searchCache.set(cacheKey, { expiresAt: now + SEARCH_CACHE_TTL_MS, results });
     return NextResponse.json({ results });
   } catch {
     return NextResponse.json({

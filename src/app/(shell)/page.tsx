@@ -11,7 +11,7 @@ export const dynamic = "force-dynamic";
 export default function Home() {
   return (
     <AppShell wide>
-      <SiteHeader topPrivacy={false} bottomPrivacy={false} />
+      <SiteHeader bottomPrivacy={false} />
       <NavPills active="domains" />
       <div className="home-top-row">
         <HowItWorks />

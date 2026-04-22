@@ -92,8 +92,7 @@ export default async function TxsPage({
         <p className="info-text mt-2">
           Look up <strong className="font-semibold">EVM</strong> txs (Ethereum
           L1 and major L2s) or <strong className="font-semibold">Solana</strong>{" "}
-          mainnet via public RPC, then discuss in HN-style threads — separate from
-          domains, places, stars, and markets.
+          mainnet via public RPC.
         </p>
         <p className="info-text-secondary !mt-2 !text-zinc-600">
           Commentary only; not financial advice. Override RPC per chain with{" "}
@@ -142,8 +141,8 @@ export default async function TxsPage({
               </h3>
               <TxsDetailPanel chainId={chainId} txHash={hash} />
             </div>
-            <div className="flex min-h-0 flex-col bg-[#f6f6ef]">
-              <div className="flex-1 border-b-2 border-zinc-900 px-4 py-4">
+            <div className="flex min-h-0 flex-col gap-3 bg-transparent p-3">
+              <div className="flex-1 rounded-md border-2 border-zinc-900 bg-[#f6f6ef] px-4 py-4">
                 <h2 className="mb-3 text-xs font-bold uppercase tracking-wider text-zinc-600">
                   Discussion
                 </h2>
@@ -153,7 +152,7 @@ export default async function TxsPage({
                   visualStyle="hn"
                 />
               </div>
-              <div className="px-4 py-4">
+              <div className="rounded-md border-2 border-zinc-900 bg-[#f6f6ef] px-4 py-4">
                 <CommentForm
                   context={threadContext}
                   parentId={parentId}

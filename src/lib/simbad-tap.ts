@@ -11,6 +11,8 @@ export type SimbadStarRow = {
  * networks; default is the current SIMBAD site. Override with SIMBAD_TAP_SYNC_URL.
  */
 const DEFAULT_TAP_SYNC = "https://simbad.unistra.fr/simbad/sim-tap/sync";
+const FALLBACK_TAP_SYNC = "https://simbad.cds.unistra.fr/simbad/sim-tap/sync";
+const TAP_TIMEOUT_MS = Number(process.env.SIMBAD_TAP_TIMEOUT_MS ?? "4500");
 
 function tapSyncUrl(): string {
   return process.env.SIMBAD_TAP_SYNC_URL?.trim() || DEFAULT_TAP_SYNC;
@@ -27,6 +29,22 @@ function sanitizeSearchToken(raw: string): string {
   const t = raw.trim().slice(0, 120);
   if (t.length === 0) return "";
   return t.replace(/'/g, "''").replace(/%/g, "").replace(/_/g, "");
+}
+
+function wildcardToken(token: string): string {
+  return token.replace(/\s+/g, "%");
+}
+
+function dedupeRows(rows: SimbadStarRow[], max: number): SimbadStarRow[] {
+  const out: SimbadStarRow[] = [];
+  const seen = new Set<string>();
+  for (const row of rows) {
+    if (seen.has(row.simbadOid)) continue;
+    seen.add(row.simbadOid);
+    out.push(row);
+    if (out.length >= max) break;
+  }
+  return out;
 }
 
 function parseTapJson(text: string): SimbadStarRow[] {
@@ -70,23 +88,39 @@ function parseTapJson(text: string): SimbadStarRow[] {
 }
 
 async function runTapQuery(query: string): Promise<SimbadStarRow[]> {
-  const url = tapSyncUrl();
+  const primaryUrl = tapSyncUrl();
+  const fallbackUrl = primaryUrl === FALLBACK_TAP_SYNC ? DEFAULT_TAP_SYNC : FALLBACK_TAP_SYNC;
+  try {
+    return await runTapQueryAgainst(primaryUrl, query);
+  } catch {
+    return runTapQueryAgainst(fallbackUrl, query);
+  }
+}
+
+async function runTapQueryAgainst(url: string, query: string): Promise<SimbadStarRow[]> {
   const body = new URLSearchParams();
   body.set("REQUEST", "doQuery");
   body.set("LANG", "ADQL");
   body.set("FORMAT", "json");
   body.set("QUERY", query);
 
-  const res = await fetch(url, {
-    method: "POST",
-    headers: {
-      "User-Agent": tapUserAgent(),
-      Accept: "application/json, text/plain;q=0.9,*/*;q=0.8",
-      "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
-    },
-    body: body.toString(),
-    cache: "no-store",
-  });
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: "POST",
+      headers: {
+        "User-Agent": tapUserAgent(),
+        Accept: "application/json, text/plain;q=0.9,*/*;q=0.8",
+        "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+      },
+      body: body.toString(),
+      cache: "no-store",
+      signal: AbortSignal.timeout(TAP_TIMEOUT_MS),
+    });
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : "request failed";
+    throw new Error(`SIMBAD TAP request failed (${msg})`);
+  }
 
   const text = await res.text();
   if (!res.ok) {
@@ -133,10 +167,24 @@ export async function simbadSearchMainId(
 ): Promise<SimbadStarRow[]> {
   const token = sanitizeSearchToken(q);
   if (token.length < 1) return [];
-  const rows = await runTapQuery(
-    `SELECT TOP 25 oid, main_id, ra, dec, otype FROM basic ` +
-      `WHERE main_id LIKE '%${token}%' AND ra IS NOT NULL AND dec IS NOT NULL ` +
-      `ORDER BY main_id`
-  );
-  return rows;
+  const wild = wildcardToken(token);
+
+  // Fast path: exact/prefix matches are usually the best user intent.
+  const priorityRows = await runTapQuery(
+    `SELECT TOP 15 oid, main_id, ra, dec, otype FROM basic ` +
+      `WHERE (main_id = '${token}' OR main_id LIKE '${token}%' OR main_id LIKE '${wild}%') ` +
+      `AND ra IS NOT NULL AND dec IS NOT NULL ORDER BY main_id`
+  ).catch(() => []);
+
+  // Fallback broad search for partial middle matches.
+  const broadRows =
+    priorityRows.length >= 10
+      ? []
+      : await runTapQuery(
+          `SELECT TOP 25 oid, main_id, ra, dec, otype FROM basic ` +
+            `WHERE (main_id LIKE '%${token}%' OR main_id LIKE '%${wild}%') ` +
+            `AND ra IS NOT NULL AND dec IS NOT NULL ORDER BY main_id`
+        ).catch(() => []);
+
+  return dedupeRows([...priorityRows, ...broadRows], 25);
 }

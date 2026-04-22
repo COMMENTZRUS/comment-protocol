@@ -19,7 +19,7 @@ export function StarsSearch() {
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
-  const runSearch = useCallback(async (term: string) => {
+  const runSearch = useCallback(async (term: string, signal: AbortSignal) => {
     const t = term.trim();
     if (t.length < 2) {
       setHits([]);
@@ -31,7 +31,7 @@ export function StarsSearch() {
     try {
       const res = await fetch(
         `/api/stars/search?q=${encodeURIComponent(t)}`,
-        { cache: "no-store" }
+        { cache: "no-store", signal }
       );
       const j = (await res.json()) as { results?: Hit[]; error?: string };
       if (!res.ok) {
@@ -40,7 +40,10 @@ export function StarsSearch() {
         return;
       }
       setHits(j.results ?? []);
-    } catch {
+    } catch (e) {
+      if (e instanceof DOMException && e.name === "AbortError") {
+        return;
+      }
       setHits([]);
       setErr("Network error");
     } finally {
@@ -49,10 +52,14 @@ export function StarsSearch() {
   }, []);
 
   useEffect(() => {
+    const ctrl = new AbortController();
     const t = setTimeout(() => {
-      void runSearch(q);
+      void runSearch(q, ctrl.signal);
     }, 320);
-    return () => clearTimeout(t);
+    return () => {
+      ctrl.abort();
+      clearTimeout(t);
+    };
   }, [q, runSearch]);
 
   function selectStar(hit: Hit) {

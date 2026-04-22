@@ -107,8 +107,8 @@ export default async function MarketsPage({
               </h3>
               <KalshiMarketPanel ticker={ticker} />
             </div>
-            <div className="flex min-h-0 flex-col bg-[#f6f6ef]">
-              <div className="flex-1 border-b-2 border-zinc-900 px-4 py-4">
+            <div className="flex min-h-0 flex-col gap-3 bg-transparent p-3">
+              <div className="flex-1 rounded-md border-2 border-zinc-900 bg-[#f6f6ef] px-4 py-4">
                 <h2 className="mb-3 text-xs font-bold uppercase tracking-wider text-zinc-600">
                   Discussion
                 </h2>
@@ -118,7 +118,7 @@ export default async function MarketsPage({
                   visualStyle="hn"
                 />
               </div>
-              <div className="px-4 py-4">
+              <div className="rounded-md border-2 border-zinc-900 bg-[#f6f6ef] px-4 py-4">
                 <CommentForm
                   context={threadContext}
                   parentId={parentId}

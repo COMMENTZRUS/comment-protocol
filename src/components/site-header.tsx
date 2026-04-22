@@ -4,10 +4,8 @@ import { ProfileUsernameBanner } from "@/components/profile-username-banner";
 import { ServerPrivyBanner } from "@/components/server-privy-banner";
 
 export function SiteHeader({
-  topPrivacy = true,
   bottomPrivacy = false,
 }: {
-  topPrivacy?: boolean;
   bottomPrivacy?: boolean;
 }) {
   return (
@@ -21,16 +19,7 @@ export function SiteHeader({
               Comment Protocol: A Universal Comment Layer for the Universe
             </h1>
           </Link>
-          <span className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1">
-            {topPrivacy ? (
-              <Link
-                href="/privacy"
-                className="whitespace-nowrap text-xs font-bold text-zinc-600 underline decoration-1 underline-offset-2 hover:text-zinc-900"
-              >
-                Privacy
-              </Link>
-            ) : null}
-          </span>
+          <span className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1" />
         </div>
       </div>
       {bottomPrivacy ? (

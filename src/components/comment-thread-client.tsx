@@ -134,7 +134,7 @@ export function CommentThreadClient({
 
   const ulClass =
     visualStyle === "hn"
-      ? "space-y-3 border border-[#ff6600]/40 bg-[#f6f6ef] p-3"
+      ? "space-y-3"
       : "space-y-4";
 
   return (
@@ -183,7 +183,10 @@ function CommentBranch({
 
   if (visualStyle === "hn") {
     return (
-      <li id={`c-${node.id}`} className="text-[12px] leading-snug text-black">
+      <li
+        id={`c-${node.id}`}
+        className="rounded-md border border-zinc-300 bg-white px-2.5 py-2 text-[12px] leading-snug text-black shadow-sm"
+      >
         <div className="flex gap-2">
           <div className="flex w-5 shrink-0 flex-col items-center text-[#828282]">
             {canVote ? (
@@ -222,7 +225,7 @@ function CommentBranch({
               </Link>
             </div>
             {node.children.length > 0 ? (
-              <ul className="mt-3 ml-1 space-y-3 border-l border-[#ff6600]/30 pl-3">
+              <ul className="mt-3 ml-2 space-y-2 border-l border-zinc-300 pl-3">
                 {node.children.map((c) => (
                   <CommentBranch
                     key={c.id}
