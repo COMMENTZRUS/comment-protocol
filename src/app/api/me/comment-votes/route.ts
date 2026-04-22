@@ -20,6 +20,7 @@ export async function GET(req: NextRequest) {
   const pageUrl = normalizePageUrl(req.nextUrl.searchParams.get("pageUrl"));
   const placeLat = req.nextUrl.searchParams.get("placeLat");
   const placeLng = req.nextUrl.searchParams.get("placeLng");
+  const podcastId = req.nextUrl.searchParams.get("podcastId");
   const starOid = req.nextUrl.searchParams.get("starOid");
   const kalshiTicker = req.nextUrl.searchParams.get("kalshiTicker");
 
@@ -59,6 +60,30 @@ export async function GET(req: NextRequest) {
         comment: {
           mapPlaceId: place.id,
           domainId: null,
+          starObjectId: null,
+          kalshiMarketId: null,
+          chainTransactionId: null,
+        },
+      },
+      select: { commentId: true },
+    });
+    return NextResponse.json({ commentIds: votes.map((v) => v.commentId) });
+  }
+
+  if (podcastId && podcastId.trim().length > 0) {
+    const podcast = await prisma.podcast.findUnique({
+      where: { id: podcastId.trim() },
+    });
+    if (!podcast) {
+      return NextResponse.json({ commentIds: [] });
+    }
+    const votes = await prisma.commentVote.findMany({
+      where: {
+        userId: user.id,
+        comment: {
+          podcastId: podcast.id,
+          domainId: null,
+          mapPlaceId: null,
           starObjectId: null,
           kalshiMarketId: null,
           chainTransactionId: null,
@@ -152,7 +177,7 @@ export async function GET(req: NextRequest) {
   return NextResponse.json(
     {
       error:
-        "Provide hostname, placeLat+placeLng, starOid, kalshiTicker, or txChainId+txHash",
+        "Provide hostname, placeLat+placeLng, podcastId, starOid, kalshiTicker, or txChainId+txHash",
     },
     { status: 400 }
   );

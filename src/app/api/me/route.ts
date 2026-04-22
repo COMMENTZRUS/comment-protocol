@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { getAuthedDbUser } from "@/lib/auth-user";
 import { prisma } from "@/lib/prisma";
 import { isValidUsername, normalizeUsername } from "@/lib/username";
+import { getEarnedBadges } from "@/lib/badges";
 
 export async function GET(req: NextRequest) {
   const user = await getAuthedDbUser(req.headers.get("authorization"));
@@ -12,6 +13,7 @@ export async function GET(req: NextRequest) {
     id: user.id,
     username: user.username,
     karma: user.karma,
+    badges: getEarnedBadges(user.karma ?? 0),
   });
 }
 
@@ -51,6 +53,7 @@ export async function PATCH(req: NextRequest) {
       id: updated.id,
       username: updated.username,
       karma: updated.karma,
+      badges: getEarnedBadges(updated.karma ?? 0),
     });
   } catch (e: unknown) {
     const code = e && typeof e === "object" && "code" in e ? (e as { code: string }).code : "";

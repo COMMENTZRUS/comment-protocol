@@ -1,6 +1,7 @@
 export type ThreadContext =
   | { mode: "domain"; hostname: string; pageUrl?: string }
   | { mode: "place"; lat: number; lng: number; label?: string }
+  | { mode: "podcast"; podcastId: string }
   | { mode: "star"; simbadOid: string }
   | { mode: "kalshi"; ticker: string }
   | { mode: "chainTx"; chainId: number; txHash: string };
@@ -13,6 +14,9 @@ export function commentVotesUrl(ctx: ThreadContext): string {
   }
   if (ctx.mode === "place") {
     return `/api/me/comment-votes?placeLat=${ctx.lat}&placeLng=${ctx.lng}`;
+  }
+  if (ctx.mode === "podcast") {
+    return `/api/me/comment-votes?podcastId=${encodeURIComponent(ctx.podcastId)}`;
   }
   if (ctx.mode === "star") {
     return `/api/me/comment-votes?starOid=${encodeURIComponent(ctx.simbadOid)}`;
@@ -40,6 +44,13 @@ export function threadReplyUrl(
     });
     if (ctx.label) q.set("label", ctx.label);
     return `/locations?${q.toString()}`;
+  }
+  if (ctx.mode === "podcast") {
+    const q = new URLSearchParams({
+      id: ctx.podcastId,
+      reply: replyToCommentId,
+    });
+    return `/podcasts?${q.toString()}`;
   }
   if (ctx.mode === "star") {
     const q = new URLSearchParams({
@@ -76,6 +87,9 @@ export function threadBaseUrl(ctx: ThreadContext): string {
     });
     if (ctx.label) q.set("label", ctx.label);
     return `/locations?${q.toString()}`;
+  }
+  if (ctx.mode === "podcast") {
+    return `/podcasts?id=${encodeURIComponent(ctx.podcastId)}`;
   }
   if (ctx.mode === "star") {
     return `/stars?oid=${encodeURIComponent(ctx.simbadOid)}`;

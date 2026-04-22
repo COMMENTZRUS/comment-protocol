@@ -72,6 +72,19 @@ export function CommentForm({
             ...(parentId ? { parentId } : {}),
           }),
         });
+      } else if (context.mode === "podcast") {
+        res = await fetch("/api/podcasts/comments", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify({
+            podcastId: context.podcastId,
+            body: text,
+            ...(parentId ? { parentId } : {}),
+          }),
+        });
       } else if (context.mode === "star") {
         res = await fetch("/api/stars/comments", {
           method: "POST",
@@ -149,17 +162,17 @@ export function CommentForm({
 
   const shell =
     visualStyle === "hn"
-      ? "space-y-2 rounded-md border border-zinc-300 bg-white p-3 text-black shadow-sm"
+      ? "space-y-2 rounded-md border border-white/25 bg-black/30 p-3 text-zinc-100"
       : "space-y-2 rounded border border-white/20 bg-black/40 p-4";
 
   const labelCls =
     visualStyle === "hn"
-      ? "text-[11px] font-medium uppercase tracking-wide text-zinc-500"
+      ? "text-[11px] font-medium uppercase tracking-wide text-zinc-400"
       : "text-xs font-medium uppercase tracking-wide text-white/50";
 
   const inputCls =
     visualStyle === "hn"
-      ? "w-full resize-y rounded-md border border-zinc-300 bg-white px-2 py-1.5 text-[12px] text-black focus:border-zinc-500 focus:outline-none"
+      ? "w-full resize-y rounded-md border border-white/20 bg-black/40 px-2 py-1.5 text-[12px] text-zinc-100 placeholder:text-zinc-400 focus:border-violet-400 focus:outline-none"
       : "w-full resize-y rounded border border-white/20 bg-zinc-950/80 px-3 py-2 text-sm text-white placeholder:text-white/30 focus:border-violet-500 focus:outline-none";
 
   const btnCls =
@@ -169,7 +182,7 @@ export function CommentForm({
 
   const guestCls =
     visualStyle === "hn"
-      ? "rounded-md border border-zinc-300 bg-white px-3 py-2 text-[12px] text-black shadow-sm"
+      ? "rounded-md border border-white/25 bg-black/30 px-3 py-2 text-[12px] text-zinc-100"
       : "rounded border border-white/20 bg-black/40 px-4 py-3 text-sm text-white/80";
 
   if (!ready) {
@@ -177,7 +190,7 @@ export function CommentForm({
       <div
         className={
           visualStyle === "hn"
-            ? "h-24 animate-pulse rounded-md border border-zinc-300 bg-white/80"
+            ? "h-24 animate-pulse rounded-md border border-white/20 bg-black/30"
             : "h-24 animate-pulse rounded border border-white/10 bg-white/5"
         }
       />
@@ -192,7 +205,7 @@ export function CommentForm({
           onClick={() => login()}
           className={
             visualStyle === "hn"
-              ? "font-medium text-[#ff6600] underline"
+              ? "font-medium text-violet-300 underline hover:text-violet-200"
               : "font-medium text-violet-300 underline hover:text-violet-200"
           }
         >
@@ -202,6 +215,8 @@ export function CommentForm({
           ? "to comment on this domain thread."
           : context.mode === "place"
             ? "to comment on this place."
+            : context.mode === "podcast"
+              ? "to comment on this podcast."
             : context.mode === "star"
               ? "to comment on this star."
               : context.mode === "kalshi"
@@ -246,6 +261,8 @@ export function CommentForm({
             ? "Share context, questions, or signal for this domain…"
             : context.mode === "place"
               ? "Notes about this address or what’s happening here…"
+              : context.mode === "podcast"
+                ? "Drop a take, timestamp, quote, or follow-up source…"
               : context.mode === "star"
                 ? "Observations, facts, or discussion about this SIMBAD object…"
                 : context.mode === "kalshi"

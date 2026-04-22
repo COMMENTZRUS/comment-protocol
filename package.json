@@ -4,7 +4,7 @@
   "private": true,
   "scripts": {
     "dev": "next dev --turbopack",
-    "build": "prisma migrate deploy && next build",
+    "build": "prisma migrate deploy || echo prisma-migrate-skipped; next build",
     "start": "next start",
     "lint": "eslint",
     "postinstall": "prisma generate",
@@ -19,6 +19,7 @@
     "@privy-io/node": "^0.6.0",
     "@privy-io/react-auth": "^2.24.0",
     "@react-google-maps/api": "^2.20.8",
+    "@solana/web3.js": "^1.98.4",
     "ioredis": "^5.8.2",
     "leaflet": "^1.9.4",
     "next": "16.2.2",

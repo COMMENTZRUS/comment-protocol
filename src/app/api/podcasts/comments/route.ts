@@ -1,0 +1,94 @@
+import { NextRequest, NextResponse } from "next/server";
+import { prisma } from "@/lib/prisma";
+import { getAuthedDbUser } from "@/lib/auth-user";
+import { buildCommentTree } from "@/lib/comments";
+
+const MAX_BODY = 8000;
+
+export async function GET(req: NextRequest) {
+  const podcastId = (req.nextUrl.searchParams.get("podcastId") ?? "").trim();
+  if (!podcastId) {
+    return NextResponse.json({ error: "podcastId required" }, { status: 400 });
+  }
+  const podcast = await prisma.podcast.findUnique({ where: { id: podcastId } });
+  if (!podcast) {
+    return NextResponse.json({ error: "Podcast not found" }, { status: 404 });
+  }
+  const rows = await prisma.comment.findMany({
+    where: {
+      podcastId: podcast.id,
+      domainId: null,
+      mapPlaceId: null,
+      starObjectId: null,
+      kalshiMarketId: null,
+      chainTransactionId: null,
+    },
+    include: { user: true },
+    orderBy: { createdAt: "asc" },
+  });
+  return NextResponse.json({ podcast, comments: buildCommentTree(rows) });
+}
+
+export async function POST(req: NextRequest) {
+  const user = await getAuthedDbUser(req.headers.get("authorization"));
+  if (!user) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+  let body: unknown;
+  try {
+    body = await req.json();
+  } catch {
+    return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
+  }
+  if (typeof body !== "object" || body === null) {
+    return NextResponse.json({ error: "Invalid body" }, { status: 400 });
+  }
+  const payload = body as { podcastId?: unknown; body?: unknown; parentId?: unknown };
+  if (typeof payload.podcastId !== "string" || typeof payload.body !== "string") {
+    return NextResponse.json(
+      { error: "Expected { podcastId: string, body: string }" },
+      { status: 400 }
+    );
+  }
+  const text = payload.body.trim();
+  if (!text || text.length > MAX_BODY) {
+    return NextResponse.json({ error: `Body must be 1-${MAX_BODY} characters` }, { status: 400 });
+  }
+  const podcast = await prisma.podcast.findUnique({ where: { id: payload.podcastId } });
+  if (!podcast) {
+    return NextResponse.json({ error: "Podcast not found" }, { status: 404 });
+  }
+  const parentIdRaw = payload.parentId;
+  const parentId = typeof parentIdRaw === "string" && parentIdRaw.length > 0 ? parentIdRaw : null;
+  if (parentId) {
+    const parent = await prisma.comment.findFirst({
+      where: {
+        id: parentId,
+        podcastId: podcast.id,
+        domainId: null,
+        mapPlaceId: null,
+        starObjectId: null,
+        kalshiMarketId: null,
+        chainTransactionId: null,
+      },
+    });
+    if (!parent) {
+      return NextResponse.json({ error: "Parent comment not found" }, { status: 400 });
+    }
+  }
+  const comment = await prisma.comment.create({
+    data: {
+      podcastId: podcast.id,
+      domainId: null,
+      mapPlaceId: null,
+      starObjectId: null,
+      kalshiMarketId: null,
+      chainTransactionId: null,
+      userId: user.id,
+      parentId,
+      body: text,
+      score: 1,
+    },
+  });
+  return NextResponse.json({ id: comment.id }, { status: 201 });
+}

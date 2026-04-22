@@ -22,7 +22,7 @@ function CommentAuthorLink({
       return (
         <Link
           href={href}
-          className="font-medium text-[#828282] underline decoration-[#828282]/50 hover:text-black"
+          className="font-medium text-zinc-300 underline decoration-zinc-400/60 hover:text-zinc-100"
         >
           {node.authorLabel}
         </Link>
@@ -35,7 +35,7 @@ function CommentAuthorLink({
     );
   }
   if (visualStyle === "hn") {
-    return <span className="font-medium text-[#828282]">{node.authorLabel}</span>;
+    return <span className="font-medium text-zinc-300">{node.authorLabel}</span>;
   }
   return <span className="font-medium text-violet-200">{node.authorLabel}</span>;
 }
@@ -62,6 +62,8 @@ export function CommentThreadClient({
       ? `d:${context.hostname}`
       : context.mode === "place"
         ? `p:${context.lat},${context.lng}`
+        : context.mode === "podcast"
+          ? `o:${context.podcastId}`
         : context.mode === "star"
           ? `s:${context.simbadOid}`
           : context.mode === "kalshi"
@@ -115,6 +117,8 @@ export function CommentThreadClient({
       ? "No comments yet. Sign in and leave the first note for this domain."
       : context.mode === "place"
         ? "No comments yet for this place. Sign in and start the thread."
+        : context.mode === "podcast"
+          ? "No comments yet for this podcast. Sign in and start the thread."
         : context.mode === "star"
           ? "No comments for this object yet. Sign in and start the thread."
           : context.mode === "kalshi"
@@ -185,15 +189,15 @@ function CommentBranch({
     return (
       <li
         id={`c-${node.id}`}
-        className="rounded-md border border-zinc-300 bg-white px-2.5 py-2 text-[12px] leading-snug text-black shadow-sm"
+        className="rounded-md border border-white/25 bg-black/30 px-2.5 py-2 text-[12px] leading-snug text-zinc-100"
       >
         <div className="flex gap-2">
-          <div className="flex w-5 shrink-0 flex-col items-center text-[#828282]">
+          <div className="flex w-5 shrink-0 flex-col items-center text-zinc-400">
             {canVote ? (
               <button
                 type="button"
                 onClick={() => onVote(node.id)}
-                className="leading-none hover:text-black"
+                className="leading-none hover:text-zinc-100"
                 aria-label="Upvote"
               >
                 ▲
@@ -204,28 +208,28 @@ function CommentBranch({
             <span className="text-[11px]">{score}</span>
           </div>
           <div className="min-w-0 flex-1">
-            <div className="text-[11px] text-[#828282]">
+            <div className="text-[11px] text-zinc-400">
               <CommentAuthorLink node={node} visualStyle="hn" />
               <span> {rel}</span>
               {isOwn ? <span> (you)</span> : null}
               {hasVoted ? <span> · voted</span> : null}
             </div>
-            <p className="mt-0.5 whitespace-pre-wrap text-black">{node.body}</p>
-            <div className="mt-1 flex flex-wrap gap-x-2 text-[11px] text-[#828282]">
+            <p className="mt-0.5 whitespace-pre-wrap text-zinc-100">{node.body}</p>
+            <div className="mt-1 flex flex-wrap gap-x-2 text-[11px] text-zinc-400">
               {parentHref ? (
-                <a href={parentHref} className="underline hover:text-black">
+                <a href={parentHref} className="underline hover:text-zinc-100">
                   parent
                 </a>
               ) : null}
               <Link
                 href={threadReplyUrl(context, node.id)}
-                className="underline hover:text-black"
+                className="underline hover:text-zinc-100"
               >
                 reply
               </Link>
             </div>
             {node.children.length > 0 ? (
-              <ul className="mt-3 ml-2 space-y-2 border-l border-zinc-300 pl-3">
+              <ul className="mt-3 ml-2 space-y-2 border-l border-white/20 pl-3">
                 {node.children.map((c) => (
                   <CommentBranch
                     key={c.id}

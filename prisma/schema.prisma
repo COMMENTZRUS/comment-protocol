@@ -24,11 +24,21 @@ model User {
 model Domain {
   id        String      @id @default(cuid())
   hostname  String      @unique
+  creationTxSignature String? @unique
   createdAt DateTime    @default(now())
   pool      RewardPool?
   comments  Comment[]
 
   @@index([hostname])
+}
+
+model Podcast {
+  id        String    @id @default(cuid())
+  sourceUrl String    @unique
+  embedUrl  String
+  title     String    @default("")
+  createdAt DateTime  @default(now())
+  comments  Comment[]
 }
 
 model Meme {
@@ -113,6 +123,8 @@ model Comment {
   meme            Meme?          @relation(fields: [memeId], references: [id], onDelete: Cascade)
   mapPlaceId      String?
   mapPlace        MapPlace?      @relation(fields: [mapPlaceId], references: [id], onDelete: Cascade)
+  podcastId       String?
+  podcast         Podcast?       @relation(fields: [podcastId], references: [id], onDelete: Cascade)
   starObjectId    String?
   starObject      StarObject?    @relation(fields: [starObjectId], references: [id], onDelete: Cascade)
   kalshiMarketId      String?
@@ -133,6 +145,7 @@ model Comment {
   @@index([domainId, pageUrl])
   @@index([memeId])
   @@index([mapPlaceId])
+  @@index([podcastId])
   @@index([starObjectId])
   @@index([kalshiMarketId])
   @@index([chainTransactionId])
