@@ -213,6 +213,11 @@ body {
   margin-bottom: 0.35rem;
 }
 
+/* Safety guard: if an older build renders external heading, hide it. */
+#add-domain > .section-heading {
+  display: none;
+}
+
 @media (max-width: 640px) {
   .card--header,
   .card--info {
