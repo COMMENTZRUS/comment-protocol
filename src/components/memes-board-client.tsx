@@ -183,7 +183,7 @@ export function MemesBoardClient() {
     }
     const amount = Number(tipAmount.trim());
     if (!Number.isFinite(amount) || amount <= 0) {
-      setTipError("Enter a valid positive ETH amount.");
+      setTipError("Enter a valid positive SOL amount.");
       return;
     }
     const wei = BigInt(Math.floor(amount * 1e18));
@@ -229,14 +229,18 @@ export function MemesBoardClient() {
           {authenticated ? "sign out" : "login / sign up"}
         </button>
       </div>
-      <div className="memes-title-wrap">
-        <img src="/memes/canvas.png?v=4" alt="Meme of the Day" className="memes-title-image" />
-      </div>
       {error ? <p className="meme-board-error">{error}</p> : null}
       <div className="memes-grid">
-        {memes.map((meme) => (
+        {memes.map((meme, idx) => (
           <article key={meme.id} id={`meme-${meme.id}`} className="meme-row">
             <div className="meme-image-wrap">
+              {idx === 0 ? (
+                <img
+                  src="/meme-of-the-day-title.svg"
+                  alt="Meme of the Day"
+                  className="meme-first-header-image"
+                />
+              ) : null}
               <img src={meme.imageUrl} alt={meme.title} className="meme-image" />
             </div>
             <div className="meme-caption">
@@ -345,12 +349,12 @@ export function MemesBoardClient() {
         <div className="meme-tip-modal-backdrop" onClick={() => setTipMemeId(null)}>
           <div className="meme-tip-modal" onClick={(e) => e.stopPropagation()}>
             <h4>Tip Meme Creator</h4>
-            <p className="meme-tip-modal-sub">Enter amount in ETH and sign with Privy.</p>
+            <p className="meme-tip-modal-sub">Enter amount in SOL and sign with Privy.</p>
             <input
               className="meme-inline-textarea"
               value={tipAmount}
               onChange={(e) => setTipAmount(e.target.value)}
-              placeholder="0.01"
+              placeholder="0.42"
               inputMode="decimal"
             />
             {tipError ? <p className="meme-board-error">{tipError}</p> : null}

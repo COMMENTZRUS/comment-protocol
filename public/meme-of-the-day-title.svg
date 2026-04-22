@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="220" viewBox="0 0 960 220" role="img" aria-labelledby="title">
+  <title id="title">Meme of the Day</title>
+  <defs>
+    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="2.2" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+  <g filter="url(#glow)">
+    <text
+      x="480"
+      y="144"
+      text-anchor="middle"
+      font-size="104"
+      font-style="italic"
+      font-weight="900"
+      font-family="'Comic Sans MS','Trebuchet MS','Marker Felt',cursive"
+      fill="#ffe469"
+      stroke="#ff48a3"
+      stroke-width="11"
+      paint-order="stroke fill"
+      letter-spacing="0.9"
+    >
+      Meme of the Day
+    </text>
+  </g>
+</svg>
+
