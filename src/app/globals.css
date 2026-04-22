@@ -623,17 +623,6 @@ body {
   margin-right: auto;
 }
 
-.memes-auth-btn {
-  border: 1px solid #818cf8;
-  background: rgba(99, 102, 241, 0.9);
-  color: #fff;
-  border-radius: 999px;
-  padding: 0.35rem 0.72rem;
-  font-size: 0.72rem;
-  font-weight: 700;
-  cursor: pointer;
-}
-
 .memes-title-wrap {
   display: flex;
   justify-content: center;
@@ -718,26 +707,28 @@ body {
   margin-bottom: 0.55rem !important;
 }
 
-.meme-tip-emoji {
-  border: 1px solid #16a34a;
-  background: #22c55e;
-  color: #052e16;
-  border-radius: 999px;
-  min-height: 1.65rem;
-  padding: 0.15rem 0.5rem;
-  line-height: 1;
+.meme-actions {
   display: inline-flex;
   align-items: center;
-  gap: 0.25rem;
-  font-size: 0.9rem;
-  font-weight: 700;
-  cursor: pointer;
-  flex-shrink: 0;
+  gap: 0.35rem;
 }
 
-.meme-tip-text {
-  font-size: 0.68rem;
-  letter-spacing: 0.02em;
+.meme-action-emoji {
+  border: 1px solid #d4d4d8;
+  background: #fff;
+  border-radius: 999px;
+  width: 1.9rem;
+  height: 1.9rem;
+  display: inline-grid;
+  place-items: center;
+  font-size: 1rem;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.meme-action-emoji:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
 
 .meme-board-error {

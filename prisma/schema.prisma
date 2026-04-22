@@ -16,6 +16,7 @@ model User {
   memes      Meme[]
   comments   Comment[]
   votes      CommentVote[]
+  memeVotes  MemeVote[]
 
   @@index([username])
 }
@@ -37,8 +38,10 @@ model Meme {
   title     String
   imageUrl  String
   authorWalletAddress String?
+  score     Int       @default(1)
   createdAt DateTime  @default(now())
   comments  Comment[]
+  votes     MemeVote[]
 }
 
 model MapPlace {
@@ -146,4 +149,16 @@ model CommentVote {
 
   @@unique([userId, commentId])
   @@index([commentId])
+}
+
+model MemeVote {
+  id        String   @id @default(cuid())
+  userId    String
+  memeId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  meme      Meme     @relation(fields: [memeId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+
+  @@unique([userId, memeId])
+  @@index([memeId])
 }

@@ -14,6 +14,7 @@ type MemeItem = {
   authorLabel: string;
   authorUsername: string | null;
   authorWalletAddress?: string | null;
+  score: number;
 };
 
 type CommentNode = {
@@ -34,11 +35,14 @@ export function MemesBoardClient() {
   const [draftByMeme, setDraftByMeme] = useState<Record<string, string>>({});
   const [postingFor, setPostingFor] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [commentMemeId, setCommentMemeId] = useState<string | null>(null);
   const [tipMemeId, setTipMemeId] = useState<string | null>(null);
   const [tipAmount, setTipAmount] = useState("");
   const [tipPending, setTipPending] = useState(false);
   const [tipError, setTipError] = useState<string | null>(null);
   const [tipSuccess, setTipSuccess] = useState<string | null>(null);
+  const [votedMemeIds, setVotedMemeIds] = useState<Set<string>>(() => new Set());
+  const [scoreOverride, setScoreOverride] = useState<Record<string, number>>({});
 
   useEffect(() => {
     let active = true;
@@ -54,17 +58,35 @@ export function MemesBoardClient() {
   }, []);
 
   useEffect(() => {
+    if (!authenticated) {
+      setVotedMemeIds(new Set());
+      return;
+    }
+    let active = true;
+    void (async () => {
+      const token = await getAccessToken();
+      if (!token || !active) return;
+      const res = await fetch("/api/me/meme-votes", {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok || !active) return;
+      const data = (await res.json()) as { memeIds: string[] };
+      setVotedMemeIds(new Set(data.memeIds ?? []));
+    })();
+    return () => {
+      active = false;
+    };
+  }, [authenticated, getAccessToken]);
+
+  useEffect(() => {
     if (memes.length === 0) return;
     void Promise.all(
       memes.map(async (meme) => {
-        const res = await fetch(`/api/memes/${encodeURIComponent(meme.id)}/comments`, {
-          cache: "no-store",
-        });
-        if (!res.ok) return;
-        const data = (await res.json()) as { comments: CommentNode[] };
-        setCommentsByMeme((prev) => ({ ...prev, [meme.id]: data.comments }));
+        if (commentsByMeme[meme.id]) return;
+        await loadCommentsForMeme(meme.id);
       })
     );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [memes]);
 
   const highlightMemeId = searchParams.get("meme")?.trim() ?? "";
@@ -76,6 +98,25 @@ export function MemesBoardClient() {
       el.scrollIntoView({ behavior: "smooth", block: "start" });
     }
   }, [highlightMemeId, memes]);
+
+  function totalComments(nodes: CommentNode[]): number {
+    return nodes.reduce((sum, n) => sum + 1 + totalComments(n.children), 0);
+  }
+
+  async function loadCommentsForMeme(memeId: string) {
+    const res = await fetch(`/api/memes/${encodeURIComponent(memeId)}/comments`, {
+      cache: "no-store",
+    });
+    if (!res.ok) return;
+    const data = (await res.json()) as { comments: CommentNode[] };
+    setCommentsByMeme((prev) => ({ ...prev, [memeId]: data.comments }));
+  }
+
+  async function onOpenComments(memeId: string) {
+    setCommentMemeId(memeId);
+    if (commentsByMeme[memeId]) return;
+    await loadCommentsForMeme(memeId);
+  }
 
   async function postComment(memeId: string) {
     const text = (draftByMeme[memeId] ?? "").trim();
@@ -102,16 +143,30 @@ export function MemesBoardClient() {
         return;
       }
       setDraftByMeme((prev) => ({ ...prev, [memeId]: "" }));
-      const commentsRes = await fetch(`/api/memes/${encodeURIComponent(memeId)}/comments`, {
-        cache: "no-store",
-      });
-      if (commentsRes.ok) {
-        const data = (await commentsRes.json()) as { comments: CommentNode[] };
-        setCommentsByMeme((prev) => ({ ...prev, [memeId]: data.comments }));
-      }
+      await loadCommentsForMeme(memeId);
     } finally {
       setPostingFor(null);
     }
+  }
+
+  async function onMemeVote(memeId: string) {
+    if (!authenticated) {
+      login();
+      return;
+    }
+    if (votedMemeIds.has(memeId)) return;
+    const token = await getAccessToken();
+    if (!token) return;
+    const res = await fetch(`/api/memes/${encodeURIComponent(memeId)}/vote`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const payload = (await res.json().catch(() => null)) as { score?: number; error?: string } | null;
+    if (!res.ok && res.status !== 409) return;
+    if (typeof payload?.score === "number") {
+      setScoreOverride((prev) => ({ ...prev, [memeId]: payload.score as number }));
+    }
+    setVotedMemeIds((prev) => new Set(prev).add(memeId));
   }
 
   async function submitTip() {
@@ -159,10 +214,19 @@ export function MemesBoardClient() {
       <div className="memes-topbar">
         <button
           type="button"
-          className="memes-auth-btn"
+          className="btn-mock-auth btn-mock-auth--purple"
+          onClick={() => {
+            window.location.href = "/download";
+          }}
+        >
+          download
+        </button>
+        <button
+          type="button"
+          className="btn-mock-auth btn-mock-auth--green"
           onClick={() => (authenticated ? void logout() : login())}
         >
-          {authenticated ? "Logout" : "Login"}
+          {authenticated ? "sign out" : "login / sign up"}
         </button>
       </div>
       <div className="memes-title-wrap">
@@ -178,21 +242,41 @@ export function MemesBoardClient() {
             <div className="meme-commentary">
               <div className="meme-topline">
                 <p className="meme-commentary-title">{meme.title}</p>
-                <button
-                  type="button"
-                  className="meme-tip-emoji"
-                  title="Tip this meme creator"
-                  aria-label="Tip this meme creator"
-                  onClick={() => {
-                    setTipMemeId(meme.id);
-                    setTipAmount("");
-                    setTipError(null);
-                    setTipSuccess(null);
-                  }}
-                >
-                  <span aria-hidden>💸</span>
-                  <span className="meme-tip-text">Tip</span>
-                </button>
+                <div className="meme-actions">
+                  <button
+                    type="button"
+                    className="meme-action-emoji"
+                    title="Comments"
+                    aria-label="Open comments"
+                    onClick={() => void onOpenComments(meme.id)}
+                  >
+                    💬
+                  </button>
+                  <button
+                    type="button"
+                    className="meme-action-emoji"
+                    title="Tip this meme creator"
+                    aria-label="Tip this meme creator"
+                    onClick={() => {
+                      setTipMemeId(meme.id);
+                      setTipAmount("");
+                      setTipError(null);
+                      setTipSuccess(null);
+                    }}
+                  >
+                    💸
+                  </button>
+                  <button
+                    type="button"
+                    className="meme-action-emoji"
+                    title="Upvote meme"
+                    aria-label="Upvote meme"
+                    disabled={votedMemeIds.has(meme.id)}
+                    onClick={() => void onMemeVote(meme.id)}
+                  >
+                    {votedMemeIds.has(meme.id) ? "✅" : "⬆️"}
+                  </button>
+                </div>
               </div>
               <p className="meme-commentary-meta">
                 @
@@ -208,33 +292,57 @@ export function MemesBoardClient() {
                 )}{" "}
                 · {new Date(meme.createdAt).toLocaleDateString()}
               </p>
-              <div className="meme-comment-list">
-                <CommentList nodes={commentsByMeme[meme.id] ?? []} />
-              </div>
-              <div className="meme-inline-comment-form">
-                <textarea
-                  className="meme-inline-textarea"
-                  rows={3}
-                  maxLength={8000}
-                  placeholder="Add comment..."
-                  value={draftByMeme[meme.id] ?? ""}
-                  onChange={(e) =>
-                    setDraftByMeme((prev) => ({ ...prev, [meme.id]: e.target.value }))
-                  }
-                />
-                <button
-                  type="button"
-                  className="meme-inline-btn"
-                  disabled={!ready || postingFor === meme.id || !(draftByMeme[meme.id] ?? "").trim()}
-                  onClick={() => void postComment(meme.id)}
-                >
-                  {postingFor === meme.id ? "Posting..." : "Comment"}
-                </button>
-              </div>
+              <p className="meme-commentary-meta">
+                💬 {totalComments(commentsByMeme[meme.id] ?? [])} · ⬆️{" "}
+                {scoreOverride[meme.id] ?? meme.score}
+              </p>
             </div>
           </article>
         ))}
       </div>
+      {commentMemeId ? (
+        <div className="meme-tip-modal-backdrop" onClick={() => setCommentMemeId(null)}>
+          <div className="meme-tip-modal" onClick={(e) => e.stopPropagation()}>
+            <h4>Comments</h4>
+            <div className="meme-comment-list">
+              <CommentList nodes={commentsByMeme[commentMemeId] ?? []} />
+            </div>
+            <div className="meme-inline-comment-form">
+              <textarea
+                className="meme-inline-textarea"
+                rows={3}
+                maxLength={8000}
+                placeholder="Add comment..."
+                value={draftByMeme[commentMemeId] ?? ""}
+                onChange={(e) =>
+                  setDraftByMeme((prev) => ({ ...prev, [commentMemeId]: e.target.value }))
+                }
+              />
+              <div className="meme-tip-actions">
+                <button
+                  type="button"
+                  className="meme-inline-btn ghost"
+                  onClick={() => setCommentMemeId(null)}
+                >
+                  Close
+                </button>
+                <button
+                  type="button"
+                  className="meme-inline-btn"
+                  disabled={
+                    !ready ||
+                    postingFor === commentMemeId ||
+                    !(draftByMeme[commentMemeId] ?? "").trim()
+                  }
+                  onClick={() => void postComment(commentMemeId)}
+                >
+                  {postingFor === commentMemeId ? "Posting..." : "Comment"}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : null}
       {tipMemeId ? (
         <div className="meme-tip-modal-backdrop" onClick={() => setTipMemeId(null)}>
           <div className="meme-tip-modal" onClick={(e) => e.stopPropagation()}>

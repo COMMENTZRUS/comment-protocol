@@ -62,6 +62,7 @@ export async function GET() {
       title: meme.title,
       imageUrl: meme.imageUrl,
       authorWalletAddress: meme.authorWalletAddress,
+      score: meme.score,
       createdAt: meme.createdAt.toISOString(),
       authorLabel: meme.user.username ?? "anon",
       authorUsername: meme.user.username ?? null,
