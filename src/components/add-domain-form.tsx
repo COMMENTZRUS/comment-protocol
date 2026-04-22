@@ -74,10 +74,8 @@ export function AddDomainForm() {
           Start a Discussion: Add a Prize Pool to any Domain
         </p>
         <p className="info-text-secondary !mt-2 !text-zinc-600">
-          Each hostname gets its own comment space and pool (e.g.{" "}
-          <code className="font-mono text-xs">mysite.com</code>). Sign in, enter the site
-          you want to discuss, then post on{" "}
-          <code className="font-mono text-xs">/thread/&lt;hostname&gt;</code>.
+          Birth a new comment space + incentive pool. deploy a rewards contract for your
+          commenters for .2 SOL
         </p>
         <form
           onSubmit={onSubmit}
