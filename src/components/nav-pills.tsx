@@ -20,11 +20,6 @@ export function NavPills({
   return (
     <nav className="nav-pills" aria-label="Sections">
       {tab("domains", "/", "🌐", "WEBSITES")}
-      {tab("locations", "/locations", "📍", "PLACES")}
-      {tab("markets", "/markets", "📈", "MARKETS")}
-      {tab("stars", "/stars", "✨", "STARS")}
-      {tab("memes", "/memes", "🤣", "MEMES")}
-      {tab("txs", "/txs", "💸", "TXS")}
       <a
         href="https://topnews.commentprotocol.com"
         className="nav-pill"
@@ -33,6 +28,11 @@ export function NavPills({
       >
         <span aria-hidden>📺</span> NEWS
       </a>
+      {tab("memes", "/memes", "🤣", "MEMES")}
+      {tab("locations", "/locations", "📍", "PLACES")}
+      {tab("markets", "/markets", "📈", "MARKETS")}
+      {tab("stars", "/stars", "✨", "STARS")}
+      {tab("txs", "/txs", "💸", "TXS")}
     </nav>
   );
 }
