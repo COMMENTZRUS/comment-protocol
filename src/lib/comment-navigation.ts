@@ -1,5 +1,5 @@
 export type ThreadContext =
-  | { mode: "domain"; hostname: string }
+  | { mode: "domain"; hostname: string; pageUrl?: string }
   | { mode: "place"; lat: number; lng: number; label?: string }
   | { mode: "star"; simbadOid: string }
   | { mode: "kalshi"; ticker: string }
@@ -7,7 +7,9 @@ export type ThreadContext =
 
 export function commentVotesUrl(ctx: ThreadContext): string {
   if (ctx.mode === "domain") {
-    return `/api/me/comment-votes?hostname=${encodeURIComponent(ctx.hostname)}`;
+    const q = new URLSearchParams({ hostname: ctx.hostname });
+    if (ctx.pageUrl) q.set("pageUrl", ctx.pageUrl);
+    return `/api/me/comment-votes?${q.toString()}`;
   }
   if (ctx.mode === "place") {
     return `/api/me/comment-votes?placeLat=${ctx.lat}&placeLng=${ctx.lng}`;
@@ -26,7 +28,9 @@ export function threadReplyUrl(
   replyToCommentId: string
 ): string {
   if (ctx.mode === "domain") {
-    return `/thread/${encodeURIComponent(ctx.hostname)}?reply=${encodeURIComponent(replyToCommentId)}`;
+    const q = new URLSearchParams({ reply: replyToCommentId });
+    if (ctx.pageUrl) q.set("url", ctx.pageUrl);
+    return `/thread/${encodeURIComponent(ctx.hostname)}?${q.toString()}`;
   }
   if (ctx.mode === "place") {
     const q = new URLSearchParams({
@@ -61,7 +65,9 @@ export function threadReplyUrl(
 
 export function threadBaseUrl(ctx: ThreadContext): string {
   if (ctx.mode === "domain") {
-    return `/thread/${encodeURIComponent(ctx.hostname)}`;
+    if (!ctx.pageUrl) return `/thread/${encodeURIComponent(ctx.hostname)}`;
+    const q = new URLSearchParams({ url: ctx.pageUrl });
+    return `/thread/${encodeURIComponent(ctx.hostname)}?${q.toString()}`;
   }
   if (ctx.mode === "place") {
     const q = new URLSearchParams({

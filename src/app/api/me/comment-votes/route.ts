@@ -4,6 +4,7 @@ import { prisma } from "@/lib/prisma";
 import { formatPlaceKey, parseLatLngQuery } from "@/lib/place-key";
 import { isValidTxId, normalizeTxId } from "@/lib/chain-tx";
 import { isSupportedTxChainId } from "@/lib/evm-chains";
+import { normalizePageUrl } from "@/lib/page-url";
 
 function normalizeHostname(raw: string) {
   return decodeURIComponent(raw).toLowerCase();
@@ -16,6 +17,7 @@ export async function GET(req: NextRequest) {
   }
 
   const hostname = req.nextUrl.searchParams.get("hostname");
+  const pageUrl = normalizePageUrl(req.nextUrl.searchParams.get("pageUrl"));
   const placeLat = req.nextUrl.searchParams.get("placeLat");
   const placeLng = req.nextUrl.searchParams.get("placeLng");
   const starOid = req.nextUrl.searchParams.get("starOid");
@@ -32,6 +34,7 @@ export async function GET(req: NextRequest) {
         userId: user.id,
         comment: {
           domainId: domain.id,
+          ...(pageUrl ? { pageUrl } : {}),
           mapPlaceId: null,
           starObjectId: null,
           kalshiMarketId: null,

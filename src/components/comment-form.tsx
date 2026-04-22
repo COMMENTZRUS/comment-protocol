@@ -37,8 +37,13 @@ export function CommentForm({
       const token = await getAccessToken();
       let res: Response;
       if (context.mode === "domain") {
+        const qs = new URLSearchParams();
+        if (context.pageUrl) qs.set("pageUrl", context.pageUrl);
+        const endpoint = `/api/domains/${encodeURIComponent(context.hostname)}/comments${
+          qs.toString() ? `?${qs.toString()}` : ""
+        }`;
         res = await fetch(
-          `/api/domains/${encodeURIComponent(context.hostname)}/comments`,
+          endpoint,
           {
             method: "POST",
             headers: {
@@ -47,6 +52,7 @@ export function CommentForm({
             },
             body: JSON.stringify({
               body: text,
+              ...(context.pageUrl ? { pageUrl: context.pageUrl } : {}),
               ...(parentId ? { parentId } : {}),
             }),
           }

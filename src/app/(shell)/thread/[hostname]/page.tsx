@@ -8,6 +8,7 @@ import { CommentThreadClient } from "@/components/comment-thread-client";
 import { CommentForm } from "@/components/comment-form";
 import { prisma } from "@/lib/prisma";
 import { buildCommentTree } from "@/lib/comments";
+import { normalizePageUrl } from "@/lib/page-url";
 
 export const dynamic = "force-dynamic";
 
@@ -16,12 +17,13 @@ export default async function ThreadPage({
   searchParams,
 }: {
   params: Promise<{ hostname: string }>;
-  searchParams: Promise<{ reply?: string }>;
+  searchParams: Promise<{ reply?: string; url?: string }>;
 }) {
   const { hostname: raw } = await params;
   const sp = await searchParams;
   const hostname = decodeURIComponent(raw).toLowerCase();
   const replyId = typeof sp.reply === "string" && sp.reply.length > 0 ? sp.reply : null;
+  const pageUrl = normalizePageUrl(sp.url);
 
   const domain = await prisma.domain.findUnique({
     where: { hostname },
@@ -32,6 +34,7 @@ export default async function ThreadPage({
   const rows = await prisma.comment.findMany({
     where: {
       domainId: domain.id,
+      ...(pageUrl ? { pageUrl } : {}),
       mapPlaceId: null,
       starObjectId: null,
       kalshiMarketId: null,
@@ -58,13 +61,13 @@ export default async function ThreadPage({
           </h2>
           <CommentThreadClient
             nodes={tree}
-            context={{ mode: "domain", hostname: domain.hostname }}
+            context={{ mode: "domain", hostname: domain.hostname, ...(pageUrl ? { pageUrl } : {}) }}
             visualStyle="hn"
           />
         </div>
         <div className="bg-[#f6f6ef] px-4 py-4">
           <CommentForm
-            context={{ mode: "domain", hostname: domain.hostname }}
+            context={{ mode: "domain", hostname: domain.hostname, ...(pageUrl ? { pageUrl } : {}) }}
             parentId={parentId}
             visualStyle="hn"
           />

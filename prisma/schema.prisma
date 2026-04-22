@@ -13,6 +13,7 @@ model User {
   username   String?       @unique
   karma      Int           @default(0)
   createdAt  DateTime      @default(now())
+  memes      Meme[]
   comments   Comment[]
   votes      CommentVote[]
 
@@ -27,6 +28,17 @@ model Domain {
   comments  Comment[]
 
   @@index([hostname])
+}
+
+model Meme {
+  id        String    @id @default(cuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  title     String
+  imageUrl  String
+  authorWalletAddress String?
+  createdAt DateTime  @default(now())
+  comments  Comment[]
 }
 
 model MapPlace {
@@ -93,6 +105,9 @@ model Comment {
   id              String         @id @default(cuid())
   domainId        String?
   domain          Domain?        @relation(fields: [domainId], references: [id], onDelete: Cascade)
+  pageUrl         String?
+  memeId          String?
+  meme            Meme?          @relation(fields: [memeId], references: [id], onDelete: Cascade)
   mapPlaceId      String?
   mapPlace        MapPlace?      @relation(fields: [mapPlaceId], references: [id], onDelete: Cascade)
   starObjectId    String?
@@ -112,6 +127,8 @@ model Comment {
   votes           CommentVote[]
 
   @@index([domainId])
+  @@index([domainId, pageUrl])
+  @@index([memeId])
   @@index([mapPlaceId])
   @@index([starObjectId])
   @@index([kalshiMarketId])

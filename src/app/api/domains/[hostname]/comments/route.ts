@@ -3,13 +3,14 @@ import { prisma } from "@/lib/prisma";
 import { getAuthedDbUser } from "@/lib/auth-user";
 import { bumpDomainCommentCount } from "@/lib/redis";
 import { buildCommentTree } from "@/lib/comments";
+import { normalizePageUrl } from "@/lib/page-url";
 
 function normalizeHostname(raw: string) {
   return decodeURIComponent(raw).toLowerCase();
 }
 
 export async function GET(
-  _req: NextRequest,
+  req: NextRequest,
   context: { params: Promise<{ hostname: string }> }
 ) {
   const { hostname: raw } = await context.params;
@@ -21,9 +22,11 @@ export async function GET(
   if (!domain) {
     return NextResponse.json({ error: "Domain not found" }, { status: 404 });
   }
+  const pageUrl = normalizePageUrl(req.nextUrl.searchParams.get("pageUrl"));
   const rows = await prisma.comment.findMany({
     where: {
       domainId: domain.id,
+      ...(pageUrl ? { pageUrl } : {}),
       mapPlaceId: null,
       starObjectId: null,
       kalshiMarketId: null,
@@ -39,6 +42,7 @@ export async function GET(
       pool: domain.pool,
     },
     comments: buildCommentTree(rows),
+    pageUrl,
   });
 }
 
@@ -70,6 +74,7 @@ export async function POST(
   }
   const text = (body as { body: string; parentId?: unknown }).body.trim();
   const parentIdRaw = (body as { parentId?: unknown }).parentId;
+  const pageUrl = normalizePageUrl((body as { pageUrl?: unknown }).pageUrl);
   const parentId =
     typeof parentIdRaw === "string" && parentIdRaw.length > 0 ? parentIdRaw : null;
 
@@ -90,6 +95,7 @@ export async function POST(
       where: {
         id: parentId,
         domainId: domain.id,
+        ...(pageUrl ? { pageUrl } : {}),
         mapPlaceId: null,
         starObjectId: null,
         kalshiMarketId: null,
@@ -109,6 +115,7 @@ export async function POST(
         starObjectId: null,
         kalshiMarketId: null,
         chainTransactionId: null,
+        pageUrl,
         userId: authedUser.id,
         parentId,
         body: text,

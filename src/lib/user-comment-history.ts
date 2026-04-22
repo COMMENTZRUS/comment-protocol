@@ -34,9 +34,13 @@ function threadMeta(row: CommentWithThreads): { threadTitle: string; threadUrl: 
   const id = row.id;
   if (row.domainId && row.domain) {
     const hostname = row.domain.hostname;
+    const q = new URLSearchParams();
+    if (row.pageUrl) q.set("url", row.pageUrl);
     return {
-      threadTitle: `On thread: ${hostname}`,
-      threadUrl: `/thread/${encodeURIComponent(hostname)}#c-${id}`,
+      threadTitle: row.pageUrl ? `On page: ${row.pageUrl}` : `On thread: ${hostname}`,
+      threadUrl: `/thread/${encodeURIComponent(hostname)}${
+        q.toString() ? `?${q.toString()}` : ""
+      }#c-${id}`,
     };
   }
   if (row.memeId && row.meme) {
