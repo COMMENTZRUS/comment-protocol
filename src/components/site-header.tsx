@@ -3,7 +3,13 @@ import { AuthButtons } from "@/components/auth-buttons";
 import { ProfileUsernameBanner } from "@/components/profile-username-banner";
 import { ServerPrivyBanner } from "@/components/server-privy-banner";
 
-export function SiteHeader() {
+export function SiteHeader({
+  topPrivacy = true,
+  bottomPrivacy = false,
+}: {
+  topPrivacy?: boolean;
+  bottomPrivacy?: boolean;
+}) {
   return (
     <header className="flex w-full flex-col gap-4">
       <AuthButtons />
@@ -22,15 +28,24 @@ export function SiteHeader() {
             >
               Extension download
             </Link>
-            <Link
-              href="/privacy"
-              className="whitespace-nowrap text-xs font-bold text-zinc-600 underline decoration-1 underline-offset-2 hover:text-zinc-900"
-            >
-              Privacy
-            </Link>
+            {topPrivacy ? (
+              <Link
+                href="/privacy"
+                className="whitespace-nowrap text-xs font-bold text-zinc-600 underline decoration-1 underline-offset-2 hover:text-zinc-900"
+              >
+                Privacy
+              </Link>
+            ) : null}
           </span>
         </div>
       </div>
+      {bottomPrivacy ? (
+        <div className="text-center">
+          <Link href="/privacy" className="site-header-privacy-bottom">
+            privacy
+          </Link>
+        </div>
+      ) : null}
       <ProfileUsernameBanner />
     </header>
   );

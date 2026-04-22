@@ -10,7 +10,7 @@ export const dynamic = "force-dynamic";
 export default function Home() {
   return (
     <AppShell wide>
-      <SiteHeader />
+      <SiteHeader topPrivacy={false} bottomPrivacy />
       <NavPills active="domains" />
       <HowItWorks />
       <AddDomainForm />

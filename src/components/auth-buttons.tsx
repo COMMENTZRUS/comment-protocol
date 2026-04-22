@@ -3,10 +3,15 @@
 import { useEffect, useState } from "react";
 import { useAppAuth } from "@/components/app-auth-context";
 
+type MeSummary = {
+  username: string | null;
+  karma: number;
+};
+
 export function AuthButtons() {
   const { ready, authenticated, login, logout, getAccessToken, privyClientConfigured } =
     useAppAuth();
-  const [karma, setKarma] = useState<number | null>(null);
+  const [me, setMe] = useState<MeSummary | null>(null);
 
   useEffect(() => {
     if (!ready || !privyClientConfigured || !authenticated) return;
@@ -18,8 +23,11 @@ export function AuthButtons() {
         headers: { Authorization: `Bearer ${token}` },
       });
       if (!active || !res.ok) return;
-      const j = (await res.json()) as { karma: number };
-      setKarma(j.karma);
+      const j = (await res.json()) as {
+        karma: number;
+        username: string | null;
+      };
+      setMe({ karma: j.karma, username: j.username });
     })();
     return () => {
       active = false;
@@ -45,29 +53,39 @@ export function AuthButtons() {
         <button
           type="button"
           className="btn-mock-auth btn-mock-auth--purple"
-          aria-label="Log in"
-          title="Log in"
+          aria-label="download"
+          title="download"
           onClick={() => login()}
-        />
+        >
+          download
+        </button>
         <button
           type="button"
           className="btn-mock-auth btn-mock-auth--green"
-          aria-label="Connect wallet"
-          title="Connect"
+          aria-label="login / sign up"
+          title="login / sign up"
           onClick={() => login()}
-        />
+        >
+          login / sign up
+        </button>
       </div>
     );
   }
 
   return (
     <div className="header-auth-dock">
-      {karma !== null ? (
+      {me ? (
         <span className="rounded border border-white/40 bg-black/50 px-2 py-1 text-xs font-bold text-white backdrop-blur-sm">
           <span className="text-white/70">karma</span>{" "}
-          <span className="text-lime-300">{karma}</span>
+          <span className="text-lime-300">{me.karma}</span>
         </span>
       ) : null}
+      <a
+        href="/profile"
+        className="rounded border border-white/40 bg-black/50 px-2 py-1 text-xs font-bold text-white backdrop-blur-sm hover:bg-black/65"
+      >
+        👤 {me?.username || "profile"}
+      </a>
       <button
         type="button"
         onClick={() => logout()}
