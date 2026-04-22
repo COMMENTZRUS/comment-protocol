@@ -74,8 +74,8 @@ export function AddDomainForm() {
           Start a Discussion: Add a Prize Pool to any Domain
         </p>
         <p className="info-text-secondary !mt-2 !text-zinc-600">
-          Birth a new comment space + incentive pool. deploy a rewards contract for your
-          commenters for .2 SOL
+          Birth a new comment space + incentive pool . Deploy a rewards contract for your
+          commenters today for .2 SOL
         </p>
         <form
           onSubmit={onSubmit}
