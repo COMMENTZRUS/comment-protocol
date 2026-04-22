@@ -525,6 +525,12 @@ body {
   color: rgba(229, 231, 235, 0.88);
 }
 
+.home-bottom-privacy-wrap {
+  margin-top: clamp(2.5rem, 10vh, 6rem);
+  margin-bottom: 0.25rem;
+  text-align: center;
+}
+
 .section-heading {
   margin: 0;
   font-size: 0.75rem;
