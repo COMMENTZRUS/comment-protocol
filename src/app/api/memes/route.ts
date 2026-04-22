@@ -8,6 +8,8 @@ const MAX_TITLE = 140;
 const MAX_IMAGE_URL = 2048;
 const ETH_ADDRESS_RE = /^0x[a-fA-F0-9]{40}$/;
 const ADMIN_PRIVY_DID = "system:memes-admin";
+const HN_GRAVITY = 1.8;
+const HN_TIME_OFFSET_HOURS = 2;
 
 const SEEDED_MEMES: Array<{ title: string; imageUrl: string }> = [
   { title: "Comment Protocol Chaos", imageUrl: "/memes/meme-1.jpg" },
@@ -46,6 +48,12 @@ async function ensureSeedMemes() {
   }
 }
 
+function hnRank(score: number, createdAt: Date, nowMs: number): number {
+  const ageHours = Math.max(0, (nowMs - createdAt.getTime()) / 3_600_000);
+  const points = Math.max(1, score);
+  return (points - 1) / Math.pow(ageHours + HN_TIME_OFFSET_HOURS, HN_GRAVITY);
+}
+
 export async function GET() {
   await ensureSeedMemes();
 
@@ -53,11 +61,14 @@ export async function GET() {
   const memes = await prisma.meme.findMany({
     where: { title: { in: seededTitles } },
     include: { user: true },
-    orderBy: { createdAt: "desc" },
   });
+  const nowMs = Date.now();
+  const rankedMemes = [...memes].sort(
+    (a, b) => hnRank(b.score, b.createdAt, nowMs) - hnRank(a.score, a.createdAt, nowMs)
+  );
 
   return NextResponse.json({
-    memes: memes.map((meme) => ({
+    memes: rankedMemes.map((meme) => ({
       id: meme.id,
       title: meme.title,
       imageUrl: meme.imageUrl,

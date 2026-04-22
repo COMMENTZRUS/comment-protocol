@@ -75,7 +75,7 @@ export function AddDomainForm() {
         </p>
         <p className="info-text-secondary !mt-2 !text-zinc-600">
           Birth a new comment space + incentive pool . Deploy a rewards contract for your
-          commenters today for .2 SOL
+          commenters today for .42069 SOL
         </p>
         <form
           onSubmit={onSubmit}
@@ -100,7 +100,7 @@ export function AddDomainForm() {
             className="cta cta-inline disabled:cursor-not-allowed disabled:opacity-50"
           >
             {!authenticated
-              ? "Log in to add"
+              ? "mint a thread"
               : pending
                 ? "Adding…"
                 : "Add domain"}

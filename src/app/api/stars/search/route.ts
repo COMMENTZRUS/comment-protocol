@@ -6,7 +6,7 @@ export const dynamic = "force-dynamic";
 
 export async function GET(req: NextRequest) {
   const q = req.nextUrl.searchParams.get("q") ?? "";
-  if (q.trim().length < 1) {
+  if (q.trim().length < 2) {
     return NextResponse.json({ results: [] });
   }
   try {
@@ -20,8 +20,10 @@ export async function GET(req: NextRequest) {
       skyViewUrl: buildSkyViewDssUrl(r.raDeg, r.decDeg),
     }));
     return NextResponse.json({ results });
-  } catch (e) {
-    const msg = e instanceof Error ? e.message : "SIMBAD error";
-    return NextResponse.json({ error: msg }, { status: 502 });
+  } catch {
+    return NextResponse.json({
+      results: [],
+      error: "SIMBAD search is temporarily unavailable. Try another query in a moment.",
+    });
   }
 }

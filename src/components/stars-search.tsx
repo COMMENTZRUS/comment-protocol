@@ -21,9 +21,9 @@ export function StarsSearch() {
 
   const runSearch = useCallback(async (term: string) => {
     const t = term.trim();
-    if (t.length < 1) {
+    if (t.length < 2) {
       setHits([]);
-      setErr(null);
+      setErr(t.length === 1 ? "Type at least 2 characters to search SIMBAD." : null);
       return;
     }
     setLoading(true);

@@ -96,8 +96,8 @@ export default async function LocationsPage({
 
       <div className="card !bg-white !p-0 overflow-hidden">
         <PlaceThreadStrip label={placeLabel} lat={placeLat} lng={placeLng} />
-        <div className="grid gap-0 border-t-2 border-zinc-900 lg:grid-cols-2">
-          <div className="border-b-2 border-zinc-900 bg-white p-4 lg:border-b-0 lg:border-r-2">
+        <div className="border-t-2 border-zinc-900">
+          <div className="border-b-2 border-zinc-900 bg-white p-4">
             <h3 className="mb-3 text-xs font-bold uppercase tracking-wider text-zinc-600">
               Map
             </h3>

@@ -135,7 +135,7 @@ export async function simbadSearchMainId(
   if (token.length < 1) return [];
   const rows = await runTapQuery(
     `SELECT TOP 25 oid, main_id, ra, dec, otype FROM basic ` +
-      `WHERE UPPER(main_id) LIKE UPPER('%${token}%') AND ra IS NOT NULL AND dec IS NOT NULL ` +
+      `WHERE main_id LIKE '%${token}%' AND ra IS NOT NULL AND dec IS NOT NULL ` +
       `ORDER BY main_id`
   );
   return rows;

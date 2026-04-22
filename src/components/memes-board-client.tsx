@@ -234,56 +234,19 @@ export function MemesBoardClient() {
       </div>
       {error ? <p className="meme-board-error">{error}</p> : null}
       <div className="memes-grid">
-        {[...memes].reverse().map((meme) => (
+        {memes.map((meme) => (
           <article key={meme.id} id={`meme-${meme.id}`} className="meme-row">
             <div className="meme-image-wrap">
               <img src={meme.imageUrl} alt={meme.title} className="meme-image" />
             </div>
-            <div className="meme-commentary">
-              <div className="meme-topline">
-                <p className="meme-commentary-title">{meme.title}</p>
-                <div className="meme-actions">
-                  <button
-                    type="button"
-                    className="meme-action-emoji"
-                    title="Comments"
-                    aria-label="Open comments"
-                    onClick={() => void onOpenComments(meme.id)}
-                  >
-                    💬
-                  </button>
-                  <button
-                    type="button"
-                    className="meme-action-emoji"
-                    title="Tip this meme creator"
-                    aria-label="Tip this meme creator"
-                    onClick={() => {
-                      setTipMemeId(meme.id);
-                      setTipAmount("");
-                      setTipError(null);
-                      setTipSuccess(null);
-                    }}
-                  >
-                    💸
-                  </button>
-                  <button
-                    type="button"
-                    className="meme-action-emoji"
-                    title="Upvote meme"
-                    aria-label="Upvote meme"
-                    disabled={votedMemeIds.has(meme.id)}
-                    onClick={() => void onMemeVote(meme.id)}
-                  >
-                    {votedMemeIds.has(meme.id) ? "✅" : "⬆️"}
-                  </button>
-                </div>
-              </div>
-              <p className="meme-commentary-meta">
+            <div className="meme-caption">
+              <p className="meme-caption-title">{meme.title}</p>
+              <p className="meme-caption-meta">
                 @
                 {meme.authorUsername ? (
                   <Link
                     href={`/user/${encodeURIComponent(meme.authorUsername)}`}
-                    className="font-semibold text-blue-800 underline decoration-blue-400 hover:text-blue-950"
+                    className="font-semibold text-blue-200 underline decoration-blue-400 hover:text-blue-100"
                   >
                     {meme.authorLabel}
                   </Link>
@@ -292,11 +255,46 @@ export function MemesBoardClient() {
                 )}{" "}
                 · {new Date(meme.createdAt).toLocaleDateString()}
               </p>
-              <p className="meme-commentary-meta">
-                💬 {totalComments(commentsByMeme[meme.id] ?? [])} · ⬆️{" "}
-                {scoreOverride[meme.id] ?? meme.score}
-              </p>
             </div>
+            <div className="meme-actions">
+              <button
+                type="button"
+                className="meme-action-emoji"
+                title="Comments"
+                aria-label="Open comments"
+                onClick={() => void onOpenComments(meme.id)}
+              >
+                💬
+              </button>
+              <button
+                type="button"
+                className="meme-action-emoji"
+                title="Tip this meme creator"
+                aria-label="Tip this meme creator"
+                onClick={() => {
+                  setTipMemeId(meme.id);
+                  setTipAmount("");
+                  setTipError(null);
+                  setTipSuccess(null);
+                }}
+              >
+                💸
+              </button>
+              <button
+                type="button"
+                className="meme-action-emoji"
+                title="Upvote meme"
+                aria-label="Upvote meme"
+                disabled={votedMemeIds.has(meme.id)}
+                onClick={() => void onMemeVote(meme.id)}
+              >
+                {votedMemeIds.has(meme.id) ? "✅" : "⬆️"}
+              </button>
+            </div>
+            <p className="meme-stats-inline">
+              💬 {totalComments(commentsByMeme[meme.id] ?? [])} · ⬆️{" "}
+              {scoreOverride[meme.id] ?? meme.score}
+            </p>
           </article>
         ))}
       </div>
