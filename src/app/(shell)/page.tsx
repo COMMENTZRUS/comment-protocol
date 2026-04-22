@@ -12,8 +12,10 @@ export default function Home() {
     <AppShell wide>
       <SiteHeader topPrivacy={false} bottomPrivacy />
       <NavPills active="domains" />
-      <HowItWorks />
-      <AddDomainForm />
+      <div className="home-top-row">
+        <HowItWorks />
+        <AddDomainForm />
+      </div>
       <section id="domains" className="space-y-2">
         <h2 className="section-heading">Active domains</h2>
         <DomainTable />

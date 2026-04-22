@@ -69,8 +69,8 @@ export function AddDomainForm() {
 
   return (
     <section id="add-domain" className="space-y-2">
-      <h2 className="section-heading">Start a discussion</h2>
-      <div className="card">
+      <h2 className="section-heading add-domain-heading-compact">Start a discussion</h2>
+      <div className="card add-domain-card-compact">
         <p className="info-text font-semibold text-zinc-900">
           Add a prize pool to any domain
         </p>
