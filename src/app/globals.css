@@ -144,6 +144,7 @@ body {
   margin-top: 1.05rem;
   max-width: 24rem;
   padding: 0.95rem 1.1rem 0.85rem;
+  min-height: 210px;
 }
 
 .how-it-works-close {
@@ -170,16 +171,46 @@ body {
   align-items: start;
 }
 
-.add-domain-heading-compact {
-  display: inline-flex;
-  width: fit-content;
-  margin-left: 0.1rem;
-  margin-bottom: 0.1rem;
+.home-top-left-col {
+  display: grid;
+  gap: 0.45rem;
+  align-items: start;
+}
+
+.home-section-select-wrap {
+  width: 100%;
+  max-width: 24rem;
+  padding-left: 0.05rem;
+}
+
+.home-section-select-label {
+  display: block;
+  margin: 0 0 0.16rem;
+  font-size: 0.66rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #d1d5db;
+}
+
+.home-section-select {
+  width: 100%;
+  border: 2px solid var(--card-border);
+  background: #fff;
   color: #111827;
+  padding: 0.55rem 0.65rem;
+  font-size: 0.88rem;
+  font-weight: 700;
+  font-family: "Comic Sans MS", "Comic Sans", cursive;
 }
 
 .add-domain-card-compact {
   padding: 0.75rem 0.9rem;
+  min-height: 210px;
+}
+
+.add-domain-title-inline {
+  margin-bottom: 0.35rem;
 }
 
 @media (max-width: 640px) {
@@ -202,6 +233,15 @@ body {
   .card--info-compact {
     margin-top: 0;
     max-width: none;
+    min-height: 0;
+  }
+
+  .home-section-select-wrap {
+    max-width: none;
+  }
+
+  .add-domain-card-compact {
+    min-height: 0;
   }
 }
 

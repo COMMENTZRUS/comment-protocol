@@ -69,10 +69,9 @@ export function AddDomainForm() {
 
   return (
     <section id="add-domain" className="space-y-2">
-      <h2 className="section-heading add-domain-heading-compact">Start a discussion</h2>
       <div className="card add-domain-card-compact">
-        <p className="info-text font-semibold text-zinc-900">
-          Add a prize pool to any domain
+        <p className="info-text font-semibold text-zinc-900 add-domain-title-inline">
+          Start a Discussion: Add a Prize Pool to any Domain
         </p>
         <p className="info-text-secondary !mt-2 !text-zinc-600">
           Each hostname gets its own comment space and pool (e.g.{" "}
