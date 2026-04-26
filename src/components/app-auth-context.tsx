@@ -3,6 +3,7 @@
 import {
   PrivyProvider,
   usePrivy,
+  type PrivyClientConfig,
   type PrivyInterface,
 } from "@privy-io/react-auth";
 import {
@@ -26,6 +27,13 @@ type AppAuthContextValue = Pick<
 };
 
 const AppAuthContext = createContext<AppAuthContextValue | null>(null);
+
+const privyClientConfig: PrivyClientConfig = {
+  loginMethods: ["wallet", "email", "twitter", "farcaster"],
+  embeddedWallets: {
+    createOnLogin: "users-without-wallets",
+  },
+};
 
 const stubAuth: AppAuthContextValue = {
   ready: true,
@@ -73,7 +81,7 @@ export function AppAuthProvider({ children }: { children: ReactNode }) {
     );
   }
   return (
-    <PrivyProvider appId={appId}>
+    <PrivyProvider appId={appId} config={privyClientConfig}>
       <PrivyBridge>{children}</PrivyBridge>
     </PrivyProvider>
   );
