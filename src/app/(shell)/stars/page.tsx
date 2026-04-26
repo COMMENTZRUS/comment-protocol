@@ -10,7 +10,7 @@ import { prisma } from "@/lib/prisma";
 import { buildCommentTree } from "@/lib/comments";
 import { ensureStarObjectByOid } from "@/lib/star-object";
 import { buildSkyViewDssUrl } from "@/lib/skyview-url";
-import { PanoramaAdMount } from "@/components/panorama-ad-mount";
+import { PanoramaAdFilmStrip } from "@/components/panorama-ad-mount";
 
 export const dynamic = "force-dynamic";
 
@@ -93,7 +93,7 @@ export default async function StarsPage({
         <p className="info-text mb-3 text-xs font-semibold uppercase tracking-wide text-zinc-500">
           Sponsored · Panorama display (catalog)
         </p>
-        <PanoramaAdMount
+        <PanoramaAdFilmStrip
           placementId="catalog-commentprotocol-stars-hero-display-300x250"
           publisherId="pub_commentprotocol_stars"
         />
