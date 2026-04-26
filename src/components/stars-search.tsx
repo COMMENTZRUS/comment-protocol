@@ -71,13 +71,13 @@ export function StarsSearch() {
   return (
     <div className="relative space-y-2">
       <label className="block text-[11px] font-medium uppercase tracking-wide text-zinc-600">
-        Search SIMBAD (name or id substring)
+        Search stars (image-capable only)
       </label>
       <input
         type="search"
         value={q}
         onChange={(e) => setQ(e.target.value)}
-        placeholder="e.g. Betelgeuse, M 31, Vega…"
+        placeholder="e.g. Betelgeuse, Vega, Sirius…"
         className="w-full border border-zinc-400 bg-white px-3 py-2 text-sm text-zinc-900 shadow-inner focus:border-zinc-800 focus:outline-none"
         autoComplete="off"
       />
