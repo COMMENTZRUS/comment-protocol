@@ -2,6 +2,7 @@ import type { StarObject } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import type { SimbadStarRow } from "@/lib/simbad-tap";
 import { simbadFetchByOid } from "@/lib/simbad-tap";
+import { constellationOid, getConstellationByOid } from "@/lib/constellations";
 
 export async function upsertStarFromSimbad(row: SimbadStarRow): Promise<StarObject> {
   return prisma.starObject.upsert({
@@ -27,12 +28,35 @@ export async function upsertStarFromSimbad(row: SimbadStarRow): Promise<StarObje
 export async function ensureStarObjectByOid(
   oid: string
 ): Promise<StarObject | null> {
-  if (!/^\d+$/.test(oid)) return null;
+  const cleaned = oid.trim();
+  const constellation = getConstellationByOid(cleaned);
+  if (constellation) {
+    const constOid = constellationOid(constellation.slug);
+    return prisma.starObject.upsert({
+      where: { simbadOid: constOid },
+      create: {
+        simbadOid: constOid,
+        mainId: constellation.name,
+        raDeg: constellation.raDeg,
+        decDeg: constellation.decDeg,
+        otype: "Constellation",
+        label: "constellation",
+      },
+      update: {
+        mainId: constellation.name,
+        raDeg: constellation.raDeg,
+        decDeg: constellation.decDeg,
+        otype: "Constellation",
+        label: "constellation",
+      },
+    });
+  }
+  if (!/^\d+$/.test(cleaned)) return null;
   const existing = await prisma.starObject.findUnique({
-    where: { simbadOid: oid },
+    where: { simbadOid: cleaned },
   });
   if (existing) return existing;
-  const row = await simbadFetchByOid(oid);
+  const row = await simbadFetchByOid(cleaned);
   if (!row) return null;
   return upsertStarFromSimbad(row);
 }

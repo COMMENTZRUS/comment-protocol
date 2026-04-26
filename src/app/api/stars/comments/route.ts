@@ -9,13 +9,13 @@ export const dynamic = "force-dynamic";
 const MAX_BODY = 8000;
 
 export async function GET(req: NextRequest) {
-  const oid = req.nextUrl.searchParams.get("oid") ?? "";
-  if (!/^\d+$/.test(oid)) {
-    return NextResponse.json({ error: "oid required (numeric SIMBAD id)" }, { status: 400 });
+  const oid = (req.nextUrl.searchParams.get("oid") ?? "").trim();
+  if (!oid) {
+    return NextResponse.json({ error: "oid required" }, { status: 400 });
   }
   const star = await ensureStarObjectByOid(oid);
   if (!star) {
-    return NextResponse.json({ error: "Star not found in SIMBAD" }, { status: 404 });
+    return NextResponse.json({ error: "Object not found" }, { status: 404 });
   }
   const rows = await prisma.comment.findMany({
     where: {
@@ -61,9 +61,9 @@ export async function POST(req: NextRequest) {
     body?: unknown;
     parentId?: unknown;
   };
-  const oid = typeof b.oid === "string" ? b.oid : "";
-  if (!/^\d+$/.test(oid)) {
-    return NextResponse.json({ error: "oid required (numeric SIMBAD id)" }, { status: 400 });
+  const oid = typeof b.oid === "string" ? b.oid.trim() : "";
+  if (!oid) {
+    return NextResponse.json({ error: "oid required" }, { status: 400 });
   }
   if (typeof b.body !== "string") {
     return NextResponse.json({ error: "Expected body string" }, { status: 400 });
@@ -82,7 +82,7 @@ export async function POST(req: NextRequest) {
 
   const star = await ensureStarObjectByOid(oid);
   if (!star) {
-    return NextResponse.json({ error: "Star not found in SIMBAD" }, { status: 404 });
+    return NextResponse.json({ error: "Object not found" }, { status: 404 });
   }
 
   if (parentId) {

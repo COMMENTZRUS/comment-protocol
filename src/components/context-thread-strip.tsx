@@ -39,15 +39,16 @@ type StarStripStar = {
 };
 
 export function StarThreadStrip({ star }: { star: StarStripStar }) {
+  const isConstellation = star.simbadOid.startsWith("const:");
   return (
     <div className="border-b-2 border-zinc-900 bg-white px-4 py-3">
       <div className="flex flex-col gap-2 text-sm text-zinc-800 sm:flex-row sm:flex-wrap sm:items-center sm:gap-x-4">
         <span className="inline-flex w-fit items-center border-2 border-zinc-900 bg-amber-100 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-zinc-900">
-          Star thread
+          {isConstellation ? "Constellation thread" : "Star thread"}
         </span>
         <span className="font-bold text-zinc-900">{star.mainId}</span>
         <span className="text-xs text-zinc-600">
-          SIMBAD oid <span className="font-mono">{star.simbadOid}</span>
+          {isConstellation ? "catalog id" : "SIMBAD oid"} <span className="font-mono">{star.simbadOid}</span>
           {star.otype ? ` · ${star.otype}` : ""}
         </span>
       </div>
@@ -55,7 +56,7 @@ export function StarThreadStrip({ star }: { star: StarStripStar }) {
         ICRS RA {star.raDeg.toFixed(6)}°, Dec {star.decDeg.toFixed(6)}°
       </p>
       <p className="mt-2 text-xs text-zinc-500">
-        Comments here attach to this SIMBAD object only — separate from domains and map
+        Comments here attach to this object only — separate from domains and map
         places.
       </p>
     </div>

@@ -10,6 +10,7 @@ import { prisma } from "@/lib/prisma";
 import { buildCommentTree } from "@/lib/comments";
 import { ensureStarObjectByOid } from "@/lib/star-object";
 import { buildSkyViewDssUrl } from "@/lib/skyview-url";
+import { PanoramaAdMount } from "@/components/panorama-ad-mount";
 
 export const dynamic = "force-dynamic";
 
@@ -23,7 +24,7 @@ export default async function StarsPage({
   const replyId =
     typeof sp.reply === "string" && sp.reply.length > 0 ? sp.reply : null;
 
-  const oid = /^\d+$/.test(oidRaw) ? oidRaw : "";
+  const oid = /^(?:\d+|const:[a-z0-9-]+)$/i.test(oidRaw) ? oidRaw : "";
   const star = oid ? await ensureStarObjectByOid(oid) : null;
 
   let tree: ReturnType<typeof buildCommentTree> = [];
@@ -79,7 +80,8 @@ export default async function StarsPage({
           >
             NASA SkyView
           </a>{" "}
-          DSS2 cutout, and discuss any resolved object — same threads and karma
+          DSS2 cutout, and discuss stars or constellations with the same thread
+          model and karma
           as the rest of Comment Protocol.
         </p>
       </div>
@@ -87,9 +89,19 @@ export default async function StarsPage({
         <StarsSearch />
       </div>
 
+      <div className="card py-4">
+        <p className="info-text mb-3 text-xs font-semibold uppercase tracking-wide text-zinc-500">
+          Sponsored · Panorama display (catalog)
+        </p>
+        <PanoramaAdMount
+          placementId="catalog-commentprotocol-stars-hero-display-300x250"
+          publisherId="pub_commentprotocol_stars"
+        />
+      </div>
+
         {oid && !star ? (
           <div className="card card-warn text-left">
-            No SIMBAD object found for oid <span className="font-mono">{oid}</span>. Try
+            No object found for oid <span className="font-mono">{oid}</span>. Try
             another search result.
           </div>
         ) : null}
@@ -116,9 +128,9 @@ export default async function StarsPage({
                   . Cutout centered on ICRS coordinates above.
                 </p>
               </div>
-              <div className="flex min-h-0 flex-col gap-3 bg-transparent p-3">
-                <div className="flex-1 rounded-md border border-white/25 bg-black/25 px-4 py-4 backdrop-blur-[1px]">
-                  <h2 className="mb-3 text-xs font-bold uppercase tracking-wider text-zinc-300">
+              <div className="flex min-h-0 flex-col bg-[#f6f6ef]">
+                <div className="flex-1 border-b-2 border-zinc-900 px-4 py-4">
+                  <h2 className="mb-3 text-xs font-bold uppercase tracking-wider text-zinc-600">
                     Discussion
                   </h2>
                   <CommentThreadClient
@@ -127,7 +139,7 @@ export default async function StarsPage({
                     visualStyle="hn"
                   />
                 </div>
-                <div className="rounded-md border border-white/25 bg-black/25 px-4 py-4 backdrop-blur-[1px]">
+                <div className="px-4 py-4">
                   <CommentForm
                     context={threadContext}
                     parentId={parentId}
@@ -139,8 +151,8 @@ export default async function StarsPage({
           </div>
         ) : !oid ? (
           <p className="panel-dark">
-            Search for a star or deep-sky object above, then pick a result to load
-            its SkyView image and comment thread.
+            Search for a star or constellation above, then pick a result to load
+            image + comment thread.
           </p>
         ) : null}
     </AppShell>

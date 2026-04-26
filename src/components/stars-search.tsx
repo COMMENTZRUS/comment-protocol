@@ -19,11 +19,11 @@ export function StarsSearch() {
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
-  const runSearch = useCallback(async (term: string, signal: AbortSignal) => {
+  const runSearch = useCallback(async (term: string) => {
     const t = term.trim();
-    if (t.length < 2) {
+    if (t.length < 1) {
       setHits([]);
-      setErr(t.length === 1 ? "Type at least 2 characters to search SIMBAD." : null);
+      setErr(null);
       return;
     }
     setLoading(true);
@@ -31,7 +31,7 @@ export function StarsSearch() {
     try {
       const res = await fetch(
         `/api/stars/search?q=${encodeURIComponent(t)}`,
-        { cache: "no-store", signal }
+        { cache: "no-store" }
       );
       const j = (await res.json()) as { results?: Hit[]; error?: string };
       if (!res.ok) {
@@ -40,10 +40,7 @@ export function StarsSearch() {
         return;
       }
       setHits(j.results ?? []);
-    } catch (e) {
-      if (e instanceof DOMException && e.name === "AbortError") {
-        return;
-      }
+    } catch {
       setHits([]);
       setErr("Network error");
     } finally {
@@ -52,14 +49,10 @@ export function StarsSearch() {
   }, []);
 
   useEffect(() => {
-    const ctrl = new AbortController();
     const t = setTimeout(() => {
-      void runSearch(q, ctrl.signal);
+      void runSearch(q);
     }, 320);
-    return () => {
-      ctrl.abort();
-      clearTimeout(t);
-    };
+    return () => clearTimeout(t);
   }, [q, runSearch]);
 
   function selectStar(hit: Hit) {
@@ -96,7 +89,7 @@ export function StarsSearch() {
               >
                 <span className="font-medium">{h.mainId}</span>
                 <span className="text-[11px] text-zinc-500">
-                  oid {h.simbadOid}
+                  {h.otype === "Constellation" ? "constellation" : "oid"} {h.simbadOid}
                   {h.otype ? ` · ${h.otype}` : ""} · α={h.raDeg.toFixed(5)}° δ=
                   {h.decDeg.toFixed(5)}°
                 </span>

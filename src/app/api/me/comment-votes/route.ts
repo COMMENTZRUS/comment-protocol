@@ -94,9 +94,9 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ commentIds: votes.map((v) => v.commentId) });
   }
 
-  if (starOid && /^\d+$/.test(starOid)) {
+  if (starOid && starOid.trim().length > 0) {
     const star = await prisma.starObject.findUnique({
-      where: { simbadOid: starOid },
+      where: { simbadOid: starOid.trim() },
     });
     if (!star) {
       return NextResponse.json({ commentIds: [] });
