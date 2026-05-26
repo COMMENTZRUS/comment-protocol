@@ -7,6 +7,7 @@
     "build": "prisma migrate deploy || echo prisma-migrate-skipped; next build",
     "start": "next start",
     "lint": "eslint",
+    "contracts:check": "node scripts/contracts-check.mjs",
     "postinstall": "prisma generate",
     "db:generate": "prisma generate",
     "db:push": "prisma db push",

@@ -4,6 +4,7 @@ import { getAuthedDbUser } from "@/lib/auth-user";
 import { bumpDomainCommentCount } from "@/lib/redis";
 import { buildCommentTree } from "@/lib/comments";
 import { normalizePageUrl } from "@/lib/page-url";
+import { isThreadRef, normalizeCorrelationId } from "@/lib/ecosystem-contracts";
 
 function normalizeHostname(raw: string) {
   return decodeURIComponent(raw).toLowerCase();
@@ -23,6 +24,16 @@ export async function GET(
     return NextResponse.json({ error: "Domain not found" }, { status: 404 });
   }
   const pageUrl = normalizePageUrl(req.nextUrl.searchParams.get("pageUrl"));
+  const correlationId = normalizeCorrelationId(req.headers.get("x-ecosystem-correlation-id"));
+  const threadRefRaw = req.nextUrl.searchParams.get("threadRef");
+  let threadRef: unknown = null;
+  if (threadRefRaw) {
+    try {
+      threadRef = JSON.parse(threadRefRaw);
+    } catch {
+      threadRef = null;
+    }
+  }
   const rows = await prisma.comment.findMany({
     where: {
       domainId: domain.id,
@@ -43,6 +54,10 @@ export async function GET(
     },
     comments: buildCommentTree(rows),
     pageUrl,
+    ecosystem: {
+      correlationId: correlationId || null,
+      threadRef: isThreadRef(threadRef) ? threadRef : null,
+    },
   });
 }
 
@@ -75,6 +90,8 @@ export async function POST(
   const text = (body as { body: string; parentId?: unknown }).body.trim();
   const parentIdRaw = (body as { parentId?: unknown }).parentId;
   const pageUrl = normalizePageUrl((body as { pageUrl?: unknown }).pageUrl);
+  const threadRefRaw = (body as { threadRef?: unknown }).threadRef;
+  const correlationId = normalizeCorrelationId(req.headers.get("x-ecosystem-correlation-id"));
   const parentId =
     typeof parentIdRaw === "string" && parentIdRaw.length > 0 ? parentIdRaw : null;
 
@@ -131,5 +148,14 @@ export async function POST(
 
   void bumpDomainCommentCount(domain.id);
 
-  return NextResponse.json({ id: comment.id }, { status: 201 });
+  return NextResponse.json(
+    {
+      id: comment.id,
+      ecosystem: {
+        correlationId: correlationId || null,
+        threadRef: isThreadRef(threadRefRaw) ? threadRefRaw : null,
+      },
+    },
+    { status: 201 }
+  );
 }

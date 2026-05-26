@@ -1,0 +1,36 @@
+name: comment-protocol-ci
+
+on:
+  push:
+    branches:
+      - main
+      - "release/**"
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  lint-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Checkout ecosystem contracts
+        uses: actions/checkout@v4
+        with:
+          repository: COMMENTZRUS/commentzrus-ecosystem-contracts
+          path: .contracts
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Set contracts path
+        run: echo "COMMENTZRUS_CONTRACTS_DIR=${GITHUB_WORKSPACE}/.contracts" >> $GITHUB_ENV
+      - name: Install
+        run: npm ci
+      - name: Contracts check
+        run: npm run contracts:check
+      - name: Lint
+        run: npm run lint
+      - name: Build
+        run: npm run build
+      - name: Audit high+
+        run: npm audit --audit-level=high
