@@ -12,13 +12,18 @@ model User {
   privyDid   String        @unique
   username   String?       @unique
   karma      Int           @default(0)
+  walletAddress String?    @unique
   createdAt  DateTime      @default(now())
   memes      Meme[]
   comments   Comment[]
   votes      CommentVote[]
   memeVotes  MemeVote[]
+  protocolComments ProtocolComment[]
+  protocolVotes    ProtocolCommentVote[]
+  protocolReports  ProtocolReport[]
 
   @@index([username])
+  @@index([walletAddress])
 }
 
 model Domain {
@@ -174,4 +179,107 @@ model MemeVote {
 
   @@unique([userId, memeId])
   @@index([memeId])
+}
+
+/// Registered Comment Protocol applications (e.g. topnews).
+model ProtocolApp {
+  id        String             @id
+  name      String
+  policyCid String?
+  createdAt DateTime           @default(now())
+  comments  ProtocolComment[]
+}
+
+/// Signed, content-addressed comments per whitepaper §5–§8 (indexer-backed MVP).
+model ProtocolComment {
+  id               String                @id @default(cuid())
+  appId            String
+  app              ProtocolApp           @relation(fields: [appId], references: [id], onDelete: Cascade)
+  targetHash       String
+  targetType       String
+  targetId         String
+  categoryTag      String?
+  authorWallet     String
+  userId           String?
+  user             User?                 @relation(fields: [userId], references: [id], onDelete: SetNull)
+  parentId         String?
+  parent           ProtocolComment?      @relation("ProtocolThread", fields: [parentId], references: [id], onDelete: Cascade)
+  replies          ProtocolComment[]     @relation("ProtocolThread")
+  cid              String
+  cidHash          String
+  signature        String
+  nonce            String
+  body             String                @db.Text
+  bodyFormat       String                @default("plain_text")
+  client           String
+  score            Int                   @default(1)
+  upvotes          Int                   @default(0)
+  downvotes        Int                   @default(0)
+  commitmentStatus String                @default("pending")
+  solanaRecordPubkey String?
+  commitTxSignature  String?
+  onChainSlot        BigInt?
+  hidden             Boolean             @default(false)
+  createdAt        DateTime              @default(now())
+  votes            ProtocolCommentVote[]
+  reports          ProtocolReport[]
+  moderationActions ProtocolModerationAction[]
+
+  @@index([appId, targetHash])
+  @@index([appId, createdAt])
+  @@index([appId, categoryTag, createdAt])
+  @@index([targetHash])
+  @@index([authorWallet])
+  @@index([parentId])
+  @@index([commitmentStatus])
+}
+
+model ProtocolReport {
+  id         String          @id @default(cuid())
+  commentId  String
+  comment    ProtocolComment @relation(fields: [commentId], references: [id], onDelete: Cascade)
+  userId     String
+  user       User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  reasonCode Int             @default(0)
+  status     String          @default("open")
+  createdAt  DateTime        @default(now())
+
+  @@unique([userId, commentId])
+  @@index([commentId])
+  @@index([status])
+}
+
+model ProtocolModerationAction {
+  id         String          @id @default(cuid())
+  commentId  String
+  comment    ProtocolComment @relation(fields: [commentId], references: [id], onDelete: Cascade)
+  adminDid   String
+  action     String
+  note       String?
+  createdAt  DateTime        @default(now())
+
+  @@index([commentId])
+}
+
+model ProtocolCommentVote {
+  id        String          @id @default(cuid())
+  userId    String
+  commentId String
+  voteType  String
+  user      User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  comment   ProtocolComment @relation(fields: [commentId], references: [id], onDelete: Cascade)
+  createdAt DateTime        @default(now())
+
+  @@unique([userId, commentId])
+  @@index([commentId])
+}
+
+/// Dev / fallback IPFS blob store when no external pin service is configured.
+model ProtocolIpfsBlob {
+  cid       String   @id
+  cidHash   String
+  json      String   @db.Text
+  createdAt DateTime @default(now())
+
+  @@index([cidHash])
 }
