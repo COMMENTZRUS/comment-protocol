@@ -36,9 +36,14 @@ export async function pinCommentObject(comment: CanonicalCommentV1): Promise<{
 }> {
   const json = canonicalJson(comment);
   const externalCid = await pinWithPinata(json);
+  const allowSynthetic =
+    process.env.PROTOCOL_IPFS_SYNTHETIC_FALLBACK === "true" ||
+    process.env.PROTOCOL_IPFS_SYNTHETIC_FALLBACK === "1";
   const isProd = process.env.NODE_ENV === "production";
-  if (isProd && !externalCid) {
-    throw new Error("IPFS pinning required in production (set IPFS_PINATA_JWT)");
+  if (isProd && !externalCid && !allowSynthetic) {
+    throw new Error(
+      "IPFS pinning required in production (set IPFS_PINATA_JWT or PROTOCOL_IPFS_SYNTHETIC_FALLBACK=true)",
+    );
   }
   const cid = externalCid ?? computeSyntheticCid(json);
   const cidHash = cidHashFromCid(cid);
