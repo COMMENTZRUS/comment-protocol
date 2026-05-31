@@ -5,7 +5,7 @@
   "scripts": {
     "dev": "next dev --turbopack",
     "build": "next build",
-    "build:deploy": "prisma migrate deploy && next build",
+    "build:deploy": "prisma migrate resolve --rolled-back 20260530_protocol_launch 2>/dev/null || true; prisma migrate deploy && next build",
     "start": "next start",
     "lint": "eslint",
     "contracts:check": "node scripts/contracts-check.mjs",
