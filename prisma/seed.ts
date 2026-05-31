@@ -16,6 +16,17 @@ const SEED_DOMAINS = [
 ];
 
 async function main() {
+  await prisma.protocolApp.upsert({
+    where: { id: "topnews" },
+    create: { id: "topnews", name: "TopNews" },
+    update: { name: "TopNews" },
+  });
+  await prisma.protocolApp.upsert({
+    where: { id: "commentprotocol" },
+    create: { id: "commentprotocol", name: "Comment Protocol" },
+    update: { name: "Comment Protocol" },
+  });
+
   for (const hostname of SEED_DOMAINS) {
     const existing = await prisma.domain.findUnique({
       where: { hostname },

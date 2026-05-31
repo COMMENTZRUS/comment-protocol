@@ -1,19 +1,14 @@
 services:
   postgres:
     image: postgres:16-alpine
+    ports:
+      - "5432:5432"
     environment:
       POSTGRES_USER: commentprotocol
       POSTGRES_PASSWORD: commentprotocol
       POSTGRES_DB: commentprotocol
-    ports:
-      - "5432:5432"
     volumes:
-      - pgdata:/var/lib/postgresql/data
-
-  redis:
-    image: redis:7-alpine
-    ports:
-      - "6379:6379"
+      - cp_pg_data:/var/lib/postgresql/data
 
 volumes:
-  pgdata:
+  cp_pg_data:

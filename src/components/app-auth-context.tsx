@@ -32,6 +32,9 @@ const privyClientConfig: PrivyClientConfig = {
   loginMethods: ["wallet", "email", "twitter", "farcaster"],
   embeddedWallets: {
     createOnLogin: "users-without-wallets",
+    solana: {
+      createOnLogin: "users-without-wallets",
+    },
   },
 };
 
