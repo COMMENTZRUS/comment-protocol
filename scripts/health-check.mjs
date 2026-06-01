@@ -271,7 +271,7 @@ for (const [label, addr] of [
 }
 
 {
-  const r = await fetchJson(`${CP}/public/embed.js`);
+  const r = await fetchJson(`${CP}/embed.js`);
   record(
     "Comment Protocol",
     "GET /embed.js",
