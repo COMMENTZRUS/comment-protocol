@@ -42,10 +42,11 @@ foreach ($r in $repos) {
   git pull origin $r.ProdBranch
   git push origin $r.ProdBranch
 
-  git checkout $r.TestingBranch 2>$null
+  git checkout $r.TestingBranch 2>&1 | Out-Null
   if ($LASTEXITCODE -ne 0) {
-    git checkout -b $r.TestingBranch "origin/$($r.TestingBranch)"
+    git checkout -b $r.TestingBranch "origin/$($r.TestingBranch)" 2>&1 | Out-Null
   }
+  git pull origin $r.TestingBranch 2>&1 | Out-Null
   git merge $r.ProdBranch -m "Merge $($r.ProdBranch) into $($r.TestingBranch) for shared workspace"
   git push origin $r.TestingBranch
   Pop-Location
