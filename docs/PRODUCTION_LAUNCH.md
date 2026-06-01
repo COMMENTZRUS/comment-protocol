@@ -60,11 +60,12 @@ bash scripts/deploy-mainnet.sh devnet   # then mainnet
 
 ## Production hardening checklist
 
-- [ ] `COMMITTER_KEYPAIR` = deployer wallet (`6Zcv...`) used at `register_app` — **not** a separate committer wallet
-- [ ] `SOLANA_RPC_URL` = mainnet (Helius/QuickNode recommended at scale)
-- [ ] `IPFS_PINATA_JWT` set → set `PROTOCOL_IPFS_SYNTHETIC_FALLBACK=false`
-- [ ] Vercel cron `/api/cron/committer` runs every 5 min (`vercel.json`)
-- [ ] Preview (`testing` branch): devnet RPC + copy `PRIVY_APP_SECRET` / `COMMITTER_CRON_SECRET` from Production in UI
+- [x] `COMMITTER_KEYPAIR` = deployer wallet (`6Zcv...`) used at `register_app` — **not** a separate committer wallet
+- [x] `SOLANA_RPC_URL` = mainnet (`https://api.mainnet-beta.solana.com`; Helius/QuickNode recommended at scale)
+- [x] `COMMENT_PROTOCOL_PROGRAM_ID` = `6T9t151KH4VKSVhPkmDmPp8vbqBe7Wyd8YEXnNkFZXGA`
+- [x] On-chain `commit_batch` via committer cron (`vercel.json` every 5 min)
+- [ ] `IPFS_PINATA_JWT` set → then set `PROTOCOL_IPFS_SYNTHETIC_FALLBACK=false` in Vercel Production
+- [ ] Preview (`testing` branch): copy `PRIVY_APP_SECRET` / `COMMITTER_CRON_SECRET` from Production in Vercel UI
 
 ```bash
 node scripts/verify-production.mjs
