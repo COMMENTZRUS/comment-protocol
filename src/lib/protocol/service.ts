@@ -520,11 +520,16 @@ export async function voteProtocolComment(
 
 ): Promise<void> {
 
-  const comment = await prisma.protocolComment.findUnique({ where: { id: commentId } });
+  const comment = await prisma.protocolComment.findUnique({
+    where: { id: commentId },
+    include: { user: { select: { id: true } } },
+  });
 
   if (!comment || comment.hidden) throw new Error("Comment not found");
 
-
+  if (comment.userId === userId) {
+    throw new Error("Cannot vote on your own comment");
+  }
 
   const existing = await prisma.protocolCommentVote.findUnique({
 

@@ -363,6 +363,17 @@ for (const [label, addr] of [
 }
 
 {
+  const hash = "g".repeat(64);
+  const r = await fetchJson(`${CP}/api/v1/thread/${hash}?appId=topnews&filter=staked_claims`);
+  record(
+    "Comment Protocol",
+    "GET /api/v1/thread/:hash?filter=staked_claims",
+    r.ok && r.json?.filter === "staked_claims",
+    r.ok ? "OK" : `HTTP ${r.status}`,
+  );
+}
+
+{
   const r = await fetchJson(`${CP}/api/v1/bridges/farcaster`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },

@@ -1,21 +1,19 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 
 const DISMISS_KEY = "cp_home_how_it_works_dismissed";
 
-export function HowItWorks() {
-  const [hidden, setHidden] = useState(false);
+function readDismissed(): boolean {
+  try {
+    return typeof window !== "undefined" && window.localStorage.getItem(DISMISS_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
 
-  useEffect(() => {
-    try {
-      if (window.localStorage.getItem(DISMISS_KEY) === "1") {
-        setHidden(true);
-      }
-    } catch {
-      // ignore storage issues
-    }
-  }, []);
+export function HowItWorks() {
+  const [hidden, setHidden] = useState(readDismissed);
 
   if (hidden) return null;
 

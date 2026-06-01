@@ -4,6 +4,17 @@ import { useCallback, useEffect, useId, useRef, useState } from "react";
 
 const STORAGE_KEY = "panorama_ad_measurement_v1";
 
+function readMeasurementPref(defaultAllowed: boolean): boolean {
+  try {
+    const v = localStorage.getItem(STORAGE_KEY);
+    if (v === "0") return false;
+    if (v === "1") return true;
+  } catch {
+    /* ignore private mode */
+  }
+  return defaultAllowed;
+}
+
 declare global {
   interface Window {
     __PANORAMA_AD__?: {
@@ -49,18 +60,9 @@ export function PanoramaAdMount({
 }: PanoramaAdMountProps) {
   const mountId = useId().replace(/:/g, "");
   const scriptAnchorRef = useRef<HTMLDivElement>(null);
-  const [measurementAllowed, setMeasurementAllowed] = useState(true);
-
-  useEffect(() => {
-    if (!persistMeasurementChoice) return;
-    try {
-      const v = localStorage.getItem(STORAGE_KEY);
-      if (v === "0") setMeasurementAllowed(false);
-      else if (v === "1") setMeasurementAllowed(true);
-    } catch {
-      /* ignore private mode */
-    }
-  }, [persistMeasurementChoice]);
+  const [measurementAllowed, setMeasurementAllowed] = useState(() =>
+    persistMeasurementChoice ? readMeasurementPref(true) : true,
+  );
 
   const setPersisted = useCallback((allowed: boolean) => {
     setMeasurementAllowed(allowed);
@@ -140,17 +142,7 @@ export function PanoramaAdFilmStrip({
   publisherId,
   className,
 }: PanoramaAdFilmStripProps) {
-  const [measurementAllowed, setMeasurementAllowed] = useState(true);
-
-  useEffect(() => {
-    try {
-      const v = localStorage.getItem(STORAGE_KEY);
-      if (v === "0") setMeasurementAllowed(false);
-      else if (v === "1") setMeasurementAllowed(true);
-    } catch {
-      /* ignore private mode */
-    }
-  }, []);
+  const [measurementAllowed, setMeasurementAllowed] = useState(() => readMeasurementPref(true));
 
   const setPersisted = useCallback((allowed: boolean) => {
     setMeasurementAllowed(allowed);

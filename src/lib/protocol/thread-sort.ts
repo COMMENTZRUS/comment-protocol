@@ -1,7 +1,7 @@
 import type { ProtocolCommentTreeNode } from "./service";
 
 export type ThreadSort = "newest" | "reputation" | "verified_human_first" | "controversial";
-export type ThreadFilter = "all" | "verified_human" | "high_reputation";
+export type ThreadFilter = "all" | "verified_human" | "high_reputation" | "staked_claims";
 
 export const HIGH_REPUTATION_THRESHOLD = 25;
 
@@ -71,6 +71,15 @@ export function filterCommentTree(
   if (filter === "high_reputation") {
     return nodes
       .filter((n) => n.authorReputation >= HIGH_REPUTATION_THRESHOLD)
+      .map((n) => ({
+        ...n,
+        replies: filterCommentTree(n.replies as TrustEnrichedNode[], filter),
+      }));
+  }
+
+  if (filter === "staked_claims") {
+    return nodes
+      .filter((n) => n.hasActiveStake === true)
       .map((n) => ({
         ...n,
         replies: filterCommentTree(n.replies as TrustEnrichedNode[], filter),

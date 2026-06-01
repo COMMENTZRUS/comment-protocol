@@ -63,22 +63,21 @@ export function ProtocolEmbedClient({
 
   useEffect(() => {
     let cancelled = false;
-    setLoading(true);
-    const params = new URLSearchParams({ appId, sort, filter });
-    fetch(`/api/v1/thread/${targetHash}?${params}`)
-      .then((r) => {
+    void (async () => {
+      setLoading(true);
+      setError(null);
+      const params = new URLSearchParams({ appId, sort, filter });
+      try {
+        const r = await fetch(`/api/v1/thread/${targetHash}?${params}`);
         if (!r.ok) throw new Error(`Thread ${r.status}`);
-        return r.json();
-      })
-      .then((data: { comments?: ProtocolCommentNode[] }) => {
+        const data = (await r.json()) as { comments?: ProtocolCommentNode[] };
         if (!cancelled) setComments(data.comments ?? []);
-      })
-      .catch((e: unknown) => {
+      } catch (e: unknown) {
         if (!cancelled) setError(e instanceof Error ? e.message : "Failed to load");
-      })
-      .finally(() => {
+      } finally {
         if (!cancelled) setLoading(false);
-      });
+      }
+    })();
     return () => {
       cancelled = true;
     };
