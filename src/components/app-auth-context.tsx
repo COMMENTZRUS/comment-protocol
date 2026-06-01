@@ -6,12 +6,19 @@ import {
   type PrivyClientConfig,
   type PrivyInterface,
 } from "@privy-io/react-auth";
+import { toSolanaWalletConnectors } from "@privy-io/react-auth/solana";
+import { createSolanaRpc, createSolanaRpcSubscriptions } from "@solana/kit";
 import {
   createContext,
   useContext,
   useMemo,
   type ReactNode,
 } from "react";
+
+const solanaRpcUrl =
+  process.env.NEXT_PUBLIC_SOLANA_RPC_URL?.trim() ||
+  "https://api.mainnet-beta.solana.com";
+const solanaWsUrl = solanaRpcUrl.replace(/^https?:\/\//, "wss://");
 
 type AppAuthContextValue = Pick<
   PrivyInterface,
@@ -29,7 +36,25 @@ type AppAuthContextValue = Pick<
 const AppAuthContext = createContext<AppAuthContextValue | null>(null);
 
 const privyClientConfig: PrivyClientConfig = {
+  solana: {
+    rpcs: {
+      "solana:mainnet": {
+        rpc: createSolanaRpc(solanaRpcUrl),
+        rpcSubscriptions: createSolanaRpcSubscriptions(solanaWsUrl),
+      },
+    },
+  },
+  appearance: {
+    walletChainType: "solana-only",
+    showWalletLoginFirst: true,
+    walletList: ["phantom", "solflare", "backpack", "detected_solana_wallets"],
+  },
   loginMethods: ["wallet", "email", "twitter", "farcaster"],
+  externalWallets: {
+    solana: {
+      connectors: toSolanaWalletConnectors(),
+    },
+  },
   embeddedWallets: {
     createOnLogin: "users-without-wallets",
     solana: {
