@@ -7,7 +7,28 @@ const CP = process.env.COMMENT_PROTOCOL_URL || "https://commentprotocol.com";
 const TN = process.env.TOPNEWS_URL || "https://topnews.network";
 const TN_API = process.env.TOPNEWS_API_URL || "https://topnews-api-production.up.railway.app";
 const PROGRAM_ID = "6T9t151KH4VKSVhPkmDmPp8vbqBe7Wyd8YEXnNkFZXGA";
+const CONFIG_ID = process.env.COMMENT_PROTOCOL_CONFIG_ID?.trim() || "commentzrus-prod";
 const MAINNET_RPC = "https://api.mainnet-beta.solana.com";
+
+function labelToBytes32(label) {
+  const buf = Buffer.alloc(32);
+  buf.write(label, 0, "utf8");
+  return buf;
+}
+
+async function derivePdas() {
+  const { PublicKey } = await import("@solana/web3.js");
+  const programId = new PublicKey(PROGRAM_ID);
+  const [configPda] = PublicKey.findProgramAddressSync(
+    [Buffer.from("config"), labelToBytes32(CONFIG_ID)],
+    programId,
+  );
+  const [appPda] = PublicKey.findProgramAddressSync(
+    [Buffer.from("app"), configPda.toBuffer(), labelToBytes32("topnews")],
+    programId,
+  );
+  return { configPda: configPda.toBase58(), appPda: appPda.toBase58() };
+}
 
 const results = [];
 
@@ -91,8 +112,8 @@ async function solanaRpc(method, params) {
   record(
     "Comment Protocol",
     "GET /api/cron/committer (no auth)",
-    r.status === 401,
-    r.status === 401 ? "correctly requires secret" : `HTTP ${r.status} (expected 401)`,
+    r.status === 401 || r.status === 503,
+    r.status === 401 ? "unauthorized" : r.status === 503 ? "secrets missing (fail closed)" : `HTTP ${r.status}`,
   );
 }
 
@@ -164,10 +185,9 @@ async function solanaRpc(method, params) {
 }
 
 // --- Config PDAs (existence) ---
-const configPda = "G39HrwqCSJGjYjWzxdPceyeMVAKnoFrdDaEDZTtxkYTZ";
-const appPda = "26uSgpLqVyX24g5tC9EkjcnxVsWmh31jCqqSkuDoUrzj";
+const { configPda, appPda } = await derivePdas();
 for (const [label, addr] of [
-  ["Config PDA", configPda],
+  [`Config PDA (${CONFIG_ID})`, configPda],
   ["topnews AppRegistry PDA", appPda],
 ]) {
   const info = await solanaRpc("getAccountInfo", [addr, { encoding: "base64" }]);

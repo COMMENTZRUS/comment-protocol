@@ -67,9 +67,9 @@ export async function enqueueCommentCommit(commentId: string): Promise<void> {
   try {
     const connection = new Connection(rpc, "confirmed");
     const configPda = findConfigPda(programId);
-    const appRegistryPda = findAppRegistryPda(programId, row.appId);
+    const appRegistryPda = findAppRegistryPda(programId, configPda, row.appId);
     const batchId = batchIdFromCommentId(commentId);
-    const commentBatchPda = findCommentBatchPda(programId, row.appId, batchId);
+    const commentBatchPda = findCommentBatchPda(programId, configPda, row.appId, batchId);
 
     const appAccount = await connection.getAccountInfo(appRegistryPda);
     if (appAccount?.data) {

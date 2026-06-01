@@ -1,113 +1,161 @@
-import { createHash } from "node:crypto";
-import {
-  PublicKey,
-  SystemProgram,
-  TransactionInstruction,
-} from "@solana/web3.js";
-
-/** Anchor `global:<name>` instruction discriminator (first 8 bytes of sha256). */
-export function ixDiscriminator(name: string): Buffer {
-  return createHash("sha256").update(`global:${name}`).digest().subarray(0, 8);
-}
-
-/** Matches on-chain `register_app` / post-deploy-init (UTF-8 label, zero-padded). */
-export function appIdToOnChainBytes(appId: string): Uint8Array {
-  const buf = Buffer.alloc(32);
-  buf.write(appId, 0, "utf8");
-  return new Uint8Array(buf);
-}
-
-/** Anchor account data offset for `AppRegistry.default_batch_authority` (after 8-byte discriminator). */
-export const APP_REGISTRY_BATCH_AUTHORITY_OFFSET = 8 + 32 + 32 + 32;
-
-export function readAppBatchAuthority(appAccountData: Buffer): PublicKey | null {
-  if (appAccountData.length < APP_REGISTRY_BATCH_AUTHORITY_OFFSET + 32) return null;
-  return new PublicKey(
-    appAccountData.subarray(
-      APP_REGISTRY_BATCH_AUTHORITY_OFFSET,
-      APP_REGISTRY_BATCH_AUTHORITY_OFFSET + 32,
-    ),
-  );
-}
-
-export function findConfigPda(programId: PublicKey): PublicKey {
-  return PublicKey.findProgramAddressSync([Buffer.from("config")], programId)[0];
-}
-
-export function findAppRegistryPda(programId: PublicKey, appId: string): PublicKey {
-  return PublicKey.findProgramAddressSync(
-    [Buffer.from("app"), Buffer.from(appIdToOnChainBytes(appId))],
-    programId,
-  )[0];
-}
-
-export function findCommentBatchPda(
-  programId: PublicKey,
-  appId: string,
-  batchId: bigint,
-): PublicKey {
-  const appBytes = appIdToOnChainBytes(appId);
-  const batchSeed = Buffer.alloc(8);
-  batchSeed.writeBigUInt64LE(batchId);
-  return PublicKey.findProgramAddressSync(
-    [Buffer.from("batch"), Buffer.from(appBytes), batchSeed],
-    programId,
-  )[0];
-}
-
-/** Single-leaf Merkle batch attestation for one indexed comment (committer = batch_authority). */
-export function buildCommitBatchInstruction(params: {
-  programId: PublicKey;
-  configPda: PublicKey;
-  appRegistryPda: PublicKey;
-  batchAuthority: PublicKey;
-  commentBatchPda: PublicKey;
-  batchId: bigint;
-  treeIdHash: Uint8Array;
-  merkleRoot: Uint8Array;
-  manifestCidHash: Uint8Array;
-  leafCount: number;
-}): TransactionInstruction {
-  if (
-    params.treeIdHash.length !== 32 ||
-    params.merkleRoot.length !== 32 ||
-    params.manifestCidHash.length !== 32
-  ) {
-    throw new Error("Expected 32-byte hashes for batch commitment");
-  }
-
-  const data = Buffer.concat([
-    ixDiscriminator("commit_batch"),
-    (() => {
-      const b = Buffer.alloc(8);
-      b.writeBigUInt64LE(params.batchId);
-      return b;
-    })(),
-    Buffer.from(params.treeIdHash),
-    Buffer.from(params.merkleRoot),
-    Buffer.from(params.manifestCidHash),
-    (() => {
-      const b = Buffer.alloc(4);
-      b.writeUInt32LE(params.leafCount);
-      return b;
-    })(),
-  ]);
-
-  return new TransactionInstruction({
-    programId: params.programId,
-    keys: [
-      { pubkey: params.configPda, isSigner: false, isWritable: false },
-      { pubkey: params.appRegistryPda, isSigner: false, isWritable: false },
-      { pubkey: params.batchAuthority, isSigner: true, isWritable: true },
-      { pubkey: params.commentBatchPda, isSigner: false, isWritable: true },
-      { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
-    ],
-    data,
-  });
-}
-
-/** Stable u64 batch id from protocol comment id (first 8 bytes of sha256). */
-export function batchIdFromCommentId(commentId: string): bigint {
-  const digest = createHash("sha256").update(commentId, "utf8").digest();
-  return digest.readBigUInt64LE(0);
-}
+import { createHash } from "node:crypto";
+import {
+  PublicKey,
+  SystemProgram,
+  TransactionInstruction,
+} from "@solana/web3.js";
+
+export const CONFIG_FACTORY = "6ZcvTkx4n2VKr24ce2AnKpo55iXKNudRdyLYwkZEVDEh";
+export const DEFAULT_MAINNET_CONFIG_ID = "commentzrus-prod";
+export const DEFAULT_DEVNET_CONFIG_ID = "commentzrus-staging";
+
+/** Anchor `global:<name>` instruction discriminator (first 8 bytes of sha256). */
+export function ixDiscriminator(name: string): Buffer {
+  return createHash("sha256").update(`global:${name}`).digest().subarray(0, 8);
+}
+
+/** UTF-8 label zero-padded to 32 bytes. */
+export function labelToBytes32(label: string): Uint8Array {
+  const buf = Buffer.alloc(32);
+  buf.write(label, 0, "utf8");
+  return new Uint8Array(buf);
+}
+
+/** Matches on-chain `register_app` / post-deploy-init (UTF-8 label, zero-padded). */
+export function appIdToOnChainBytes(appId: string): Uint8Array {
+  return labelToBytes32(appId);
+}
+
+export function configIdToBytes(configId: string): Uint8Array {
+  return labelToBytes32(configId);
+}
+
+export function resolveConfigId(): string {
+  const fromEnv = process.env.COMMENT_PROTOCOL_CONFIG_ID?.trim();
+  if (fromEnv) return fromEnv;
+  const rpc = process.env.SOLANA_RPC_URL?.trim() ?? "";
+  if (rpc.includes("mainnet")) return DEFAULT_MAINNET_CONFIG_ID;
+  if (process.env.NODE_ENV === "production") return DEFAULT_MAINNET_CONFIG_ID;
+  return DEFAULT_DEVNET_CONFIG_ID;
+}
+
+export function findConfigPda(programId: PublicKey, configId?: string): PublicKey {
+  const id = configId ?? resolveConfigId();
+  return PublicKey.findProgramAddressSync(
+    [Buffer.from("config"), Buffer.from(configIdToBytes(id))],
+    programId,
+  )[0];
+}
+
+export function findAppRegistryPda(
+  programId: PublicKey,
+  configPda: PublicKey,
+  appId: string,
+): PublicKey {
+  return PublicKey.findProgramAddressSync(
+    [Buffer.from("app"), configPda.toBuffer(), Buffer.from(appIdToOnChainBytes(appId))],
+    programId,
+  )[0];
+}
+
+export function findCommentBatchPda(
+  programId: PublicKey,
+  configPda: PublicKey,
+  appId: string,
+  batchId: bigint,
+): PublicKey {
+  const appBytes = appIdToOnChainBytes(appId);
+  const batchSeed = Buffer.alloc(8);
+  batchSeed.writeBigUInt64LE(batchId);
+  return PublicKey.findProgramAddressSync(
+    [Buffer.from("batch"), configPda.toBuffer(), Buffer.from(appBytes), batchSeed],
+    programId,
+  )[0];
+}
+
+/** Anchor account data offset for `AppRegistry.default_batch_authority` (after 8-byte discriminator). */
+export const APP_REGISTRY_BATCH_AUTHORITY_OFFSET = 8 + 32 + 32 + 32 + 32;
+
+export function readAppBatchAuthority(appAccountData: Buffer): PublicKey | null {
+  if (appAccountData.length < APP_REGISTRY_BATCH_AUTHORITY_OFFSET + 32) return null;
+  return new PublicKey(
+    appAccountData.subarray(
+      APP_REGISTRY_BATCH_AUTHORITY_OFFSET,
+      APP_REGISTRY_BATCH_AUTHORITY_OFFSET + 32,
+    ),
+  );
+}
+
+/** Single-leaf Merkle batch attestation for one indexed comment (committer = batch_authority). */
+export function buildCommitBatchInstruction(params: {
+  programId: PublicKey;
+  configPda: PublicKey;
+  appRegistryPda: PublicKey;
+  batchAuthority: PublicKey;
+  commentBatchPda: PublicKey;
+  batchId: bigint;
+  treeIdHash: Uint8Array;
+  merkleRoot: Uint8Array;
+  manifestCidHash: Uint8Array;
+  leafCount: number;
+}): TransactionInstruction {
+  if (
+    params.treeIdHash.length !== 32 ||
+    params.merkleRoot.length !== 32 ||
+    params.manifestCidHash.length !== 32
+  ) {
+    throw new Error("Expected 32-byte hashes for batch commitment");
+  }
+
+  const data = Buffer.concat([
+    ixDiscriminator("commit_batch"),
+    (() => {
+      const b = Buffer.alloc(8);
+      b.writeBigUInt64LE(params.batchId);
+      return b;
+    })(),
+    Buffer.from(params.treeIdHash),
+    Buffer.from(params.merkleRoot),
+    Buffer.from(params.manifestCidHash),
+    (() => {
+      const b = Buffer.alloc(4);
+      b.writeUInt32LE(params.leafCount);
+      return b;
+    })(),
+  ]);
+
+  return new TransactionInstruction({
+    programId: params.programId,
+    keys: [
+      { pubkey: params.configPda, isSigner: false, isWritable: false },
+      { pubkey: params.appRegistryPda, isSigner: false, isWritable: false },
+      { pubkey: params.batchAuthority, isSigner: true, isWritable: true },
+      { pubkey: params.commentBatchPda, isSigner: false, isWritable: true },
+      { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+    ],
+    data,
+  });
+}
+
+/** Stable u64 batch id from protocol comment id (first 8 bytes of sha256). */
+export function batchIdFromCommentId(commentId: string): bigint {
+  const digest = createHash("sha256").update(commentId, "utf8").digest();
+  return digest.readBigUInt64LE(0);
+}
+
+/** @deprecated Use findAppRegistryPda(programId, configPda, appId) */
+export function findAppRegistryPdaLegacy(programId: PublicKey, appId: string): PublicKey {
+  const configPda = findConfigPda(programId);
+  return findAppRegistryPda(programId, configPda, appId);
+}
+
+/** @deprecated Use findCommentBatchPda(programId, configPda, appId, batchId) */
+export function findCommentBatchPdaLegacy(
+  programId: PublicKey,
+  appId: string,
+  batchId: bigint,
+): PublicKey {
+  const configPda = findConfigPda(programId);
+  return findCommentBatchPda(programId, configPda, appId, batchId);
+}
+

@@ -31,6 +31,7 @@ Required env vars (see `.env.example`):
 - `IPFS_PINATA_JWT`, `CORS_ALLOWED_ORIGINS`
 - `SOLANA_RPC_URL` — production: `https://api.mainnet-beta.solana.com` (Helius/QuickNode recommended at scale)
 - `COMMENT_PROTOCOL_PROGRAM_ID` — `6T9t151KH4VKSVhPkmDmPp8vbqBe7Wyd8YEXnNkFZXGA`
+- `COMMENT_PROTOCOL_CONFIG_ID` — `commentzrus-prod` (mainnet) / `commentzrus-staging` (devnet)
 - `COMMITTER_KEYPAIR` — **must be the deployer wallet** used at `register_app` (`default_batch_authority` on chain)
 - `COMMITTER_CRON_SECRET` (manual cron trigger; Vercel cron uses `CRON_SECRET`)
 - `CRON_SECRET` — required for Vercel cron auth (`Authorization: Bearer …`)
@@ -64,6 +65,7 @@ bash scripts/deploy-mainnet.sh devnet   # then mainnet
 - [x] `COMMITTER_KEYPAIR` = deployer wallet (`6Zcv...`) used at `register_app` — **not** a separate committer wallet
 - [x] `SOLANA_RPC_URL` = mainnet (`https://api.mainnet-beta.solana.com`; Helius/QuickNode recommended at scale)
 - [x] `COMMENT_PROTOCOL_PROGRAM_ID` = `6T9t151KH4VKSVhPkmDmPp8vbqBe7Wyd8YEXnNkFZXGA`
+- [ ] `COMMENT_PROTOCOL_CONFIG_ID` = `commentzrus-prod` on Vercel Production (after v2 program upgrade + init)
 - [x] On-chain `commit_batch` via committer cron (`vercel.json` every 5 min)
 - [x] `IPFS_PINATA_JWT` set → `PROTOCOL_IPFS_SYNTHETIC_FALLBACK=false` in Vercel Production
 - [ ] Preview (`testing` branch): copy `PRIVY_APP_SECRET` / `COMMITTER_CRON_SECRET` from Production in Vercel UI
