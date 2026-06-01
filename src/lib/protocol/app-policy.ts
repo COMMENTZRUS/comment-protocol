@@ -5,6 +5,7 @@ export type AppPolicy = {
   name: string;
   tippingEnabled: boolean;
   tipFeeBps: number;
+  allowAgents: boolean;
   moderationPolicy: Record<string, unknown> | null;
 };
 
@@ -17,11 +18,15 @@ export async function getAppPolicy(appId: string): Promise<AppPolicy | null> {
       ? (app.moderationPolicyJson as Record<string, unknown>)
       : null;
 
+  const allowAgents =
+    moderationPolicy?.allowAgents === true || moderationPolicy?.allow_agents === true;
+
   return {
     appId: app.id,
     name: app.name,
     tippingEnabled: app.tippingEnabled,
     tipFeeBps: app.tipFeeBps,
+    allowAgents,
     moderationPolicy,
   };
 }

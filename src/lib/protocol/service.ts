@@ -18,6 +18,7 @@ import {
   commentIdsWithOpenReports,
   getLensRules,
 } from "./moderation-latent";
+import { getAppPolicy } from "./app-policy";
 import { resolveAuthorDisplay, linkWalletToUser } from "./identity";
 
 import { pinCommentObject, verifyCidHash } from "./ipfs";
@@ -68,6 +69,10 @@ export type ProtocolCommentTreeNode = {
 
   onChainBatchId: string | null;
 
+  commentKind: string;
+
+  agentDid: string | null;
+
   createdAt: string;
 
   replies: ProtocolCommentTreeNode[];
@@ -113,6 +118,10 @@ type CommentRow = {
   hidden: boolean;
 
   onChainBatchId: bigint | null;
+
+  commentKind: string;
+
+  agentDid: string | null;
 
   user: { humanityTier: number; protocolReputationScore: number } | null;
 
@@ -161,6 +170,10 @@ async function rowToNode(row: CommentRow): Promise<ProtocolCommentTreeNode> {
     verifiedOnChain: row.commitmentStatus === "committed",
 
     onChainBatchId: row.onChainBatchId?.toString() ?? null,
+
+    commentKind: row.commentKind ?? "human",
+
+    agentDid: row.agentDid ?? null,
 
     createdAt: row.createdAt.toISOString(),
 
@@ -266,9 +279,20 @@ export async function ingestSignedComment(
     targetHash: expectedTargetHash,
     humanityTier,
     reputation,
+    authorWallet: signed.author,
   });
   if (!gate.allowed) {
     throw new Error(gate.reason ?? "Thread gate denied");
+  }
+
+  const commentKind = signed.comment_kind ?? "human";
+  const agentDid = signed.agent_did?.trim() ?? null;
+  if (commentKind === "agent") {
+    if (!agentDid) throw new Error("agent_did required for agent comments");
+    const policy = await getAppPolicy(opts.appId);
+    if (!policy?.allowAgents) throw new Error("Agent comments not allowed for this app");
+  } else if (commentKind !== "human") {
+    throw new Error("Invalid comment_kind");
   }
 
   if (opts.userId) {
@@ -350,6 +374,10 @@ export async function ingestSignedComment(
       bodyFormat: signed.body_format,
 
       client: signed.client,
+
+      commentKind,
+
+      agentDid: commentKind === "agent" ? agentDid : null,
 
       commitmentStatus: "pending",
 

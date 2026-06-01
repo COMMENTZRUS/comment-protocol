@@ -36,4 +36,7 @@ export type CanonicalCommentV1 = {
   signature: string;
   language?: string;
   app_context?: Record<string, unknown>;
+  /** Optional — defaults to human. Agent comments require agent_did. */
+  comment_kind?: "human" | "agent";
+  agent_did?: string;
 };

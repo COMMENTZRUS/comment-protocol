@@ -3,7 +3,7 @@ import { withV1Cors, v1CorsHeaders } from "@/lib/protocol/cors";
 import { getThreadByTargetHash } from "@/lib/protocol/service";
 
 const VALID_SORT = new Set(["newest", "reputation", "verified_human_first", "controversial"]);
-const VALID_FILTER = new Set(["all", "verified_human"]);
+const VALID_FILTER = new Set(["all", "verified_human", "high_reputation"]);
 
 export async function OPTIONS(req: NextRequest) {
   return new NextResponse(null, {

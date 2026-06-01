@@ -50,16 +50,16 @@ Existing admin hooks (`ProtocolReport`, `ProtocolModerationAction`, admin API) r
 
 | # | Feature | Phase | UI | Status |
 |---|---------|-------|-----|--------|
-| 1 | Verified-human comments | 1 | Latent API | 🟡 Backend live |
-| 2 | Portable reputation passport | 2–3 | Profile later | 🟡 API live |
-| 3 | Community Notes for every URL | 2–3 | **LATENT** | 🟡 API only |
-| 4 | Solana/IPFS proof badge | 1 | Minimal badge | 🟡 TopNews badge |
-| 5 | Reputation-weighted sorting | 2 | Feed sort | 🟡 API default |
-| 6 | Comment tipping and rewards | 2–3 | Tipping UI | ⬜ Not started |
-| 7 | Staked claims with slashing | 3–4 | Stake UI | ⬜ Not started |
-| 8 | Publisher embeddable widget | 2 | Embed | ⬜ Not started |
-| 9 | Browser extension | 3 | Extension | ⬜ Not started |
-| 10 | Trust/sentiment API | 1 | API only | ✅ MVP live |
+| 1 | Verified-human comments | 1 | Latent API | ✅ Backend + TopNews filter |
+| 2 | Portable reputation passport | 2–3 | Profile later | ✅ API + `/passport/[wallet]` |
+| 3 | Community Notes for every URL | 2–3 | **LATENT** | 🟡 Schema + vote API |
+| 4 | Solana/IPFS proof badge | 1 | Minimal badge | ✅ TopNews badge |
+| 5 | Reputation-weighted sorting | 2 | Feed sort | ✅ API + TopNews |
+| 6 | Comment tipping and rewards | 2–3 | Tipping UI | ✅ TopNews tip button |
+| 7 | Staked claims with slashing | 3–4 | Stake UI | 🟡 Reputation stake API (latent) |
+| 8 | Publisher embeddable widget | 2 | Embed | ✅ embed.js |
+| 9 | Browser extension | 3 | Extension | ✅ v0.3.0 |
+| 10 | Trust/sentiment API | 1 | API only | ✅ Live |
 
 **Legend:** ✅ Done · 🟡 In progress · ⬜ Not started
 
@@ -90,8 +90,8 @@ Each pillar maps to a phase. Items marked **LATENT** have backend/schema work on
 | `User.humanityTier` in Postgres | 1 | — | 🟡 |
 | Tier 1 on Privy login | 1 | — | 🟡 |
 | `GET /api/v1/reputation/:wallet` | 1 | — | 🟡 |
-| World ID / PoH integration | 2 | — | ⬜ |
-| Verified-human feed filter | 2 | Trust filter | ⬜ |
+| World ID / PoH integration | 2 | — | 🟡 API + optional proof verify |
+| Verified-human feed filter | 2 | Trust filter | ✅ TopNews |
 
 ---
 
@@ -124,8 +124,8 @@ Apps Used: TopNews, future apps
 | `protocolReputationScore` + `categoryReputation` | 1 | — | 🟡 |
 | Reputation bump on comment create | 1 | — | 🟡 |
 | Reputation API | 1 | — | 🟡 |
-| Passport profile page | 3 | Profile | ⬜ |
-| Cross-app reputation in feed | 3 | Badge | ⬜ |
+| Passport profile page | 3 | Profile | ✅ `/passport/[wallet]` |
+| Cross-app reputation in feed | 3 | Badge | ✅ Passport link in TopNews |
 
 ---
 
@@ -151,10 +151,10 @@ CommunityNote {
 
 | Deliverable | Phase | UI | Status |
 |-------------|-------|-----|--------|
-| `CommunityNote` schema + indexer | 2 | **LATENT** | ⬜ |
-| Notes API (create, vote, status) | 2 | **LATENT** | ⬜ |
-| Notes in target intelligence API | 2 | — | ⬜ |
-| Notes UI in TopNews / widget | 3 | Trust UI | ⬜ |
+| `CommunityNote` schema + indexer | 2 | **LATENT** | ✅ |
+| Notes API (create, vote, status) | 2 | **LATENT** | 🟡 Vote + admin PATCH |
+| Notes in target intelligence API | 2 | — | ✅ |
+| Notes UI in TopNews / widget | 3 | Trust UI | **LATENT** — off |
 
 ---
 
@@ -187,8 +187,8 @@ GET /api/v1/target/:targetHash/intelligence?appId=topnews
 |-------------|-------|-----|--------|
 | Target intelligence API (counts, scores) | 1 | — | 🟡 |
 | LLM-generated summaries | 2 | — | ⬜ |
-| `GET /api/v1/trust/url?url=...` | 3 | — | ⬜ |
-| `GET /api/v1/trust/token?mint=...` | 3 | — | ⬜ |
+| `GET /api/v1/trust/url?url=...` | 3 | — | ✅ |
+| `GET /api/v1/trust/token?mint=...` | 3 | — | ✅ |
 
 ---
 
@@ -205,9 +205,9 @@ GET /api/v1/target/:targetHash/intelligence?appId=topnews
 
 | Surface | Feature | Phase | Status |
 |---------|---------|-------|--------|
-| Website widget | Portable comments under any article | 2 | ⬜ |
+| Website widget | Portable comments under any article | 2 | ✅ |
 | WordPress plugin | Publisher adoption | 2 | ⬜ |
-| Browser extension | Comments on any URL | 3 | ⬜ |
+| Browser extension | Comments on any URL | 3 | ✅ v0.3.0 |
 | Farcaster mini-app | Crypto-native distribution | 3 | ⬜ |
 | Solana Blink | Comment, vote, tip from a link | 3 | ⬜ |
 | Telegram bot | Thread for shared links | 3 | ⬜ |
@@ -224,8 +224,8 @@ GET /api/v1/target/:targetHash/intelligence?appId=topnews
 
 | Feature | Phase | Status |
 |---------|-------|--------|
-| Tip a comment (SOL, USDC) | 2 | ⬜ |
-| Reward useful replies (reputable upvotes) | 2 | ⬜ |
+| Tip a comment (SOL, USDC) | 2 | ✅ |
+| Reward useful replies (reputable upvotes) | 2 | 🟡 Vote weighting in sort |
 | Creator rev share | 2 | ⬜ |
 | App fee split (splitter model) | 2 | ⬜ |
 | Bounty threads | 3 | ⬜ |
@@ -254,8 +254,8 @@ Optional lanes — do **not** require staking for every comment.
 | Deliverable | Phase | Status |
 |-------------|-------|--------|
 | Staking lanes (on-chain) | 4 | ⬜ |
-| Slashing + appeals backend | 3 | **LATENT** | ⬜ |
-| Staked-claim badge in feed | 3 | ⬜ |
+| Slashing + appeals backend | 3 | **LATENT** | 🟡 Stake slash + appeals API |
+| Staked-claim badge in feed | 3 | ⬜ | **LATENT** — API only |
 
 ---
 
@@ -296,7 +296,7 @@ Verified on Solana · IPFS archived · Signed by patrick.sol · Batch #1042
 | Multi-leaf committer (group by app) | 1 | 🟡 |
 | `ProtocolBatch` model + manifest on IPFS | 1 | 🟡 |
 | Proof endpoint with Merkle data | 1 | 🟡 |
-| Verified badge in TopNews | 1 | ⬜ |
+| Verified badge in TopNews | 1 | ✅ |
 | Cron every 5 min | 1 | 🟡 (Vercel cron exists) |
 
 ---
@@ -380,11 +380,11 @@ Inspired by Bluesky/AT Protocol user agency model.
 
 | Feature | Phase | Status |
 |---------|-------|--------|
-| Agent comment type + disclosure metadata | 3 | ⬜ |
-| Agent DID/wallet/IPFS identity | 3 | ⬜ |
-| Human-vs-agent label | 3 | ⬜ |
+| Agent comment type + disclosure metadata | 3 | 🟡 Ingest wired |
+| Agent DID/wallet/IPFS identity | 3 | 🟡 agentDid field |
+| Human-vs-agent label | 3 | 🟡 API field (no UI) |
 | Separate agent reputation | 3 | ⬜ |
-| App permission scopes (allow/block agents) | 3 | ⬜ |
+| App permission scopes (allow/block agents) | 3 | 🟡 allowAgents in policy |
 
 ---
 
@@ -457,9 +457,9 @@ target.type:
 
 | API | Buyer | Status |
 |-----|-------|--------|
-| URL trust score | Browsers, search, AI | ⬜ |
-| Human sentiment API | Media companies | ⬜ |
-| Crypto scam warning API | Wallets, explorers | ⬜ |
+| URL trust score | Browsers, search, AI | ✅ trust/url |
+| Human sentiment API | Media companies | 🟡 intelligence API |
+| Crypto scam warning API | Wallets, explorers | 🟡 trust/token |
 | Reputation API | Apps, communities | 🟡 |
 | Comment intelligence API | AI/search tools | 🟡 |
 | Moderation recommendation API | Publishers | **LATENT** |
@@ -508,7 +508,7 @@ Turn the hybrid attestation MVP into a visibly verifiable product.
 | 6 | Privy Solana wallet login | Yes | ✅ |
 | 7 | Dedicated RPC provider | — | 🟡 Env documented — set Helius on Vercel |
 | 8 | `create_user_profile` in production flow | — | 🟡 Prepare/confirm API + TopNews best-effort |
-| 9 | E2E QA: login → comment → batch → proof | — | 🟡 Health checks extended |
+| 9 | E2E QA: login → comment → batch → proof | — | 🟡 `scripts/e2e-proof.mjs` |
 | 10 | Minimal “Verified on Solana / IPFS” badge | Trust | 🟡 TopNews item threads |
 
 **Phase 1 exit criteria:** Comment → IPFS → Merkle batch → Solana tx → proof API returns valid Merkle proof.
@@ -542,8 +542,8 @@ Protocol infrastructure. **Moderation UI stays off by default** — enable with 
 |---|------|-----|--------|
 | 1 | Cross-app reputation passport | Trust page | 🟡 API + `/passport/[wallet]` |
 | 2 | Category-specific reputation in feed | Trust badge | 🟡 API fields live |
-| 3 | Staked claims (reputation-backed) | — | ⬜ Backend |
-| 4 | Slashing and appeals | **LATENT** | 🟡 Schema + API |
+| 3 | Staked claims (reputation-backed) | — | 🟡 POST `/comment/:id/stake` |
+| 4 | Slashing and appeals | **LATENT** | 🟡 Slash lib + appeals API |
 | 5 | Moderator pools + moderation lenses | **LATENT** | 🟡 Schema + recommendation API |
 | 6 | Community Notes trust UI | **LATENT** | 🟡 API only |
 | 7 | Token-gated threads | **LATENT** | 🟡 Gate check API |
@@ -557,7 +557,7 @@ Protocol infrastructure. **Moderation UI stays off by default** — enable with 
 
 ### Phase 4 — Launch `$COMMENT` carefully *(2027)*
 
-**Do not launch the token before behavior loops work.**
+**Do not launch the token before behavior loops work.** See [PHASE4_TOKEN.md](./PHASE4_TOKEN.md).
 
 | Use | Description |
 |-----|-------------|
@@ -582,8 +582,8 @@ Bad token design attracts farmers. Good design rewards **verified useful partici
 | `GET /api/v1/comment/:id/proof` | 1 | 🟡 |
 | `GET /api/v1/reputation/:wallet` | 1 | 🟡 |
 | `GET /api/v1/target/:targetHash/intelligence` | 1 | 🟡 |
-| `GET /api/v1/trust/url` | 3 | ⬜ |
-| `GET /api/v1/trust/token` | 3 | ⬜ |
+| `GET /api/v1/trust/url` | 3 | ✅ |
+| `GET /api/v1/trust/token` | 3 | ✅ |
 | `GET /api/v1/moderation/recommendation/:targetHash` | 3 | **LATENT** — API only |
 | `GET /api/v1/threads/gate` | 3 | 🟡 |
 | `POST /api/v1/appeals` | 3 | **LATENT** |

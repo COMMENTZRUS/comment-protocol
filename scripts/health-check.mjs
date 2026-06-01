@@ -336,6 +336,57 @@ for (const [label, addr] of [
 }
 
 {
+  const recent = await fetchJson(`${CP}/api/v1/apps/topnews/comments/recent?limit=5`);
+  const first = recent.json?.comments?.[0];
+  if (first?.id) {
+    const proof = await fetchJson(`${CP}/api/v1/comment/${first.id}/proof`);
+    record(
+      "Comment Protocol",
+      "GET /api/v1/comment/:id/proof",
+      proof.ok && typeof proof.json?.verified === "boolean",
+      proof.ok ? `verified=${proof.json?.verified}` : `HTTP ${proof.status}`,
+    );
+  } else {
+    record("Comment Protocol", "GET /api/v1/comment/:id/proof", true, "no comments — skipped");
+  }
+}
+
+{
+  const hash = "e".repeat(64);
+  const r = await fetchJson(`${CP}/api/v1/thread/${hash}?appId=topnews&filter=high_reputation`);
+  record(
+    "Comment Protocol",
+    "GET /api/v1/thread/:hash?filter=high_reputation",
+    r.ok && r.json?.filter === "high_reputation",
+    r.ok ? "OK" : `HTTP ${r.status}`,
+  );
+}
+
+{
+  const r = await fetchJson(`${CP}/api/v1/bridges/farcaster`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ castHash: "health-check-cast", appId: "topnews" }),
+  });
+  record(
+    "Comment Protocol",
+    "POST /api/v1/bridges/farcaster",
+    r.ok && r.json?.status === "mapped",
+    r.ok ? "mapped" : `HTTP ${r.status}`,
+  );
+}
+
+{
+  const r = await fetchJson(`${CP}/api/v1/apps/topnews/policy`);
+  record(
+    "Comment Protocol",
+    "GET /api/v1/apps/:appId/policy (allowAgents)",
+    r.ok && typeof r.json?.allowAgents === "boolean",
+    r.ok ? `allowAgents=${r.json?.allowAgents}` : `HTTP ${r.status}`,
+  );
+}
+
+{
   const r = await fetchJson(`${CP}/embed.js`);
   record(
     "Comment Protocol",

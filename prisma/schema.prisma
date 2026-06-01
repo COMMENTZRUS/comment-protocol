@@ -27,6 +27,8 @@ model User {
   protocolVotes    ProtocolCommentVote[]
   protocolReports  ProtocolReport[]
   protocolCommunityNotes ProtocolCommunityNote[]
+  protocolCommunityNoteVotes ProtocolCommunityNoteVote[]
+  protocolStakedClaims ProtocolStakedClaim[]
   protocolTipsSent ProtocolCommentTip[] @relation("TipFromUser")
   worldIdNullifier String? @unique
 
@@ -249,6 +251,7 @@ model ProtocolComment {
   moderationActions ProtocolModerationAction[]
   communityNotes   ProtocolCommunityNote[]
   tips             ProtocolCommentTip[]
+  stakedClaims     ProtocolStakedClaim[]
 
   @@index([appId, targetHash])
   @@index([appId, createdAt])
@@ -375,9 +378,59 @@ model ProtocolCommunityNote {
   reputationWeight Int             @default(0)
   status           String          @default("pending")
   createdAt        DateTime        @default(now())
+  votes            ProtocolCommunityNoteVote[]
 
   @@index([targetCommentId])
   @@index([appId, status])
+}
+
+/// Helpful / not-helpful votes on Community Notes — LATENT backend.
+model ProtocolCommunityNoteVote {
+  id        String                @id @default(cuid())
+  noteId    String
+  note      ProtocolCommunityNote @relation(fields: [noteId], references: [id], onDelete: Cascade)
+  userId    String
+  user      User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  vote      String
+  weight    Int                   @default(0)
+  createdAt DateTime              @default(now())
+
+  @@unique([userId, noteId])
+  @@index([noteId])
+}
+
+/// Reputation-backed staked claim on a comment — backend only until Phase 4 token stake.
+model ProtocolStakedClaim {
+  id              String          @id @default(cuid())
+  commentId       String
+  comment         ProtocolComment @relation(fields: [commentId], references: [id], onDelete: Cascade)
+  stakerWallet    String
+  userId          String?
+  user            User?           @relation(fields: [userId], references: [id], onDelete: SetNull)
+  stakeReputation Int
+  status          String          @default("active")
+  slashedAt       DateTime?
+  createdAt       DateTime        @default(now())
+
+  @@index([commentId])
+  @@index([stakerWallet])
+  @@index([status])
+}
+
+/// External network ID → protocol target mapping (Farcaster, Bluesky, etc.).
+model ProtocolBridgeMapping {
+  id         String   @id @default(cuid())
+  bridge     String
+  externalId String
+  appId      String
+  targetType String
+  targetId   String
+  targetHash String
+  createdAt  DateTime @default(now())
+
+  @@unique([bridge, externalId])
+  @@index([targetHash])
+  @@index([appId])
 }
 
 /// SOL/USDC tips on protocol comments (Phase 2).
