@@ -22,16 +22,5 @@ export async function GET(
     return withV1Cors(NextResponse.json({ error: "Not found" }, { status: 404 }), origin);
   }
 
-  return withV1Cors(
-    NextResponse.json({
-      wallet: passport.wallet,
-      protocolReputationScore: passport.protocolReputationScore,
-      humanityTier: passport.humanityTier,
-      verifiedHuman: passport.humanityTier >= 1,
-      categoryReputation: passport.categoryReputation,
-      commentCount: passport.commentCount,
-      appsUsed: passport.appsUsed,
-    }),
-    origin,
-  );
+  return withV1Cors(NextResponse.json({ ...passport, latent: false }), origin);
 }

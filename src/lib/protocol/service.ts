@@ -13,6 +13,11 @@ import { bumpReputationOnComment } from "./reputation";
 import type { TrustEnrichedNode } from "./thread-sort";
 import { filterCommentTree, sortCommentTree, type ThreadFilter, type ThreadSort } from "./thread-sort";
 
+import { checkThreadGate } from "./thread-gate";
+import {
+  commentIdsWithOpenReports,
+  getLensRules,
+} from "./moderation-latent";
 import { resolveAuthorDisplay, linkWalletToUser } from "./identity";
 
 import { pinCommentObject, verifyCidHash } from "./ipfs";
@@ -245,7 +250,26 @@ export async function ingestSignedComment(
 
   if (!app) throw new Error("Unknown appId");
 
+  let humanityTier = 0;
+  let reputation = 0;
+  if (opts.userId) {
+    const u = await prisma.user.findUnique({
+      where: { id: opts.userId },
+      select: { humanityTier: true, protocolReputationScore: true },
+    });
+    humanityTier = u?.humanityTier ?? 0;
+    reputation = u?.protocolReputationScore ?? 0;
+  }
 
+  const gate = await checkThreadGate({
+    appId: opts.appId,
+    targetHash: expectedTargetHash,
+    humanityTier,
+    reputation,
+  });
+  if (!gate.allowed) {
+    throw new Error(gate.reason ?? "Thread gate denied");
+  }
 
   if (opts.userId) {
 
@@ -351,13 +375,21 @@ export async function getThreadByTargetHash(
 
   targetHashValue: string,
 
-  opts?: { sort?: string; filter?: string },
+  opts?: { sort?: string; filter?: string; lens?: string },
 
 ): Promise<ProtocolCommentTreeNode[]> {
 
   const sort = (opts?.sort ?? "reputation") as ThreadSort;
 
-  const filter = (opts?.filter ?? "all") as ThreadFilter;
+  let filter = (opts?.filter ?? "all") as ThreadFilter;
+
+  const lensRules = opts?.lens ? await getLensRules(appId, opts.lens) : null;
+
+  if (lensRules?.minHumanityTier && lensRules.minHumanityTier >= 1) {
+
+    filter = "verified_human";
+
+  }
 
   const rows = await prisma.protocolComment.findMany({
 
@@ -373,7 +405,27 @@ export async function getThreadByTargetHash(
 
   });
 
-  const tree = (await buildTree(rows as CommentRow[])) as TrustEnrichedNode[];
+  let filteredRows = rows as CommentRow[];
+
+  if (lensRules?.minReputation && lensRules.minReputation > 0) {
+
+    filteredRows = filteredRows.filter(
+
+      (r) => (r.user?.protocolReputationScore ?? 0) >= lensRules.minReputation!,
+
+    );
+
+  }
+
+  if (lensRules?.hideReported) {
+
+    const reported = await commentIdsWithOpenReports(appId, targetHashValue);
+
+    filteredRows = filteredRows.filter((r) => !reported.has(r.id));
+
+  }
+
+  const tree = (await buildTree(filteredRows)) as TrustEnrichedNode[];
 
   const filtered = filterCommentTree(tree, filter);
 

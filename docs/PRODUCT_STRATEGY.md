@@ -12,21 +12,23 @@
 
 ## Core constraint
 
-**Content moderation stays latent through Phase 2.** We ship trust, reputation, verification, and proof infrastructure first. Community Notes, moderation lenses, moderator pools, appeals, and publisher moderation consoles are documented in the roadmap but **no new moderation UI** until Phase 3.
+**Content moderation stays latent.** No moderation UI until `MODERATION_UI_ENABLED=true` (default: off). Trust, reputation, verification, and proof infrastructure ship first.
 
 What ships now:
 
-- Humanity tiers and reputation (API/backend)
+- Humanity tiers and reputation (API/backend + trust UX)
 - Multi-leaf Merkle batching + proof endpoint
 - Target intelligence API (credibility layer for AI/search)
 - Minimal Solana/IPFS trust badges (not moderation)
+- Reputation passport page (trust, not moderation)
 
-What stays latent:
+What stays latent (backend/API only):
 
 - Community Notes UI
-- Moderation lenses and markets
+- Moderation lenses and markets UI
 - User-facing report/dispute flows
-- Publisher moderation console
+- Publisher moderation console UI
+- Moderation recommendation API is available for integrators — no first-party UI
 
 ---
 
@@ -53,7 +55,7 @@ See [ROADMAP.md § Killer feature set](./ROADMAP.md#killer-feature-set-top-10) f
 |-------|------|------------|
 | **1** | Credible, scalable MVP | None — backend only |
 | **2** | Useful to users (trust UX) | Latent — config/schema only |
-| **3** | Defensible protocol | **First moderation UI** |
+| **3** | Defensible protocol | **Latent** — UI off until flag |
 | **4** | `$COMMENT` token | Governance + slashing |
 
 Full detail: [ROADMAP.md](./ROADMAP.md)

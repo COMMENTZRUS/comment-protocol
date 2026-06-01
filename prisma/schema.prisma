@@ -225,6 +225,9 @@ model ProtocolComment {
   body             String                @db.Text
   bodyFormat       String                @default("plain_text")
   client           String
+  /// `human` | `agent` — agent comments require agentDid when kind=agent.
+  commentKind      String                @default("human")
+  agentDid         String?
   score            Int                   @default(1)
   upvotes          Int                   @default(0)
   downvotes        Int                   @default(0)
@@ -255,6 +258,59 @@ model ProtocolComment {
   @@index([parentId])
   @@index([commitmentStatus])
   @@index([protocolBatchId])
+}
+
+/// Reputation / token gates for threads — enforced server-side, no mod UI.
+model ProtocolThreadGate {
+  id                 String   @id @default(cuid())
+  appId              String
+  targetHash         String
+  minHumanityTier    Int      @default(0)
+  minReputation      Int      @default(0)
+  requiredTokenMint  String?
+  minTokenBalance    BigInt?
+  enabled            Boolean  @default(true)
+  createdAt          DateTime @default(now())
+
+  @@unique([appId, targetHash])
+  @@index([appId])
+}
+
+/// Moderator pool — LATENT (backend only until MODERATION_UI_ENABLED).
+model ProtocolModeratorPool {
+  id          String   @id @default(cuid())
+  appId       String
+  name        String
+  memberWallets Json   @default("[]")
+  policyMode  String   @default("community")
+  createdAt   DateTime @default(now())
+
+  @@index([appId])
+}
+
+/// Moderation lens config — LATENT; applied via API `lens` param only.
+model ProtocolModerationLens {
+  id          String   @id @default(cuid())
+  appId       String
+  slug        String
+  label       String
+  rulesJson   Json
+  createdAt   DateTime @default(now())
+
+  @@unique([appId, slug])
+}
+
+/// Appeal against moderation action — LATENT backend.
+model ProtocolAppeal {
+  id          String   @id @default(cuid())
+  commentId   String
+  appellantWallet String
+  reason      String   @db.Text
+  status      String   @default("open")
+  createdAt   DateTime @default(now())
+
+  @@index([commentId])
+  @@index([status])
 }
 
 /// Multi-leaf Merkle batch committed on Solana (one on-chain tx per batch).

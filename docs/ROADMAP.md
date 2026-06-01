@@ -30,19 +30,19 @@ Comments must become:
 
 ## Global constraint: moderation stays latent
 
-**Content moderation is intentionally deferred.** We build trust, reputation, and verification infrastructure first. Moderation surfaces ship only when deliberately launched in Phase 3.
+**Content moderation is intentionally deferred.** We build trust, reputation, and verification infrastructure first. **No moderation UI** ships until the team explicitly enables it via `MODERATION_UI_ENABLED=true` (default: off). This applies through Phase 3 and beyond — backend/schema/API only until then.
 
-| Category | Phase 1–2 | Phase 3+ |
-|----------|-----------|----------|
-| Humanity tiers, reputation APIs | ✅ Backend + API | Profile UX |
-| Target intelligence / trust API | ✅ API only | AI summaries |
+| Category | Phase 1–3 (default) | When `MODERATION_UI_ENABLED=true` |
+|----------|---------------------|-----------------------------------|
+| Humanity tiers, reputation APIs | ✅ Backend + trust UX | — |
+| Target intelligence / trust API | ✅ API only | — |
 | Solana/IPFS proof badge | Minimal trust UI | — |
 | Community Notes | **LATENT** — schema/API only | Optional trust UI |
-| Moderation lenses, pools, appeals | **LATENT** — no UI | First moderation UI |
+| Moderation lenses, pools, appeals | **LATENT** — API/filter hooks only | First moderation UI |
 | Publisher moderation console | **LATENT** — analytics only | Full console |
 | Report/dispute flows in TopNews | **LATENT** — admin hooks exist | User-facing flows |
 
-Existing admin hooks (`ProtocolReport`, `ProtocolModerationAction`, admin API) remain. **No new moderation UI** until Phase 3.
+Existing admin hooks (`ProtocolReport`, `ProtocolModerationAction`, admin API) remain. **`GET /api/v1/moderation/recommendation/:targetHash`** returns scores for integrators — no product UI.
 
 ---
 
@@ -536,22 +536,22 @@ Product people can understand. Trust UX yes; moderation UI no.
 
 ### Phase 3 — Defensible protocol *(Q4 2026)*
 
-Protocol infrastructure. **First moderation UI ships here.**
+Protocol infrastructure. **Moderation UI stays off by default** — enable with `MODERATION_UI_ENABLED=true`.
 
-| # | Item | Status |
-|---|------|--------|
-| 1 | Cross-app reputation passport UX | ⬜ |
-| 2 | Category-specific reputation in feed | ⬜ |
-| 3 | Staked claims (reputation-backed) | ⬜ |
-| 4 | Slashing and appeals | ⬜ |
-| 5 | Moderator pools + moderation lenses | ⬜ |
-| 6 | Community Notes trust UI | ⬜ |
-| 7 | Token-gated threads | ⬜ |
-| 8 | API monetization (trust, scam warnings) | ⬜ |
-| 9 | Farcaster / Bluesky / Lens bridges | ⬜ |
-| 10 | Browser extension | ⬜ |
-| 11 | Reputation-gated communities | ⬜ |
-| 12 | AI agent comment type | ⬜ |
+| # | Item | UI? | Status |
+|---|------|-----|--------|
+| 1 | Cross-app reputation passport | Trust page | 🟡 API + `/passport/[wallet]` |
+| 2 | Category-specific reputation in feed | Trust badge | 🟡 API fields live |
+| 3 | Staked claims (reputation-backed) | — | ⬜ Backend |
+| 4 | Slashing and appeals | **LATENT** | 🟡 Schema + API |
+| 5 | Moderator pools + moderation lenses | **LATENT** | 🟡 Schema + recommendation API |
+| 6 | Community Notes trust UI | **LATENT** | 🟡 API only |
+| 7 | Token-gated threads | **LATENT** | 🟡 Gate check API |
+| 8 | API monetization (trust, scam warnings) | — | 🟡 trust/url, trust/token live |
+| 9 | Farcaster / Bluesky / Lens bridges | — | 🟡 Import stubs |
+| 10 | Browser extension | Trust UX | ✅ v0.3.0 |
+| 11 | Reputation-gated communities | **LATENT** | 🟡 Thread gate schema |
+| 12 | AI agent comment type | — | 🟡 Schema field |
 
 ---
 
@@ -584,7 +584,11 @@ Bad token design attracts farmers. Good design rewards **verified useful partici
 | `GET /api/v1/target/:targetHash/intelligence` | 1 | 🟡 |
 | `GET /api/v1/trust/url` | 3 | ⬜ |
 | `GET /api/v1/trust/token` | 3 | ⬜ |
-| `GET /api/v1/moderation/recommendation/:targetHash` | 3 | **LATENT** |
+| `GET /api/v1/moderation/recommendation/:targetHash` | 3 | **LATENT** — API only |
+| `GET /api/v1/threads/gate` | 3 | 🟡 |
+| `POST /api/v1/appeals` | 3 | **LATENT** |
+| `POST /api/v1/bridges/farcaster` | 3 | 🟡 stub |
+| `GET /api/v1/passport/:wallet` | 3 | → `/passport/:wallet` page |
 
 ---
 

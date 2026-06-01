@@ -21,6 +21,7 @@ export async function GET(
   const appId = req.nextUrl.searchParams.get("appId")?.trim() ?? "topnews";
   const sort = req.nextUrl.searchParams.get("sort")?.trim() ?? "reputation";
   const filter = req.nextUrl.searchParams.get("filter")?.trim() ?? "all";
+  const lens = req.nextUrl.searchParams.get("lens")?.trim() || undefined;
 
   if (!/^[a-f0-9]{64}$/.test(targetHash)) {
     return withV1Cors(
@@ -43,13 +44,14 @@ export async function GET(
     );
   }
 
-  const comments = await getThreadByTargetHash(appId, targetHash, { sort, filter });
+  const comments = await getThreadByTargetHash(appId, targetHash, { sort, filter, lens });
   return withV1Cors(
     NextResponse.json({
       appId,
       targetHash,
       sort,
       filter,
+      lens: lens ?? null,
       comments,
     }),
     origin,

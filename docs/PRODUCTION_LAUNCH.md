@@ -30,6 +30,7 @@ Required env vars (see `.env.example`):
 - `DATABASE_URL`, `NEXT_PUBLIC_PRIVY_APP_ID`, `PRIVY_APP_SECRET`
 - `IPFS_PINATA_JWT`, `CORS_ALLOWED_ORIGINS`
 - `SOLANA_RPC_URL` — production: `https://api.mainnet-beta.solana.com` (Helius/QuickNode recommended at scale)
+- `MODERATION_UI_ENABLED` — default **unset/false**. Keep off until moderation UI is deliberately launched. Backend moderation APIs work regardless.
 - `COMMENT_PROTOCOL_PROGRAM_ID` — `6T9t151KH4VKSVhPkmDmPp8vbqBe7Wyd8YEXnNkFZXGA`
 - `COMMENT_PROTOCOL_CONFIG_ID` — `commentzrus-prod` (mainnet) / `commentzrus-staging` (devnet)
 - `COMMITTER_KEYPAIR` — **must be the deployer wallet** used at `register_app` (`default_batch_authority` on chain)

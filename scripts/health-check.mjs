@@ -315,6 +315,27 @@ for (const [label, addr] of [
 }
 
 {
+  const fakeHash = "c".repeat(64);
+  const r = await fetchJson(`${CP}/api/v1/moderation/recommendation/${fakeHash}?appId=topnews`);
+  record(
+    "Comment Protocol",
+    "GET /api/v1/moderation/recommendation/:targetHash",
+    r.ok && r.json?.latent === true,
+    r.ok ? `risk=${r.json?.riskScore}` : `HTTP ${r.status}`,
+  );
+}
+
+{
+  const r = await fetchJson(`${CP}/api/v1/threads/gate?appId=topnews&targetHash=${"d".repeat(64)}`);
+  record(
+    "Comment Protocol",
+    "GET /api/v1/threads/gate",
+    r.ok && r.json?.appId === "topnews",
+    r.ok ? "OK" : `HTTP ${r.status}`,
+  );
+}
+
+{
   const r = await fetchJson(`${CP}/embed.js`);
   record(
     "Comment Protocol",
