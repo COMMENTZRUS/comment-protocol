@@ -32,7 +32,8 @@ Required env vars (see `.env.example`):
 - `SOLANA_RPC_URL` — production: `https://api.mainnet-beta.solana.com` (Helius/QuickNode recommended at scale)
 - `COMMENT_PROTOCOL_PROGRAM_ID` — `6T9t151KH4VKSVhPkmDmPp8vbqBe7Wyd8YEXnNkFZXGA`
 - `COMMITTER_KEYPAIR` — **must be the deployer wallet** used at `register_app` (`default_batch_authority` on chain)
-- `COMMITTER_CRON_SECRET` (Vercel cron hits `/api/cron/committer`)
+- `COMMITTER_CRON_SECRET` (manual cron trigger; Vercel cron uses `CRON_SECRET`)
+- `CRON_SECRET` — required for Vercel cron auth (`Authorization: Bearer …`)
 - `IPFS_PINATA_JWT` — real IPFS CIDs in production; set `PROTOCOL_IPFS_SYNTHETIC_FALLBACK=false` once Pinata works
 - `PROTOCOL_ADMIN_DIDS`
 
@@ -64,7 +65,7 @@ bash scripts/deploy-mainnet.sh devnet   # then mainnet
 - [x] `SOLANA_RPC_URL` = mainnet (`https://api.mainnet-beta.solana.com`; Helius/QuickNode recommended at scale)
 - [x] `COMMENT_PROTOCOL_PROGRAM_ID` = `6T9t151KH4VKSVhPkmDmPp8vbqBe7Wyd8YEXnNkFZXGA`
 - [x] On-chain `commit_batch` via committer cron (`vercel.json` every 5 min)
-- [ ] `IPFS_PINATA_JWT` set → then set `PROTOCOL_IPFS_SYNTHETIC_FALLBACK=false` in Vercel Production
+- [x] `IPFS_PINATA_JWT` set → `PROTOCOL_IPFS_SYNTHETIC_FALLBACK=false` in Vercel Production
 - [ ] Preview (`testing` branch): copy `PRIVY_APP_SECRET` / `COMMITTER_CRON_SECRET` from Production in Vercel UI
 
 ```bash

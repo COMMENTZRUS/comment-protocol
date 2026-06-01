@@ -1,0 +1,199 @@
+#!/usr/bin/env node
+/**
+ * Full-stack health check: Comment Protocol + TopNews + Solana + config.
+ * Usage: node scripts/health-check.mjs
+ */
+const CP = process.env.COMMENT_PROTOCOL_URL || "https://commentprotocol.com";
+const TN = process.env.TOPNEWS_URL || "https://topnews.network";
+const TN_API = process.env.TOPNEWS_API_URL || "https://topnews-api-production.up.railway.app";
+const PROGRAM_ID = "6T9t151KH4VKSVhPkmDmPp8vbqBe7Wyd8YEXnNkFZXGA";
+const MAINNET_RPC = "https://api.mainnet-beta.solana.com";
+
+const results = [];
+
+function record(category, name, ok, detail = "") {
+  results.push({ category, name, ok, detail });
+  const tag = ok ? "PASS" : "FAIL";
+  console.log(`${tag} [${category}] ${name}${detail ? ` — ${detail}` : ""}`);
+}
+
+async function fetchJson(url, init) {
+  const res = await fetch(url, init);
+  const text = await res.text();
+  let json = null;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    /* raw */
+  }
+  return { ok: res.ok, status: res.status, json, text: text.slice(0, 200) };
+}
+
+async function solanaRpc(method, params) {
+  const res = await fetch(MAINNET_RPC, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+  });
+  const data = await res.json();
+  return data.result;
+}
+
+// --- TopNews-API ---
+{
+  const r = await fetchJson(`${TN_API}/health`);
+  record(
+    "TopNews-API",
+    "GET /health",
+    r.ok && r.json?.ok === true,
+    r.ok ? `db=${r.json?.database?.ok}` : `HTTP ${r.status}`,
+  );
+}
+
+// --- Comment Protocol v1 APIs ---
+{
+  const r = await fetchJson(`${CP}/api/v1/apps/topnews/comments/recent?limit=3`);
+  record(
+    "Comment Protocol",
+    "GET /api/v1/apps/topnews/comments/recent",
+    r.ok && r.json?.appId === "topnews",
+    r.ok ? `${(r.json?.comments ?? []).length} comments` : `HTTP ${r.status}`,
+  );
+}
+
+{
+  const r = await fetchJson(`${CP}/api/v1/threads/counts`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ threadIds: ["health-check-thread"] }),
+  });
+  record(
+    "Comment Protocol",
+    "POST /api/v1/threads/counts",
+    r.ok && r.json?.appId === "topnews",
+    r.ok ? "OK" : `HTTP ${r.status} ${r.text}`,
+  );
+}
+
+{
+  const fakeHash = "a".repeat(64);
+  const r = await fetchJson(`${CP}/api/v1/thread/${fakeHash}?appId=topnews`);
+  record(
+    "Comment Protocol",
+    "GET /api/v1/thread/:targetHash",
+    r.ok || r.status === 200,
+    r.ok ? "returns thread shape" : `HTTP ${r.status}`,
+  );
+}
+
+{
+  const r = await fetchJson(`${CP}/api/cron/committer`);
+  record(
+    "Comment Protocol",
+    "GET /api/cron/committer (no auth)",
+    r.status === 401,
+    r.status === 401 ? "correctly requires secret" : `HTTP ${r.status} (expected 401)`,
+  );
+}
+
+// --- CORS (TopNews origin) ---
+{
+  const r = await fetch(`${CP}/api/v1/apps/topnews/comments/recent?limit=1`, {
+    headers: { Origin: "https://topnews.network" },
+  });
+  const acao = r.headers.get("access-control-allow-origin");
+  record(
+    "Comment Protocol",
+    "CORS for topnews.network",
+    acao === "https://topnews.network" || acao === "*",
+    acao ?? "no ACAO header",
+  );
+}
+
+// --- TopNews frontend ---
+{
+  const r = await fetchJson(TN);
+  const hasRoot = r.text.includes('id="root"') || r.text.includes("TopNews Network");
+  record("TopNews", "Site loads", r.ok && hasRoot, r.ok ? "HTML OK" : `HTTP ${r.status}`);
+}
+
+{
+  const r = await fetchJson(`${TN}/assets/index-ByEWZmMj.js`);
+  record(
+    "TopNews",
+    "Vite bundle reachable",
+    r.ok || r.status === 200,
+    r.ok ? "OK" : `HTTP ${r.status} (hash may have changed — check build)`,
+  );
+}
+
+// --- Solana mainnet (JSON-RPC) ---
+{
+  const info = await solanaRpc("getAccountInfo", [PROGRAM_ID, { encoding: "base64" }]);
+  const deployed = Boolean(info?.value?.owner);
+  record(
+    "Solana mainnet",
+    "Program deployed",
+    deployed,
+    deployed ? PROGRAM_ID.slice(0, 8) + "…" : "account not found",
+  );
+}
+
+{
+  const bal = await solanaRpc("getBalance", ["6ZcvTkx4n2VKr24ce2AnKpo55iXKNudRdyLYwkZEVDEh"]);
+  const lamports = typeof bal === "number" ? bal : bal?.value ?? 0;
+  const sol = lamports / 1e9;
+  record(
+    "Solana mainnet",
+    "Deployer balance (6Zcv…)",
+    sol > 0.5,
+    `${sol.toFixed(2)} SOL`,
+  );
+}
+
+{
+  const bal = await solanaRpc("getBalance", ["FPX2vJAmEK7YtbhdXgWtDpaZmincpFmL48tm84YnGG6T"]);
+  const lamports = typeof bal === "number" ? bal : bal?.value ?? 0;
+  const sol = lamports / 1e9;
+  record(
+    "Solana mainnet",
+    "Committer balance (FPX2vJ…)",
+    sol > 0.01,
+    `${sol.toFixed(4)} SOL`,
+  );
+}
+
+// --- Config PDAs (existence) ---
+const configPda = "G39HrwqCSJGjYjWzxdPceyeMVAKnoFrdDaEDZTtxkYTZ";
+const appPda = "26uSgpLqVyX24g5tC9EkjcnxVsWmh31jCqqSkuDoUrzj";
+for (const [label, addr] of [
+  ["Config PDA", configPda],
+  ["topnews AppRegistry PDA", appPda],
+]) {
+  const info = await solanaRpc("getAccountInfo", [addr, { encoding: "base64" }]);
+  record("Solana mainnet", label, Boolean(info?.value?.data), addr.slice(0, 8) + "…");
+}
+
+// --- Pinata (optional env) ---
+{
+  const jwt = process.env.IPFS_PINATA_JWT?.trim();
+  if (jwt) {
+    const r = await fetch("https://api.pinata.cloud/data/testAuthentication", {
+      headers: { Authorization: `Bearer ${jwt}` },
+    });
+    record("IPFS", "Pinata JWT valid", r.ok, r.ok ? "authenticated" : `HTTP ${r.status}`);
+  } else {
+    record("IPFS", "Pinata JWT (local env)", false, "not set locally — check Vercel Production");
+  }
+}
+
+// --- Summary ---
+const passed = results.filter((r) => r.ok).length;
+const failed = results.filter((r) => !r.ok);
+console.log(`\n${"=".repeat(60)}`);
+console.log(`HEALTH CHECK: ${passed}/${results.length} passed`);
+if (failed.length) {
+  console.log("\nNeeds attention:");
+  for (const f of failed) console.log(`  • [${f.category}] ${f.name}: ${f.detail}`);
+}
+process.exit(failed.length ? 1 : 0);
