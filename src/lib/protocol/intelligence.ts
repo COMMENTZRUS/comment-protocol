@@ -13,6 +13,7 @@ export type TargetIntelligence = {
   summary: null;
   topArgumentsFor: string[];
   topArgumentsAgainst: string[];
+  topCommunityNote: string | null;
 };
 
 function botRiskFromRatio(ratio: number): "low" | "medium" | "high" {
@@ -62,6 +63,16 @@ export async function getTargetIntelligence(
     reputationWeightedScore * 0.5 + humanRatio * 50 + (commentCount > 0 ? 10 : 0),
   );
 
+  const helpfulNote = await prisma.protocolCommunityNote.findFirst({
+    where: {
+      appId,
+      status: "helpful",
+      comment: { targetHash, hidden: false },
+    },
+    orderBy: { reputationWeight: "desc" },
+    select: { noteBody: true },
+  });
+
   return {
     targetHash,
     appId,
@@ -75,5 +86,6 @@ export async function getTargetIntelligence(
     summary: null,
     topArgumentsFor: [],
     topArgumentsAgainst: [],
+    topCommunityNote: helpfulNote?.noteBody ?? null,
   };
 }

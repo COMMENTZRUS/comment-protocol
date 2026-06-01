@@ -250,6 +250,36 @@ for (const [label, addr] of [
   );
 }
 
+{
+  const r = await fetchJson(`${CP}/api/v1/apps/topnews/top-commenters?limit=3`);
+  record(
+    "Comment Protocol",
+    "GET /api/v1/apps/:appId/top-commenters",
+    r.ok && Array.isArray(r.json?.commenters),
+    r.ok ? `${(r.json?.commenters ?? []).length} commenters` : `HTTP ${r.status}`,
+  );
+}
+
+{
+  const r = await fetchJson(`${CP}/api/v1/trust/token?mint=So11111111111111111111111111111111111111112`);
+  record(
+    "Comment Protocol",
+    "GET /api/v1/trust/token",
+    r.ok && r.json?.targetType === "token_mint",
+    r.ok ? "OK" : `HTTP ${r.status}`,
+  );
+}
+
+{
+  const r = await fetchJson(`${CP}/public/embed.js`);
+  record(
+    "Comment Protocol",
+    "GET /embed.js",
+    r.ok && r.text?.includes("data-target"),
+    r.ok ? "OK" : `HTTP ${r.status}`,
+  );
+}
+
 // --- Summary ---
 const passed = results.filter((r) => r.ok).length;
 const failed = results.filter((r) => !r.ok);

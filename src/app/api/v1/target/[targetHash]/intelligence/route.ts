@@ -35,7 +35,6 @@ export async function GET(
       ...intelligence,
       humanVerifiedComments: intelligence.verifiedHumanCount,
       reputationWeightedConsensus: null,
-      topCommunityNote: null,
     }),
     origin,
   );
