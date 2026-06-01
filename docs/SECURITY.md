@@ -1,5 +1,9 @@
 # Security checklist — Comment Protocol production
 
+## Vercel projects
+
+Production **`www.commentprotocol.com`** is deployed from **`comment-protocol-x5is`**, not the local CLI default `comment-protocol`. All production secrets must exist on **x5is** (Dashboard → Project → Environment Variables).
+
 ## Cron / committer
 
 - `CRON_SECRET` — **required** in Vercel Production (Vercel cron sends `Authorization: Bearer …`)

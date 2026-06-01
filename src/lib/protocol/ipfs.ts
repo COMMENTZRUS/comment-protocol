@@ -20,7 +20,7 @@ const IPFS_GATEWAYS = [
   (cid: string) => `https://ipfs.io/ipfs/${cid}`,
 ];
 
-async function pinWithPinata(json: string): Promise<string | null> {
+async function pinWithPinata(json: string, pinataName: string): Promise<string | null> {
   const jwt = process.env.IPFS_PINATA_JWT?.trim();
   if (!jwt) return null;
   try {
@@ -32,7 +32,7 @@ async function pinWithPinata(json: string): Promise<string | null> {
       },
       body: JSON.stringify({
         pinataContent: JSON.parse(json) as unknown,
-        pinataMetadata: { name: "comment-protocol-comment.v1" },
+        pinataMetadata: { name: pinataName },
       }),
     });
     if (!res.ok) {
@@ -71,7 +71,22 @@ export async function pinCommentObject(comment: CanonicalCommentV1): Promise<{
   uri: string;
 }> {
   const json = canonicalJson(comment);
-  const externalCid = await pinWithPinata(json);
+  return pinJsonString(json, "comment-protocol-comment.v1");
+}
+
+export async function pinJsonObject(
+  name: string,
+  object: unknown,
+): Promise<{ cid: string; cidHash: string; uri: string }> {
+  const json = JSON.stringify(object);
+  return pinJsonString(json, name);
+}
+
+async function pinJsonString(
+  json: string,
+  pinataName: string,
+): Promise<{ cid: string; cidHash: string; uri: string }> {
+  const externalCid = await pinWithPinata(json, pinataName);
   const allowSynthetic =
     process.env.PROTOCOL_IPFS_SYNTHETIC_FALLBACK === "true" ||
     process.env.PROTOCOL_IPFS_SYNTHETIC_FALLBACK === "1";

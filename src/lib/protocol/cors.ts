@@ -1,39 +1,83 @@
-const DEFAULT_ORIGINS = [
-  "http://localhost:5173",
-  "http://127.0.0.1:5173",
-  "https://topnews.network",
-  "https://www.topnews.network",
-  "https://commentprotocol.com",
-  "https://www.commentprotocol.com",
-];
-
-function allowedOrigins(): string[] {
-  const fromEnv = (process.env.CORS_ALLOWED_ORIGINS ?? "")
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
-  return fromEnv.length > 0 ? fromEnv : DEFAULT_ORIGINS;
-}
-
-/** CORS headers for v1 API. Only reflects Origin when it is on the allowlist. */
-export function v1CorsHeaders(requestOrigin: string | null): HeadersInit {
-  const origins = allowedOrigins();
-  const headers: Record<string, string> = {
-    "Access-Control-Allow-Methods": "GET, POST, PUT, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization",
-    Vary: "Origin",
-  };
-  if (requestOrigin && origins.includes(requestOrigin)) {
-    headers["Access-Control-Allow-Origin"] = requestOrigin;
-  }
-  return headers;
-}
-
-export function withV1Cors<T extends Response>(res: T, requestOrigin: string | null): T {
-  const headers = v1CorsHeaders(requestOrigin);
-  for (const [key, value] of Object.entries(headers)) {
-    res.headers.set(key, value);
-  }
-  return res;
-}
-
+const DEFAULT_ORIGINS = [
+
+  "http://localhost:5173",
+
+  "http://127.0.0.1:5173",
+
+  "https://topnews.network",
+
+  "https://www.topnews.network",
+
+  "https://commentprotocol.com",
+
+  "https://www.commentprotocol.com",
+
+  "https://ratemyvideo.xyz",
+
+  "https://www.ratemyvideo.xyz",
+
+  "http://localhost:3000",
+
+];
+
+
+
+function allowedOrigins(): string[] {
+
+  const fromEnv = (process.env.CORS_ALLOWED_ORIGINS ?? "")
+
+    .split(",")
+
+    .map((s) => s.trim())
+
+    .filter(Boolean);
+
+  return fromEnv.length > 0 ? fromEnv : DEFAULT_ORIGINS;
+
+}
+
+
+
+/** CORS headers for v1 API. Only reflects Origin when it is on the allowlist. */
+
+export function v1CorsHeaders(requestOrigin: string | null): HeadersInit {
+
+  const origins = allowedOrigins();
+
+  const headers: Record<string, string> = {
+
+    "Access-Control-Allow-Methods": "GET, POST, PUT, OPTIONS",
+
+    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+
+    Vary: "Origin",
+
+  };
+
+  if (requestOrigin && origins.includes(requestOrigin)) {
+
+    headers["Access-Control-Allow-Origin"] = requestOrigin;
+
+  }
+
+  return headers;
+
+}
+
+
+
+export function withV1Cors<T extends Response>(res: T, requestOrigin: string | null): T {
+
+  const headers = v1CorsHeaders(requestOrigin);
+
+  for (const [key, value] of Object.entries(headers)) {
+
+    res.headers.set(key, value);
+
+  }
+
+  return res;
+
+}
+
+

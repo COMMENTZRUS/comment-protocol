@@ -3,7 +3,6 @@ import { Connection, Keypair, PublicKey, Transaction } from "@solana/web3.js";
 import bs58 from "bs58";
 import { prisma } from "@/lib/prisma";
 import {
-  batchIdFromCommentId,
   buildCommitBatchInstruction,
   findAppRegistryPda,
   findCommentBatchPda,
@@ -11,6 +10,15 @@ import {
   readAppBatchAuthority,
 } from "@/lib/protocol/anchor-instructions";
 import { cidToBytes32, hexToBytes32 } from "@/lib/protocol/category";
+import { pinJsonObject } from "@/lib/protocol/ipfs";
+import {
+  batchIdFromCommentIds,
+  buildMerkleTree,
+  leafHashForComment,
+  merkleProofForLeaf,
+  type CommentLeafMeta,
+} from "@/lib/protocol/merkle";
+import { sha256Hex } from "@/lib/protocol/target";
 
 function defaultRpcUrl(): string {
   const configured = process.env.SOLANA_RPC_URL?.trim();
@@ -44,81 +52,130 @@ function loadCommitterKeypair(): Keypair | null {
   }
 }
 
-/**
- * Commits an indexed comment via `commit_batch` (single-leaf attestation).
- * Requires COMMITTER_KEYPAIR = app `default_batch_authority` (deployer at register_app).
- */
-export async function enqueueCommentCommit(commentId: string): Promise<void> {
-  const row = await prisma.protocolComment.findUnique({ where: { id: commentId } });
-  if (!row || row.commitmentStatus === "committed") return;
+function treeIdHashForBatch(appId: string, onChainBatchId: bigint): Uint8Array {
+  return hexToBytes32(sha256Hex(`batch:${appId}:${onChainBatchId.toString()}`));
+}
 
+type PendingComment = {
+  id: string;
+  appId: string;
+  targetHash: string;
+  cidHash: string;
+  authorWallet: string;
+  cid: string;
+};
+
+/** Commits a group of pending comments for one app as a multi-leaf Merkle batch. */
+async function commitAppBatch(rows: PendingComment[]): Promise<number> {
+  if (rows.length === 0) return 0;
+
+  const appId = rows[0].appId;
   const keypair = loadCommitterKeypair();
   const programId = getProgramId();
   const rpc = defaultRpcUrl();
 
   if (!keypair || !programId) {
-    await prisma.protocolComment.update({
-      where: { id: commentId },
+    await prisma.protocolComment.updateMany({
+      where: { id: { in: rows.map((r) => r.id) } },
       data: { commitmentStatus: "indexed" },
     });
-    return;
+    return rows.length;
   }
+
+  const sorted = [...rows].sort((a, b) => a.id.localeCompare(b.id));
+  const commentIds = sorted.map((r) => r.id);
+  const onChainBatchId = batchIdFromCommentIds(commentIds);
+
+  const leafMetas: CommentLeafMeta[] = sorted.map((r) => ({
+    id: r.id,
+    appId: r.appId,
+    targetHash: r.targetHash,
+    cidHash: r.cidHash,
+    author: r.authorWallet,
+  }));
+  const leafBuffers = leafMetas.map(leafHashForComment);
+  const { root, layers } = buildMerkleTree(leafBuffers);
+  const merkleRootHex = root.toString("hex");
+  const treeIdHashHex = sha256Hex(`batch:${appId}:${onChainBatchId.toString()}`);
+
+  const manifestLeaves = leafMetas.map((meta, leafIndex) => ({
+    leafIndex,
+    leafHash: leafBuffers[leafIndex].toString("hex"),
+    commentId: meta.id,
+    cidHash: meta.cidHash,
+    targetHash: meta.targetHash,
+    author: meta.author,
+  }));
+
+  const { cid: manifestCid, cidHash: manifestCidHash } = await pinJsonObject(
+    "comment-protocol-batch-manifest.v1",
+    {
+      version: 1,
+      appId,
+      onChainBatchId: onChainBatchId.toString(),
+      merkleRoot: merkleRootHex,
+      treeIdHash: treeIdHashHex,
+      leafCount: sorted.length,
+      leaves: manifestLeaves,
+    },
+  );
 
   try {
     const connection = new Connection(rpc, "confirmed");
     const configPda = findConfigPda(programId);
-    const appRegistryPda = findAppRegistryPda(programId, configPda, row.appId);
-    const batchId = batchIdFromCommentId(commentId);
-    const commentBatchPda = findCommentBatchPda(programId, configPda, row.appId, batchId);
+    const appRegistryPda = findAppRegistryPda(programId, configPda, appId);
+    const commentBatchPda = findCommentBatchPda(programId, configPda, appId, onChainBatchId);
 
     const appAccount = await connection.getAccountInfo(appRegistryPda);
     if (appAccount?.data) {
       const batchAuthority = readAppBatchAuthority(Buffer.from(appAccount.data));
-      if (!batchAuthority) {
-        await prisma.protocolComment.update({
-          where: { id: commentId },
-          data: { commitmentStatus: "indexed" },
-        });
-        return;
-      }
-      if (!batchAuthority.equals(keypair.publicKey)) {
+      if (!batchAuthority?.equals(keypair.publicKey)) {
         console.error(
           "[committer] COMMITTER_KEYPAIR must match app default_batch_authority:",
-          batchAuthority.toBase58(),
+          batchAuthority?.toBase58() ?? "missing",
         );
-        await prisma.protocolComment.update({
-          where: { id: commentId },
+        await prisma.protocolComment.updateMany({
+          where: { id: { in: commentIds } },
           data: { commitmentStatus: "indexed" },
         });
-        return;
+        return 0;
       }
     }
 
     const existing = await connection.getAccountInfo(commentBatchPda);
     if (existing) {
-      await prisma.protocolComment.update({
-        where: { id: commentId },
-        data: {
-          commitmentStatus: "committed",
-          solanaRecordPubkey: commentBatchPda.toBase58(),
+      const batchRow = await prisma.protocolBatch.upsert({
+        where: { appId_onChainBatchId: { appId, onChainBatchId } },
+        create: {
+          appId,
+          onChainBatchId,
+          merkleRoot: merkleRootHex,
+          treeIdHash: treeIdHashHex,
+          manifestCid,
+          manifestCidHash,
+          leafCount: sorted.length,
+          solanaBatchPubkey: commentBatchPda.toBase58(),
         },
+        update: {},
       });
-      return;
-    }
 
-    const targetHashBytes = hexToBytes32(row.targetHash);
-    const cidHashBytes = cidToBytes32(row.cidHash);
-    const leafHash = createHash("sha256")
-      .update(
-        JSON.stringify({
-          id: commentId,
-          appId: row.appId,
-          targetHash: row.targetHash,
-          cidHash: row.cidHash,
-          author: row.authorWallet,
-        }),
-      )
-      .digest();
+      for (let i = 0; i < sorted.length; i++) {
+        await prisma.protocolComment.update({
+          where: { id: sorted[i].id },
+          data: {
+            commitmentStatus: "committed",
+            solanaRecordPubkey: commentBatchPda.toBase58(),
+            protocolBatchId: batchRow.id,
+            onChainBatchId,
+            leafIndex: i,
+            leafHash: leafBuffers[i].toString("hex"),
+            merkleRoot: merkleRootHex,
+            merkleProof: merkleProofForLeaf(layers, i),
+          },
+        });
+      }
+      return sorted.length;
+    }
 
     const ix = buildCommitBatchInstruction({
       programId,
@@ -126,11 +183,11 @@ export async function enqueueCommentCommit(commentId: string): Promise<void> {
       appRegistryPda,
       batchAuthority: keypair.publicKey,
       commentBatchPda,
-      batchId,
-      treeIdHash: targetHashBytes,
-      merkleRoot: new Uint8Array(leafHash),
-      manifestCidHash: cidHashBytes,
-      leafCount: 1,
+      batchId: onChainBatchId,
+      treeIdHash: treeIdHashForBatch(appId, onChainBatchId),
+      merkleRoot: new Uint8Array(root),
+      manifestCidHash: cidToBytes32(manifestCidHash),
+      leafCount: sorted.length,
     });
 
     const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash();
@@ -145,36 +202,87 @@ export async function enqueueCommentCommit(commentId: string): Promise<void> {
       skipPreflight: false,
     });
     await connection.confirmTransaction({ signature: sig, blockhash, lastValidBlockHeight }, "confirmed");
-
     const slot = await connection.getSlot("confirmed");
 
-    await prisma.protocolComment.update({
-      where: { id: commentId },
+    const batchRow = await prisma.protocolBatch.create({
       data: {
-        commitmentStatus: "committed",
-        solanaRecordPubkey: commentBatchPda.toBase58(),
+        appId,
+        onChainBatchId,
+        merkleRoot: merkleRootHex,
+        treeIdHash: treeIdHashHex,
+        manifestCid,
+        manifestCidHash,
+        leafCount: sorted.length,
         commitTxSignature: sig,
+        solanaBatchPubkey: commentBatchPda.toBase58(),
         onChainSlot: BigInt(slot),
       },
     });
+
+    for (let i = 0; i < sorted.length; i++) {
+      await prisma.protocolComment.update({
+        where: { id: sorted[i].id },
+        data: {
+          commitmentStatus: "committed",
+          solanaRecordPubkey: commentBatchPda.toBase58(),
+          commitTxSignature: sig,
+          onChainSlot: BigInt(slot),
+          protocolBatchId: batchRow.id,
+          onChainBatchId,
+          leafIndex: i,
+          leafHash: leafBuffers[i].toString("hex"),
+          merkleRoot: merkleRootHex,
+          merkleProof: merkleProofForLeaf(layers, i),
+        },
+      });
+    }
+
+    return sorted.length;
   } catch (err) {
-    console.error("[committer] commit_batch failed for", commentId, err);
-    await prisma.protocolComment.update({
-      where: { id: commentId },
+    console.error("[committer] multi-leaf commit_batch failed for app", appId, err);
+    await prisma.protocolComment.updateMany({
+      where: { id: { in: commentIds }, commitmentStatus: "pending" },
       data: { commitmentStatus: "indexed" },
     });
+    return 0;
   }
 }
 
-export async function processPendingCommits(limit = 20): Promise<number> {
+/**
+ * @deprecated Per-comment commits replaced by multi-leaf batching in processPendingCommits.
+ */
+export async function enqueueCommentCommit(_commentId: string): Promise<void> {
+  /* no-op — cron batches pending comments */
+}
+
+/** Collect pending comments, group by app, commit multi-leaf Merkle batches. */
+export async function processPendingCommits(limit = 100): Promise<number> {
   const pending = await prisma.protocolComment.findMany({
     where: { commitmentStatus: "pending" },
     orderBy: { createdAt: "asc" },
     take: limit,
-    select: { id: true },
+    select: {
+      id: true,
+      appId: true,
+      targetHash: true,
+      cidHash: true,
+      authorWallet: true,
+      cid: true,
+    },
   });
+
+  if (pending.length === 0) return 0;
+
+  const byApp = new Map<string, PendingComment[]>();
   for (const row of pending) {
-    await enqueueCommentCommit(row.id);
+    const group = byApp.get(row.appId) ?? [];
+    group.push(row);
+    byApp.set(row.appId, group);
   }
-  return pending.length;
+
+  let committed = 0;
+  for (const group of byApp.values()) {
+    committed += await commitAppBatch(group);
+  }
+  return committed;
 }

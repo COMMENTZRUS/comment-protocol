@@ -207,6 +207,49 @@ for (const [label, addr] of [
   }
 }
 
+{
+  const fakeWallet = "11111111111111111111111111111112";
+  const r = await fetchJson(`${CP}/api/v1/reputation/${fakeWallet}`);
+  record(
+    "Comment Protocol",
+    "GET /api/v1/reputation/:wallet",
+    r.status === 404 || r.ok,
+    r.status === 404 ? "404 for unknown wallet" : r.ok ? "OK" : `HTTP ${r.status}`,
+  );
+}
+
+{
+  const fakeHash = "b".repeat(64);
+  const r = await fetchJson(`${CP}/api/v1/target/${fakeHash}/intelligence?appId=topnews`);
+  record(
+    "Comment Protocol",
+    "GET /api/v1/target/:hash/intelligence",
+    r.ok && typeof r.json?.trustScore === "number",
+    r.ok ? `trustScore=${r.json?.trustScore}` : `HTTP ${r.status}`,
+  );
+}
+
+{
+  const r = await fetchJson(`${CP}/api/v1/trust/url?url=https://topnews.network/crypto`);
+  record(
+    "Comment Protocol",
+    "GET /api/v1/trust/url",
+    r.ok && typeof r.json?.targetHash === "string",
+    r.ok ? "OK" : `HTTP ${r.status}`,
+  );
+}
+
+{
+  const fakeWallet = "11111111111111111111111111111112";
+  const r = await fetchJson(`${CP}/api/v1/profile/${fakeWallet}`);
+  record(
+    "Comment Protocol",
+    "GET /api/v1/profile/:wallet",
+    r.ok && typeof r.json?.onChainProfileExists === "boolean",
+    r.ok ? "OK" : `HTTP ${r.status}`,
+  );
+}
+
 // --- Summary ---
 const passed = results.filter((r) => r.ok).length;
 const failed = results.filter((r) => !r.ok);

@@ -18,6 +18,6 @@ export async function GET(req: Request) {
     return cronAuthFailureResponse();
   }
 
-  const processed = await processPendingCommits(25);
+  const processed = await processPendingCommits(100);
   return NextResponse.json({ processed });
 }

@@ -46,6 +46,10 @@ export function normalizeTargetId(type: CommentTargetType, id: string): string {
   const trimmed = id.trim();
   if (type === "url") return normalizeUrlTarget(trimmed);
   if (type === "domain") return trimmed.toLowerCase().replace(/^www\./, "");
+  if (type === "solana_account" || type === "token_mint" || type === "nft_mint") {
+    return trimmed;
+  }
+  if (type === "transaction") return trimmed.toLowerCase();
   return trimmed;
 }
 

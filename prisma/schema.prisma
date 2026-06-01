@@ -13,6 +13,11 @@ model User {
   username   String?       @unique
   karma      Int           @default(0)
   walletAddress String?    @unique
+  humanityTier Int          @default(0)
+  protocolReputationScore Int @default(0)
+  categoryReputation Json?
+  onChainProfilePda String?
+  profileCidHash String?
   createdAt  DateTime      @default(now())
   memes      Meme[]
   comments   Comment[]
@@ -21,6 +26,7 @@ model User {
   protocolComments ProtocolComment[]
   protocolVotes    ProtocolCommentVote[]
   protocolReports  ProtocolReport[]
+  protocolCommunityNotes ProtocolCommunityNote[]
 
   @@index([username])
   @@index([walletAddress])
@@ -219,11 +225,19 @@ model ProtocolComment {
   solanaRecordPubkey String?
   commitTxSignature  String?
   onChainSlot        BigInt?
+  protocolBatchId    String?
+  protocolBatch      ProtocolBatch?        @relation(fields: [protocolBatchId], references: [id], onDelete: SetNull)
+  onChainBatchId     BigInt?
+  leafIndex          Int?
+  leafHash           String?
+  merkleRoot         String?
+  merkleProof        Json?
   hidden             Boolean             @default(false)
   createdAt        DateTime              @default(now())
   votes            ProtocolCommentVote[]
   reports          ProtocolReport[]
   moderationActions ProtocolModerationAction[]
+  communityNotes   ProtocolCommunityNote[]
 
   @@index([appId, targetHash])
   @@index([appId, createdAt])
@@ -232,6 +246,27 @@ model ProtocolComment {
   @@index([authorWallet])
   @@index([parentId])
   @@index([commitmentStatus])
+  @@index([protocolBatchId])
+}
+
+/// Multi-leaf Merkle batch committed on Solana (one on-chain tx per batch).
+model ProtocolBatch {
+  id                 String            @id @default(cuid())
+  appId              String
+  onChainBatchId     BigInt
+  merkleRoot         String
+  treeIdHash         String
+  manifestCid        String
+  manifestCidHash    String
+  leafCount          Int
+  commitTxSignature  String?
+  solanaBatchPubkey  String?
+  onChainSlot        BigInt?
+  createdAt          DateTime          @default(now())
+  comments           ProtocolComment[]
+
+  @@unique([appId, onChainBatchId])
+  @@index([appId])
 }
 
 model ProtocolReport {
@@ -259,6 +294,26 @@ model ProtocolModerationAction {
   createdAt  DateTime        @default(now())
 
   @@index([commentId])
+}
+
+/// Community Notes — LATENT (backend only, no product UI until Phase 3).
+model ProtocolCommunityNote {
+  id               String          @id @default(cuid())
+  appId            String
+  targetCommentId  String
+  comment          ProtocolComment @relation(fields: [targetCommentId], references: [id], onDelete: Cascade)
+  claimHash        String?
+  noteBody         String          @db.Text
+  sources          Json?
+  authorWallet     String
+  userId           String?
+  user             User?           @relation(fields: [userId], references: [id], onDelete: SetNull)
+  reputationWeight Int             @default(0)
+  status           String          @default("pending")
+  createdAt        DateTime        @default(now())
+
+  @@index([targetCommentId])
+  @@index([appId, status])
 }
 
 model ProtocolCommentVote {
