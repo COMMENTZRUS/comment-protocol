@@ -15,14 +15,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Checkout ecosystem contracts
+        id: contracts
+        continue-on-error: true
         uses: actions/checkout@v4
         with:
           repository: COMMENTZRUS/commentzrus-ecosystem-contracts
           path: .contracts
+          token: ${{ secrets.CONTRACTS_REPO_TOKEN || github.token }}
       - uses: actions/setup-node@v4
         with:
           node-version: 20
       - name: Set contracts path
+        if: steps.contracts.outcome == 'success'
         run: echo "COMMENTZRUS_CONTRACTS_DIR=${GITHUB_WORKSPACE}/.contracts" >> $GITHUB_ENV
       - name: Install
         run: npm ci
