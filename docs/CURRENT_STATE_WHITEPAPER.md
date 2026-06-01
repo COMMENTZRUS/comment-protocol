@@ -24,18 +24,22 @@ What works end-to-end today:
 - Signed comment creation with wallet message signatures
 - IPFS pinning via Pinata (with DB fallback disabled in production)
 - Postgres-backed threading, voting, and indexing
-- Periodic on-chain batch commitment via Vercel cron
-- CORS-locked API access for known origins
-- Authenticated cron and admin moderation hooks
+- Periodic on-chain **multi-leaf Merkle** batch commitment via Vercel cron (~5 min)
+- Proof endpoint: `GET /api/v1/comment/:id/proof`
+- Reputation passport: `GET /api/v1/reputation/:wallet` + `/passport/[wallet]`
+- Comment tipping (SOL/USDC) with optional app fee split to treasury wallet
+- Trust/sentiment APIs: `/api/v1/trust/url`, `/api/v1/trust/token`, target intelligence
+- Embeddable widget (`embed.js`) and publisher analytics dashboard
+- Browser extension v0.3.0 (trust badges, sort/filter)
+- Latent moderation backend (recommendation API, thread gates, appeals — **no UI**)
 
 What is **not** live yet:
 
-- `$COMMENT` token, staking, slashing, or rewards
-- Full on-chain `CommentRecord` / `UserProfile` creation from user transactions
-- Multi-leaf Merkle batches in production (code landed; deploy + migration pending)
+- `$COMMENT` token, on-chain staking, slashing, or emissions (see [PHASE4_TOKEN.md](./PHASE4_TOKEN.md))
+- Full on-chain `CommentRecord` / `UserProfile` creation from every user transaction
 - Permissionless app registration (factory-gated config creation)
-- Cross-app reputation portability in UX (API/schema in progress; see [ROADMAP.md](./ROADMAP.md))
-- Content moderation UI (Community Notes, lenses, appeals — **latent until Phase 3**)
+- Content moderation UI (Community Notes display, lenses, appeals — **latent** until `MODERATION_UI_ENABLED=true`)
+- LLM intelligence summaries (optional when `OPENAI_API_KEY` set; heuristic default)
 
 ---
 

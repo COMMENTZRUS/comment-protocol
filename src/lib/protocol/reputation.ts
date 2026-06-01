@@ -4,6 +4,7 @@ import { prisma } from "@/lib/prisma";
 export async function bumpReputationOnComment(
   userId: string | null | undefined,
   categoryTag: string | null,
+  opts?: { commentKind?: string },
 ): Promise<void> {
   if (!userId) return;
   const user = await prisma.user.findUnique({
@@ -21,12 +22,16 @@ export async function bumpReputationOnComment(
     categories[categoryTag] = (categories[categoryTag] ?? 0) + 1;
   }
 
+  const isAgent = opts?.commentKind === "agent";
+
   await prisma.user.update({
     where: { id: userId },
-    data: {
-      protocolReputationScore: { increment: 1 },
-      categoryReputation: categories,
-    },
+    data: isAgent
+      ? { agentReputationScore: { increment: 1 }, categoryReputation: categories }
+      : {
+          protocolReputationScore: { increment: 1 },
+          categoryReputation: categories,
+        },
   });
 }
 
@@ -46,6 +51,7 @@ export type ReputationPassport = {
   wallet: string;
   protocolReputationScore: number;
   humanityTier: number;
+  agentReputationScore: number;
   verifiedHuman: boolean;
   categoryReputation: Record<string, number>;
   commentCount: number;
@@ -62,6 +68,7 @@ export async function getReputationPassport(wallet: string): Promise<ReputationP
     where: { walletAddress: wallet },
     select: {
       protocolReputationScore: true,
+      agentReputationScore: true,
       humanityTier: true,
       categoryReputation: true,
       onChainProfilePda: true,
@@ -115,6 +122,7 @@ export async function getReputationPassport(wallet: string): Promise<ReputationP
   return {
     wallet,
     protocolReputationScore: user?.protocolReputationScore ?? 0,
+    agentReputationScore: user?.agentReputationScore ?? 0,
     humanityTier,
     verifiedHuman: humanityTier >= 1,
     categoryReputation,

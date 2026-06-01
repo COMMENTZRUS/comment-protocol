@@ -1,4 +1,5 @@
 import { prisma } from "@/lib/prisma";
+import { tryLlmTargetSummary } from "./intelligence-llm";
 
 export type TargetIntelligence = {
   targetHash: string;
@@ -111,6 +112,15 @@ export async function getTargetIntelligence(
     .slice(0, 5)
     .map((r) => r.body);
 
+  const heuristic = buildHeuristicSummary(commentCount, verifiedHumanCount, topBodies);
+  const llm =
+    (await tryLlmTargetSummary({
+      urlHint: targetHash.slice(0, 16),
+      commentCount,
+      verifiedHumanCount,
+      topBodies,
+    })) ?? null;
+
   return {
     targetHash,
     appId,
@@ -121,7 +131,7 @@ export async function getTargetIntelligence(
     trustScore: Math.min(100, trustScore),
     botRisk: botRiskFromRatio(humanRatio),
     sentiment: "unknown",
-    summary: buildHeuristicSummary(commentCount, verifiedHumanCount, topBodies),
+    summary: llm ?? heuristic,
     topArgumentsFor: [],
     topArgumentsAgainst: [],
     topCommunityNote: helpfulNote?.noteBody ?? null,

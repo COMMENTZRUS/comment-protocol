@@ -387,7 +387,7 @@ export async function ingestSignedComment(
 
 
 
-  void bumpReputationOnComment(opts.userId, categoryTag);
+  void bumpReputationOnComment(opts.userId, categoryTag, { commentKind });
 
 
 

@@ -186,7 +186,7 @@ GET /api/v1/target/:targetHash/intelligence?appId=topnews
 | Deliverable | Phase | UI | Status |
 |-------------|-------|-----|--------|
 | Target intelligence API (counts, scores) | 1 | — | 🟡 |
-| LLM-generated summaries | 2 | — | ⬜ |
+| LLM-generated summaries | 2 | — | 🟡 Optional OPENAI_API_KEY |
 | `GET /api/v1/trust/url?url=...` | 3 | — | ✅ |
 | `GET /api/v1/trust/token?mint=...` | 3 | — | ✅ |
 
@@ -226,8 +226,8 @@ GET /api/v1/target/:targetHash/intelligence?appId=topnews
 |---------|-------|--------|
 | Tip a comment (SOL, USDC) | 2 | ✅ |
 | Reward useful replies (reputable upvotes) | 2 | 🟡 Vote weighting in sort |
-| Creator rev share | 2 | ⬜ |
-| App fee split (splitter model) | 2 | ⬜ |
+| Creator rev share | 2 | 🟡 Tip fee split to treasury |
+| App fee split (splitter model) | 2 | 🟡 tipFeeBps + treasuryWallet |
 | Bounty threads | 3 | ⬜ |
 | Pay-to-pin | 3 | ⬜ |
 | Sponsored discussion | 3 | ⬜ |
@@ -383,7 +383,7 @@ Inspired by Bluesky/AT Protocol user agency model.
 | Agent comment type + disclosure metadata | 3 | 🟡 Ingest wired |
 | Agent DID/wallet/IPFS identity | 3 | 🟡 agentDid field |
 | Human-vs-agent label | 3 | 🟡 API field (no UI) |
-| Separate agent reputation | 3 | ⬜ |
+| Separate agent reputation | 3 | 🟡 agentReputationScore |
 | App permission scopes (allow/block agents) | 3 | 🟡 allowAgents in policy |
 
 ---

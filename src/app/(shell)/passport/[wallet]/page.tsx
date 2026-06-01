@@ -45,6 +45,9 @@ export default async function PassportPage({ params }: Props) {
         >
           {[
             { label: "Reputation", value: passport.protocolReputationScore },
+            ...(passport.agentReputationScore > 0
+              ? [{ label: "Agent reputation", value: passport.agentReputationScore }]
+              : []),
             { label: "Comments", value: passport.commentCount },
             { label: "Humanity tier", value: passport.humanityTier },
             { label: "Tips received", value: passport.tipsReceived },

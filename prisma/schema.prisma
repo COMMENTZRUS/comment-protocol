@@ -31,6 +31,8 @@ model User {
   protocolStakedClaims ProtocolStakedClaim[]
   protocolTipsSent ProtocolCommentTip[] @relation("TipFromUser")
   worldIdNullifier String? @unique
+  /// Separate reputation track for agent identities (Phase 3).
+  agentReputationScore Int @default(0)
 
   @@index([username])
   @@index([walletAddress])
