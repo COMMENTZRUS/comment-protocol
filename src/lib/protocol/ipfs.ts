@@ -13,20 +13,28 @@ export function computeSyntheticCid(json: string): string {
 async function pinWithPinata(json: string): Promise<string | null> {
   const jwt = process.env.IPFS_PINATA_JWT?.trim();
   if (!jwt) return null;
-  const res = await fetch("https://api.pinata.cloud/pinning/pinJSONToIPFS", {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${jwt}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      pinataContent: JSON.parse(json) as unknown,
-      pinataMetadata: { name: "comment-protocol-comment.v1" },
-    }),
-  });
-  if (!res.ok) return null;
-  const data = (await res.json()) as { IpfsHash?: string };
-  return typeof data.IpfsHash === "string" ? data.IpfsHash : null;
+  try {
+    const res = await fetch("https://api.pinata.cloud/pinning/pinJSONToIPFS", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${jwt}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        pinataContent: JSON.parse(json) as unknown,
+        pinataMetadata: { name: "comment-protocol-comment.v1" },
+      }),
+    });
+    if (!res.ok) {
+      console.warn("[ipfs] Pinata pin failed:", res.status, await res.text().catch(() => ""));
+      return null;
+    }
+    const data = (await res.json()) as { IpfsHash?: string };
+    return typeof data.IpfsHash === "string" ? data.IpfsHash : null;
+  } catch (err) {
+    console.warn("[ipfs] Pinata request error:", err);
+    return null;
+  }
 }
 
 export async function pinCommentObject(comment: CanonicalCommentV1): Promise<{

@@ -33,8 +33,11 @@ export function hexToBytes32(hex: string): Uint8Array {
   return out;
 }
 
+/** UTF-8 padded app id — matches on-chain `register_app` seeds (see post-deploy-init). */
 export function appIdToBytes32(appId: string): Uint8Array {
-  return hexToBytes32(createHash("sha256").update(appId, "utf8").digest("hex"));
+  const buf = Buffer.alloc(32);
+  buf.write(appId, 0, "utf8");
+  return new Uint8Array(buf);
 }
 
 export function cidToBytes32(cidHashHex: string): Uint8Array {

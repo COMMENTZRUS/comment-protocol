@@ -1,7 +1,22 @@
-import { Connection, Keypair, PublicKey, SystemProgram, Transaction } from "@solana/web3.js";
+import { createHash } from "node:crypto";
+import { Connection, Keypair, PublicKey, Transaction } from "@solana/web3.js";
 import bs58 from "bs58";
 import { prisma } from "@/lib/prisma";
-import { appIdToBytes32, cidToBytes32, hexToBytes32 } from "@/lib/protocol/category";
+import {
+  batchIdFromCommentId,
+  buildCommitBatchInstruction,
+  findAppRegistryPda,
+  findCommentBatchPda,
+  findConfigPda,
+} from "@/lib/protocol/anchor-instructions";
+import { cidToBytes32, hexToBytes32 } from "@/lib/protocol/category";
+
+function defaultRpcUrl(): string {
+  if (process.env.NODE_ENV === "production") {
+    return "https://api.mainnet-beta.solana.com";
+  }
+  return process.env.SOLANA_RPC_URL?.trim() || "https://api.devnet.solana.com";
+}
 
 function getProgramId(): PublicKey | null {
   const raw = process.env.COMMENT_PROTOCOL_PROGRAM_ID?.trim();
@@ -26,19 +41,17 @@ function loadCommitterKeypair(): Keypair | null {
   }
 }
 
-function findProgramAddress(seeds: (Buffer | Uint8Array)[], programId: PublicKey): PublicKey {
-  const [pda] = PublicKey.findProgramAddressSync(seeds, programId);
-  return pda;
-}
-
-/** MVP committer: records pending commitment metadata; full Anchor CPI when program is deployed. */
+/**
+ * Commits an indexed comment via `commit_batch` (single-leaf attestation).
+ * Requires COMMITTER_KEYPAIR = app `default_batch_authority` (deployer at register_app).
+ */
 export async function enqueueCommentCommit(commentId: string): Promise<void> {
   const row = await prisma.protocolComment.findUnique({ where: { id: commentId } });
   if (!row || row.commitmentStatus === "committed") return;
 
   const keypair = loadCommitterKeypair();
   const programId = getProgramId();
-  const rpc = process.env.SOLANA_RPC_URL?.trim() || "https://api.devnet.solana.com";
+  const rpc = defaultRpcUrl();
 
   if (!keypair || !programId) {
     await prisma.protocolComment.update({
@@ -50,39 +63,77 @@ export async function enqueueCommentCommit(commentId: string): Promise<void> {
 
   try {
     const connection = new Connection(rpc, "confirmed");
-    const appIdBytes = appIdToBytes32(row.appId);
+    const configPda = findConfigPda(programId);
+    const appRegistryPda = findAppRegistryPda(programId, row.appId);
+    const batchId = batchIdFromCommentId(commentId);
+    const commentBatchPda = findCommentBatchPda(programId, row.appId, batchId);
+
+    const appAccount = await connection.getAccountInfo(appRegistryPda);
+    if (appAccount?.data && appAccount.data.length >= 136) {
+      const batchAuthority = new PublicKey(appAccount.data.subarray(104, 136));
+      if (!batchAuthority.equals(keypair.publicKey)) {
+        console.error(
+          "[committer] COMMITTER_KEYPAIR must match app default_batch_authority:",
+          batchAuthority.toBase58(),
+        );
+        await prisma.protocolComment.update({
+          where: { id: commentId },
+          data: { commitmentStatus: "indexed" },
+        });
+        return;
+      }
+    }
+
+    const existing = await connection.getAccountInfo(commentBatchPda);
+    if (existing) {
+      await prisma.protocolComment.update({
+        where: { id: commentId },
+        data: {
+          commitmentStatus: "committed",
+          solanaRecordPubkey: commentBatchPda.toBase58(),
+        },
+      });
+      return;
+    }
+
     const targetHashBytes = hexToBytes32(row.targetHash);
     const cidHashBytes = cidToBytes32(row.cidHash);
-    const author = new PublicKey(row.authorWallet);
+    const leafHash = createHash("sha256")
+      .update(
+        JSON.stringify({
+          id: commentId,
+          appId: row.appId,
+          targetHash: row.targetHash,
+          cidHash: row.cidHash,
+          author: row.authorWallet,
+        }),
+      )
+      .digest();
 
-    const recordPda = findProgramAddress(
-      [
-        Buffer.from("comment"),
-        Buffer.from(appIdBytes),
-        Buffer.from(targetHashBytes),
-        Buffer.from(cidHashBytes),
-        author.toBuffer(),
-      ],
+    const ix = buildCommitBatchInstruction({
       programId,
-    );
+      configPda,
+      appRegistryPda,
+      batchAuthority: keypair.publicKey,
+      commentBatchPda,
+      batchId,
+      treeIdHash: targetHashBytes,
+      merkleRoot: new Uint8Array(leafHash),
+      manifestCidHash: cidHashBytes,
+      leafCount: 1,
+    });
 
     const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash();
     const tx = new Transaction({
       feePayer: keypair.publicKey,
       blockhash,
       lastValidBlockHeight,
-    });
-
-    tx.add(
-      SystemProgram.transfer({
-        fromPubkey: keypair.publicKey,
-        toPubkey: recordPda,
-        lamports: 1,
-      }),
-    );
-
+    }).add(ix);
     tx.sign(keypair);
-    const sig = await connection.sendRawTransaction(tx.serialize());
+
+    const sig = await connection.sendRawTransaction(tx.serialize(), {
+      skipPreflight: false,
+    });
     await connection.confirmTransaction({ signature: sig, blockhash, lastValidBlockHeight }, "confirmed");
 
     const slot = await connection.getSlot("confirmed");
@@ -91,13 +142,13 @@ export async function enqueueCommentCommit(commentId: string): Promise<void> {
       where: { id: commentId },
       data: {
         commitmentStatus: "committed",
-        solanaRecordPubkey: recordPda.toBase58(),
+        solanaRecordPubkey: commentBatchPda.toBase58(),
         commitTxSignature: sig,
         onChainSlot: BigInt(slot),
       },
     });
   } catch (err) {
-    console.error("[committer] failed for", commentId, err);
+    console.error("[committer] commit_batch failed for", commentId, err);
     await prisma.protocolComment.update({
       where: { id: commentId },
       data: { commitmentStatus: "indexed" },

@@ -29,8 +29,11 @@ Required env vars (see `.env.example`):
 
 - `DATABASE_URL`, `NEXT_PUBLIC_PRIVY_APP_ID`, `PRIVY_APP_SECRET`
 - `IPFS_PINATA_JWT`, `CORS_ALLOWED_ORIGINS`
-- `SOLANA_RPC_URL`, `COMMENT_PROTOCOL_PROGRAM_ID`, `COMMITTER_KEYPAIR`
+- `SOLANA_RPC_URL` — production: `https://api.mainnet-beta.solana.com` (Helius/QuickNode recommended at scale)
+- `COMMENT_PROTOCOL_PROGRAM_ID` — `6T9t151KH4VKSVhPkmDmPp8vbqBe7Wyd8YEXnNkFZXGA`
+- `COMMITTER_KEYPAIR` — **must be the deployer wallet** used at `register_app` (`default_batch_authority` on chain)
 - `COMMITTER_CRON_SECRET` (Vercel cron hits `/api/cron/committer`)
+- `IPFS_PINATA_JWT` — real IPFS CIDs in production; set `PROTOCOL_IPFS_SYNTHETIC_FALLBACK=false` once Pinata works
 - `PROTOCOL_ADMIN_DIDS`
 
 ## TopNews (Vercel)
