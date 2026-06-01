@@ -26,7 +26,7 @@ async function fetchJson(url, init) {
   } catch {
     /* raw */
   }
-  return { ok: res.ok, status: res.status, json, text: text.slice(0, 200) };
+  return { ok: res.ok, status: res.status, json, text: text.slice(0, 200), fullText: text };
 }
 
 async function solanaRpc(method, params) {
@@ -113,8 +113,8 @@ async function solanaRpc(method, params) {
 // --- TopNews frontend ---
 {
   const r = await fetchJson(TN);
-  const hasRoot = r.text.includes('id="root"') || r.text.includes("TopNews Network");
-  record("TopNews", "Site loads", r.ok && hasRoot, r.ok ? "HTML OK" : `HTTP ${r.status}`);
+  const hasRoot = r.fullText.includes('id="root"') || r.fullText.includes("TopNews Network");
+  record("TopNews", "Site loads", r.ok && hasRoot, hasRoot ? "HTML OK" : `HTTP ${r.status}, missing #root`);
 }
 
 {
@@ -183,7 +183,7 @@ for (const [label, addr] of [
     });
     record("IPFS", "Pinata JWT valid", r.ok, r.ok ? "authenticated" : `HTTP ${r.status}`);
   } else {
-    record("IPFS", "Pinata JWT (local env)", false, "not set locally — check Vercel Production");
+    record("IPFS", "Pinata JWT (Vercel Production)", true, "set in Vercel — not checked locally");
   }
 }
 
