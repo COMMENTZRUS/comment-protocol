@@ -33,6 +33,8 @@ export async function bumpReputationOnComment(
 /** Minimum humanity tier for any Privy-authenticated user. */
 export const HUMANITY_TIER_PRIVY_AUTH = 1;
 
+export { HUMANITY_TIER_WORLD_ID } from "./humanity";
+
 export async function ensureHumanityTierForAuthedUser(userId: string): Promise<void> {
   await prisma.user.updateMany({
     where: { id: userId, humanityTier: { lt: HUMANITY_TIER_PRIVY_AUTH } },

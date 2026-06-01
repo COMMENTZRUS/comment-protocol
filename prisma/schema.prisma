@@ -27,6 +27,8 @@ model User {
   protocolVotes    ProtocolCommentVote[]
   protocolReports  ProtocolReport[]
   protocolCommunityNotes ProtocolCommunityNote[]
+  protocolTipsSent ProtocolCommentTip[] @relation("TipFromUser")
+  worldIdNullifier String? @unique
 
   @@index([username])
   @@index([walletAddress])
@@ -192,8 +194,13 @@ model ProtocolApp {
   id        String             @id
   name      String
   policyCid String?
+  tippingEnabled Boolean        @default(true)
+  tipFeeBps Int                  @default(0)
+  /// Latent moderation policy JSON — no UI until Phase 3.
+  moderationPolicyJson Json?
   createdAt DateTime           @default(now())
   comments  ProtocolComment[]
+  tips      ProtocolCommentTip[]
 }
 
 /// Signed, content-addressed comments per whitepaper §5–§8 (indexer-backed MVP).
@@ -238,6 +245,7 @@ model ProtocolComment {
   reports          ProtocolReport[]
   moderationActions ProtocolModerationAction[]
   communityNotes   ProtocolCommunityNote[]
+  tips             ProtocolCommentTip[]
 
   @@index([appId, targetHash])
   @@index([appId, createdAt])
@@ -314,6 +322,29 @@ model ProtocolCommunityNote {
 
   @@index([targetCommentId])
   @@index([appId, status])
+}
+
+/// SOL/USDC tips on protocol comments (Phase 2).
+model ProtocolCommentTip {
+  id              String          @id @default(cuid())
+  appId           String
+  app             ProtocolApp     @relation(fields: [appId], references: [id], onDelete: Cascade)
+  commentId       String
+  comment         ProtocolComment @relation(fields: [commentId], references: [id], onDelete: Cascade)
+  fromWallet      String
+  toWallet        String
+  fromUserId      String?
+  fromUser        User?           @relation("TipFromUser", fields: [fromUserId], references: [id], onDelete: SetNull)
+  mint            String          @default("SOL")
+  amountLamports  BigInt?
+  amountMicroUsdc BigInt?
+  txSignature     String          @unique
+  appFeeBps       Int             @default(0)
+  createdAt       DateTime        @default(now())
+
+  @@index([commentId])
+  @@index([toWallet])
+  @@index([appId, createdAt])
 }
 
 model ProtocolCommentVote {

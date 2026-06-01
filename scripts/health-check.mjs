@@ -219,13 +219,57 @@ for (const [label, addr] of [
 }
 
 {
+  const r = await fetchJson(`${CP}/api/v1/apps/topnews/analytics?days=7`);
+  record(
+    "Comment Protocol",
+    "GET /api/v1/apps/:appId/analytics",
+    r.ok && r.json?.appId === "topnews",
+    r.ok ? `${r.json?.totalComments ?? 0} comments` : `HTTP ${r.status}`,
+  );
+}
+
+{
+  const r = await fetchJson(`${CP}/api/v1/apps/topnews/policy`);
+  record(
+    "Comment Protocol",
+    "GET /api/v1/apps/:appId/policy",
+    r.ok && typeof r.json?.tippingEnabled === "boolean",
+    r.ok ? `feeBps=${r.json?.tipFeeBps}` : `HTTP ${r.status}`,
+  );
+}
+
+{
+  const r = await fetchJson(`${CP}/api/v1/comment/nonexistent-id/tip`);
+  record(
+    "Comment Protocol",
+    "GET /api/v1/comment/:id/tip",
+    r.status === 404,
+    r.status === 404 ? "404 for missing comment" : `HTTP ${r.status}`,
+  );
+}
+
+{
   const fakeHash = "b".repeat(64);
   const r = await fetchJson(`${CP}/api/v1/target/${fakeHash}/intelligence?appId=topnews`);
   record(
     "Comment Protocol",
     "GET /api/v1/target/:hash/intelligence",
     r.ok && typeof r.json?.trustScore === "number",
-    r.ok ? `trustScore=${r.json?.trustScore}` : `HTTP ${r.status}`,
+    r.ok ? `summary=${r.json?.summary ? "yes" : "null"}` : `HTTP ${r.status}`,
+  );
+}
+
+{
+  const r = await fetch(`${CP}/api/v1/humanity/worldid/confirm`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({}),
+  });
+  record(
+    "Comment Protocol",
+    "POST /api/v1/humanity/worldid/confirm (no auth)",
+    r.status === 401,
+    r.status === 401 ? "unauthorized" : `HTTP ${r.status}`,
   );
 }
 

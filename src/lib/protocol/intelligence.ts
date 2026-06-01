@@ -10,16 +10,35 @@ export type TargetIntelligence = {
   trustScore: number;
   botRisk: "low" | "medium" | "high";
   sentiment: "unknown";
-  summary: null;
+  summary: string | null;
   topArgumentsFor: string[];
   topArgumentsAgainst: string[];
   topCommunityNote: string | null;
+  tipCount: number;
 };
 
 function botRiskFromRatio(ratio: number): "low" | "medium" | "high" {
   if (ratio >= 0.6) return "low";
   if (ratio >= 0.3) return "medium";
   return "high";
+}
+
+function excerpt(body: string, max = 120): string {
+  const t = body.trim().replace(/\s+/g, " ");
+  return t.length <= max ? t : `${t.slice(0, max - 1)}…`;
+}
+
+function buildHeuristicSummary(
+  commentCount: number,
+  verifiedHumanCount: number,
+  topBodies: string[],
+): string | null {
+  if (commentCount === 0) return null;
+  const humanPct = Math.round((verifiedHumanCount / commentCount) * 100);
+  const themes = topBodies.slice(0, 3).map((b) => excerpt(b, 80));
+  const themePart =
+    themes.length > 0 ? ` Recent comments mention: ${themes.join(" · ")}.` : "";
+  return `${commentCount} comment${commentCount === 1 ? "" : "s"}, ${humanPct}% from verified humans.${themePart}`;
 }
 
 export async function getTargetIntelligence(
@@ -29,11 +48,16 @@ export async function getTargetIntelligence(
   const rows = await prisma.protocolComment.findMany({
     where: { appId, targetHash, hidden: false },
     select: {
+      id: true,
+      body: true,
       upvotes: true,
       downvotes: true,
+      score: true,
       user: { select: { humanityTier: true, protocolReputationScore: true } },
       authorWallet: true,
     },
+    orderBy: [{ score: "desc" }, { createdAt: "desc" }],
+    take: 200,
   });
 
   const commentCount = rows.length;
@@ -63,6 +87,14 @@ export async function getTargetIntelligence(
     reputationWeightedScore * 0.5 + humanRatio * 50 + (commentCount > 0 ? 10 : 0),
   );
 
+  const commentIds = rows.map((r) => r.id);
+  const tipCount =
+    commentIds.length === 0
+      ? 0
+      : await prisma.protocolCommentTip.count({
+          where: { commentId: { in: commentIds } },
+        });
+
   const helpfulNote = await prisma.protocolCommunityNote.findFirst({
     where: {
       appId,
@@ -72,6 +104,12 @@ export async function getTargetIntelligence(
     orderBy: { reputationWeight: "desc" },
     select: { noteBody: true },
   });
+
+  const topBodies = rows
+    .slice()
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 5)
+    .map((r) => r.body);
 
   return {
     targetHash,
@@ -83,9 +121,10 @@ export async function getTargetIntelligence(
     trustScore: Math.min(100, trustScore),
     botRisk: botRiskFromRatio(humanRatio),
     sentiment: "unknown",
-    summary: null,
+    summary: buildHeuristicSummary(commentCount, verifiedHumanCount, topBodies),
     topArgumentsFor: [],
     topArgumentsAgainst: [],
     topCommunityNote: helpfulNote?.noteBody ?? null,
+    tipCount,
   };
 }
