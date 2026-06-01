@@ -11,6 +11,11 @@ export type CommentNode = {
   authorUsername: string | null;
   authorUserId: string;
   score: number;
+  humanityTier?: number;
+  authorReputation?: number;
+  commitmentStatus?: string;
+  verifiedOnChain?: boolean;
+  onChainBatchId?: string | null;
   children: CommentNode[];
 };
 
@@ -45,6 +50,8 @@ export function buildCommentTree(rows: Row[], now = new Date()): CommentNode[] {
       authorUsername: row.user.username ?? null,
       authorUserId: row.userId,
       score: row.score,
+      humanityTier: row.user.humanityTier ?? 0,
+      authorReputation: row.user.protocolReputationScore ?? 0,
       children: [],
     });
   }
