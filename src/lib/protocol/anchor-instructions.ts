@@ -17,6 +17,19 @@ export function appIdToOnChainBytes(appId: string): Uint8Array {
   return new Uint8Array(buf);
 }
 
+/** Anchor account data offset for `AppRegistry.default_batch_authority` (after 8-byte discriminator). */
+export const APP_REGISTRY_BATCH_AUTHORITY_OFFSET = 8 + 32 + 32 + 32;
+
+export function readAppBatchAuthority(appAccountData: Buffer): PublicKey | null {
+  if (appAccountData.length < APP_REGISTRY_BATCH_AUTHORITY_OFFSET + 32) return null;
+  return new PublicKey(
+    appAccountData.subarray(
+      APP_REGISTRY_BATCH_AUTHORITY_OFFSET,
+      APP_REGISTRY_BATCH_AUTHORITY_OFFSET + 32,
+    ),
+  );
+}
+
 export function findConfigPda(programId: PublicKey): PublicKey {
   return PublicKey.findProgramAddressSync([Buffer.from("config")], programId)[0];
 }

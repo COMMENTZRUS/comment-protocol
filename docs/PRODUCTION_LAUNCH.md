@@ -58,6 +58,28 @@ bash scripts/deploy-mainnet.sh devnet   # then mainnet
 - Allow origins: `topnews.network`, `commentprotocol.com`, localhost
 - Enable Solana embedded wallets on both apps
 
+## Production hardening checklist
+
+- [ ] `COMMITTER_KEYPAIR` = deployer wallet (`6Zcv...`) used at `register_app` — **not** a separate committer wallet
+- [ ] `SOLANA_RPC_URL` = mainnet (Helius/QuickNode recommended at scale)
+- [ ] `IPFS_PINATA_JWT` set → set `PROTOCOL_IPFS_SYNTHETIC_FALLBACK=false`
+- [ ] Vercel cron `/api/cron/committer` runs every 5 min (`vercel.json`)
+- [ ] Preview (`testing` branch): devnet RPC + copy `PRIVY_APP_SECRET` / `COMMITTER_CRON_SECRET` from Production in UI
+
+```bash
+node scripts/verify-production.mjs
+```
+
+## Sync Josh/Jon shared workspace
+
+After pushing `COMMENTZRUS/*`:
+
+```powershell
+.\scripts\sync-shared-workspace.ps1
+```
+
+Repos live under `C:\Users\pm\dev-testing` on branch `testing`.
+
 ## Smoke test
 
 1. Open `/degen/item/:id` on TopNews — post comment (Privy Solana sign)
@@ -65,3 +87,4 @@ bash scripts/deploy-mainnet.sh devnet   # then mainnet
 3. Vote on comment — score updates
 4. Category `/degen/comments` lists recent protocol comments
 5. User profile unified comments includes protocol entries
+6. Wait for committer cron (~5 min) or call `GET /api/cron/committer` with `Authorization: Bearer $COMMITTER_CRON_SECRET`

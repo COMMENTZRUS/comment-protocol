@@ -10,6 +10,16 @@ export function computeSyntheticCid(json: string): string {
   return `bafy${digest.slice(0, 59)}`;
 }
 
+/** Synthetic CIDs are indexer-local and never resolve on public gateways. */
+export function isSyntheticCid(cid: string): boolean {
+  return cid.startsWith("bafy") && cid.length >= 60 && /^bafy[a-f0-9]+$/.test(cid);
+}
+
+const IPFS_GATEWAYS = [
+  (cid: string) => `https://gateway.pinata.cloud/ipfs/${cid}`,
+  (cid: string) => `https://ipfs.io/ipfs/${cid}`,
+];
+
 async function pinWithPinata(json: string): Promise<string | null> {
   const jwt = process.env.IPFS_PINATA_JWT?.trim();
   if (!jwt) return null;
@@ -37,6 +47,24 @@ async function pinWithPinata(json: string): Promise<string | null> {
   }
 }
 
+async function fetchJsonFromGateways(cid: string): Promise<string | null> {
+  if (isSyntheticCid(cid)) return null;
+  for (const urlFor of IPFS_GATEWAYS) {
+    try {
+      const res = await fetch(urlFor(cid), {
+        headers: { Accept: "application/json" },
+        signal: AbortSignal.timeout(12_000),
+      });
+      if (!res.ok) continue;
+      const text = await res.text();
+      if (text.trim()) return text;
+    } catch {
+      /* try next gateway */
+    }
+  }
+  return null;
+}
+
 export async function pinCommentObject(comment: CanonicalCommentV1): Promise<{
   cid: string;
   cidHash: string;
@@ -48,7 +76,13 @@ export async function pinCommentObject(comment: CanonicalCommentV1): Promise<{
     process.env.PROTOCOL_IPFS_SYNTHETIC_FALLBACK === "true" ||
     process.env.PROTOCOL_IPFS_SYNTHETIC_FALLBACK === "1";
   const isProd = process.env.NODE_ENV === "production";
-  if (isProd && !externalCid && !allowSynthetic) {
+  const hasPinata = Boolean(process.env.IPFS_PINATA_JWT?.trim());
+  if (isProd && !externalCid && !allowSynthetic && hasPinata) {
+    throw new Error(
+      "IPFS pinning failed (Pinata JWT set but pin rejected; check quota or payload)",
+    );
+  }
+  if (isProd && !externalCid && !allowSynthetic && !hasPinata) {
     throw new Error(
       "IPFS pinning required in production (set IPFS_PINATA_JWT or PROTOCOL_IPFS_SYNTHETIC_FALLBACK=true)",
     );
@@ -67,12 +101,30 @@ export async function pinCommentObject(comment: CanonicalCommentV1): Promise<{
 
 export async function fetchCommentObjectByCid(cid: string): Promise<CanonicalCommentV1 | null> {
   const row = await prisma.protocolIpfsBlob.findUnique({ where: { cid } });
-  if (!row) return null;
-  try {
-    return JSON.parse(row.json) as CanonicalCommentV1;
-  } catch {
-    return null;
+  if (row) {
+    try {
+      return JSON.parse(row.json) as CanonicalCommentV1;
+    } catch {
+      return null;
+    }
   }
+
+  const gatewayJson = await fetchJsonFromGateways(cid);
+  if (gatewayJson) {
+    try {
+      const parsed = JSON.parse(gatewayJson) as CanonicalCommentV1;
+      await prisma.protocolIpfsBlob.upsert({
+        where: { cid },
+        create: { cid, cidHash: cidHashFromCid(cid), json: gatewayJson },
+        update: { cidHash: cidHashFromCid(cid), json: gatewayJson },
+      });
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
 }
 
 export function verifyCidHash(cid: string, expectedHash: string): boolean {

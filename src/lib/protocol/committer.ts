@@ -8,14 +8,17 @@ import {
   findAppRegistryPda,
   findCommentBatchPda,
   findConfigPda,
+  readAppBatchAuthority,
 } from "@/lib/protocol/anchor-instructions";
 import { cidToBytes32, hexToBytes32 } from "@/lib/protocol/category";
 
 function defaultRpcUrl(): string {
+  const configured = process.env.SOLANA_RPC_URL?.trim();
+  if (configured) return configured;
   if (process.env.NODE_ENV === "production") {
     return "https://api.mainnet-beta.solana.com";
   }
-  return process.env.SOLANA_RPC_URL?.trim() || "https://api.devnet.solana.com";
+  return "https://api.devnet.solana.com";
 }
 
 function getProgramId(): PublicKey | null {
@@ -69,8 +72,15 @@ export async function enqueueCommentCommit(commentId: string): Promise<void> {
     const commentBatchPda = findCommentBatchPda(programId, row.appId, batchId);
 
     const appAccount = await connection.getAccountInfo(appRegistryPda);
-    if (appAccount?.data && appAccount.data.length >= 136) {
-      const batchAuthority = new PublicKey(appAccount.data.subarray(104, 136));
+    if (appAccount?.data) {
+      const batchAuthority = readAppBatchAuthority(Buffer.from(appAccount.data));
+      if (!batchAuthority) {
+        await prisma.protocolComment.update({
+          where: { id: commentId },
+          data: { commitmentStatus: "indexed" },
+        });
+        return;
+      }
       if (!batchAuthority.equals(keypair.publicKey)) {
         console.error(
           "[committer] COMMITTER_KEYPAIR must match app default_batch_authority:",
