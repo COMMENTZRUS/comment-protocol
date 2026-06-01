@@ -396,6 +396,28 @@ for (const [label, addr] of [
   );
 }
 
+{
+  const fakeHash = "f".repeat(64);
+  const r = await fetchJson(`${CP}/api/v1/target/${fakeHash}/notes?appId=topnews`);
+  record(
+    "Comment Protocol",
+    "GET /api/v1/target/:hash/notes",
+    r.ok && Array.isArray(r.json?.notes),
+    r.ok ? `${(r.json?.notes ?? []).length} notes` : `HTTP ${r.status}`,
+  );
+}
+
+{
+  const r = await fetch(`${CP}/humanity`);
+  const html = await r.text();
+  record(
+    "Comment Protocol",
+    "GET /humanity",
+    r.ok && html.includes("Verify humanity"),
+    r.ok ? "page OK" : `HTTP ${r.status}`,
+  );
+}
+
 // --- Summary ---
 const passed = results.filter((r) => r.ok).length;
 const failed = results.filter((r) => !r.ok);

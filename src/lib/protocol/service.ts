@@ -9,6 +9,7 @@ import { attachSignature } from "./canonical-comment";
 import { categoryTagFromTargetId } from "./category";
 
 import { bumpReputationOnComment } from "./reputation";
+import { maybeBumpWalletAgedTier } from "./wallet-aged-tier";
 
 import type { TrustEnrichedNode } from "./thread-sort";
 import { filterCommentTree, sortCommentTree, type ThreadFilter, type ThreadSort } from "./thread-sort";
@@ -73,6 +74,8 @@ export type ProtocolCommentTreeNode = {
 
   agentDid: string | null;
 
+  hasActiveStake: boolean;
+
   createdAt: string;
 
   replies: ProtocolCommentTreeNode[];
@@ -129,7 +132,7 @@ type CommentRow = {
 
 
 
-async function rowToNode(row: CommentRow): Promise<ProtocolCommentTreeNode> {
+async function rowToNode(row: CommentRow, stakedIds?: Set<string>): Promise<ProtocolCommentTreeNode> {
 
   return {
 
@@ -175,6 +178,8 @@ async function rowToNode(row: CommentRow): Promise<ProtocolCommentTreeNode> {
 
     agentDid: row.agentDid ?? null,
 
+    hasActiveStake: stakedIds?.has(row.id) ?? false,
+
     createdAt: row.createdAt.toISOString(),
 
     replies: [],
@@ -185,13 +190,13 @@ async function rowToNode(row: CommentRow): Promise<ProtocolCommentTreeNode> {
 
 
 
-async function buildTree(rows: CommentRow[]): Promise<ProtocolCommentTreeNode[]> {
+async function buildTree(rows: CommentRow[], stakedIds?: Set<string>): Promise<ProtocolCommentTreeNode[]> {
 
   const map = new Map<string, ProtocolCommentTreeNode>();
 
   for (const row of rows) {
 
-    map.set(row.id, await rowToNode(row));
+    map.set(row.id, await rowToNode(row, stakedIds));
 
   }
 
@@ -388,8 +393,7 @@ export async function ingestSignedComment(
 
 
   void bumpReputationOnComment(opts.userId, categoryTag, { commentKind });
-
-
+  void maybeBumpWalletAgedTier(opts.userId, signed.author);
 
   return { id: row.id, cid, targetHash: expectedTargetHash };
 
@@ -453,7 +457,16 @@ export async function getThreadByTargetHash(
 
   }
 
-  const tree = (await buildTree(filteredRows)) as TrustEnrichedNode[];
+  const staked = await prisma.protocolStakedClaim.findMany({
+    where: {
+      commentId: { in: filteredRows.map((r) => r.id) },
+      status: "active",
+    },
+    select: { commentId: true },
+  });
+  const stakedIds = new Set(staked.map((s) => s.commentId));
+
+  const tree = (await buildTree(filteredRows, stakedIds)) as TrustEnrichedNode[];
 
   const filtered = filterCommentTree(tree, filter);
 

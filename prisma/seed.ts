@@ -27,6 +27,11 @@ async function main() {
     update: { name: "Comment Protocol" },
   });
   await prisma.protocolApp.upsert({
+    where: { id: "extension" },
+    create: { id: "extension", name: "Browser Extension", tippingEnabled: true },
+    update: { name: "Browser Extension" },
+  });
+  await prisma.protocolApp.upsert({
     where: { id: "ratemyvideo" },
     create: { id: "ratemyvideo", name: "RateMyVideo" },
     update: { name: "RateMyVideo" },
