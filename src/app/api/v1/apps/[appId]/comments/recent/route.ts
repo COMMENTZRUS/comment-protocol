@@ -32,6 +32,8 @@ export async function GET(
 
   const limit = Number(req.nextUrl.searchParams.get("limit") ?? "30");
 
+  const sort = req.nextUrl.searchParams.get("sort")?.trim() as "newest" | "reputation" | undefined;
+
 
 
   const comments = await getRecentComments({
@@ -44,11 +46,13 @@ export async function GET(
 
     limit: Number.isFinite(limit) ? limit : 30,
 
+    sort: sort === "reputation" ? "reputation" : "newest",
+
   });
 
 
 
-  return withV1Cors(NextResponse.json({ appId, comments }), origin);
+  return withV1Cors(NextResponse.json({ appId, sort: sort ?? "newest", comments }), origin);
 
 }
 

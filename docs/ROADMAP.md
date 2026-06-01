@@ -521,14 +521,14 @@ Product people can understand. Trust UX yes; moderation UI no.
 
 | # | Item | Moderation? | Status |
 |---|------|-------------|--------|
-| 1 | Reputation-weighted sorting | No | 🟡 API (`sort=reputation` default) |
-| 2 | Verified-human comments filter | No | 🟡 API (`filter=verified_human`) |
+| 1 | Reputation-weighted sorting | No | 🟡 API + TopNews item threads |
+| 2 | Verified-human comments filter | No | 🟡 API + TopNews item threads |
 | 3 | Comment tipping (SOL/USDC) | No | ⬜ |
 | 4 | Community Notes backend | **LATENT** | 🟡 Schema + API |
-| 5 | Top commenter profiles | No | ⬜ |
+| 5 | Top commenter profiles | No | 🟡 `/api/v1/apps/:appId/top-commenters` |
 | 6 | App-level moderation policies | **LATENT** — config only | ⬜ |
-| 7 | Publisher dashboard (analytics) | No mod panel | ⬜ |
-| 8 | Embeddable widget | No | ⬜ |
+| 7 | Publisher dashboard (analytics) | No mod panel | 🟡 API + `/publisher` page |
+| 8 | Embeddable widget | No | 🟡 `embed.js` + `/embed/protocol` |
 | 9 | Token + wallet target types | No | 🟡 Server types expanded |
 | 10 | World ID / PoH tier 3 | No | ⬜ |
 

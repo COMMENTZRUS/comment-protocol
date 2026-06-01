@@ -595,11 +595,15 @@ export async function getRecentComments(input: {
 
   limit?: number;
 
+  sort?: "newest" | "reputation";
+
 }) {
 
   const page = input.page ?? 0;
 
   const limit = Math.min(input.limit ?? 30, 100);
+
+  const sort = input.sort ?? "newest";
 
   const where = {
 
@@ -615,21 +619,29 @@ export async function getRecentComments(input: {
 
 
 
+  const fetchLimit = sort === "reputation" ? Math.min(limit * 4, 200) : limit;
+
   const rows = await prisma.protocolComment.findMany({
 
     where,
 
     orderBy: { createdAt: "desc" },
 
-    skip: page * limit,
+    skip: sort === "newest" ? page * limit : 0,
 
-    take: limit,
+    take: sort === "newest" ? limit : fetchLimit,
+
+    include: {
+
+      user: { select: { humanityTier: true, protocolReputationScore: true } },
+
+    },
 
   });
 
 
 
-  return Promise.all(
+  const mapped = await Promise.all(
 
     rows.map(async (row) => ({
 
@@ -659,9 +671,43 @@ export async function getRecentComments(input: {
 
       category: row.categoryTag ?? "Crypto",
 
+      commitmentStatus: row.commitmentStatus,
+
+      verifiedOnChain: row.commitmentStatus === "committed",
+
+      humanityTier: row.user?.humanityTier ?? 0,
+
+      authorReputation: row.user?.protocolReputationScore ?? 0,
+
+      onChainBatchId: row.onChainBatchId?.toString() ?? null,
+
     })),
 
   );
+
+
+
+  if (sort === "reputation") {
+
+    mapped.sort(
+
+      (a, b) =>
+
+        (b.authorReputation ?? 0) - (a.authorReputation ?? 0) ||
+
+        b.points - a.points ||
+
+        new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+
+    );
+
+    return mapped.slice(page * limit, page * limit + limit);
+
+  }
+
+
+
+  return mapped;
 
 }
 
