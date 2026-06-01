@@ -20,8 +20,8 @@ foreach ($r in $repos) {
   Write-Host "=== $($r.Name) ($($r.Branch)) ==="
   Push-Location $path
   git fetch origin
-  git checkout $r.Branch 2>$null
-  if ($LASTEXITCODE -ne 0) { git checkout -b $r.Branch "origin/$($r.Branch)" }
+  git checkout $r.Branch 2>&1 | Out-Null
+  if ($LASTEXITCODE -ne 0) { git checkout -b $r.Branch "origin/$($r.Branch)" 2>&1 | Out-Null }
   git pull origin $r.Branch
   Pop-Location
 }
