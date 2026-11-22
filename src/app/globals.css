@@ -894,8 +894,23 @@ body {
   text-transform: uppercase;
 }
 
-.hall-of-fame img {
+.hall-of-fame-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-rows: repeat(2, auto);
+  gap: 1rem;
+  width: 100%;
+  align-items: start;
+}
+
+.hall-of-fame-grid img {
   display: block;
-  width: min(100%, 920px);
+  width: 100%;
   height: auto;
+}
+
+@media (max-width: 720px) {
+  .hall-of-fame-grid {
+    grid-template-columns: 1fr;
+  }
 }
