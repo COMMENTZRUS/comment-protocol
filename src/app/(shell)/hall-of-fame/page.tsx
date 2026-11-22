@@ -17,12 +17,19 @@ export default function HallOfFamePage() {
         <p className="hall-of-fame-kicker">Comment Hall of Fame</p>
         <h1 id="comment-of-the-year">Comment of the Year</h1>
         <div className="hall-of-fame-grid">
-          <img
-            src="/hall-of-fame/comment-of-the-year-2026.png"
-            alt="2026 Comment of the Year plaque. The quote is “Globalism did not work,” from Howard Lutnick, Secretary of Commerce, in his January 20, 2026 address to the World Economic Forum."
-            width={937}
-            height={548}
-          />
+          <figure>
+            <img
+              src="/hall-of-fame/comment-of-the-year-2026.png"
+              alt="2026 Comment of the Year plaque. The quote is “Globalism did not work,” from Howard Lutnick, Secretary of Commerce, in his January 20, 2026 address to the World Economic Forum."
+              width={937}
+              height={548}
+            />
+            <figcaption>
+              <a href="https://solscan.io/token/D4hkNYJ6qTG69jmhDgPEqAsVWmBqqM8CuWhs19JbCiVJ">
+                2026 permanent NFT
+              </a>
+            </figcaption>
+          </figure>
         </div>
       </section>
     </AppShell>

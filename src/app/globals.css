@@ -903,6 +903,21 @@ body {
   align-items: start;
 }
 
+.hall-of-fame-grid figure {
+  margin: 0;
+}
+
+.hall-of-fame-grid figcaption {
+  margin-top: 0.4rem;
+  color: rgba(246, 241, 228, 0.8);
+  font-size: 0.75rem;
+  text-align: center;
+}
+
+.hall-of-fame-grid figcaption a {
+  color: inherit;
+}
+
 .hall-of-fame-grid img {
   display: block;
   width: 100%;
