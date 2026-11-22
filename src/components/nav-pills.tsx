@@ -3,7 +3,7 @@ import Link from "next/link";
 export function NavPills({
   active,
 }: {
-  active: "domains" | "locations" | "podcasts" | "stars" | "markets" | "txs" | "memes";
+  active: "domains" | "locations" | "podcasts" | "stars" | "markets" | "txs" | "memes" | "hall";
 }) {
   const tab = (key: typeof active, href: string, icon: string, label: string) => {
     const on = active === key;
@@ -34,6 +34,7 @@ export function NavPills({
       {tab("podcasts", "/podcasts", "📻", "PODCASTS")}
       {tab("stars", "/stars", "✨", "STARS")}
       {tab("txs", "/txs", "💸", "TXS")}
+      {tab("hall", "/hall-of-fame", "🏆", "HALL OF FAME")}
     </nav>
   );
 }
