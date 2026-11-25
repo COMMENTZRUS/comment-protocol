@@ -27,7 +27,10 @@ import {
   type PrizePoolTopicType,
 } from "./config";
 import { computeScoreWeightedSplit, getTopCommentersForPool } from "./ranking";
-import { syncSolanaMultiSplitterDaily } from "./multisplitter-sync";
+import {
+  initializeSolanaMultiSplitterPool,
+  syncSolanaMultiSplitterDaily,
+} from "./multisplitter-sync";
 
 export async function ensurePrizePool(
   topicType: PrizePoolTopicType,
@@ -64,6 +67,46 @@ export async function ensurePrizePool(
       ethVaultAddress: ethTreasury,
     },
   });
+}
+
+/**
+ * Provisions a PrizePool record AND deploys/initializes its on-chain Multi-Splitter
+ * instance (Solana PDA + USDC vaults when configured) for a newly minted domain or topic.
+ */
+export async function provisionPrizePoolWithSplitter(
+  topicType: PrizePoolTopicType,
+  rawTopicKey: string,
+  label?: string
+) {
+  const pool = await ensurePrizePool(topicType, rawTopicKey, label);
+  let onChainInitTxSig: string | null = null;
+
+  try {
+    const deployed = await initializeSolanaMultiSplitterPool({
+      topicType: pool.topicType,
+      topicKey: pool.topicKey,
+      dailyBps: pool.dailyDistributionBps,
+      operator: loadSolanaOperatorKeypair(),
+    });
+    if (deployed) {
+      onChainInitTxSig = deployed.txSig;
+      const updated = await prisma.prizePool.update({
+        where: { id: pool.id },
+        data: {
+          solanaSplitterPda: deployed.splitterPda,
+          solanaReserveAddress: deployed.reserveAuthorityPda,
+        },
+      });
+      return { pool: updated, onChainInitTxSig };
+    }
+  } catch (err) {
+    console.error(
+      `[prize-pools] on-chain splitter init failed for ${pool.topicType}:${pool.topicKey}:`,
+      err
+    );
+  }
+
+  return { pool, onChainInitTxSig };
 }
 
 /** Sync Domain.RewardPool.prizePoolCents so the existing homepage table reflects live USDC pool balances. */

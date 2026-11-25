@@ -109,25 +109,51 @@ export async function getTopCommentersForPool(
     }
   }
 
-  // Also include ProtocolComment entries if topicType === "topic" or domain matches targetId
+function extractNormalizedHostFromUrl(raw: string): string | null {
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+    return u.hostname.toLowerCase().replace(/^www\./, "");
+  } catch {
+    return null;
+  }
+}
+
+function hostMatchesDomain(candidateHost: string, domainHost: string): boolean {
+  const normCandidate = candidateHost.toLowerCase().replace(/^www\./, "");
+  const normDomain = domainHost.toLowerCase().replace(/^www\./, "");
+  return (
+    normCandidate === normDomain || normCandidate.endsWith(`.${normDomain}`)
+  );
+}
+
+  // Also include ProtocolComment entries (including Chrome/Brave/Firefox browser
+  // extension comments posted with targetType="url" on any page of this domain!)
   if (topicType === "topic" || topicType === "domain") {
+    const normDomain = topicKey.toLowerCase().replace(/^www\./, "");
     const protoComments = await prisma.protocolComment.findMany({
       where:
         topicType === "topic"
           ? {
               hidden: false,
-              userId: { not: null },
               OR: [{ targetHash: topicKey }, { targetId: topicKey }],
             }
           : {
               hidden: false,
-              userId: { not: null },
-              targetType: "domain",
-              targetId: topicKey.toLowerCase(),
+              OR: [
+                { targetType: "domain", targetId: normDomain },
+                { targetType: "domain", targetId: `www.${normDomain}` },
+                {
+                  targetType: "url",
+                  targetId: { contains: normDomain, mode: "insensitive" },
+                },
+              ],
             },
       select: {
         userId: true,
         score: true,
+        targetType: true,
+        targetId: true,
         authorWallet: true,
         user: {
           select: {
@@ -141,20 +167,65 @@ export async function getTopCommentersForPool(
       },
     });
 
+    // Resolve any extension comments where userId was null by looking up User.walletAddress
+    const missingWallets = [
+      ...new Set(
+        protoComments
+          .filter((pc) => !pc.user && pc.authorWallet)
+          .map((pc) => pc.authorWallet)
+      ),
+    ];
+    const walletUserMap = new Map<
+      string,
+      {
+        id: string;
+        username: string | null;
+        walletAddress: string | null;
+        ethWalletAddress: string | null;
+        preferredPayoutChain: string;
+      }
+    >();
+    if (missingWallets.length > 0) {
+      const matchedUsers = await prisma.user.findMany({
+        where: { walletAddress: { in: missingWallets } },
+        select: {
+          id: true,
+          username: true,
+          walletAddress: true,
+          ethWalletAddress: true,
+          preferredPayoutChain: true,
+        },
+      });
+      for (const u of matchedUsers) {
+        if (u.walletAddress) walletUserMap.set(u.walletAddress, u);
+      }
+    }
+
     for (const pc of protoComments) {
-      if (!pc.user || pc.score <= 0) continue;
-      const existing = scoresByUser.get(pc.user.id);
+      if (pc.score <= 0) continue;
+      if (topicType === "domain" && pc.targetType === "url") {
+        const parsedHost = extractNormalizedHostFromUrl(pc.targetId);
+        if (!parsedHost || !hostMatchesDomain(parsedHost, normDomain)) {
+          continue;
+        }
+      }
+      const resolvedUser = pc.user ?? walletUserMap.get(pc.authorWallet) ?? null;
+      if (!resolvedUser) continue;
+
+      const existing = scoresByUser.get(resolvedUser.id);
       if (existing) {
         existing.score += pc.score;
         existing.commentCount += 1;
       } else {
-        scoresByUser.set(pc.user.id, {
-          userId: pc.user.id,
-          username: pc.user.username,
-          walletAddress: pc.user.walletAddress ?? pc.authorWallet,
-          ethWalletAddress: pc.user.ethWalletAddress,
+        scoresByUser.set(resolvedUser.id, {
+          userId: resolvedUser.id,
+          username: resolvedUser.username,
+          walletAddress: resolvedUser.walletAddress ?? pc.authorWallet,
+          ethWalletAddress: resolvedUser.ethWalletAddress,
           preferredPayoutChain:
-            pc.user.preferredPayoutChain === "ethereum" ? "ethereum" : "solana",
+            resolvedUser.preferredPayoutChain === "ethereum"
+              ? "ethereum"
+              : "solana",
           score: pc.score,
           commentCount: 1,
         });

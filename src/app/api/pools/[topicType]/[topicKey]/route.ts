@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { getAuthedDbUser } from "@/lib/auth-user";
+import { v1CorsHeaders, withV1Cors } from "@/lib/protocol/cors";
 import {
   deriveSolanaPoolAddresses,
   ETH_PRIZE_CHAIN_ID,
@@ -19,19 +20,33 @@ import { ensurePrizePool } from "@/lib/prize-pools/service";
 
 export const dynamic = "force-dynamic";
 
+export async function OPTIONS(req: Request) {
+  return new NextResponse(null, {
+    status: 204,
+    headers: v1CorsHeaders(req.headers.get("origin")),
+  });
+}
+
 export async function GET(
   req: Request,
   context: { params: Promise<{ topicType: string; topicKey: string }> }
 ) {
+  const origin = req.headers.get("origin");
   const { topicType: rawType, topicKey: rawKey } = await context.params;
   const topicType = decodeURIComponent(rawType).trim().toLowerCase();
   const decodedKey = decodeURIComponent(rawKey).trim();
 
   if (!isValidTopicType(topicType)) {
-    return NextResponse.json({ error: "Unsupported topicType." }, { status: 400 });
+    return withV1Cors(
+      NextResponse.json({ error: "Unsupported topicType." }, { status: 400 }),
+      origin
+    );
   }
   if (!decodedKey || decodedKey.length > 256) {
-    return NextResponse.json({ error: "Invalid topicKey." }, { status: 400 });
+    return withV1Cors(
+      NextResponse.json({ error: "Invalid topicKey." }, { status: 400 }),
+      origin
+    );
   }
 
   const { searchParams } = new URL(req.url);
@@ -125,62 +140,65 @@ export async function GET(
     }
   }
 
-  return NextResponse.json({
-    pool: {
-      id: pool.id,
-      topicType: pool.topicType,
-      topicKey: pool.topicKey,
-      label: pool.label || pool.topicKey,
-      dailyDistributionBps: pool.dailyDistributionBps,
-      topN: pool.topN,
-      solanaBalanceMicroUsdc: pool.solanaBalanceMicroUsdc.toString(),
-      ethBalanceMicroUsdc: pool.ethBalanceMicroUsdc.toString(),
-      totalBalanceMicroUsdc: totalBalance.toString(),
-      dailyPayoutMicroUsdc: dailyPayout.toString(),
-      totalDonatedMicroUsdc: pool.totalDonatedMicroUsdc.toString(),
-      totalDistributedMicroUsdc: pool.totalDistributedMicroUsdc.toString(),
-      lastDistributedAt: pool.lastDistributedAt?.toISOString() ?? null,
-      solanaSplitterPda: pool.solanaSplitterPda,
-      solanaDepositOwner,
-      solanaDepositAta: derivedSol.reserveUsdcAta,
-      solanaUsdcMint: SOLANA_USDC_MINT,
-      ethSplitterAddress: pool.ethSplitterAddress,
-      ethDepositAddress,
-      ethUsdcAddress: ETH_USDC_ADDRESS,
-      ethChainId: ETH_PRIZE_CHAIN_ID,
-    },
-    leaderboard: ranked.map((r) => ({
-      rank: r.rank,
-      userId: r.userId,
-      username: r.username,
-      score: r.score,
-      commentCount: r.commentCount,
-      shareBps: r.shareBps,
-      preferredPayoutChain: r.preferredPayoutChain,
-      hasSolanaWallet: Boolean(r.walletAddress),
-      hasEthWallet: Boolean(r.ethWalletAddress),
-      projectedDailyMicroUsdc: projectedByUser.get(r.userId) ?? "0",
-    })),
-    recentDonations: recentDonations.map((d) => ({
-      id: d.id,
-      chain: d.chain,
-      donorAddress: d.donorAddress,
-      donorUsername: d.user?.username ?? null,
-      amountMicroUsdc: d.amountMicroUsdc.toString(),
-      txHash: d.txHash,
-      verifiedOnChain: d.verifiedOnChain,
-      createdAt: d.createdAt.toISOString(),
-    })),
-    recentDistributions: recentDistributions.map((dist) => ({
-      id: dist.id,
-      epochDate: dist.epochDate,
-      poolBalanceMicroUsdc: dist.poolBalanceMicroUsdc.toString(),
-      distributedMicroUsdc: dist.distributedMicroUsdc.toString(),
-      solanaDripMicroUsdc: dist.solanaDripMicroUsdc.toString(),
-      ethDripMicroUsdc: dist.ethDripMicroUsdc.toString(),
-      recipientCount: dist.recipientCount,
-      createdAt: dist.createdAt.toISOString(),
-    })),
-    me,
-  });
+  return withV1Cors(
+    NextResponse.json({
+      pool: {
+        id: pool.id,
+        topicType: pool.topicType,
+        topicKey: pool.topicKey,
+        label: pool.label || pool.topicKey,
+        dailyDistributionBps: pool.dailyDistributionBps,
+        topN: pool.topN,
+        solanaBalanceMicroUsdc: pool.solanaBalanceMicroUsdc.toString(),
+        ethBalanceMicroUsdc: pool.ethBalanceMicroUsdc.toString(),
+        totalBalanceMicroUsdc: totalBalance.toString(),
+        dailyPayoutMicroUsdc: dailyPayout.toString(),
+        totalDonatedMicroUsdc: pool.totalDonatedMicroUsdc.toString(),
+        totalDistributedMicroUsdc: pool.totalDistributedMicroUsdc.toString(),
+        lastDistributedAt: pool.lastDistributedAt?.toISOString() ?? null,
+        solanaSplitterPda: pool.solanaSplitterPda,
+        solanaDepositOwner,
+        solanaDepositAta: derivedSol.reserveUsdcAta,
+        solanaUsdcMint: SOLANA_USDC_MINT,
+        ethSplitterAddress: pool.ethSplitterAddress,
+        ethDepositAddress,
+        ethUsdcAddress: ETH_USDC_ADDRESS,
+        ethChainId: ETH_PRIZE_CHAIN_ID,
+      },
+      leaderboard: ranked.map((r) => ({
+        rank: r.rank,
+        userId: r.userId,
+        username: r.username,
+        score: r.score,
+        commentCount: r.commentCount,
+        shareBps: r.shareBps,
+        preferredPayoutChain: r.preferredPayoutChain,
+        hasSolanaWallet: Boolean(r.walletAddress),
+        hasEthWallet: Boolean(r.ethWalletAddress),
+        projectedDailyMicroUsdc: projectedByUser.get(r.userId) ?? "0",
+      })),
+      recentDonations: recentDonations.map((d) => ({
+        id: d.id,
+        chain: d.chain,
+        donorAddress: d.donorAddress,
+        donorUsername: d.user?.username ?? null,
+        amountMicroUsdc: d.amountMicroUsdc.toString(),
+        txHash: d.txHash,
+        verifiedOnChain: d.verifiedOnChain,
+        createdAt: d.createdAt.toISOString(),
+      })),
+      recentDistributions: recentDistributions.map((dist) => ({
+        id: dist.id,
+        epochDate: dist.epochDate,
+        poolBalanceMicroUsdc: dist.poolBalanceMicroUsdc.toString(),
+        distributedMicroUsdc: dist.distributedMicroUsdc.toString(),
+        solanaDripMicroUsdc: dist.solanaDripMicroUsdc.toString(),
+        ethDripMicroUsdc: dist.ethDripMicroUsdc.toString(),
+        recipientCount: dist.recipientCount,
+        createdAt: dist.createdAt.toISOString(),
+      })),
+      me,
+    }),
+    origin
+  );
 }

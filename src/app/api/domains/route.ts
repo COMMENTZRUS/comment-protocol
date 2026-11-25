@@ -5,6 +5,7 @@ import { getAuthedDbUser } from "@/lib/auth-user";
 import { normalizeHostnameInput } from "@/lib/hostname";
 import { verifyDomainMintPayment } from "@/lib/domain-mint-payment";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
+import { provisionPrizePoolWithSplitter } from "@/lib/prize-pools/service";
 
 export async function GET() {
   const domains = await prisma.domain.findMany({
@@ -116,11 +117,27 @@ export async function POST(req: NextRequest) {
     throw err;
   }
 
+  // Provision the domain's USDC Prize Pool & deploy/initialize its Multi-Splitter instance
+  const { pool: prizePool, onChainInitTxSig } =
+    await provisionPrizePoolWithSplitter("domain", domain.hostname, domain.hostname);
+
   return NextResponse.json(
     {
       id: domain.id,
       hostname: domain.hostname,
       pool: domain.pool,
+      prizePool: {
+        id: prizePool.id,
+        topicType: prizePool.topicType,
+        topicKey: prizePool.topicKey,
+        dailyDistributionBps: prizePool.dailyDistributionBps,
+        topN: prizePool.topN,
+        solanaSplitterPda: prizePool.solanaSplitterPda,
+        solanaReserveAddress: prizePool.solanaReserveAddress,
+        ethSplitterAddress: prizePool.ethSplitterAddress,
+        ethVaultAddress: prizePool.ethVaultAddress,
+        onChainInitTxSig,
+      },
     },
     { status: 201 }
   );

@@ -27,8 +27,15 @@ type SolanaProvider = {
 };
 
 export function AddDomainForm() {
-  const { ready, authenticated, login, getAccessToken, privyClientConfigured } =
-    useAppAuth();
+  const {
+    ready,
+    authenticated,
+    login,
+    getAccessToken,
+    privyClientConfigured,
+    solanaWalletAddress,
+    sendPrivySolanaTransaction,
+  } = useAppAuth();
   const router = useRouter();
   const [host, setHost] = useState("");
   const [msg, setMsg] = useState<string | null>(null);
@@ -87,6 +94,9 @@ export function AddDomainForm() {
       }
       setHost("");
       router.refresh();
+      if (j?.hostname) {
+        router.push(`/thread/${encodeURIComponent(j.hostname)}`);
+      }
     } finally {
       setPending(false);
     }
@@ -94,20 +104,49 @@ export function AddDomainForm() {
 
   async function chargeDomainMint(): Promise<string | null> {
     if (typeof window === "undefined") return null;
-    const provider = (window as Window & { solana?: SolanaProvider }).solana;
-    if (!provider) {
-      setMsg("Install or enable a Solana wallet (e.g. Phantom) to mint a thread.");
-      return null;
-    }
-
     const rpc = process.env.NEXT_PUBLIC_SOLANA_RPC_URL?.trim() || clusterApiUrl("mainnet-beta");
     const connection = new Connection(rpc, "confirmed");
+    const to = new PublicKey(DOMAIN_MINT_RECIPIENT);
+
     try {
+      // Primary path: Privy embedded or Privy-connected Solana wallet
+      if (sendPrivySolanaTransaction && solanaWalletAddress) {
+        const from = new PublicKey(solanaWalletAddress);
+        const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash(
+          "confirmed"
+        );
+        const tx = new Transaction({
+          feePayer: from,
+          blockhash,
+          lastValidBlockHeight,
+        }).add(
+          SystemProgram.transfer({
+            fromPubkey: from,
+            toPubkey: to,
+            lamports: DOMAIN_MINT_LAMPORTS,
+          })
+        );
+        const signature = await sendPrivySolanaTransaction(tx, connection);
+        await connection.confirmTransaction(
+          { signature, blockhash, lastValidBlockHeight },
+          "confirmed"
+        );
+        return signature;
+      }
+
+      // Fallback: injected browser Solana wallet (Phantom / Solflare / Backpack)
+      const provider = (window as Window & { solana?: SolanaProvider }).solana;
+      if (!provider) {
+        setMsg(
+          "Sign in with a Privy Solana wallet or install Phantom/Solflare to mint a thread + Multi-Splitter pool."
+        );
+        return null;
+      }
+
       const connected = provider.publicKey
         ? { publicKey: provider.publicKey }
         : await provider.connect();
       const from = connected.publicKey;
-      const to = new PublicKey(DOMAIN_MINT_RECIPIENT);
       const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash(
         "confirmed"
       );

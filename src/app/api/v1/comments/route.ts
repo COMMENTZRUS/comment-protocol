@@ -1,13 +1,70 @@
 import { NextRequest, NextResponse } from "next/server";
+import { prisma } from "@/lib/prisma";
 import { getAuthedDbUser } from "@/lib/auth-user";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 import { withV1Cors, v1CorsHeaders } from "@/lib/protocol/cors";
+import { ensurePrizePool } from "@/lib/prize-pools/service";
 import {
   DuplicateCommentError,
   ingestSignedComment,
   parseCanonicalComment,
   WalletOwnershipError,
 } from "@/lib/protocol/service";
+
+function extractDomainHostFromTarget(
+  targetType: string,
+  targetId: string
+): string | null {
+  if (targetType === "domain") {
+    const clean = targetId.trim().toLowerCase().replace(/^www\./, "");
+    return clean.includes(".") ? clean : null;
+  }
+  if (targetType === "url") {
+    try {
+      const u = new URL(targetId);
+      if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+      const clean = u.hostname.toLowerCase().replace(/^www\./, "");
+      return clean.includes(".") ? clean : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
+ * Links browser-extension comments (target.type = "url" | "domain") back to the
+ * domain's RewardPool & PrizePool so extension commenters immediately count toward
+ * the domain's Top 30 leaderboard and 1%/day USDC Multi-Splitter payouts.
+ */
+async function syncExtensionCommentToDomainPool(
+  targetType: string,
+  targetId: string
+): Promise<void> {
+  const host = extractDomainHostFromTarget(targetType, targetId);
+  if (!host) return;
+
+  // Match exact host or parent registrable domain (e.g. sub.example.com -> example.com)
+  const parts = host.split(".");
+  const candidates = [host];
+  if (parts.length > 2) {
+    candidates.push(parts.slice(-2).join("."));
+  }
+
+  const domain = await prisma.domain.findFirst({
+    where: { hostname: { in: candidates } },
+    select: { id: true, hostname: true },
+  });
+  if (!domain) return;
+
+  await Promise.allSettled([
+    prisma.rewardPool.updateMany({
+      where: { domainId: domain.id },
+      data: { commentCount: { increment: 1 } },
+    }),
+    ensurePrizePool("domain", domain.hostname, domain.hostname),
+  ]);
+}
 
 const SAFE_INGEST_ERRORS = new Set([
   "Unsupported comment schema",
@@ -94,6 +151,10 @@ export async function POST(req: NextRequest) {
       userId: authedUser?.id ?? null,
       parentProtocolId,
     });
+    // Sync browser extension URL/domain comments into any matching domain's prize pool
+    void syncExtensionCommentToDomainPool(signed.target.type, signed.target.id).catch(
+      () => {}
+    );
     return withV1Cors(
       NextResponse.json(
         {

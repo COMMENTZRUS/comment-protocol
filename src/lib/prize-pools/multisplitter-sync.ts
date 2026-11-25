@@ -38,6 +38,87 @@ function encodeU16LE(value: number): Buffer {
 }
 
 /**
+ * Deploys / initializes an on-chain Solana USDC Multi-Splitter PDA (`initialize_pool`)
+ * for a newly created domain or discussion topic.
+ * Idempotent: if the PDA already exists on-chain, returns its addresses with `txSig: null`.
+ * Returns `null` cleanly if `NEXT_PUBLIC_SOLANA_PRIZE_SPLITTER_PROGRAM_ID` or operator key is unset.
+ */
+export async function initializeSolanaMultiSplitterPool(params: {
+  topicType: string;
+  topicKey: string;
+  dailyBps: number;
+  operator: Keypair | null;
+}): Promise<{
+  splitterPda: string;
+  reserveAuthorityPda: string;
+  reserveVaultAta: string;
+  splitterVaultAta: string;
+  txSig: string | null;
+} | null> {
+  const programIdStr = getSolanaSplitterProgramId();
+  if (!programIdStr || !params.operator) return null;
+
+  const connection = new Connection(getSolanaRpcUrl(), "confirmed");
+  const programId = new PublicKey(programIdStr);
+  const usdcMint = new PublicKey(SOLANA_USDC_MINT);
+  const topicHash = computeTopicHash(params.topicType, params.topicKey);
+
+  const [poolPda] = PublicKey.findProgramAddressSync(
+    [Buffer.from("splitter"), topicHash],
+    programId
+  );
+  const [reserveAuthority] = PublicKey.findProgramAddressSync(
+    [Buffer.from("reserve"), topicHash],
+    programId
+  );
+  const reserveVault = getAssociatedTokenAddressSync(usdcMint, reserveAuthority, true);
+  const splitterVault = getAssociatedTokenAddressSync(usdcMint, poolPda, true);
+
+  const existing = await connection.getAccountInfo(poolPda);
+  if (existing) {
+    return {
+      splitterPda: poolPda.toBase58(),
+      reserveAuthorityPda: reserveAuthority.toBase58(),
+      reserveVaultAta: reserveVault.toBase58(),
+      splitterVaultAta: splitterVault.toBase58(),
+      txSig: null,
+    };
+  }
+
+  const initIx = new TransactionInstruction({
+    programId,
+    keys: [
+      { pubkey: params.operator.publicKey, isSigner: true, isWritable: true },
+      { pubkey: usdcMint, isSigner: false, isWritable: false },
+      { pubkey: poolPda, isSigner: false, isWritable: true },
+      { pubkey: reserveAuthority, isSigner: false, isWritable: false },
+      { pubkey: reserveVault, isSigner: false, isWritable: true },
+      { pubkey: splitterVault, isSigner: false, isWritable: true },
+      { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+      { pubkey: ASSOCIATED_TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+      { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+    ],
+    data: Buffer.concat([
+      anchorDiscriminator("initialize_pool"),
+      topicHash,
+      encodeU16LE(params.dailyBps),
+    ]),
+  });
+  const initTx = new Transaction().add(initIx);
+  const txSig = await sendAndConfirmTransaction(connection, initTx, [params.operator], {
+    commitment: "confirmed",
+  });
+
+  return {
+    splitterPda: poolPda.toBase58(),
+    reserveAuthorityPda: reserveAuthority.toBase58(),
+    reserveVaultAta: reserveVault.toBase58(),
+    splitterVaultAta: splitterVault.toBase58(),
+    txSig,
+  };
+}
+
+/**
  * Syncs Top-30 commenter share weights to the deployed Solana USDC Multi-Splitter
  * program (`contracts/multisplitter/solana`) and triggers `drip_daily` (1% from
  * Reserve Vault ATA -> Splitter Vault ATA).
