@@ -35,6 +35,14 @@ export function NavPills({
       {tab("stars", "/stars", "✨", "STARS")}
       {tab("txs", "/txs", "💸", "TXS")}
       {tab("hall", "/hall-of-fame", "🏆", "HALL OF FAME")}
+      <a
+        href="https://opensea.io/collection/original-sixty-nine"
+        className="nav-pill"
+        target="_blank"
+        rel="noopener noreferrer"
+      >
+        <span aria-hidden>🪙</span> THE OG COLLECTION
+      </a>
     </nav>
   );
 }
