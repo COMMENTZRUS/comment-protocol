@@ -9,7 +9,7 @@ import { StarThreadStrip } from "@/components/context-thread-strip";
 import { prisma } from "@/lib/prisma";
 import { buildCommentTree } from "@/lib/comments";
 import { ensureStarObjectByOid } from "@/lib/star-object";
-import { buildSkyViewDssUrl } from "@/lib/skyview-url";
+import { buildSkyViewDssUrl, buildSkyViewProxyUrl } from "@/lib/skyview-url";
 import { PanoramaAdFilmStrip } from "@/components/panorama-ad-mount";
 
 export const dynamic = "force-dynamic";
@@ -25,7 +25,16 @@ export default async function StarsPage({
     typeof sp.reply === "string" && sp.reply.length > 0 ? sp.reply : null;
 
   const oid = /^(?:\d+|const:[a-z0-9-]+)$/i.test(oidRaw) ? oidRaw : "";
-  const star = oid ? await ensureStarObjectByOid(oid) : null;
+  let star: Awaited<ReturnType<typeof ensureStarObjectByOid>> = null;
+  let loadError: string | null = null;
+  if (oid) {
+    try {
+      star = await ensureStarObjectByOid(oid);
+    } catch (e) {
+      loadError =
+        e instanceof Error ? e.message : "Could not load object from SIMBAD";
+    }
+  }
 
   let tree: ReturnType<typeof buildCommentTree> = [];
   let parentId: string | null = null;
@@ -48,6 +57,8 @@ export default async function StarsPage({
   }
 
   const skyUrl =
+    star != null ? buildSkyViewProxyUrl(star.raDeg, star.decDeg) : null;
+  const directSkyUrl =
     star != null ? buildSkyViewDssUrl(star.raDeg, star.decDeg) : null;
 
   const threadContext =
@@ -64,7 +75,7 @@ export default async function StarsPage({
         <p className="info-text mt-2">
           Search the{" "}
           <a
-            href="https://simbad.cds.unistra.fr/simbad/"
+            href="https://simbad.cfa.harvard.edu/simbad/"
             className="font-semibold text-zinc-900 underline"
             target="_blank"
             rel="noreferrer"
@@ -99,7 +110,12 @@ export default async function StarsPage({
         />
       </div>
 
-        {oid && !star ? (
+        {oid && loadError ? (
+          <div className="card card-warn text-left">
+            Could not load oid <span className="font-mono">{oid}</span>:{" "}
+            {loadError}
+          </div>
+        ) : oid && !star ? (
           <div className="card card-warn text-left">
             No object found for oid <span className="font-mono">{oid}</span>. Try
             another search result.
@@ -114,7 +130,11 @@ export default async function StarsPage({
                 <h3 className="mb-3 text-xs font-bold uppercase tracking-wider text-zinc-400">
                   SkyView (DSS2)
                 </h3>
-                <StarsSkyViewCutout skyUrl={skyUrl} objectLabel={star.mainId} />
+                <StarsSkyViewCutout
+                  skyUrl={skyUrl}
+                  directUrl={directSkyUrl ?? undefined}
+                  objectLabel={star.label || star.mainId}
+                />
                 <p className="mt-3 text-xs text-zinc-500">
                   Image credit:{" "}
                   <a

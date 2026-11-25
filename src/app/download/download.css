@@ -105,14 +105,7 @@
 }
 
 .download-page__browser-label {
-  font-family:
-    "Comic Sans MS",
-    "Comic Sans",
-    "Chalkboard SE",
-    cursive,
-    ui-sans-serif,
-    system-ui,
-    sans-serif;
+  font-family: var(--font-comic-stack);
   font-size: 0.72rem;
   font-weight: 800;
   letter-spacing: 0.08em;
@@ -130,14 +123,7 @@
   border-radius: 0;
   background: #84cc16;
   color: #1a1a1a;
-  font-family:
-    "Comic Sans MS",
-    "Comic Sans",
-    "Chalkboard SE",
-    cursive,
-    ui-sans-serif,
-    system-ui,
-    sans-serif;
+  font-family: var(--font-comic-stack);
   font-size: 0.95rem;
   font-weight: 800;
   text-decoration: none;

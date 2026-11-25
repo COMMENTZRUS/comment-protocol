@@ -5,6 +5,7 @@ import { simbadFetchByOid } from "@/lib/simbad-tap";
 import { constellationOid, getConstellationByOid } from "@/lib/constellations";
 
 export async function upsertStarFromSimbad(row: SimbadStarRow): Promise<StarObject> {
+  const label = row.commonName?.trim() ?? "";
   return prisma.starObject.upsert({
     where: { simbadOid: row.simbadOid },
     create: {
@@ -13,13 +14,14 @@ export async function upsertStarFromSimbad(row: SimbadStarRow): Promise<StarObje
       raDeg: row.raDeg,
       decDeg: row.decDeg,
       otype: row.otype,
-      label: "",
+      label,
     },
     update: {
       mainId: row.mainId,
       raDeg: row.raDeg,
       decDeg: row.decDeg,
       otype: row.otype,
+      ...(label ? { label } : {}),
     },
   });
 }

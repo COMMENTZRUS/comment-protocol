@@ -1,6 +1,24 @@
 import type { Metadata } from "next";
+import localFont from "next/font/local";
 import { Providers } from "@/components/providers";
 import "./globals.css";
+
+const comicRelief = localFont({
+  src: [
+    {
+      path: "./fonts/comic-relief-400.woff2",
+      weight: "400",
+      style: "normal",
+    },
+    {
+      path: "./fonts/comic-relief-700.woff2",
+      weight: "700",
+      style: "normal",
+    },
+  ],
+  display: "swap",
+  variable: "--font-comic-relief",
+});
 
 export const metadata: Metadata = {
   title: "Comment Protocol – A Universal Comment Layer for the Universe",
@@ -19,7 +37,7 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en" className="h-full antialiased">
+    <html lang="en" className={`h-full antialiased ${comicRelief.variable}`}>
       <body className="min-h-full font-sans">
         <Providers>{children}</Providers>
       </body>
