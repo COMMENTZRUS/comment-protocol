@@ -45,9 +45,18 @@ const privyClientConfig: PrivyClientConfig = {
     },
   },
   appearance: {
-    walletChainType: "solana-only",
+    walletChainType: "ethereum-and-solana",
     showWalletLoginFirst: true,
-    walletList: ["phantom", "solflare", "backpack", "detected_solana_wallets"],
+    walletList: [
+      "phantom",
+      "solflare",
+      "backpack",
+      "detected_solana_wallets",
+      "metamask",
+      "coinbase_wallet",
+      "rainbow",
+      "detected_ethereum_wallets",
+    ],
   },
   loginMethods: ["wallet", "email", "twitter", "farcaster"],
   externalWallets: {
@@ -58,6 +67,9 @@ const privyClientConfig: PrivyClientConfig = {
   embeddedWallets: {
     createOnLogin: "users-without-wallets",
     solana: {
+      createOnLogin: "users-without-wallets",
+    },
+    ethereum: {
       createOnLogin: "users-without-wallets",
     },
   },

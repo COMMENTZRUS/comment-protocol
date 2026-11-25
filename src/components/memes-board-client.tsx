@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { useAppAuth } from "@/components/app-auth-context";
+import { PrizePoolPanel } from "@/components/prize-pool-panel";
 import { useSendTransaction } from "@privy-io/react-auth";
 
 type MemeItem = {
@@ -322,6 +323,14 @@ export function MemesBoardClient() {
         <div className="meme-tip-modal-backdrop" onClick={() => setCommentMemeId(null)}>
           <div className="meme-tip-modal" onClick={(e) => e.stopPropagation()}>
             <h4>Comments</h4>
+            <div className="mb-3 overflow-hidden rounded border border-zinc-300">
+              <PrizePoolPanel
+                topicType="meme"
+                topicKey={commentMemeId}
+                label={memes.find((m) => m.id === commentMemeId)?.title || commentMemeId}
+                embedded
+              />
+            </div>
             <div className="meme-comment-list">
               <CommentList nodes={commentsByMeme[commentMemeId] ?? []} />
             </div>

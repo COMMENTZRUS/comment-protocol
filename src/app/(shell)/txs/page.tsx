@@ -6,6 +6,7 @@ import { CommentForm } from "@/components/comment-form";
 import { TxsSearch } from "@/components/txs-search";
 import { TxsDetailPanel } from "@/components/txs-detail-panel";
 import { ChainTxThreadStrip } from "@/components/context-thread-strip";
+import { PrizePoolPanel } from "@/components/prize-pool-panel";
 import { prisma } from "@/lib/prisma";
 import { buildCommentTree } from "@/lib/comments";
 import { isValidTxId, normalizeTxId } from "@/lib/chain-tx";
@@ -133,6 +134,12 @@ export default async function TxsPage({
             chainName={chainMeta.name}
             txHash={hash}
             summary={dbLabel || undefined}
+          />
+          <PrizePoolPanel
+            topicType="tx"
+            topicKey={`${chainId}:${hash}`}
+            label={dbLabel || `${chainMeta.name} ${hash.slice(0, 12)}…`}
+            embedded
           />
           <div className="grid gap-0 border-t-2 border-zinc-900 lg:grid-cols-2">
             <div className="border-b-2 border-zinc-900 bg-zinc-950 p-4 lg:border-b-0 lg:border-r-2">

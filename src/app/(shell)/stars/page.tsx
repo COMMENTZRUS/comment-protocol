@@ -6,6 +6,7 @@ import { CommentForm } from "@/components/comment-form";
 import { StarsSearch } from "@/components/stars-search";
 import { StarsSkyViewCutout } from "@/components/stars-skyview-cutout";
 import { StarThreadStrip } from "@/components/context-thread-strip";
+import { PrizePoolPanel } from "@/components/prize-pool-panel";
 import { prisma } from "@/lib/prisma";
 import { buildCommentTree } from "@/lib/comments";
 import { ensureStarObjectByOid } from "@/lib/star-object";
@@ -125,6 +126,12 @@ export default async function StarsPage({
         {star && threadContext && skyUrl ? (
           <div className="card !bg-white !p-0 overflow-hidden">
             <StarThreadStrip star={star} />
+            <PrizePoolPanel
+              topicType="star"
+              topicKey={star.simbadOid}
+              label={star.label || star.mainId}
+              embedded
+            />
             <div className="grid gap-0 border-t-2 border-zinc-900 lg:grid-cols-2">
               <div className="border-b-2 border-zinc-900 bg-zinc-950 p-4 lg:border-b-0 lg:border-r-2">
                 <h3 className="mb-3 text-xs font-bold uppercase tracking-wider text-zinc-400">

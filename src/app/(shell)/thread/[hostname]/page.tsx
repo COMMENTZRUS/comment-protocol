@@ -4,6 +4,7 @@ import { NavPills } from "@/components/nav-pills";
 import { HowItWorks } from "@/components/how-it-works";
 import { AppShell } from "@/components/app-shell";
 import { PoolStrip } from "@/components/pool-strip";
+import { PrizePoolPanel } from "@/components/prize-pool-panel";
 import { CommentThreadClient } from "@/components/comment-thread-client";
 import { CommentForm } from "@/components/comment-form";
 import { prisma } from "@/lib/prisma";
@@ -55,6 +56,12 @@ export default async function ThreadPage({
       <HowItWorks />
       <div className="card !bg-white !p-0 overflow-hidden">
         <PoolStrip hostname={domain.hostname} pool={domain.pool} embedded />
+        <PrizePoolPanel
+          topicType="domain"
+          topicKey={domain.hostname}
+          label={domain.hostname}
+          embedded
+        />
         <div className="border-b-2 border-zinc-900 bg-[#f6f6ef] px-4 py-4">
           <h2 className="mb-3 text-xs font-bold uppercase tracking-wider text-zinc-600">
             Discussion

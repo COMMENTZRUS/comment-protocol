@@ -6,6 +6,7 @@ import { CommentForm } from "@/components/comment-form";
 import { LocationsSearch } from "@/components/locations-search";
 import { LocationsMapDynamic } from "@/components/locations-map-dynamic";
 import { PlaceThreadStrip } from "@/components/context-thread-strip";
+import { PrizePoolPanel } from "@/components/prize-pool-panel";
 import { prisma } from "@/lib/prisma";
 import { buildCommentTree } from "@/lib/comments";
 import {
@@ -113,6 +114,12 @@ export default async function LocationsPage({
 
       <div className="card !bg-white !p-0 overflow-hidden">
         <PlaceThreadStrip label={placeLabel} lat={placeLat} lng={placeLng} />
+        <PrizePoolPanel
+          topicType="place"
+          topicKey={placeKey}
+          label={placeLabel}
+          embedded
+        />
         <div className="border-t-2 border-zinc-900">
           <div className="border-b-2 border-zinc-900 bg-white p-4">
             <h3 className="mb-3 text-xs font-bold uppercase tracking-wider text-zinc-600">

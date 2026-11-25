@@ -13,6 +13,8 @@ model User {
   username   String?       @unique
   karma      Int           @default(0)
   walletAddress String?    @unique
+  ethWalletAddress String? @unique
+  preferredPayoutChain String @default("solana")
   humanityTier Int          @default(0)
   protocolReputationScore Int @default(0)
   categoryReputation Json?
@@ -30,12 +32,15 @@ model User {
   protocolCommunityNoteVotes ProtocolCommunityNoteVote[]
   protocolStakedClaims ProtocolStakedClaim[]
   protocolTipsSent ProtocolCommentTip[] @relation("TipFromUser")
+  prizePoolDonations PrizePoolDonation[]
+  prizePoolEarnings  PrizePoolEarning[]
   worldIdNullifier String? @unique
   /// Separate reputation track for agent identities (Phase 3).
   agentReputationScore Int @default(0)
 
   @@index([username])
   @@index([walletAddress])
+  @@index([ethWalletAddress])
 }
 
 model Domain {
@@ -483,4 +488,100 @@ model ProtocolIpfsBlob {
   createdAt DateTime @default(now())
 
   @@index([cidHash])
+}
+
+/// Unified multi-chain USDC prize pool for any domain name or discussion topic.
+/// Distributes dailyDistributionBps (default 100 = 1% / day) to the Top 30 commenters.
+model PrizePool {
+  id                        String                  @id @default(cuid())
+  /// "domain" | "meme" | "place" | "market" | "podcast" | "star" | "tx" | "topic"
+  topicType                 String
+  topicKey                  String
+  label                     String                  @default("")
+  dailyDistributionBps      Int                     @default(100)
+  topN                      Int                     @default(30)
+  solanaSplitterPda         String?
+  solanaReserveAddress      String?
+  solanaBalanceMicroUsdc    BigInt                  @default(0)
+  ethSplitterAddress        String?
+  ethVaultAddress           String?
+  ethBalanceMicroUsdc       BigInt                  @default(0)
+  totalDonatedMicroUsdc     BigInt                  @default(0)
+  totalDistributedMicroUsdc BigInt                  @default(0)
+  lastDistributedAt         DateTime?
+  createdAt                 DateTime                @default(now())
+  updatedAt                 DateTime                @updatedAt
+  donations                 PrizePoolDonation[]
+  distributions             PrizePoolDistribution[]
+  earnings                  PrizePoolEarning[]
+
+  @@unique([topicType, topicKey])
+  @@index([topicType])
+}
+
+/// Verified USDC deposit (Solana SPL or Ethereum ERC-20) funding a prize pool.
+model PrizePoolDonation {
+  id              String    @id @default(cuid())
+  poolId          String
+  pool            PrizePool @relation(fields: [poolId], references: [id], onDelete: Cascade)
+  userId          String?
+  user            User?     @relation(fields: [userId], references: [id], onDelete: SetNull)
+  /// "solana" | "ethereum"
+  chain           String
+  donorAddress    String
+  amountMicroUsdc BigInt
+  txHash          String    @unique
+  verifiedOnChain Boolean   @default(false)
+  createdAt       DateTime  @default(now())
+
+  @@index([poolId, createdAt])
+  @@index([userId])
+}
+
+/// Daily 1% prize pool distribution epoch (idempotent per pool per UTC day).
+model PrizePoolDistribution {
+  id                   String             @id @default(cuid())
+  poolId               String
+  pool                 PrizePool          @relation(fields: [poolId], references: [id], onDelete: Cascade)
+  /// UTC YYYY-MM-DD epoch key preventing duplicate daily distributions.
+  epochDate            String
+  poolBalanceMicroUsdc BigInt
+  distributedMicroUsdc BigInt
+  solanaDripMicroUsdc  BigInt             @default(0)
+  ethDripMicroUsdc     BigInt             @default(0)
+  recipientCount       Int
+  solanaTxSig          String?
+  ethTxHash            String?
+  status               String             @default("completed")
+  createdAt            DateTime           @default(now())
+  earnings             PrizePoolEarning[]
+
+  @@unique([poolId, epochDate])
+  @@index([poolId, createdAt])
+}
+
+/// Individual Top-30 commenter reward allocation for a daily distribution epoch.
+model PrizePoolEarning {
+  id              String                @id @default(cuid())
+  distributionId  String
+  distribution    PrizePoolDistribution @relation(fields: [distributionId], references: [id], onDelete: Cascade)
+  poolId          String
+  pool            PrizePool             @relation(fields: [poolId], references: [id], onDelete: Cascade)
+  userId          String
+  user            User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  rank            Int
+  scoreWeight     Int
+  amountMicroUsdc BigInt
+  /// User's chosen payout chain ("solana" | "ethereum") at claim or distribution time.
+  payoutChain     String                @default("solana")
+  payoutAddress   String?
+  /// "accrued" | "claiming" | "claimed"
+  status          String                @default("accrued")
+  claimTxHash     String?
+  claimedAt       DateTime?
+  createdAt       DateTime              @default(now())
+
+  @@unique([distributionId, userId])
+  @@index([userId, status])
+  @@index([poolId, userId])
 }

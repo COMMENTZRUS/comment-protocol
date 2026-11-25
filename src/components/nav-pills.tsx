@@ -3,7 +3,16 @@ import Link from "next/link";
 export function NavPills({
   active,
 }: {
-  active: "domains" | "locations" | "podcasts" | "stars" | "markets" | "txs" | "memes" | "hall";
+  active:
+    | "domains"
+    | "pools"
+    | "locations"
+    | "podcasts"
+    | "stars"
+    | "markets"
+    | "txs"
+    | "memes"
+    | "hall";
 }) {
   const tab = (key: typeof active, href: string, icon: string, label: string) => {
     const on = active === key;
@@ -20,6 +29,7 @@ export function NavPills({
   return (
     <nav className="nav-pills" aria-label="Sections">
       {tab("domains", "/", "🌐", "WEBSITES")}
+      {tab("pools", "/pools", "💰", "PRIZE POOLS")}
       <a
         href="https://topnews.commentprotocol.com"
         className="nav-pill"

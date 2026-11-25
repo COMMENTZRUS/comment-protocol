@@ -6,6 +6,7 @@ import { CommentForm } from "@/components/comment-form";
 import { MarketsSearch } from "@/components/markets-search";
 import { KalshiMarketPanel } from "@/components/kalshi-market-panel";
 import { KalshiThreadStrip } from "@/components/context-thread-strip";
+import { PrizePoolPanel } from "@/components/prize-pool-panel";
 import { prisma } from "@/lib/prisma";
 import { buildCommentTree } from "@/lib/comments";
 import { isValidKalshiTicker } from "@/lib/kalshi-market";
@@ -99,6 +100,12 @@ export default async function MarketsPage({
             ticker={ticker}
             title={dbTitle || ticker}
             eventTicker={dbEvent || undefined}
+          />
+          <PrizePoolPanel
+            topicType="market"
+            topicKey={ticker}
+            label={dbTitle || ticker}
+            embedded
           />
           <div className="grid gap-0 border-t-2 border-zinc-900 lg:grid-cols-2">
             <div className="border-b-2 border-zinc-900 bg-zinc-950 p-4 lg:border-b-0 lg:border-r-2">

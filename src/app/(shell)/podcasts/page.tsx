@@ -5,6 +5,7 @@ import { NavPills } from "@/components/nav-pills";
 import { PodcastsSubmit } from "@/components/podcasts-submit";
 import { CommentThreadClient } from "@/components/comment-thread-client";
 import { CommentForm } from "@/components/comment-form";
+import { PrizePoolPanel } from "@/components/prize-pool-panel";
 import { prisma } from "@/lib/prisma";
 import { buildCommentTree } from "@/lib/comments";
 import { isSafePodcastEmbedUrl } from "@/lib/podcast-link";
@@ -121,6 +122,12 @@ export default async function PodcastsPage({
               </a>
             ) : null}
           </div>
+          <PrizePoolPanel
+            topicType="podcast"
+            topicKey={selected.id}
+            label={selected.title || selected.sourceUrl}
+            embedded
+          />
           <div className="grid gap-0 border-t-2 border-zinc-900 lg:grid-cols-2">
             <div className="border-b-2 border-zinc-900 bg-zinc-950 p-4 lg:border-b-0 lg:border-r-2">
               <h3 className="mb-3 text-xs font-bold uppercase tracking-wider text-zinc-400">

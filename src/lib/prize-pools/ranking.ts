@@ -1,0 +1,212 @@
+import { prisma } from "@/lib/prisma";
+import type { PayoutChain, PrizePoolTopicType } from "./config";
+
+export type RankedCommenter = {
+  rank: number;
+  userId: string;
+  username: string | null;
+  walletAddress: string | null;
+  ethWalletAddress: string | null;
+  preferredPayoutChain: PayoutChain;
+  score: number;
+  commentCount: number;
+  shareBps: number; // Out of 10_000 for display
+};
+
+export type CommenterAllocation = RankedCommenter & {
+  amountMicroUsdc: bigint;
+};
+
+/**
+ * Fetches and ranks the Top N (default 30) commenters for any domain or discussion topic.
+ * Score is aggregated across each author's comments in that topic (min weight 1 per comment
+ * so active participants with score >= 1 always rank ahead of downvoted/0-score spam).
+ */
+export async function getTopCommentersForPool(
+  topicType: PrizePoolTopicType,
+  topicKey: string,
+  topN = 30
+): Promise<RankedCommenter[]> {
+  const limit = Math.max(1, Math.min(100, topN));
+  const scoresByUser = new Map<
+    string,
+    {
+      userId: string;
+      username: string | null;
+      walletAddress: string | null;
+      ethWalletAddress: string | null;
+      preferredPayoutChain: PayoutChain;
+      score: number;
+      commentCount: number;
+    }
+  >();
+
+  let whereClause: Record<string, unknown> | null = null;
+  if (topicType === "domain") {
+    whereClause = {
+      domain: { hostname: topicKey.toLowerCase() },
+      mapPlaceId: null,
+      starObjectId: null,
+      kalshiMarketId: null,
+      chainTransactionId: null,
+      memeId: null,
+      podcastId: null,
+    };
+  } else if (topicType === "meme") {
+    whereClause = { memeId: topicKey };
+  } else if (topicType === "place") {
+    whereClause = { mapPlace: { placeKey: topicKey } };
+  } else if (topicType === "market") {
+    whereClause = { kalshiMarket: { ticker: topicKey } };
+  } else if (topicType === "podcast") {
+    whereClause = { podcastId: topicKey };
+  } else if (topicType === "star") {
+    whereClause = { starObject: { simbadOid: topicKey } };
+  } else if (topicType === "tx") {
+    const [chainStr, txHash] = topicKey.split(":");
+    const chainId = Number(chainStr);
+    if (Number.isInteger(chainId) && txHash) {
+      whereClause = { chainTransaction: { chainId, txHash } };
+    }
+  }
+
+  if (whereClause) {
+    const comments = await prisma.comment.findMany({
+      where: whereClause,
+      select: {
+        userId: true,
+        score: true,
+        user: {
+          select: {
+            id: true,
+            username: true,
+            walletAddress: true,
+            ethWalletAddress: true,
+            preferredPayoutChain: true,
+          },
+        },
+      },
+    });
+
+    for (const c of comments) {
+      if (c.score <= 0) continue;
+      const existing = scoresByUser.get(c.userId);
+      if (existing) {
+        existing.score += c.score;
+        existing.commentCount += 1;
+      } else {
+        scoresByUser.set(c.userId, {
+          userId: c.user.id,
+          username: c.user.username,
+          walletAddress: c.user.walletAddress,
+          ethWalletAddress: c.user.ethWalletAddress,
+          preferredPayoutChain:
+            c.user.preferredPayoutChain === "ethereum" ? "ethereum" : "solana",
+          score: c.score,
+          commentCount: 1,
+        });
+      }
+    }
+  }
+
+  // Also include ProtocolComment entries if topicType === "topic" or domain matches targetId
+  if (topicType === "topic" || topicType === "domain") {
+    const protoComments = await prisma.protocolComment.findMany({
+      where:
+        topicType === "topic"
+          ? {
+              hidden: false,
+              userId: { not: null },
+              OR: [{ targetHash: topicKey }, { targetId: topicKey }],
+            }
+          : {
+              hidden: false,
+              userId: { not: null },
+              targetType: "domain",
+              targetId: topicKey.toLowerCase(),
+            },
+      select: {
+        userId: true,
+        score: true,
+        authorWallet: true,
+        user: {
+          select: {
+            id: true,
+            username: true,
+            walletAddress: true,
+            ethWalletAddress: true,
+            preferredPayoutChain: true,
+          },
+        },
+      },
+    });
+
+    for (const pc of protoComments) {
+      if (!pc.user || pc.score <= 0) continue;
+      const existing = scoresByUser.get(pc.user.id);
+      if (existing) {
+        existing.score += pc.score;
+        existing.commentCount += 1;
+      } else {
+        scoresByUser.set(pc.user.id, {
+          userId: pc.user.id,
+          username: pc.user.username,
+          walletAddress: pc.user.walletAddress ?? pc.authorWallet,
+          ethWalletAddress: pc.user.ethWalletAddress,
+          preferredPayoutChain:
+            pc.user.preferredPayoutChain === "ethereum" ? "ethereum" : "solana",
+          score: pc.score,
+          commentCount: 1,
+        });
+      }
+    }
+  }
+
+  const sorted = [...scoresByUser.values()]
+    .sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      if (b.commentCount !== a.commentCount) return b.commentCount - a.commentCount;
+      return a.userId.localeCompare(b.userId);
+    })
+    .slice(0, limit);
+
+  const totalScore = sorted.reduce((acc, r) => acc + r.score, 0);
+
+  return sorted.map((entry, idx) => ({
+    rank: idx + 1,
+    userId: entry.userId,
+    username: entry.username,
+    walletAddress: entry.walletAddress,
+    ethWalletAddress: entry.ethWalletAddress,
+    preferredPayoutChain: entry.preferredPayoutChain,
+    score: entry.score,
+    commentCount: entry.commentCount,
+    shareBps: totalScore > 0 ? Math.round((entry.score / totalScore) * 10_000) : 0,
+  }));
+}
+
+/**
+ * Exact BigInt proportional split across the Top N commenters.
+ * Any indivisible micro-USDC dust goes to rank #1 so sum(allocations) === totalPayoutMicroUsdc.
+ */
+export function computeScoreWeightedSplit(
+  ranked: RankedCommenter[],
+  totalPayoutMicroUsdc: bigint
+): CommenterAllocation[] {
+  if (ranked.length === 0 || totalPayoutMicroUsdc <= BigInt(0)) return [];
+  const totalScore = ranked.reduce((acc, r) => acc + BigInt(r.score), BigInt(0));
+  if (totalScore <= BigInt(0)) return [];
+
+  let allocated = BigInt(0);
+  const rows: CommenterAllocation[] = ranked.map((r) => {
+    const share = (totalPayoutMicroUsdc * BigInt(r.score)) / totalScore;
+    allocated += share;
+    return { ...r, amountMicroUsdc: share };
+  });
+
+  const dust = totalPayoutMicroUsdc - allocated;
+  if (dust > BigInt(0) && rows.length > 0) {
+    rows[0].amountMicroUsdc += dust;
+  }
+  return rows.filter((r) => r.amountMicroUsdc > BigInt(0));
+}
