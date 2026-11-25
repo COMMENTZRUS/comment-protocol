@@ -6,8 +6,12 @@ import { buildCommentTree } from "@/lib/comments";
 import { normalizePageUrl } from "@/lib/page-url";
 import { isThreadRef, normalizeCorrelationId } from "@/lib/ecosystem-contracts";
 
-function normalizeHostname(raw: string) {
-  return decodeURIComponent(raw).toLowerCase();
+function normalizeHostname(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw).toLowerCase();
+  } catch {
+    return null;
+  }
 }
 
 export async function GET(
@@ -16,6 +20,9 @@ export async function GET(
 ) {
   const { hostname: raw } = await context.params;
   const hostname = normalizeHostname(raw);
+  if (!hostname) {
+    return NextResponse.json({ error: "Invalid hostname encoding" }, { status: 400 });
+  }
   const domain = await prisma.domain.findUnique({
     where: { hostname },
     include: { pool: true },
@@ -43,8 +50,9 @@ export async function GET(
       kalshiMarketId: null,
       chainTransactionId: null,
     },
-    include: { user: true },
+    include: { user: { select: { id: true, username: true, karma: true } } },
     orderBy: { createdAt: "asc" },
+    take: 500,
   });
   return NextResponse.json({
     domain: {
@@ -69,6 +77,9 @@ export async function POST(
 ) {
   const { hostname: raw } = await context.params;
   const hostname = normalizeHostname(raw);
+  if (!hostname) {
+    return NextResponse.json({ error: "Invalid hostname encoding" }, { status: 400 });
+  }
   const authedUser = await getAuthedDbUser(req.headers.get("authorization"));
   if (!authedUser) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
@@ -89,7 +100,25 @@ export async function POST(
   }
   const text = (body as { body: string; parentId?: unknown }).body.trim();
   const parentIdRaw = (body as { parentId?: unknown }).parentId;
-  const pageUrl = normalizePageUrl((body as { pageUrl?: unknown }).pageUrl);
+  const rawPageUrl = (body as { pageUrl?: unknown }).pageUrl;
+  const pageUrl = normalizePageUrl(rawPageUrl);
+  if (rawPageUrl !== undefined && rawPageUrl !== null && rawPageUrl !== "") {
+    if (!pageUrl) {
+      return NextResponse.json({ error: "Invalid pageUrl" }, { status: 400 });
+    }
+    let parsedHost: string;
+    try {
+      parsedHost = new URL(pageUrl).hostname.toLowerCase();
+    } catch {
+      return NextResponse.json({ error: "Invalid pageUrl" }, { status: 400 });
+    }
+    if (parsedHost !== hostname && !parsedHost.endsWith(`.${hostname}`)) {
+      return NextResponse.json(
+        { error: "pageUrl hostname must match domain" },
+        { status: 400 }
+      );
+    }
+  }
   const threadRefRaw = (body as { threadRef?: unknown }).threadRef;
   const correlationId = normalizeCorrelationId(req.headers.get("x-ecosystem-correlation-id"));
   const parentId =

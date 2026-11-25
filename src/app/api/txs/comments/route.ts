@@ -11,25 +11,31 @@ import {
 } from "@/lib/chain-tx";
 import { fetchTxDetail } from "@/lib/tx-fetch";
 import { isSupportedTxChainId, txChainVm } from "@/lib/evm-chains";
+import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 
 export const dynamic = "force-dynamic";
 
 const MAX_BODY = 8000;
 
 function parseChainId(raw: string | null): number | null {
-  if (raw == null || raw === "") return null;
+  if (raw == null || raw === "" || raw.length > 20) return null;
   const n = Number.parseInt(raw, 10);
   if (!Number.isFinite(n) || !isSupportedTxChainId(n)) return null;
   return n;
 }
 
 export async function GET(req: NextRequest) {
+  const rl = await checkRateLimit(`txs:comments:get:${getClientIp(req)}`, 60, 60);
+  if (!rl.allowed) {
+    return rateLimitResponse(rl.retryAfterSeconds);
+  }
+
   const chainId = parseChainId(req.nextUrl.searchParams.get("chainId"));
   const hashRaw = (req.nextUrl.searchParams.get("hash") ?? "").trim();
   if (chainId == null) {
     return NextResponse.json({ error: "Invalid chainId" }, { status: 400 });
   }
-  if (!isValidTxId(chainId, hashRaw)) {
+  if (hashRaw.length > 200 || !isValidTxId(chainId, hashRaw)) {
     return NextResponse.json({ error: "Invalid transaction id" }, { status: 400 });
   }
   const hash = normalizeTxId(chainId, hashRaw);
@@ -52,8 +58,9 @@ export async function GET(req: NextRequest) {
       starObjectId: null,
       kalshiMarketId: null,
     },
-    include: { user: true },
+    include: { user: { select: { id: true, username: true, karma: true } } },
     orderBy: { createdAt: "asc" },
+    take: 500,
   });
 
   return NextResponse.json({
@@ -68,6 +75,11 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
+  const rl = await checkRateLimit(`txs:comments:post:${getClientIp(req)}`, 30, 60);
+  if (!rl.allowed) {
+    return rateLimitResponse(rl.retryAfterSeconds);
+  }
+
   const authedUser = await getAuthedDbUser(req.headers.get("authorization"));
   if (!authedUser) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
@@ -91,14 +103,14 @@ export async function POST(req: NextRequest) {
   const chainId =
     typeof b.chainId === "number"
       ? b.chainId
-      : typeof b.chainId === "string"
+      : typeof b.chainId === "string" && b.chainId.length <= 20
         ? Number.parseInt(b.chainId, 10)
         : NaN;
   if (!Number.isFinite(chainId) || !isSupportedTxChainId(chainId)) {
     return NextResponse.json({ error: "Invalid chainId" }, { status: 400 });
   }
   const hashIn = typeof b.hash === "string" ? b.hash.trim() : "";
-  if (!isValidTxId(chainId, hashIn)) {
+  if (hashIn.length > 200 || !isValidTxId(chainId, hashIn)) {
     return NextResponse.json({ error: "Invalid transaction id" }, { status: 400 });
   }
   const hash = normalizeTxId(chainId, hashIn);
@@ -120,9 +132,11 @@ export async function POST(req: NextRequest) {
   let detail;
   try {
     detail = await fetchTxDetail(chainId, hash);
-  } catch (e: unknown) {
-    const msg = e instanceof Error ? e.message : "RPC failed";
-    return NextResponse.json({ error: msg }, { status: 502 });
+  } catch {
+    return NextResponse.json(
+      { error: "Blockchain RPC temporarily unavailable" },
+      { status: 502 }
+    );
   }
   if (!detail) {
     return NextResponse.json(

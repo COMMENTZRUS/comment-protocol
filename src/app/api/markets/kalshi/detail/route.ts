@@ -5,10 +5,16 @@ import {
   kalshiGetMarkets,
 } from "@/lib/kalshi-public";
 import { isValidKalshiTicker } from "@/lib/kalshi-market";
+import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 
 export const dynamic = "force-dynamic";
 
 export async function GET(req: NextRequest) {
+  const rl = await checkRateLimit(`kalshi:detail:${getClientIp(req)}`, 60, 60);
+  if (!rl.allowed) {
+    return rateLimitResponse(rl.retryAfterSeconds);
+  }
+
   const ticker = (req.nextUrl.searchParams.get("ticker") ?? "").trim();
   if (!isValidKalshiTicker(ticker)) {
     return NextResponse.json({ error: "Invalid ticker" }, { status: 400 });
@@ -37,8 +43,10 @@ export async function GET(req: NextRequest) {
       close_time: m.close_time,
       rules_primary: m.rules_primary ?? "",
     });
-  } catch (e: unknown) {
-    const msg = e instanceof Error ? e.message : "Kalshi request failed";
-    return NextResponse.json({ error: msg }, { status: 502 });
+  } catch {
+    return NextResponse.json(
+      { error: "Kalshi market data temporarily unavailable" },
+      { status: 502 }
+    );
   }
 }

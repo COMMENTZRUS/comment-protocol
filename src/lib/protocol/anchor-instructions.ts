@@ -30,9 +30,17 @@ export function ixDiscriminator(name: string): Buffer {
 
 
 
-/** UTF-8 label zero-padded to 32 bytes. */
+/** UTF-8 label zero-padded to 32 bytes. Throws if UTF-8 byte length exceeds 32 bytes. */
 
 export function labelToBytes32(label: string): Uint8Array {
+
+  const byteLength = Buffer.byteLength(label, "utf8");
+
+  if (byteLength > 32) {
+
+    throw new Error(`Label exceeds 32 UTF-8 bytes (${byteLength} bytes)`);
+
+  }
 
   const buf = Buffer.alloc(32);
 

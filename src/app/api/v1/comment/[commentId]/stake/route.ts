@@ -1,14 +1,18 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthedDbUser } from "@/lib/auth-user";
+import { prisma } from "@/lib/prisma";
 import { withV1Cors, v1CorsHeaders } from "@/lib/protocol/cors";
-import { isValidSolanaPubkey } from "@/lib/protocol/signature";
 import {
   createStakedClaim,
   getStakesForComment,
+  StakeError,
 } from "@/lib/protocol/staked-claims";
 
-export async function OPTIONS() {
-  return new NextResponse(null, { status: 204, headers: v1CorsHeaders(null) });
+export async function OPTIONS(req: NextRequest) {
+  return new NextResponse(null, {
+    status: 204,
+    headers: v1CorsHeaders(req.headers.get("origin")),
+  });
 }
 
 /** LATENT — list reputation-backed stakes on a comment. */
@@ -18,12 +22,25 @@ export async function GET(
 ) {
   const origin = req.headers.get("origin");
   const { commentId } = await context.params;
+
+  const comment = await prisma.protocolComment.findUnique({
+    where: { id: commentId },
+    select: { id: true, hidden: true },
+  });
+  if (!comment || comment.hidden) {
+    return withV1Cors(NextResponse.json({ error: "Comment not found" }, { status: 404 }), origin);
+  }
+
   const stakes = await getStakesForComment(commentId);
   return withV1Cors(
     NextResponse.json({
       commentId,
       stakes: stakes.map((s) => ({
-        ...s,
+        id: s.id,
+        commentId: s.commentId,
+        stakerWallet: s.stakerWallet,
+        stakeReputation: s.stakeReputation,
+        status: s.status,
         slashedAt: s.slashedAt?.toISOString() ?? null,
         createdAt: s.createdAt.toISOString(),
       })),
@@ -45,28 +62,36 @@ export async function POST(
     return withV1Cors(NextResponse.json({ error: "Unauthorized" }, { status: 401 }), origin);
   }
 
+  if (!user.walletAddress) {
+    return withV1Cors(
+      NextResponse.json({ error: "Linked wallet required to stake" }, { status: 400 }),
+      origin,
+    );
+  }
+
   const body = (await req.json().catch(() => null)) as {
-    wallet?: string;
-    stakeReputation?: number;
+    stakeReputation?: unknown;
   } | null;
 
-  if (!body?.wallet || !isValidSolanaPubkey(body.wallet)) {
-    return withV1Cors(NextResponse.json({ error: "Invalid wallet" }, { status: 400 }), origin);
-  }
-  if (typeof body.stakeReputation !== "number") {
-    return withV1Cors(NextResponse.json({ error: "stakeReputation required" }, { status: 400 }), origin);
+  if (typeof body?.stakeReputation !== "number" || !Number.isInteger(body.stakeReputation)) {
+    return withV1Cors(
+      NextResponse.json({ error: "stakeReputation must be an integer" }, { status: 400 }),
+      origin,
+    );
   }
 
   try {
     const stake = await createStakedClaim({
       commentId,
-      stakerWallet: body.wallet,
+      stakerWallet: user.walletAddress,
       userId: user.id,
       stakeReputation: body.stakeReputation,
     });
     return withV1Cors(NextResponse.json({ stake, latent: true }, { status: 201 }), origin);
   } catch (e) {
-    const msg = e instanceof Error ? e.message : "Stake failed";
-    return withV1Cors(NextResponse.json({ error: msg }, { status: 400 }), origin);
+    if (e instanceof StakeError) {
+      return withV1Cors(NextResponse.json({ error: e.message }, { status: e.status }), origin);
+    }
+    return withV1Cors(NextResponse.json({ error: "Stake failed" }, { status: 500 }), origin);
   }
 }

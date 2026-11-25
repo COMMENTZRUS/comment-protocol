@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { getAuthedDbUser } from "@/lib/auth-user";
 import { normalizePodcastUrl, podcastEmbedUrl } from "@/lib/podcast-link";
@@ -18,7 +19,7 @@ export async function GET(req: NextRequest) {
 
   const rows = await prisma.podcast.findMany({
     orderBy: { createdAt: "desc" },
-    take: 30,
+    take: 200,
   });
   return NextResponse.json({ podcasts: rows });
 }
@@ -48,7 +49,7 @@ export async function POST(req: NextRequest) {
   const embedUrl = podcastEmbedUrl(normalized);
   if (!embedUrl) {
     return NextResponse.json(
-      { error: "Unsupported link. Use YouTube, Vimeo, Spotify episode, or SoundCloud." },
+      { error: "Unsupported link. Use HTTPS YouTube, Vimeo, Spotify, or SoundCloud links." },
       { status: 400 }
     );
   }
@@ -59,12 +60,19 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ podcast: existing, existed: true });
   }
 
-  const created = await prisma.podcast.create({
-    data: {
-      sourceUrl: normalized,
-      embedUrl,
-      title,
-    },
-  });
-  return NextResponse.json({ podcast: created, existed: false }, { status: 201 });
+  try {
+    const created = await prisma.podcast.create({
+      data: {
+        sourceUrl: normalized,
+        embedUrl,
+        title,
+      },
+    });
+    return NextResponse.json({ podcast: created, existed: false }, { status: 201 });
+  } catch (err) {
+    if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
+      return NextResponse.json({ error: "Podcast already exists" }, { status: 409 });
+    }
+    throw err;
+  }
 }

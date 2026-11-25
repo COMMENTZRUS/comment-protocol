@@ -1,13 +1,16 @@
 import { NextRequest, NextResponse } from "next/server";
+import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { getAuthedDbUser } from "@/lib/auth-user";
 import { normalizeHostnameInput } from "@/lib/hostname";
 import { verifyDomainMintPayment } from "@/lib/domain-mint-payment";
+import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 
 export async function GET() {
   const domains = await prisma.domain.findMany({
     orderBy: { hostname: "asc" },
     include: { pool: true },
+    take: 200,
   });
   return NextResponse.json(
     domains.map((d) => ({
@@ -26,6 +29,11 @@ export async function GET() {
 }
 
 export async function POST(req: NextRequest) {
+  const rl = await checkRateLimit(`domains:post:${getClientIp(req)}`, 10, 60);
+  if (!rl.allowed) {
+    return rateLimitResponse(rl.retryAfterSeconds);
+  }
+
   const user = await getAuthedDbUser(req.headers.get("authorization"));
   if (!user) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
@@ -71,7 +79,9 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Payment signature already used" }, { status: 409 });
   }
 
-  const paymentOk = await verifyDomainMintPayment(paymentSignature).catch(() => false);
+  const paymentOk = await verifyDomainMintPayment(paymentSignature, user.walletAddress).catch(
+    () => false
+  );
   if (!paymentOk) {
     return NextResponse.json(
       { error: "Could not verify .42069 SOL payment to mint this thread" },
@@ -79,21 +89,32 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const domain = await prisma.domain.create({
-    data: {
-      hostname: host,
-      creationTxSignature: paymentSignature,
-      pool: {
-        create: {
-          memberCount: 0,
-          commentCount: 0,
-          dailyDistributionBps: 100,
-          prizePoolCents: 0,
+  let domain;
+  try {
+    domain = await prisma.domain.create({
+      data: {
+        hostname: host,
+        creationTxSignature: paymentSignature,
+        pool: {
+          create: {
+            memberCount: 0,
+            commentCount: 0,
+            dailyDistributionBps: 100,
+            prizePoolCents: 0,
+          },
         },
       },
-    },
-    include: { pool: true },
-  });
+      include: { pool: true },
+    });
+  } catch (err) {
+    if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
+      return NextResponse.json(
+        { error: "Domain or payment signature already exists" },
+        { status: 409 }
+      );
+    }
+    throw err;
+  }
 
   return NextResponse.json(
     {

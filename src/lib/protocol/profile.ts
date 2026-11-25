@@ -97,7 +97,6 @@ export async function prepareCreateProfileTransaction(wallet: string): Promise<{
     schema: "profile.v1",
     protocol: "comment-protocol",
     wallet,
-    created_at: new Date().toISOString(),
   });
 
   const ix = buildCreateUserProfileInstruction({
@@ -128,26 +127,38 @@ export async function confirmProfileCreation(
   txSignature: string,
   profilePda: string,
   profileCidHash: string,
+  userId?: string,
 ): Promise<void> {
   const programId = getProgramId();
-  if (!programId) return;
+  if (!programId) {
+    throw new Error("COMMENT_PROTOCOL_PROGRAM_ID not configured");
+  }
+
+  const expectedPda = findUserProfilePda(programId, findConfigPda(programId), new PublicKey(wallet));
+  if (profilePda !== expectedPda.toBase58()) {
+    throw new Error("Profile PDA does not match expected address");
+  }
 
   const connection = new Connection(defaultRpcUrl(), "confirmed");
   const status = await connection.getSignatureStatus(txSignature);
-  if (status?.value?.err) {
-    throw new Error("Profile transaction failed on-chain");
+  if (
+    status?.value == null ||
+    status.value.err !== null ||
+    (status.value.confirmationStatus !== "confirmed" &&
+      status.value.confirmationStatus !== "finalized")
+  ) {
+    throw new Error("Profile transaction is not confirmed on-chain");
   }
 
-  const pda = new PublicKey(profilePda);
-  const info = await connection.getAccountInfo(pda);
-  if (!info) {
-    throw new Error("Profile account not found after transaction");
+  const info = await connection.getAccountInfo(expectedPda);
+  if (info == null || !info.owner.equals(programId)) {
+    throw new Error("Profile account not found or invalid owner");
   }
 
   await prisma.user.updateMany({
-    where: { walletAddress: wallet },
+    where: userId ? { id: userId } : { walletAddress: wallet },
     data: {
-      onChainProfilePda: profilePda,
+      onChainProfilePda: expectedPda.toBase58(),
       profileCidHash,
     },
   });

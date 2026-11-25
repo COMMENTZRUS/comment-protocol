@@ -1,6 +1,11 @@
 import { prisma } from "@/lib/prisma";
 import { formatPlaceKey, roundCoord } from "@/lib/place-key";
 
+export async function findMapPlace(lat: number, lng: number) {
+  const placeKey = formatPlaceKey(lat, lng);
+  return prisma.mapPlace.findUnique({ where: { placeKey } });
+}
+
 export async function upsertMapPlace(lat: number, lng: number, label?: string) {
   const placeKey = formatPlaceKey(lat, lng);
   const rl = roundCoord(lat);
@@ -14,6 +19,6 @@ export async function upsertMapPlace(lat: number, lng: number, label?: string) {
       lng: gl,
       label: shortLabel,
     },
-    update: shortLabel ? { label: shortLabel } : {},
+    update: {},
   });
 }

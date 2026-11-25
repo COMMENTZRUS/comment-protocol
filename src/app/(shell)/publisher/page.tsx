@@ -108,8 +108,8 @@ export default async function PublisherPage({ searchParams }: Props) {
 
         <p style={{ fontSize: 12, color: "#828282" }}>
           JSON API:{" "}
-          <Link href={`/api/v1/apps/${appId}/analytics?days=${analytics.periodDays}`}>
-            /api/v1/apps/{appId}/analytics
+          <Link href={`/api/v1/apps/${encodeURIComponent(appId)}/analytics?days=${analytics.periodDays}`}>
+            /api/v1/apps/{encodeURIComponent(appId)}/analytics
           </Link>
         </p>
       </section>

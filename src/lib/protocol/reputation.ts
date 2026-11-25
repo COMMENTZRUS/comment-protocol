@@ -1,4 +1,16 @@
 import { prisma } from "@/lib/prisma";
+import { isAllowedCategoryTag } from "./category";
+
+function sanitizeCategoryReputation(raw: unknown): Record<string, number> {
+  const out: Record<string, number> = {};
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (isAllowedCategoryTag(key) && typeof value === "number" && Number.isFinite(value)) {
+      out[key] = value;
+    }
+  }
+  return out;
+}
 
 /** Bump global protocol reputation after a signed comment is indexed. */
 export async function bumpReputationOnComment(
@@ -13,12 +25,9 @@ export async function bumpReputationOnComment(
   });
   if (!user) return;
 
-  const categories =
-    user.categoryReputation && typeof user.categoryReputation === "object"
-      ? { ...(user.categoryReputation as Record<string, number>) }
-      : {};
+  const categories = sanitizeCategoryReputation(user.categoryReputation);
 
-  if (categoryTag) {
+  if (isAllowedCategoryTag(categoryTag)) {
     categories[categoryTag] = (categories[categoryTag] ?? 0) + 1;
   }
 
@@ -84,10 +93,7 @@ export async function getReputationPassport(wallet: string): Promise<ReputationP
 
   const commentIds = comments.map((c) => c.id);
   const appsUsed = [...new Set(comments.map((c) => c.appId))];
-  const categoryReputation =
-    user?.categoryReputation && typeof user.categoryReputation === "object"
-      ? (user.categoryReputation as Record<string, number>)
-      : {};
+  const categoryReputation = sanitizeCategoryReputation(user?.categoryReputation);
 
   const [tips, helpfulNotes, reportsUpheld] = await Promise.all([
     prisma.protocolCommentTip.findMany({

@@ -1,8 +1,9 @@
 import { prisma } from "@/lib/prisma";
+import { verifyPrivyUserOwnsSolanaWallet } from "@/lib/privy";
 
-import type { CanonicalCommentV1 } from "./constants";
+import type { CanonicalCommentV1, CommentTargetType } from "./constants";
 
-import { MAX_BODY_LENGTH } from "./constants";
+import { MAX_BODY_LENGTH, MAX_COMMENT_JSON_BYTES } from "./constants";
 
 import { attachSignature } from "./canonical-comment";
 
@@ -222,11 +223,34 @@ async function buildTree(rows: CommentRow[], stakedIds?: Set<string>): Promise<P
 
 
 
+export class DuplicateCommentError extends Error {
+  readonly status = 409;
+  constructor(message = "Duplicate comment") {
+    super(message);
+    this.name = "DuplicateCommentError";
+  }
+}
+
+export class WalletOwnershipError extends Error {
+  readonly status = 403;
+  constructor(message = "Authenticated user does not own author wallet") {
+    super(message);
+    this.name = "WalletOwnershipError";
+  }
+}
+
+const DEFAULT_CLOCK_SKEW_MS = 10 * 60 * 1000;
+
 export async function ingestSignedComment(
 
   signed: CanonicalCommentV1,
 
-  opts: { appId: string; userId?: string | null; parentProtocolId?: string | null },
+  opts: {
+    appId: string;
+    userId?: string | null;
+    parentProtocolId?: string | null;
+    maxClockSkewMs?: number;
+  },
 
 ): Promise<{ id: string; cid: string; targetHash: string }> {
 
@@ -248,6 +272,18 @@ export async function ingestSignedComment(
 
   }
 
+  const maxSkewMs = opts.maxClockSkewMs ?? DEFAULT_CLOCK_SKEW_MS;
+  const createdMs = Date.parse(signed.created_at);
+  if (!Number.isFinite(createdMs) || Math.abs(Date.now() - createdMs) > maxSkewMs) {
+    throw new Error("Comment timestamp outside allowed window");
+  }
+
+  const expectedParent = opts.parentProtocolId ?? null;
+  const signedParent = signed.parent ?? null;
+  if (expectedParent !== signedParent) {
+    throw new Error("parentId mismatch with signed comment");
+  }
+
   const expectedTargetHash = targetHash(signed.target.type, signed.target.id);
 
   if (signed.target_hash !== expectedTargetHash) {
@@ -262,7 +298,18 @@ export async function ingestSignedComment(
 
   }
 
-
+  const duplicate = await prisma.protocolComment.findFirst({
+    where: {
+      OR: [
+        { signature: signed.signature },
+        { authorWallet: signed.author, nonce: signed.nonce },
+      ],
+    },
+    select: { id: true },
+  });
+  if (duplicate) {
+    throw new DuplicateCommentError("Duplicate comment signature or nonce");
+  }
 
   const app = await prisma.protocolApp.findUnique({ where: { id: opts.appId } });
 
@@ -270,13 +317,29 @@ export async function ingestSignedComment(
 
   let humanityTier = 0;
   let reputation = 0;
+  let shouldLinkWallet = false;
   if (opts.userId) {
     const u = await prisma.user.findUnique({
       where: { id: opts.userId },
-      select: { humanityTier: true, protocolReputationScore: true },
+      select: {
+        humanityTier: true,
+        protocolReputationScore: true,
+        walletAddress: true,
+        privyDid: true,
+      },
     });
-    humanityTier = u?.humanityTier ?? 0;
-    reputation = u?.protocolReputationScore ?? 0;
+    if (!u) {
+      throw new WalletOwnershipError("Authenticated user not found");
+    }
+    const ownsWallet =
+      u.walletAddress === signed.author ||
+      (!u.walletAddress && (await verifyPrivyUserOwnsSolanaWallet(u.privyDid, signed.author)));
+    if (!ownsWallet) {
+      throw new WalletOwnershipError("Authenticated user does not own author wallet");
+    }
+    shouldLinkWallet = !u.walletAddress;
+    humanityTier = u.humanityTier ?? 0;
+    reputation = u.protocolReputationScore ?? 0;
   }
 
   const gate = await checkThreadGate({
@@ -300,13 +363,11 @@ export async function ingestSignedComment(
     throw new Error("Invalid comment_kind");
   }
 
-  if (opts.userId) {
+  if (opts.userId && shouldLinkWallet) {
 
     await linkWalletToUser(opts.userId, signed.author);
 
   }
-
-
 
   if (opts.parentProtocolId) {
 
@@ -328,8 +389,6 @@ export async function ingestSignedComment(
 
   }
 
-
-
   const { cid, cidHash } = await pinCommentObject(signed);
 
   if (!verifyCidHash(cid, cidHash)) {
@@ -338,59 +397,61 @@ export async function ingestSignedComment(
 
   }
 
-
-
   const categoryTag =
 
     signed.target.type === "url" ? categoryTagFromTargetId(signed.target.id) : null;
 
+  let row;
+  try {
+    row = await prisma.protocolComment.create({
 
+      data: {
 
-  const row = await prisma.protocolComment.create({
+        appId: opts.appId,
 
-    data: {
+        targetHash: expectedTargetHash,
 
-      appId: opts.appId,
+        targetType: signed.target.type,
 
-      targetHash: expectedTargetHash,
+        targetId: signed.target.id,
 
-      targetType: signed.target.type,
+        categoryTag,
 
-      targetId: signed.target.id,
+        authorWallet: signed.author,
 
-      categoryTag,
+        userId: opts.userId ?? null,
 
-      authorWallet: signed.author,
+        parentId: opts.parentProtocolId ?? null,
 
-      userId: opts.userId ?? null,
+        cid,
 
-      parentId: opts.parentProtocolId ?? null,
+        cidHash,
 
-      cid,
+        signature: signed.signature,
 
-      cidHash,
+        nonce: signed.nonce,
 
-      signature: signed.signature,
+        body: signed.body,
 
-      nonce: signed.nonce,
+        bodyFormat: signed.body_format,
 
-      body: signed.body,
+        client: signed.client,
 
-      bodyFormat: signed.body_format,
+        commentKind,
 
-      client: signed.client,
+        agentDid: commentKind === "agent" ? agentDid : null,
 
-      commentKind,
+        commitmentStatus: "pending",
 
-      agentDid: commentKind === "agent" ? agentDid : null,
+      },
 
-      commitmentStatus: "pending",
-
-    },
-
-  });
-
-
+    });
+  } catch (err) {
+    if ((err as { code?: string })?.code === "P2002") {
+      throw new DuplicateCommentError("Duplicate comment signature or nonce");
+    }
+    throw err;
+  }
 
   void bumpReputationOnComment(opts.userId, categoryTag, { commentKind });
   void maybeBumpWalletAgedTier(opts.userId, signed.author);
@@ -520,100 +581,70 @@ export async function voteProtocolComment(
 
 ): Promise<void> {
 
-  const comment = await prisma.protocolComment.findUnique({
-    where: { id: commentId },
-    include: { user: { select: { id: true } } },
-  });
-
-  if (!comment || comment.hidden) throw new Error("Comment not found");
-
-  if (comment.userId === userId) {
-    throw new Error("Cannot vote on your own comment");
-  }
-
-  const existing = await prisma.protocolCommentVote.findUnique({
-
-    where: { userId_commentId: { userId, commentId } },
-
-  });
-
-
-
-  if (existing) {
-
-    if (existing.voteType === voteType) return;
-
-    await prisma.$transaction([
-
-      prisma.protocolCommentVote.update({
-
-        where: { id: existing.id },
-
-        data: { voteType },
-
-      }),
-
-      prisma.protocolComment.update({
-
-        where: { id: commentId },
-
-        data: {
-
-          upvotes: {
-
-            increment: voteType === "up" ? 1 : -1,
-
-          },
-
-          downvotes: {
-
-            increment: voteType === "down" ? 1 : -1,
-
-          },
-
-          score: {
-
-            increment: voteType === "up" ? 2 : -2,
-
-          },
-
-        },
-
-      }),
-
-    ]);
-
-    return;
-
-  }
-
-
-
-  await prisma.$transaction([
-
-    prisma.protocolCommentVote.create({
-
-      data: { userId, commentId, voteType },
-
-    }),
-
-    prisma.protocolComment.update({
-
+  await prisma.$transaction(async (tx) => {
+    const comment = await tx.protocolComment.findUnique({
       where: { id: commentId },
+      select: { id: true, hidden: true, userId: true, authorWallet: true },
+    });
 
+    if (!comment || comment.hidden) throw new Error("Comment not found");
+
+    const voter = await tx.user.findUnique({
+      where: { id: userId },
+      select: { id: true, walletAddress: true },
+    });
+
+    if (
+      comment.userId === userId ||
+      (voter?.walletAddress && voter.walletAddress === comment.authorWallet)
+    ) {
+      throw new Error("Cannot vote on your own comment");
+    }
+
+    const existing = await tx.protocolCommentVote.findUnique({
+      where: { userId_commentId: { userId, commentId } },
+    });
+
+    if (existing) {
+      if (existing.voteType === voteType) return;
+
+      const updated = await tx.protocolCommentVote.updateMany({
+        where: { id: existing.id, voteType: existing.voteType },
+        data: { voteType },
+      });
+
+      if (updated.count === 1) {
+        await tx.protocolComment.update({
+          where: { id: commentId },
+          data: {
+            upvotes: {
+              increment: voteType === "up" ? 1 : -1,
+            },
+            downvotes: {
+              increment: voteType === "down" ? 1 : -1,
+            },
+            score: {
+              increment: voteType === "up" ? 2 : -2,
+            },
+          },
+        });
+      }
+      return;
+    }
+
+    await tx.protocolCommentVote.create({
+      data: { userId, commentId, voteType },
+    });
+
+    await tx.protocolComment.update({
+      where: { id: commentId },
       data: {
-
         upvotes: { increment: voteType === "up" ? 1 : 0 },
-
         downvotes: { increment: voteType === "down" ? 1 : 0 },
-
         score: { increment: voteType === "up" ? 1 : -1 },
-
       },
-
-    }),
-
-  ]);
+    });
+  });
 
 }
 
@@ -629,9 +660,12 @@ export async function reportProtocolComment(
 
 ): Promise<void> {
 
-  const comment = await prisma.protocolComment.findUnique({ where: { id: commentId } });
+  const comment = await prisma.protocolComment.findUnique({
+    where: { id: commentId },
+    select: { id: true, hidden: true },
+  });
 
-  if (!comment) throw new Error("Comment not found");
+  if (!comment || comment.hidden) throw new Error("Comment not found");
 
 
 
@@ -697,9 +731,18 @@ export async function getRecentComments(input: {
 
 }) {
 
-  const page = input.page ?? 0;
+  const rawPage =
+    typeof input.page === "number" && Number.isFinite(input.page)
+      ? Math.floor(input.page)
+      : 1;
+  const page = Math.max(1, rawPage);
 
-  const limit = Math.min(input.limit ?? 30, 100);
+  const rawLimit =
+    typeof input.limit === "number" && Number.isFinite(input.limit)
+      ? Math.floor(input.limit)
+      : 30;
+  const limit = Math.min(Math.max(1, rawLimit), 100);
+  const offset = (page - 1) * limit;
 
   const sort = input.sort ?? "newest";
 
@@ -725,7 +768,7 @@ export async function getRecentComments(input: {
 
     orderBy: { createdAt: "desc" },
 
-    skip: sort === "newest" ? page * limit : 0,
+    skip: sort === "newest" ? offset : 0,
 
     take: sort === "newest" ? limit : fetchLimit,
 
@@ -757,7 +800,7 @@ export async function getRecentComments(input: {
 
         await prisma.protocolComment.findMany({
 
-          where: { parentId: row.id },
+          where: { parentId: row.id, hidden: false },
 
           select: { id: true },
 
@@ -799,7 +842,7 @@ export async function getRecentComments(input: {
 
     );
 
-    return mapped.slice(page * limit, page * limit + limit);
+    return mapped.slice(offset, offset + limit);
 
   }
 
@@ -809,7 +852,14 @@ export async function getRecentComments(input: {
 
 }
 
-
+function safeThreadUrl(targetId: string): string {
+  if (!targetId.startsWith("http")) return targetId;
+  try {
+    return new URL(targetId).pathname;
+  } catch {
+    return targetId;
+  }
+}
 
 export async function getCommentsByUserId(userId: string) {
 
@@ -843,7 +893,7 @@ export async function getCommentsByUserId(userId: string) {
 
       threadTitle: row.targetId,
 
-      threadUrl: row.targetId.startsWith("http") ? new URL(row.targetId).pathname : row.targetId,
+      threadUrl: safeThreadUrl(row.targetId),
 
       author: await resolveAuthorDisplay(row.authorWallet, row.userId),
 
@@ -923,26 +973,120 @@ function extractItemId(targetId: string): string {
 
 
 
+const ALLOWED_TARGET_TYPES = new Set<CommentTargetType>([
+  "url",
+  "domain",
+  "solana_account",
+  "token_mint",
+  "nft_mint",
+  "transaction",
+  "dao_proposal",
+  "app_thread",
+]);
+const ALLOWED_BODY_FORMATS = new Set(["plain_text", "markdown"]);
+const ALLOWED_COMMENT_KINDS = new Set(["human", "agent"]);
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+
 export function parseCanonicalComment(body: unknown): CanonicalCommentV1 | null {
 
-  if (typeof body !== "object" || body === null) return null;
+  if (typeof body !== "object" || body === null || Array.isArray(body)) return null;
+
+  try {
+    const serialized = JSON.stringify(body);
+    if (Buffer.byteLength(serialized, "utf8") > MAX_COMMENT_JSON_BYTES) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
 
   const c = body as Partial<CanonicalCommentV1>;
 
   if (
-
     c.protocol !== "comment-protocol" ||
-
     c.schema !== "comment.v1" ||
-
     typeof c.author !== "string" ||
-
-    typeof c.signature !== "string"
-
+    !c.author ||
+    CONTROL_CHAR_RE.test(c.author) ||
+    typeof c.signature !== "string" ||
+    !c.signature ||
+    CONTROL_CHAR_RE.test(c.signature)
   ) {
-
     return null;
+  }
 
+  if (
+    typeof c.target !== "object" ||
+    c.target === null ||
+    typeof c.target.type !== "string" ||
+    !ALLOWED_TARGET_TYPES.has(c.target.type as CommentTargetType) ||
+    typeof c.target.id !== "string" ||
+    c.target.id.length === 0 ||
+    c.target.id.length > 2048 ||
+    CONTROL_CHAR_RE.test(c.target.id)
+  ) {
+    return null;
+  }
+
+  if (typeof c.target_hash !== "string" || !/^[a-f0-9]{64}$/.test(c.target_hash)) {
+    return null;
+  }
+
+  if (
+    c.parent !== null &&
+    c.parent !== undefined &&
+    (typeof c.parent !== "string" || c.parent.length > 128 || CONTROL_CHAR_RE.test(c.parent))
+  ) {
+    return null;
+  }
+
+  if (typeof c.body !== "string") {
+    return null;
+  }
+
+  if (typeof c.body_format !== "string" || !ALLOWED_BODY_FORMATS.has(c.body_format)) {
+    return null;
+  }
+
+  if (
+    c.comment_kind !== undefined &&
+    (typeof c.comment_kind !== "string" || !ALLOWED_COMMENT_KINDS.has(c.comment_kind))
+  ) {
+    return null;
+  }
+
+  if (
+    c.agent_did !== undefined &&
+    (typeof c.agent_did !== "string" || c.agent_did.length > 256 || CONTROL_CHAR_RE.test(c.agent_did))
+  ) {
+    return null;
+  }
+
+  if (
+    typeof c.nonce !== "string" ||
+    c.nonce.length === 0 ||
+    c.nonce.length > 128 ||
+    CONTROL_CHAR_RE.test(c.nonce)
+  ) {
+    return null;
+  }
+
+  if (
+    typeof c.created_at !== "string" ||
+    !ISO_TIMESTAMP_RE.test(c.created_at) ||
+    Number.isNaN(Date.parse(c.created_at))
+  ) {
+    return null;
+  }
+
+  if (
+    typeof c.client !== "string" ||
+    c.client.length === 0 ||
+    c.client.length > 128 ||
+    CONTROL_CHAR_RE.test(c.client)
+  ) {
+    return null;
   }
 
   return c as CanonicalCommentV1;

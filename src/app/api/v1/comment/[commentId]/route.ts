@@ -6,9 +6,9 @@ import { getCommentById } from "@/lib/protocol/service";
 
 
 
-export async function OPTIONS() {
+export async function OPTIONS(req: NextRequest) {
 
-  return new NextResponse(null, { status: 204, headers: v1CorsHeaders(null) });
+  return new NextResponse(null, { status: 204, headers: v1CorsHeaders(req.headers.get("origin")) });
 
 }
 

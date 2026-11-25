@@ -2,11 +2,37 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { getAuthedDbUser } from "@/lib/auth-user";
 import { withV1Cors, v1CorsHeaders } from "@/lib/protocol/cors";
+import { NOTE_STATUSES } from "@/lib/protocol/community-notes";
 
 const MIN_REPUTATION_FOR_NOTE = 5;
+const MAX_NOTE_BODY_LENGTH = 2000;
+const MAX_NOTE_SOURCES = 10;
+const MAX_SOURCE_URL_LENGTH = 2048;
 
-export async function OPTIONS() {
-  return new NextResponse(null, { status: 204, headers: v1CorsHeaders(null) });
+function validateSources(raw: unknown): string[] | null {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw) || raw.length > MAX_NOTE_SOURCES) return null;
+  const normalized: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") return null;
+    const trimmed = item.trim();
+    if (!trimmed || trimmed.length > MAX_SOURCE_URL_LENGTH) return null;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== "https:") return null;
+      normalized.push(parsed.toString());
+    } catch {
+      return null;
+    }
+  }
+  return normalized;
+}
+
+export async function OPTIONS(req: NextRequest) {
+  return new NextResponse(null, {
+    status: 204,
+    headers: v1CorsHeaders(req.headers.get("origin")),
+  });
 }
 
 /** LATENT — Community Notes list (no product UI). */
@@ -18,6 +44,18 @@ export async function GET(
   const { commentId } = await context.params;
   const status = req.nextUrl.searchParams.get("status")?.trim();
 
+  if (status && !NOTE_STATUSES.has(status)) {
+    return withV1Cors(NextResponse.json({ error: "Invalid status filter" }, { status: 400 }), origin);
+  }
+
+  const comment = await prisma.protocolComment.findUnique({
+    where: { id: commentId },
+    select: { id: true, hidden: true },
+  });
+  if (!comment || comment.hidden) {
+    return withV1Cors(NextResponse.json({ error: "Comment not found" }, { status: 404 }), origin);
+  }
+
   const notes = await prisma.protocolCommunityNote.findMany({
     where: {
       targetCommentId: commentId,
@@ -25,6 +63,18 @@ export async function GET(
     },
     orderBy: { createdAt: "desc" },
     take: 50,
+    select: {
+      id: true,
+      appId: true,
+      targetCommentId: true,
+      claimHash: true,
+      noteBody: true,
+      sources: true,
+      authorWallet: true,
+      reputationWeight: true,
+      status: true,
+      createdAt: true,
+    },
   });
 
   return withV1Cors(NextResponse.json({ commentId, notes, latent: true }), origin);
@@ -50,20 +100,43 @@ export async function POST(
   }
 
   const body = (await req.json().catch(() => null)) as {
-    noteBody?: string;
-    sources?: string[];
-    claimHash?: string;
+    noteBody?: unknown;
+    sources?: unknown;
+    claimHash?: unknown;
   } | null;
 
-  if (!body?.noteBody?.trim()) {
-    return withV1Cors(NextResponse.json({ error: "noteBody required" }, { status: 400 }), origin);
+  const noteBody = typeof body?.noteBody === "string" ? body.noteBody.trim() : "";
+  if (!noteBody || noteBody.length > MAX_NOTE_BODY_LENGTH) {
+    return withV1Cors(
+      NextResponse.json(
+        { error: `noteBody must be 1–${MAX_NOTE_BODY_LENGTH} characters` },
+        { status: 400 },
+      ),
+      origin,
+    );
   }
+
+  const sources = validateSources(body?.sources);
+  if (sources === null) {
+    return withV1Cors(
+      NextResponse.json(
+        { error: `sources must be an array of at most ${MAX_NOTE_SOURCES} https:// URLs` },
+        { status: 400 },
+      ),
+      origin,
+    );
+  }
+
+  const claimHash =
+    typeof body?.claimHash === "string" && body.claimHash.trim().length > 0
+      ? body.claimHash.trim().slice(0, 128)
+      : null;
 
   const comment = await prisma.protocolComment.findUnique({
     where: { id: commentId },
-    select: { id: true, appId: true, authorWallet: true },
+    select: { id: true, appId: true, authorWallet: true, hidden: true },
   });
-  if (!comment) {
+  if (!comment || comment.hidden) {
     return withV1Cors(NextResponse.json({ error: "Comment not found" }, { status: 404 }), origin);
   }
 
@@ -75,13 +148,25 @@ export async function POST(
     data: {
       appId: comment.appId,
       targetCommentId: commentId,
-      noteBody: body.noteBody.trim(),
-      sources: body.sources ?? [],
-      claimHash: body.claimHash ?? null,
+      noteBody,
+      sources,
+      claimHash,
       authorWallet: user.walletAddress,
       userId: user.id,
       reputationWeight: user.protocolReputationScore,
       status: "pending",
+    },
+    select: {
+      id: true,
+      appId: true,
+      targetCommentId: true,
+      claimHash: true,
+      noteBody: true,
+      sources: true,
+      authorWallet: true,
+      reputationWeight: true,
+      status: true,
+      createdAt: true,
     },
   });
 

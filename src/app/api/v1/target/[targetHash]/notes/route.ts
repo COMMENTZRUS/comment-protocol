@@ -2,8 +2,11 @@ import { NextRequest, NextResponse } from "next/server";
 import { withV1Cors, v1CorsHeaders } from "@/lib/protocol/cors";
 import { getHelpfulNotesForTarget } from "@/lib/protocol/target-notes";
 
-export async function OPTIONS() {
-  return new NextResponse(null, { status: 204, headers: v1CorsHeaders(null) });
+export async function OPTIONS(req: NextRequest) {
+  return new NextResponse(null, {
+    status: 204,
+    headers: v1CorsHeaders(req.headers.get("origin")),
+  });
 }
 
 /** Trust read API — helpful Community Notes on a target (no moderation UI). */

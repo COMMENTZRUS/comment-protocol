@@ -90,7 +90,9 @@ export async function getLensRules(
   const lens = await prisma.protocolModerationLens.findUnique({
     where: { appId_slug: { appId, slug: lensSlug } },
   });
-  if (!lens?.rulesJson || typeof lens.rulesJson !== "object") return null;
+  if (!lens?.rulesJson || typeof lens.rulesJson !== "object" || Array.isArray(lens.rulesJson)) {
+    return null;
+  }
   return lens.rulesJson as LensRules;
 }
 
@@ -101,6 +103,7 @@ export async function commentIdsWithOpenReports(appId: string, targetHash: strin
       comment: { appId, targetHash },
     },
     select: { commentId: true },
+    take: 500,
   });
   return new Set(rows.map((r) => r.commentId));
 }

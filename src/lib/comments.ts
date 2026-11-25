@@ -1,5 +1,7 @@
-import type { Comment, User } from "@prisma/client";
+import type { Comment } from "@prisma/client";
 import { hnFrontpageRank } from "@/lib/hn-rank";
+
+const MAX_REPLY_DEPTH = 20;
 
 export type CommentNode = {
   id: string;
@@ -19,22 +21,56 @@ export type CommentNode = {
   children: CommentNode[];
 };
 
-function authorLabel(user: User): string {
+export type CommentAuthorLike = {
+  id: string;
+  username: string | null;
+  karma?: number;
+  humanityTier?: number | null;
+  protocolReputationScore?: number | null;
+  privyDid?: string | null;
+};
+
+function authorLabel(user: CommentAuthorLike): string {
   if (user.username) return user.username;
-  const tail = user.privyDid.split(":").pop() ?? user.privyDid;
+  const tail = user.id;
   return tail.length > 10 ? `${tail.slice(0, 6)}…${tail.slice(-4)}` : tail;
 }
 
-type Row = Comment & { user: User };
+type Row = Comment & { user: CommentAuthorLike };
 
-function sortChildren(nodes: CommentNode[], now: Date): void {
-  nodes.sort(
-    (a, b) =>
-      hnFrontpageRank(b.score, new Date(b.createdAt), now) -
-      hnFrontpageRank(a.score, new Date(a.createdAt), now)
-  );
-  for (const n of nodes) {
-    if (n.children.length > 0) sortChildren(n.children, now);
+function sortChildrenIterative(roots: CommentNode[], now: Date): void {
+  const rankCompare = (a: CommentNode, b: CommentNode) =>
+    hnFrontpageRank(b.score, new Date(b.createdAt), now) -
+    hnFrontpageRank(a.score, new Date(a.createdAt), now);
+
+  roots.sort(rankCompare);
+  const visited = new Set<string>();
+  const stack: Array<{ node: CommentNode; depth: number }> = [];
+  for (const root of roots) {
+    if (!visited.has(root.id)) {
+      visited.add(root.id);
+      stack.push({ node: root, depth: 0 });
+    }
+  }
+
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    if (current.depth >= MAX_REPLY_DEPTH) {
+      current.node.children = [];
+      continue;
+    }
+    const uniqueChildren: CommentNode[] = [];
+    for (const child of current.node.children) {
+      if (!visited.has(child.id)) {
+        visited.add(child.id);
+        uniqueChildren.push(child);
+      }
+    }
+    uniqueChildren.sort(rankCompare);
+    current.node.children = uniqueChildren;
+    for (const child of uniqueChildren) {
+      stack.push({ node: child, depth: current.depth + 1 });
+    }
   }
 }
 
@@ -57,12 +93,12 @@ export function buildCommentTree(rows: Row[], now = new Date()): CommentNode[] {
   }
   const roots: CommentNode[] = [];
   for (const node of map.values()) {
-    if (node.parentId && map.has(node.parentId)) {
+    if (node.parentId && node.parentId !== node.id && map.has(node.parentId)) {
       map.get(node.parentId)!.children.push(node);
     } else {
       roots.push(node);
     }
   }
-  sortChildren(roots, now);
+  sortChildrenIterative(roots, now);
   return roots;
 }

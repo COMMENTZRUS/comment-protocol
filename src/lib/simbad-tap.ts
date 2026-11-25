@@ -26,13 +26,18 @@ function tapUserAgent(): string {
 }
 
 function sanitizeSearchToken(raw: string): string {
-  const t = raw.trim().slice(0, 120);
-  if (t.length === 0) return "";
-  return t.replace(/'/g, "''").replace(/%/g, "").replace(/_/g, "");
+  const cleaned = raw
+    .replace(/[\x00-\x1F\x7F\\]+/g, " ")
+    .replace(/[^A-Za-z0-9 .+\-*[\]()]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 64)
+    .trim();
+  return cleaned;
 }
 
 function wildcardToken(token: string): string {
-  return token.replace(/\s+/g, "%");
+  return token.split(/\s+/).filter(Boolean).slice(0, 3).join("%");
 }
 
 function dedupeRows(rows: SimbadStarRow[], max: number): SimbadStarRow[] {
@@ -154,7 +159,7 @@ async function runTapQueryAgainst(url: string, query: string): Promise<SimbadSta
 export async function simbadFetchByOid(
   oid: string
 ): Promise<SimbadStarRow | null> {
-  if (!/^\d+$/.test(oid)) return null;
+  if (!/^\d{1,18}$/.test(oid)) return null;
   const rows = await runTapQuery(
     `SELECT TOP 1 oid, main_id, ra, dec, otype FROM basic WHERE oid = ${oid} AND ra IS NOT NULL AND dec IS NOT NULL`
   );

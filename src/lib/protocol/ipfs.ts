@@ -1,8 +1,11 @@
 import { createHash } from "node:crypto";
 import { prisma } from "@/lib/prisma";
-import type { CanonicalCommentV1 } from "./constants";
+import { MAX_COMMENT_JSON_BYTES, type CanonicalCommentV1 } from "./constants";
 import { cidHashFromCid, canonicalJson } from "./canonical-comment";
+import { verifyCommentSignature } from "./signature";
 import { sha256Hex } from "./target";
+
+const VALID_GATEWAY_CID_RE = /^(Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{58,})$/;
 
 /** CIDv1-like identifier: `bafy` + base32(sha256(json)) for MVP indexer pinning. */
 export function computeSyntheticCid(json: string): string {
@@ -20,6 +23,47 @@ const IPFS_GATEWAYS = [
   (cid: string) => `https://ipfs.io/ipfs/${cid}`,
 ];
 
+async function readResponseTextWithLimit(res: Response, maxBytes: number): Promise<string | null> {
+  const contentLengthHeader = res.headers.get("content-length");
+  if (contentLengthHeader) {
+    const declared = Number(contentLengthHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      await res.body?.cancel().catch(() => {});
+      return null;
+    }
+  }
+  if (!res.body) {
+    const text = await res.text();
+    return Buffer.byteLength(text, "utf8") <= maxBytes ? text : null;
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          return null;
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder("utf-8").decode(combined);
+}
+
 async function pinWithPinata(json: string, pinataName: string): Promise<string | null> {
   const jwt = process.env.IPFS_PINATA_JWT?.trim();
   if (!jwt) return null;
@@ -34,6 +78,7 @@ async function pinWithPinata(json: string, pinataName: string): Promise<string |
         pinataContent: JSON.parse(json) as unknown,
         pinataMetadata: { name: pinataName },
       }),
+      signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) {
       console.warn("[ipfs] Pinata pin failed:", res.status, await res.text().catch(() => ""));
@@ -48,7 +93,7 @@ async function pinWithPinata(json: string, pinataName: string): Promise<string |
 }
 
 async function fetchJsonFromGateways(cid: string): Promise<string | null> {
-  if (isSyntheticCid(cid)) return null;
+  if (isSyntheticCid(cid) || !VALID_GATEWAY_CID_RE.test(cid)) return null;
   for (const urlFor of IPFS_GATEWAYS) {
     try {
       const res = await fetch(urlFor(cid), {
@@ -56,8 +101,8 @@ async function fetchJsonFromGateways(cid: string): Promise<string | null> {
         signal: AbortSignal.timeout(12_000),
       });
       if (!res.ok) continue;
-      const text = await res.text();
-      if (text.trim()) return text;
+      const text = await readResponseTextWithLimit(res, MAX_COMMENT_JSON_BYTES);
+      if (text && text.trim()) return text;
     } catch {
       /* try next gateway */
     }
@@ -128,6 +173,15 @@ export async function fetchCommentObjectByCid(cid: string): Promise<CanonicalCom
   if (gatewayJson) {
     try {
       const parsed = JSON.parse(gatewayJson) as CanonicalCommentV1;
+      if (
+        !parsed ||
+        typeof parsed !== "object" ||
+        typeof parsed.author !== "string" ||
+        typeof parsed.signature !== "string" ||
+        !verifyCommentSignature(parsed)
+      ) {
+        return null;
+      }
       await prisma.protocolIpfsBlob.upsert({
         where: { cid },
         create: { cid, cidHash: cidHashFromCid(cid), json: gatewayJson },

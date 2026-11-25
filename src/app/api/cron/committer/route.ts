@@ -11,10 +11,9 @@ export async function GET(req: Request) {
   const secrets = getCronSecrets();
 
   if (secrets.length === 0) {
-    if (process.env.NODE_ENV === "production") {
-      return cronNotConfiguredResponse();
-    }
-  } else if (!verifyCronBearer(req.headers.get("authorization"))) {
+    return cronNotConfiguredResponse();
+  }
+  if (!verifyCronBearer(req.headers.get("authorization"))) {
     return cronAuthFailureResponse();
   }
 

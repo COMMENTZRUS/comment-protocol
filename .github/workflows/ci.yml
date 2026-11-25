@@ -1,5 +1,8 @@
 name: comment-protocol-ci
 
+permissions:
+  contents: read
+
 on:
   push:
     branches:
@@ -14,6 +17,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Checkout ecosystem contracts
         id: contracts
         continue-on-error: true
@@ -22,6 +27,7 @@ jobs:
           repository: COMMENTZRUS/commentzrus-ecosystem-contracts
           path: .contracts
           token: ${{ secrets.CONTRACTS_REPO_TOKEN || github.token }}
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 20

@@ -6,7 +6,9 @@ function createRedis(): Redis | null {
   const url = process.env.REDIS_URL;
   if (!url) return null;
   try {
-    return new Redis(url, { maxRetriesPerRequest: 1, lazyConnect: true });
+    const client = new Redis(url, { maxRetriesPerRequest: 1, lazyConnect: true });
+    client.on("error", (err) => console.warn("[redis]", err.message));
+    return client;
   } catch {
     return null;
   }

@@ -49,7 +49,9 @@ export function normalizeTargetId(type: CommentTargetType, id: string): string {
   if (type === "solana_account" || type === "token_mint" || type === "nft_mint") {
     return trimmed;
   }
-  if (type === "transaction") return trimmed.toLowerCase();
+  if (type === "transaction") {
+    return /^0x/i.test(trimmed) ? trimmed.toLowerCase() : trimmed;
+  }
   return trimmed;
 }
 

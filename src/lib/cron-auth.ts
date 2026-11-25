@@ -1,4 +1,4 @@
-import { timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 
 /** Secrets accepted for `/api/cron/*` (Vercel sends CRON_SECRET). */
 export function getCronSecrets(): string[] {
@@ -6,20 +6,28 @@ export function getCronSecrets(): string[] {
   return raw.map((s) => s?.trim()).filter((s): s is string => Boolean(s));
 }
 
+function sha256Digest(value: string): Buffer {
+  return createHash("sha256").update(value, "utf8").digest();
+}
+
 function timingSafeStringEqual(a: string, b: string): boolean {
-  const ab = Buffer.from(a);
-  const bb = Buffer.from(b);
-  if (ab.length !== bb.length) return false;
-  return timingSafeEqual(ab, bb);
+  return timingSafeEqual(sha256Digest(a), sha256Digest(b));
 }
 
 /** Returns true when the request bearer token matches a configured cron secret. */
 export function verifyCronBearer(authHeader: string | null): boolean {
   const secrets = getCronSecrets();
-  if (secrets.length === 0) return false;
-  const token = authHeader?.replace(/^Bearer\s+/i, "").trim();
+  if (secrets.length === 0 || !authHeader) return false;
+  const match = authHeader.match(/^Bearer\s+(.+)$/i);
+  const token = match?.[1]?.trim();
   if (!token) return false;
-  return secrets.some((secret) => timingSafeStringEqual(token, secret));
+  let matched = false;
+  for (const secret of secrets) {
+    if (timingSafeStringEqual(token, secret)) {
+      matched = true;
+    }
+  }
+  return matched;
 }
 
 export function cronAuthFailureResponse(): Response {

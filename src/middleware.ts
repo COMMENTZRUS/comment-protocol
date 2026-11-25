@@ -2,12 +2,15 @@ import { NextResponse, type NextRequest } from "next/server";
 
 const MEMES_HOST = "memes.commentprotocol.com";
 
-const SECURITY_HEADERS: Record<string, string> = {
+const COMMON_SECURITY_HEADERS: Record<string, string> = {
   "X-Content-Type-Options": "nosniff",
-  "X-Frame-Options": "DENY",
   "Referrer-Policy": "strict-origin-when-cross-origin",
   "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+  "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
 };
+
+const EMBED_CSP = "frame-ancestors https:";
+const DEFAULT_CSP = "frame-ancestors 'none'; object-src 'none'; base-uri 'self'";
 
 export function middleware(req: NextRequest) {
   const host = req.headers.get("host")?.toLowerCase() ?? "";
@@ -22,8 +25,16 @@ export function middleware(req: NextRequest) {
     res = NextResponse.next();
   }
 
-  for (const [key, value] of Object.entries(SECURITY_HEADERS)) {
+  for (const [key, value] of Object.entries(COMMON_SECURITY_HEADERS)) {
     res.headers.set(key, value);
+  }
+
+  if (pathname.startsWith("/embed/")) {
+    res.headers.delete("X-Frame-Options");
+    res.headers.set("Content-Security-Policy", EMBED_CSP);
+  } else {
+    res.headers.set("X-Frame-Options", "DENY");
+    res.headers.set("Content-Security-Policy", DEFAULT_CSP);
   }
 
   return res;

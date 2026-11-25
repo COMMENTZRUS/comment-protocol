@@ -25,8 +25,9 @@ export async function GET(
       kalshiMarketId: null,
       chainTransactionId: null,
     },
-    include: { user: true },
+    include: { user: { select: { id: true, username: true, karma: true } } },
     orderBy: { createdAt: "asc" },
+    take: 500,
   });
 
   return NextResponse.json({

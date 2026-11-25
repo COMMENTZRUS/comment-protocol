@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { getAuthedDbUser } from "@/lib/auth-user";
+import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 
 export const dynamic = "force-dynamic";
 
@@ -19,33 +20,57 @@ const SEEDED_MEMES: Array<{ title: string; imageUrl: string }> = [
   { title: "Real Work", imageUrl: "/memes/meme-5.png" },
 ];
 
-async function ensureSeedMemes() {
-  const admin = await prisma.user.upsert({
-    where: { privyDid: ADMIN_PRIVY_DID },
-    create: { privyDid: ADMIN_PRIVY_DID, username: "admin-memes" },
-    update: {},
-  });
+const RESERVED_SEEDED_TITLES = new Set(SEEDED_MEMES.map((entry) => entry.title.toLowerCase()));
 
-  for (const entry of SEEDED_MEMES) {
-    const existing = await prisma.meme.findFirst({
-      where: { title: entry.title },
-      select: { id: true },
-    });
-    if (!existing) {
-      await prisma.meme.create({
-        data: {
-          userId: admin.id,
-          title: entry.title,
-          imageUrl: entry.imageUrl,
-        },
+let cachedAdminId: string | null = null;
+let seedCheckPromise: Promise<string> | null = null;
+
+async function ensureSeedMemesOnce(): Promise<string> {
+  if (cachedAdminId) return cachedAdminId;
+  if (!seedCheckPromise) {
+    seedCheckPromise = (async () => {
+      let admin = await prisma.user.findUnique({
+        where: { privyDid: ADMIN_PRIVY_DID },
+        select: { id: true },
       });
-      continue;
-    }
-    await prisma.meme.update({
-      where: { id: existing.id },
-      data: { imageUrl: entry.imageUrl },
+      if (!admin) {
+        admin = await prisma.user.upsert({
+          where: { privyDid: ADMIN_PRIVY_DID },
+          create: { privyDid: ADMIN_PRIVY_DID, username: "admin-memes" },
+          update: {},
+          select: { id: true },
+        });
+      }
+
+      const seededTitles = SEEDED_MEMES.map((entry) => entry.title);
+      const existing = await prisma.meme.findMany({
+        where: { userId: admin.id, title: { in: seededTitles } },
+        select: { title: true },
+      });
+
+      if (existing.length < SEEDED_MEMES.length) {
+        const existingTitles = new Set(existing.map((m) => m.title));
+        for (const entry of SEEDED_MEMES) {
+          if (!existingTitles.has(entry.title)) {
+            await prisma.meme.create({
+              data: {
+                userId: admin.id,
+                title: entry.title,
+                imageUrl: entry.imageUrl,
+              },
+            });
+          }
+        }
+      }
+
+      cachedAdminId = admin.id;
+      return admin.id;
+    })().catch((err) => {
+      seedCheckPromise = null;
+      throw err;
     });
   }
+  return seedCheckPromise;
 }
 
 function hnRank(score: number, createdAt: Date, nowMs: number): number {
@@ -55,12 +80,13 @@ function hnRank(score: number, createdAt: Date, nowMs: number): number {
 }
 
 export async function GET() {
-  await ensureSeedMemes();
+  const adminId = await ensureSeedMemesOnce();
 
   const seededTitles = SEEDED_MEMES.map((entry) => entry.title);
   const memes = await prisma.meme.findMany({
-    where: { title: { in: seededTitles } },
-    include: { user: true },
+    where: { userId: adminId, title: { in: seededTitles } },
+    include: { user: { select: { id: true, username: true } } },
+    take: 50,
   });
   const nowMs = Date.now();
   const rankedMemes = [...memes].sort(
@@ -82,6 +108,11 @@ export async function GET() {
 }
 
 export async function POST(req: NextRequest) {
+  const rl = await checkRateLimit(`memes:post:${getClientIp(req)}`, 20, 60);
+  if (!rl.allowed) {
+    return rateLimitResponse(rl.retryAfterSeconds);
+  }
+
   const authedUser = await getAuthedDbUser(req.headers.get("authorization"));
   if (!authedUser) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
@@ -115,11 +146,19 @@ export async function POST(req: NextRequest) {
     typeof payload.authorWalletAddress === "string"
       ? payload.authorWalletAddress.trim()
       : "";
-  const authorWalletAddress = authorWalletAddressRaw || null;
   if (title.length === 0 || title.length > MAX_TITLE) {
     return NextResponse.json(
       { error: `Title must be 1-${MAX_TITLE} characters` },
       { status: 400 }
+    );
+  }
+  if (
+    authedUser.privyDid !== ADMIN_PRIVY_DID &&
+    RESERVED_SEEDED_TITLES.has(title.toLowerCase())
+  ) {
+    return NextResponse.json(
+      { error: "This meme title is reserved" },
+      { status: 403 }
     );
   }
   if (imageUrl.length === 0 || imageUrl.length > MAX_IMAGE_URL) {
@@ -138,11 +177,30 @@ export async function POST(req: NextRequest) {
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     return NextResponse.json({ error: "imageUrl must be http(s)" }, { status: 400 });
   }
-  if (authorWalletAddress && !ETH_ADDRESS_RE.test(authorWalletAddress)) {
+
+  if (authorWalletAddressRaw && !ETH_ADDRESS_RE.test(authorWalletAddressRaw)) {
     return NextResponse.json(
       { error: "authorWalletAddress must be a valid EVM address" },
       { status: 400 }
     );
+  }
+
+  let authorWalletAddress: string | null = null;
+  if (authedUser.walletAddress) {
+    if (
+      authorWalletAddressRaw &&
+      authorWalletAddressRaw.toLowerCase() !== authedUser.walletAddress.toLowerCase()
+    ) {
+      return NextResponse.json(
+        { error: "authorWalletAddress does not match your linked wallet" },
+        { status: 403 }
+      );
+    }
+    authorWalletAddress = ETH_ADDRESS_RE.test(authedUser.walletAddress)
+      ? authedUser.walletAddress
+      : null;
+  } else {
+    authorWalletAddress = authorWalletAddressRaw || null;
   }
 
   const meme = await prisma.meme.create({

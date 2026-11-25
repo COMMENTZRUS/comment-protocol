@@ -1,15 +1,21 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthedDbUser } from "@/lib/auth-user";
+import { verifyPrivyUserOwnsSolanaWallet } from "@/lib/privy";
 import { withV1Cors, v1CorsHeaders } from "@/lib/protocol/cors";
 import { isValidSolanaPubkey } from "@/lib/protocol/signature";
 import {
   confirmCommentTip,
+  isValidSolanaSignature,
   prepareCommentTipTransaction,
+  TipError,
   type TipMint,
 } from "@/lib/protocol/tips";
 
-export async function OPTIONS() {
-  return new NextResponse(null, { status: 204, headers: v1CorsHeaders(null) });
+export async function OPTIONS(req: NextRequest) {
+  return new NextResponse(null, {
+    status: 204,
+    headers: v1CorsHeaders(req.headers.get("origin")),
+  });
 }
 
 export async function POST(
@@ -33,13 +39,31 @@ export async function POST(
   const mint = (body.mint === "USDC" ? "USDC" : "SOL") as TipMint;
 
   if (body.action === "confirm") {
-    if (!body.txSignature || typeof body.amount !== "number") {
-      return withV1Cors(NextResponse.json({ error: "Missing confirm fields" }, { status: 400 }), origin);
-    }
     const user = await getAuthedDbUser(req.headers.get("authorization"));
-    if (user?.walletAddress && user.walletAddress !== body.fromWallet) {
+    if (!user) {
       return withV1Cors(NextResponse.json({ error: "Unauthorized" }, { status: 401 }), origin);
     }
+
+    const ownsWallet =
+      user.walletAddress === body.fromWallet ||
+      (await verifyPrivyUserOwnsSolanaWallet(user.privyDid, body.fromWallet));
+    if (!ownsWallet) {
+      return withV1Cors(NextResponse.json({ error: "Forbidden" }, { status: 403 }), origin);
+    }
+
+    if (
+      typeof body.txSignature !== "string" ||
+      !isValidSolanaSignature(body.txSignature) ||
+      typeof body.amount !== "number" ||
+      !Number.isFinite(body.amount) ||
+      body.amount <= 0
+    ) {
+      return withV1Cors(
+        NextResponse.json({ error: "Invalid confirm fields" }, { status: 400 }),
+        origin,
+      );
+    }
+
     try {
       const result = await confirmCommentTip({
         commentId,
@@ -47,16 +71,21 @@ export async function POST(
         mint,
         amount: body.amount,
         txSignature: body.txSignature,
-        fromUserId: user?.id,
+        fromUserId: user.id,
       });
       return withV1Cors(NextResponse.json({ ok: true, tipId: result.id }), origin);
     } catch (err) {
-      const message = err instanceof Error ? err.message : "Confirm failed";
-      return withV1Cors(NextResponse.json({ error: message }, { status: 400 }), origin);
+      if (err instanceof TipError) {
+        return withV1Cors(
+          NextResponse.json({ error: err.message }, { status: err.status }),
+          origin,
+        );
+      }
+      return withV1Cors(NextResponse.json({ error: "Confirm failed" }, { status: 500 }), origin);
     }
   }
 
-  if (typeof body.amount !== "number" || body.amount <= 0) {
+  if (typeof body.amount !== "number" || !Number.isFinite(body.amount) || body.amount <= 0) {
     return withV1Cors(NextResponse.json({ error: "Invalid amount" }, { status: 400 }), origin);
   }
 
@@ -69,7 +98,12 @@ export async function POST(
     });
     return withV1Cors(NextResponse.json(prepared), origin);
   } catch (err) {
-    const message = err instanceof Error ? err.message : "Prepare failed";
-    return withV1Cors(NextResponse.json({ error: message }, { status: 400 }), origin);
+    if (err instanceof TipError) {
+      return withV1Cors(
+        NextResponse.json({ error: err.message }, { status: err.status }),
+        origin,
+      );
+    }
+    return withV1Cors(NextResponse.json({ error: "Prepare failed" }, { status: 500 }), origin);
   }
 }

@@ -45,16 +45,33 @@ export function buildUnsignedComment(input: BuildCommentInput): Omit<CanonicalCo
   };
 }
 
+const SINGLE_LINE_CONTROL_RE = /[\r\n\0]/;
+
+function assertSingleLineSignedField(name: string, value: string): void {
+  if (SINGLE_LINE_CONTROL_RE.test(value)) {
+    throw new Error(`Invalid control character in signed field: ${name}`);
+  }
+}
+
 export function buildSignatureMessage(
   comment: Omit<CanonicalCommentV1, "signature">,
 ): string {
+  const parent = comment.parent ?? "";
+  assertSingleLineSignedField("schema", comment.schema);
+  assertSingleLineSignedField("author", comment.author);
+  assertSingleLineSignedField("target_hash", comment.target_hash);
+  assertSingleLineSignedField("parent", parent);
+  assertSingleLineSignedField("created_at", comment.created_at);
+  assertSingleLineSignedField("nonce", comment.nonce);
+  assertSingleLineSignedField("client", comment.client);
+
   const bodyHash = sha256Hex(comment.body);
   return [
     SIGNATURE_DOMAIN,
     comment.schema,
     comment.author,
     comment.target_hash,
-    comment.parent ?? "",
+    parent,
     bodyHash,
     comment.created_at,
     comment.nonce,

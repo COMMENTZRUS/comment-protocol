@@ -4,6 +4,7 @@ import { getAuthedDbUser } from "@/lib/auth-user";
 import { buildCommentTree } from "@/lib/comments";
 import { ensureKalshiMarket, isValidKalshiTicker } from "@/lib/kalshi-market";
 import { kalshiGetMarkets } from "@/lib/kalshi-public";
+import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 
 export const dynamic = "force-dynamic";
 
@@ -33,8 +34,9 @@ export async function GET(req: NextRequest) {
       starObjectId: null,
       chainTransactionId: null,
     },
-    include: { user: true },
+    include: { user: { select: { id: true, username: true, karma: true } } },
     orderBy: { createdAt: "asc" },
+    take: 500,
   });
 
   return NextResponse.json({
@@ -49,6 +51,11 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
+  const rl = await checkRateLimit(`kalshi:comments:post:${getClientIp(req)}`, 30, 60);
+  if (!rl.allowed) {
+    return rateLimitResponse(rl.retryAfterSeconds);
+  }
+
   const authedUser = await getAuthedDbUser(req.headers.get("authorization"));
   if (!authedUser) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
@@ -67,9 +74,6 @@ export async function POST(req: NextRequest) {
     ticker?: unknown;
     body?: unknown;
     parentId?: unknown;
-    yes_sub_title?: unknown;
-    no_sub_title?: unknown;
-    event_ticker?: unknown;
   };
   const ticker = typeof b.ticker === "string" ? b.ticker.trim() : "";
   if (!isValidKalshiTicker(ticker)) {
@@ -90,28 +94,27 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  let yesSub = typeof b.yes_sub_title === "string" ? b.yes_sub_title : "";
-  let noSub = typeof b.no_sub_title === "string" ? b.no_sub_title : "";
-  let eventTicker = typeof b.event_ticker === "string" ? b.event_ticker : "";
-  if (!yesSub && !noSub) {
+  let marketRow = await prisma.kalshiMarket.findUnique({ where: { ticker } });
+  if (!marketRow) {
+    let marketMeta;
     try {
-      const page = await kalshiGetMarkets({ tickers: ticker, limit: "1" });
-      const m = page.markets?.[0];
-      if (m) {
-        yesSub = m.yes_sub_title ?? "";
-        noSub = m.no_sub_title ?? "";
-        eventTicker = m.event_ticker ?? eventTicker;
-      }
+      const page = await kalshiGetMarkets({ tickers: ticker, limit: "5" });
+      marketMeta = page.markets?.find((m) => m.ticker === ticker) ?? null;
     } catch {
-      /* title falls back to ticker in ensureKalshiMarket */
+      return NextResponse.json(
+        { error: "Kalshi market verification temporarily unavailable" },
+        { status: 502 }
+      );
     }
+    if (!marketMeta) {
+      return NextResponse.json({ error: "Market not found" }, { status: 404 });
+    }
+    marketRow = await ensureKalshiMarket(ticker, {
+      yes_sub_title: marketMeta.yes_sub_title ?? "",
+      no_sub_title: marketMeta.no_sub_title ?? "",
+      event_ticker: marketMeta.event_ticker ?? "",
+    });
   }
-
-  const marketRow = await ensureKalshiMarket(ticker, {
-    yes_sub_title: yesSub,
-    no_sub_title: noSub,
-    event_ticker: eventTicker,
-  });
 
   if (parentId) {
     const parent = await prisma.comment.findFirst({
