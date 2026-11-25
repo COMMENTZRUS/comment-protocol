@@ -146,7 +146,16 @@ export function PrizePoolPanel({
   label?: string;
   embedded?: boolean;
 }) {
-  const { authenticated, user, login, getAccessToken } = useAppAuth();
+  const {
+    authenticated,
+    user,
+    login,
+    getAccessToken,
+    solanaWalletAddress: privySolAddress,
+    ethWalletAddress: privyEthAddress,
+    sendPrivySolanaTransaction,
+    sendPrivyEthTransaction,
+  } = useAppAuth();
   const [data, setData] = useState<PoolApiResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -171,8 +180,8 @@ export function PrizePoolPanel({
 
   // Extract linked Privy wallets as convenient defaults
   const privyWallets = useMemo(() => {
-    let sol = "";
-    let eth = "";
+    let sol = privySolAddress ?? "";
+    let eth = privyEthAddress ?? "";
     const linked = (user?.linkedAccounts ?? []) as Array<{
       type?: string;
       chainType?: string;
@@ -184,7 +193,7 @@ export function PrizePoolPanel({
       if (acct.chainType === "ethereum" && !eth) eth = acct.address;
     }
     return { sol, eth };
-  }, [user]);
+  }, [privyEthAddress, privySolAddress, user]);
 
   const loadPool = useCallback(async () => {
     try {
@@ -271,42 +280,69 @@ export function PrizePoolPanel({
     setDonateBusy(true);
     try {
       if (donateChain === "solana") {
-        const provider = getInjectedSolana();
-        if (!provider) {
-          throw new Error(
-            "No Solana browser wallet detected (Phantom/Solflare/Backpack). You can also send USDC-SOL directly to the address below and paste the signature."
-          );
-        }
-        const connected = await provider.connect();
-        const payerStr =
-          connected?.publicKey?.toBase58() ?? provider.publicKey?.toBase58();
-        if (!payerStr) throw new Error("Could not read Solana wallet address.");
-
         const rpcUrl =
           process.env.NEXT_PUBLIC_SOLANA_RPC_URL?.trim() ||
           "https://api.mainnet-beta.solana.com";
         const connection = new Connection(rpcUrl, "confirmed");
-        const payerPk = new PublicKey(payerStr);
         const mintPk = new PublicKey(data.pool.solanaUsdcMint);
         const destOwnerPk = new PublicKey(data.pool.solanaDepositOwner);
 
-        const fromAta = getAssociatedTokenAddressSync(mintPk, payerPk);
-        const toAta = getAssociatedTokenAddressSync(mintPk, destOwnerPk, true);
+        let payerStr: string | undefined;
+        let sig: string;
 
-        const tx = new Transaction();
-        const toAtaInfo = await connection.getAccountInfo(toAta);
-        if (!toAtaInfo) {
-          tx.add(
-            createAssociatedTokenAccountInstruction(payerPk, toAta, destOwnerPk, mintPk)
-          );
+        if (sendPrivySolanaTransaction && privySolAddress) {
+          // Primary path: Privy embedded or Privy-connected Solana wallet
+          payerStr = privySolAddress;
+          const payerPk = new PublicKey(payerStr);
+          const fromAta = getAssociatedTokenAddressSync(mintPk, payerPk);
+          const toAta = getAssociatedTokenAddressSync(mintPk, destOwnerPk, true);
+
+          const tx = new Transaction();
+          const toAtaInfo = await connection.getAccountInfo(toAta);
+          if (!toAtaInfo) {
+            tx.add(
+              createAssociatedTokenAccountInstruction(payerPk, toAta, destOwnerPk, mintPk)
+            );
+          }
+          tx.add(createTransferInstruction(fromAta, toAta, payerPk, micro));
+          const { blockhash } = await connection.getLatestBlockhash("confirmed");
+          tx.recentBlockhash = blockhash;
+          tx.feePayer = payerPk;
+
+          sig = await sendPrivySolanaTransaction(tx, connection);
+        } else {
+          // Fallback: direct injected Solana browser wallet
+          const provider = getInjectedSolana();
+          if (!provider) {
+            throw new Error(
+              "Sign in with Privy (embedded Solana wallet) or connect Phantom/Solflare/Backpack. You can also send USDC-SOL to the address below and verify the tx signature."
+            );
+          }
+          const connected = await provider.connect();
+          payerStr =
+            connected?.publicKey?.toBase58() ?? provider.publicKey?.toBase58();
+          if (!payerStr) throw new Error("Could not read Solana wallet address.");
+
+          const payerPk = new PublicKey(payerStr);
+          const fromAta = getAssociatedTokenAddressSync(mintPk, payerPk);
+          const toAta = getAssociatedTokenAddressSync(mintPk, destOwnerPk, true);
+
+          const tx = new Transaction();
+          const toAtaInfo = await connection.getAccountInfo(toAta);
+          if (!toAtaInfo) {
+            tx.add(
+              createAssociatedTokenAccountInstruction(payerPk, toAta, destOwnerPk, mintPk)
+            );
+          }
+          tx.add(createTransferInstruction(fromAta, toAta, payerPk, micro));
+          const { blockhash } = await connection.getLatestBlockhash("confirmed");
+          tx.recentBlockhash = blockhash;
+          tx.feePayer = payerPk;
+
+          const sent = await provider.signAndSendTransaction(tx);
+          sig = typeof sent === "string" ? sent : sent.signature;
         }
-        tx.add(createTransferInstruction(fromAta, toAta, payerPk, micro));
-        const { blockhash } = await connection.getLatestBlockhash("confirmed");
-        tx.recentBlockhash = blockhash;
-        tx.feePayer = payerPk;
 
-        const sent = await provider.signAndSendTransaction(tx);
-        const sig = typeof sent === "string" ? sent : sent.signature;
         setDonateMsg(`Sent Solana tx ${sig.slice(0, 12)}… waiting for confirmation…`);
         await connection.confirmTransaction(sig, "confirmed");
         await verifyAndCreditTx("solana", sig);
@@ -317,45 +353,56 @@ export function PrizePoolPanel({
             "Ethereum USDC vault address is not configured yet (set NEXT_PUBLIC_ETH_PRIZE_TREASURY_ADDRESS)."
           );
         }
-        const eth = getInjectedEth();
-        if (!eth) {
-          throw new Error(
-            "No Ethereum browser wallet detected (MetaMask/Coinbase/Rainbow). You can send USDC-ETH directly to the vault address below and verify the tx hash."
-          );
-        }
-        const accounts = (await eth.request({
-          method: "eth_requestAccounts",
-        })) as string[];
-        const from = accounts?.[0];
-        if (!from) throw new Error("Could not connect Ethereum wallet.");
+        const calldata = encodeErc20Transfer(ethRecipient, micro) as `0x${string}`;
+        let txHash: string;
 
-        const targetChainHex = `0x${data.pool.ethChainId.toString(16)}`;
-        try {
-          await eth.request({
-            method: "wallet_switchEthereumChain",
-            params: [{ chainId: targetChainHex }],
+        if (sendPrivyEthTransaction && privyEthAddress) {
+          // Primary path: Privy embedded or Privy-connected Ethereum wallet
+          txHash = await sendPrivyEthTransaction({
+            to: data.pool.ethUsdcAddress as `0x${string}`,
+            data: calldata,
+            chainId: data.pool.ethChainId,
           });
-        } catch {
-          // User may already be on target chain or handle switch manually
-        }
+        } else {
+          // Fallback: direct injected EVM wallet (MetaMask / Coinbase / Rainbow)
+          const eth = getInjectedEth();
+          if (!eth) {
+            throw new Error(
+              "Sign in with Privy (embedded Ethereum wallet) or connect MetaMask/Coinbase/Rainbow. You can also send USDC-ETH directly to the vault address below and verify the tx hash."
+            );
+          }
+          const accounts = (await eth.request({
+            method: "eth_requestAccounts",
+          })) as string[];
+          const from = accounts?.[0];
+          if (!from) throw new Error("Could not connect Ethereum wallet.");
 
-        const calldata = encodeErc20Transfer(ethRecipient, micro);
-        const txHash = (await eth.request({
-          method: "eth_sendTransaction",
-          params: [
-            {
-              from,
-              to: data.pool.ethUsdcAddress,
-              data: calldata,
-              value: "0x0",
-            },
-          ],
-        })) as string;
+          const targetChainHex = `0x${data.pool.ethChainId.toString(16)}`;
+          try {
+            await eth.request({
+              method: "wallet_switchEthereumChain",
+              params: [{ chainId: targetChainHex }],
+            });
+          } catch {
+            // User may already be on target chain or handle switch manually
+          }
+
+          txHash = (await eth.request({
+            method: "eth_sendTransaction",
+            params: [
+              {
+                from,
+                to: data.pool.ethUsdcAddress,
+                data: calldata,
+                value: "0x0",
+              },
+            ],
+          })) as string;
+        }
 
         setDonateMsg(
           `Submitted Ethereum tx ${txHash.slice(0, 14)}… verifying on-chain receipt…`
         );
-        // Poll briefly for receipt confirmation before server verification
         await new Promise((r) => setTimeout(r, 4000));
         await verifyAndCreditTx("ethereum", txHash);
       }

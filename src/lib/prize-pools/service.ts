@@ -27,6 +27,7 @@ import {
   type PrizePoolTopicType,
 } from "./config";
 import { computeScoreWeightedSplit, getTopCommentersForPool } from "./ranking";
+import { syncSolanaMultiSplitterDaily } from "./multisplitter-sync";
 
 export async function ensurePrizePool(
   topicType: PrizePoolTopicType,
@@ -220,6 +221,31 @@ export async function distributePoolForEpoch(
     }
   }
 
+  // If the on-chain Solana Multi-Splitter program + operator key are configured,
+  // sync Top-30 share weights and execute the 1% daily drip on-chain first.
+  let solanaOnChainTxSig: string | null = null;
+  let solanaSplitterPda: string | null = pool.solanaSplitterPda;
+  try {
+    const syncRes = await syncSolanaMultiSplitterDaily({
+      topicType: pool.topicType,
+      topicKey: pool.topicKey,
+      dailyBps: pool.dailyDistributionBps,
+      topShareholders: allocations
+        .filter((a) => Boolean(a.walletAddress))
+        .map((a) => ({
+          walletAddress: a.walletAddress as string,
+          shares: a.score,
+        })),
+      operator: loadSolanaOperatorKeypair(),
+    });
+    if (syncRes) {
+      solanaOnChainTxSig = syncRes.txSig;
+      solanaSplitterPda = syncRes.splitterPda;
+    }
+  } catch (err) {
+    console.error("[prize-pools] on-chain Solana splitter sync error:", err);
+  }
+
   const updatedPool = await prisma.$transaction(async (tx) => {
     const dist = await tx.prizePoolDistribution.create({
       data: {
@@ -230,6 +256,7 @@ export async function distributePoolForEpoch(
         solanaDripMicroUsdc: solDrip,
         ethDripMicroUsdc: ethDrip,
         recipientCount: allocations.length,
+        solanaTxSig: solanaOnChainTxSig,
         status: "completed",
       },
     });
@@ -254,6 +281,7 @@ export async function distributePoolForEpoch(
     return tx.prizePool.update({
       where: { id: pool.id },
       data: {
+        solanaSplitterPda,
         solanaBalanceMicroUsdc: { decrement: solDrip },
         ethBalanceMicroUsdc: { decrement: ethDrip },
         totalDistributedMicroUsdc: { increment: dailyDistribution },
