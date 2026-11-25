@@ -2,8 +2,9 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { getAuthedDbUser } from "@/lib/auth-user";
 import { buildCommentTree } from "@/lib/comments";
-import { upsertMapPlace } from "@/lib/map-place";
+import { findMapPlace, upsertMapPlace } from "@/lib/map-place";
 import { parseLatLngQuery, roundCoord } from "@/lib/place-key";
+import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 
 export const dynamic = "force-dynamic";
 
@@ -17,8 +18,10 @@ export async function GET(req: NextRequest) {
   if (!parsed) {
     return NextResponse.json({ error: "lat and lng required" }, { status: 400 });
   }
-  const label = req.nextUrl.searchParams.get("label") ?? undefined;
-  const place = await upsertMapPlace(parsed.lat, parsed.lng, label ?? undefined);
+  const place = await findMapPlace(parsed.lat, parsed.lng);
+  if (!place) {
+    return NextResponse.json({ place: null, comments: [] });
+  }
   const rows = await prisma.comment.findMany({
     where: {
       mapPlaceId: place.id,
@@ -27,8 +30,9 @@ export async function GET(req: NextRequest) {
       kalshiMarketId: null,
       chainTransactionId: null,
     },
-    include: { user: true },
+    include: { user: { select: { id: true, username: true, karma: true } } },
     orderBy: { createdAt: "asc" },
+    take: 500,
   });
   return NextResponse.json({
     place: {
@@ -43,6 +47,11 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
+  const rl = await checkRateLimit(`places:comments:post:${getClientIp(req)}`, 30, 60);
+  if (!rl.allowed) {
+    return rateLimitResponse(rl.retryAfterSeconds);
+  }
+
   const authedUser = await getAuthedDbUser(req.headers.get("authorization"));
   if (!authedUser) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });

@@ -3,8 +3,11 @@ import { prisma } from "@/lib/prisma";
 import { fetchCommentObjectByCid } from "@/lib/protocol/ipfs";
 import { withV1Cors, v1CorsHeaders } from "@/lib/protocol/cors";
 
-export async function OPTIONS() {
-  return new NextResponse(null, { status: 204, headers: v1CorsHeaders(null) });
+export async function OPTIONS(req: NextRequest) {
+  return new NextResponse(null, {
+    status: 204,
+    headers: v1CorsHeaders(req.headers.get("origin")),
+  });
 }
 
 export async function GET(
@@ -19,7 +22,7 @@ export async function GET(
     include: { protocolBatch: true },
   });
 
-  if (!row) {
+  if (!row || row.hidden) {
     return withV1Cors(NextResponse.json({ error: "Not found" }, { status: 404 }), origin);
   }
 

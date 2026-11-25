@@ -18,6 +18,7 @@ async function solanaRpc<T>(method: string, params: unknown[]): Promise<T> {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
     cache: "no-store",
+    signal: AbortSignal.timeout(8_000),
   });
   if (!res.ok) {
     throw new Error(`Solana RPC HTTP ${res.status}`);

@@ -41,7 +41,10 @@ async function geocodeGoogle(trimmed: string): Promise<GeocodeHit[] | null> {
   url.searchParams.set("address", trimmed);
   url.searchParams.set("key", key);
 
-  const res = await fetch(url.toString(), { next: { revalidate: 0 } });
+  const res = await fetch(url.toString(), {
+    next: { revalidate: 0 },
+    signal: AbortSignal.timeout(8_000),
+  });
   if (!res.ok) throw new Error(`Google Geocoding HTTP ${res.status}`);
 
   const data = (await res.json()) as {
@@ -107,6 +110,7 @@ export async function geocodeSearch(query: string): Promise<GeocodeHit[]> {
       Accept: "application/json",
     },
     next: { revalidate: 0 },
+    signal: AbortSignal.timeout(8_000),
   });
 
   if (!res.ok) {

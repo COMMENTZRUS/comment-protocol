@@ -8,10 +8,11 @@ import { LocationsMapDynamic } from "@/components/locations-map-dynamic";
 import { PlaceThreadStrip } from "@/components/context-thread-strip";
 import { prisma } from "@/lib/prisma";
 import { buildCommentTree } from "@/lib/comments";
-import { upsertMapPlace } from "@/lib/map-place";
 import {
+  formatPlaceKey,
   LOCATIONS_DEFAULT_CENTER,
   parseLatLngQuery,
+  roundCoord,
 } from "@/lib/place-key";
 import { isGoogleMapsConfigured } from "@/lib/google-maps-config";
 
@@ -31,39 +32,55 @@ export default async function LocationsPage({
   const coordsFromQuery = parseLatLngQuery(sp.lat, sp.lng);
   const usingDefaultCenter = coordsFromQuery == null;
   const labelFromQuery =
-    typeof sp.label === "string" && sp.label.length > 0 ? sp.label : undefined;
+    typeof sp.label === "string"
+      ? sp.label.replace(/[\u0000-\u001F\u007F]/g, "").trim().slice(0, 200) || undefined
+      : undefined;
 
   const replyId =
     typeof sp.reply === "string" && sp.reply.length > 0 ? sp.reply : null;
 
-  const place = await upsertMapPlace(
-    coordsFromQuery?.lat ?? LOCATIONS_DEFAULT_CENTER.lat,
-    coordsFromQuery?.lng ?? LOCATIONS_DEFAULT_CENTER.lng,
-    usingDefaultCenter
-      ? LOCATIONS_DEFAULT_CENTER.label
-      : labelFromQuery
-  );
+  const rawLat = coordsFromQuery?.lat ?? LOCATIONS_DEFAULT_CENTER.lat;
+  const rawLng = coordsFromQuery?.lng ?? LOCATIONS_DEFAULT_CENTER.lng;
+  const placeKey = formatPlaceKey(rawLat, rawLng);
+  const roundedLat = roundCoord(rawLat);
+  const roundedLng = roundCoord(rawLng);
 
+  const place = await prisma.mapPlace.findUnique({
+    where: { placeKey },
+  });
+
+  const placeLat = place ? place.lat : roundedLat;
+  const placeLng = place ? place.lng : roundedLng;
   const placeLabel =
-    place.label ||
+    (place?.label ? place.label.trim().slice(0, 200) : "") ||
     (usingDefaultCenter
       ? LOCATIONS_DEFAULT_CENTER.label
-      : labelFromQuery ||
-        `${place.lat.toFixed(5)}, ${place.lng.toFixed(5)}`);
-  const placeLat = place.lat;
-  const placeLng = place.lng;
+      : labelFromQuery || `${placeLat.toFixed(5)}, ${placeLng.toFixed(5)}`);
 
-  const rows = await prisma.comment.findMany({
-    where: {
-      mapPlaceId: place.id,
-      domainId: null,
-      starObjectId: null,
-      kalshiMarketId: null,
-      chainTransactionId: null,
-    },
-    include: { user: true },
-    orderBy: { createdAt: "asc" },
-  });
+  const rows = place
+    ? await prisma.comment.findMany({
+        where: {
+          mapPlaceId: place.id,
+          domainId: null,
+          starObjectId: null,
+          kalshiMarketId: null,
+          chainTransactionId: null,
+        },
+        include: {
+          user: {
+            select: {
+              id: true,
+              username: true,
+              karma: true,
+              humanityTier: true,
+              protocolReputationScore: true,
+            },
+          },
+        },
+        orderBy: { createdAt: "asc" },
+        take: 500,
+      })
+    : [];
   const tree = buildCommentTree(rows);
   const parentId =
     replyId && rows.some((r) => r.id === replyId) ? replyId : null;

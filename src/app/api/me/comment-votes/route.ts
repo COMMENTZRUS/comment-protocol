@@ -6,8 +6,12 @@ import { isValidTxId, normalizeTxId } from "@/lib/chain-tx";
 import { isSupportedTxChainId } from "@/lib/evm-chains";
 import { normalizePageUrl } from "@/lib/page-url";
 
-function normalizeHostname(raw: string) {
-  return decodeURIComponent(raw).toLowerCase();
+function normalizeHostname(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw).toLowerCase();
+  } catch {
+    return null;
+  }
 }
 
 export async function GET(req: NextRequest) {
@@ -26,6 +30,9 @@ export async function GET(req: NextRequest) {
 
   if (hostname) {
     const host = normalizeHostname(hostname);
+    if (!host) {
+      return NextResponse.json({ error: "Invalid hostname encoding" }, { status: 400 });
+    }
     const domain = await prisma.domain.findUnique({ where: { hostname: host } });
     if (!domain) {
       return NextResponse.json({ error: "Domain not found" }, { status: 404 });

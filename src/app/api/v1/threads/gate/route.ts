@@ -4,8 +4,8 @@ import { getThreadGate, upsertThreadGate } from "@/lib/protocol/thread-gate";
 import { requireProtocolAdmin } from "@/lib/protocol/admin-auth";
 import { isValidSolanaPubkey } from "@/lib/protocol/signature";
 
-export async function OPTIONS() {
-  return new NextResponse(null, { status: 204, headers: v1CorsHeaders(null) });
+export async function OPTIONS(req: NextRequest) {
+  return new NextResponse(null, { status: 204, headers: v1CorsHeaders(req.headers.get("origin")) });
 }
 
 export async function GET(req: NextRequest) {
@@ -50,7 +50,7 @@ export async function POST(req: NextRequest) {
     minHumanityTier?: number;
     minReputation?: number;
     requiredTokenMint?: string | null;
-    minTokenBalance?: string | null;
+    minTokenBalance?: string | number | null;
     enabled?: boolean;
   } | null;
 
@@ -64,13 +64,71 @@ export async function POST(req: NextRequest) {
     return withV1Cors(NextResponse.json({ error: "Invalid token mint" }, { status: 400 }), origin);
   }
 
+  const minHumanityTier = body?.minHumanityTier ?? 0;
+  if (
+    typeof minHumanityTier !== "number" ||
+    !Number.isFinite(minHumanityTier) ||
+    !Number.isInteger(minHumanityTier) ||
+    minHumanityTier < 0
+  ) {
+    return withV1Cors(
+      NextResponse.json({ error: "minHumanityTier must be a non-negative integer" }, { status: 400 }),
+      origin,
+    );
+  }
+
+  const minReputation = body?.minReputation ?? 0;
+  if (
+    typeof minReputation !== "number" ||
+    !Number.isFinite(minReputation) ||
+    !Number.isInteger(minReputation) ||
+    minReputation < 0
+  ) {
+    return withV1Cors(
+      NextResponse.json({ error: "minReputation must be a non-negative integer" }, { status: 400 }),
+      origin,
+    );
+  }
+
+  let minTokenBalance: bigint | null = null;
+  if (
+    body?.minTokenBalance !== undefined &&
+    body.minTokenBalance !== null &&
+    body.minTokenBalance !== ""
+  ) {
+    if (typeof body.minTokenBalance !== "string" && typeof body.minTokenBalance !== "number") {
+      return withV1Cors(
+        NextResponse.json({ error: "Invalid minTokenBalance" }, { status: 400 }),
+        origin,
+      );
+    }
+    try {
+      const raw =
+        typeof body.minTokenBalance === "string"
+          ? body.minTokenBalance.trim()
+          : body.minTokenBalance;
+      minTokenBalance = BigInt(raw);
+    } catch {
+      return withV1Cors(
+        NextResponse.json({ error: "Invalid minTokenBalance" }, { status: 400 }),
+        origin,
+      );
+    }
+    if (minTokenBalance < BigInt(0)) {
+      return withV1Cors(
+        NextResponse.json({ error: "minTokenBalance must be non-negative" }, { status: 400 }),
+        origin,
+      );
+    }
+  }
+
   const gate = await upsertThreadGate({
     appId,
     targetHash,
-    minHumanityTier: body?.minHumanityTier ?? 0,
-    minReputation: body?.minReputation ?? 0,
+    minHumanityTier,
+    minReputation,
     requiredTokenMint: body?.requiredTokenMint ?? null,
-    minTokenBalance: body?.minTokenBalance ? BigInt(body.minTokenBalance) : null,
+    minTokenBalance,
     enabled: body?.enabled ?? true,
   });
 

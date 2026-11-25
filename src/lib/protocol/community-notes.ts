@@ -1,18 +1,61 @@
 import { prisma } from "@/lib/prisma";
 
-export const NOTE_STATUSES = new Set(["pending", "helpful", "disputed", "rejected"]);
+export const NOTE_STATUSES = new Set(["pending", "proposed", "helpful", "disputed", "rejected"]);
 export const NOTE_VOTES = new Set(["helpful", "not_helpful"]);
 export const HELPFUL_PROMOTE_WEIGHT = 50;
+export const MIN_DISTINCT_HELPFUL_VOTERS = 2;
+
+export class CommunityNoteError extends Error {
+  readonly status: number;
+  constructor(message: string, status = 400) {
+    super(message);
+    this.name = "CommunityNoteError";
+    this.status = status;
+  }
+}
+
+const PUBLIC_NOTE_SELECT = {
+  id: true,
+  appId: true,
+  targetCommentId: true,
+  claimHash: true,
+  noteBody: true,
+  sources: true,
+  authorWallet: true,
+  reputationWeight: true,
+  status: true,
+  createdAt: true,
+} as const;
 
 export async function voteCommunityNote(input: {
   noteId: string;
+  commentId?: string;
   userId: string;
   vote: "helpful" | "not_helpful";
   reputationWeight: number;
 }) {
-  const note = await prisma.protocolCommunityNote.findUnique({ where: { id: input.noteId } });
-  if (!note) throw new Error("Note not found");
-  if (note.status === "rejected") throw new Error("Note is rejected");
+  const note = await prisma.protocolCommunityNote.findUnique({
+    where: { id: input.noteId },
+    select: {
+      id: true,
+      targetCommentId: true,
+      userId: true,
+      status: true,
+      comment: { select: { hidden: true } },
+    },
+  });
+  if (!note || note.comment.hidden) {
+    throw new CommunityNoteError("Note not found", 404);
+  }
+  if (input.commentId && note.targetCommentId !== input.commentId) {
+    throw new CommunityNoteError("Note does not belong to this comment", 404);
+  }
+  if (note.status === "rejected") {
+    throw new CommunityNoteError("Note is rejected", 400);
+  }
+  if (note.userId && note.userId === input.userId) {
+    throw new CommunityNoteError("Cannot vote on your own community note", 403);
+  }
 
   await prisma.protocolCommunityNoteVote.upsert({
     where: { userId_noteId: { userId: input.userId, noteId: input.noteId } },
@@ -25,39 +68,69 @@ export async function voteCommunityNote(input: {
     update: { vote: input.vote, weight: input.reputationWeight },
   });
 
-  if (input.vote === "helpful") {
-    const agg = await prisma.protocolCommunityNoteVote.aggregate({
-      where: { noteId: input.noteId, vote: "helpful" },
-      _sum: { weight: true },
-    });
-    const total = agg._sum.weight ?? 0;
-    if (total >= HELPFUL_PROMOTE_WEIGHT && note.status === "pending") {
-      await prisma.protocolCommunityNote.update({
-        where: { id: input.noteId },
-        data: { status: "helpful" },
-      });
+  const votes = await prisma.protocolCommunityNoteVote.findMany({
+    where: { noteId: input.noteId },
+    select: { userId: true, vote: true, weight: true },
+  });
+
+  let helpfulWeight = 0;
+  let notHelpfulWeight = 0;
+  const helpfulVoters = new Set<string>();
+  for (const v of votes) {
+    if (v.vote === "helpful") {
+      helpfulWeight += v.weight;
+      helpfulVoters.add(v.userId);
+    } else if (v.vote === "not_helpful") {
+      notHelpfulWeight += v.weight;
     }
+  }
+
+  const netHelpfulWeight = helpfulWeight - notHelpfulWeight;
+  const meetsConsensus =
+    netHelpfulWeight >= HELPFUL_PROMOTE_WEIGHT &&
+    helpfulVoters.size >= MIN_DISTINCT_HELPFUL_VOTERS;
+
+  if (meetsConsensus && (note.status === "pending" || note.status === "proposed")) {
+    await prisma.protocolCommunityNote.update({
+      where: { id: input.noteId },
+      data: { status: "helpful" },
+    });
+  } else if (!meetsConsensus && note.status === "helpful") {
+    await prisma.protocolCommunityNote.update({
+      where: { id: input.noteId },
+      data: { status: "proposed" },
+    });
   }
 
   return prisma.protocolCommunityNote.findUnique({
     where: { id: input.noteId },
-    include: { votes: { select: { vote: true, weight: true } } },
+    select: {
+      ...PUBLIC_NOTE_SELECT,
+      votes: { select: { vote: true, weight: true } },
+    },
   });
 }
 
 export async function setCommunityNoteStatus(
   noteId: string,
   status: string,
-  opts?: { force?: boolean },
+  opts?: { force?: boolean; commentId?: string },
 ) {
-  if (!NOTE_STATUSES.has(status)) throw new Error("Invalid status");
-  const note = await prisma.protocolCommunityNote.findUnique({ where: { id: noteId } });
-  if (!note) throw new Error("Note not found");
-  if (!opts?.force && status === "helpful" && note.status === "pending") {
-    throw new Error("Use community vote or admin override");
+  if (!NOTE_STATUSES.has(status)) throw new CommunityNoteError("Invalid status", 400);
+  const note = await prisma.protocolCommunityNote.findUnique({
+    where: { id: noteId },
+    select: { id: true, targetCommentId: true, status: true },
+  });
+  if (!note) throw new CommunityNoteError("Note not found", 404);
+  if (opts?.commentId && note.targetCommentId !== opts.commentId) {
+    throw new CommunityNoteError("Note does not belong to this comment", 404);
+  }
+  if (!opts?.force && status === "helpful" && (note.status === "pending" || note.status === "proposed")) {
+    throw new CommunityNoteError("Use community vote or admin override", 400);
   }
   return prisma.protocolCommunityNote.update({
     where: { id: noteId },
     data: { status },
+    select: PUBLIC_NOTE_SELECT,
   });
 }

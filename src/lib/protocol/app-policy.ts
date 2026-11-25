@@ -7,24 +7,34 @@ export type AppPolicy = {
   tipFeeBps: number;
   allowAgents: boolean;
   treasuryWallet: string | null;
-  moderationPolicy: Record<string, unknown> | null;
 };
 
 export async function getAppPolicy(appId: string): Promise<AppPolicy | null> {
-  const app = await prisma.protocolApp.findUnique({ where: { id: appId } });
+  const app = await prisma.protocolApp.findUnique({
+    where: { id: appId },
+    select: {
+      id: true,
+      name: true,
+      tippingEnabled: true,
+      tipFeeBps: true,
+      moderationPolicyJson: true,
+    },
+  });
   if (!app) return null;
 
-  const moderationPolicy =
-    app.moderationPolicyJson && typeof app.moderationPolicyJson === "object"
+  const rawPolicy =
+    app.moderationPolicyJson &&
+    typeof app.moderationPolicyJson === "object" &&
+    !Array.isArray(app.moderationPolicyJson)
       ? (app.moderationPolicyJson as Record<string, unknown>)
       : null;
 
   const allowAgents =
-    moderationPolicy?.allowAgents === true || moderationPolicy?.allow_agents === true;
+    rawPolicy?.allowAgents === true || rawPolicy?.allow_agents === true;
 
   const treasuryRaw =
-    (typeof moderationPolicy?.treasuryWallet === "string" && moderationPolicy.treasuryWallet) ||
-    (typeof moderationPolicy?.treasury_wallet === "string" && moderationPolicy.treasury_wallet) ||
+    (typeof rawPolicy?.treasuryWallet === "string" && rawPolicy.treasuryWallet.trim()) ||
+    (typeof rawPolicy?.treasury_wallet === "string" && rawPolicy.treasury_wallet.trim()) ||
     process.env.PROTOCOL_TREASURY_WALLET?.trim() ||
     null;
 
@@ -35,6 +45,5 @@ export async function getAppPolicy(appId: string): Promise<AppPolicy | null> {
     tipFeeBps: app.tipFeeBps,
     allowAgents,
     treasuryWallet: treasuryRaw,
-    moderationPolicy,
   };
 }

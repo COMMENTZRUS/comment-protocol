@@ -9,6 +9,7 @@ async function rpc<T>(chainId: number, method: string, params: unknown[]): Promi
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
     cache: "no-store",
+    signal: AbortSignal.timeout(8_000),
   });
   if (!res.ok) {
     throw new Error(`RPC HTTP ${res.status}`);
@@ -54,7 +55,14 @@ function hexToNumber(hex: string | null | undefined): number | null {
 }
 
 function formatWeiLabel(hex: string): string {
-  const w = BigInt(hex || "0x0");
+  const trimmed = (hex || "0x0").trim();
+  if (!/^0x[0-9a-fA-F]+$/.test(trimmed)) return "0";
+  let w: bigint;
+  try {
+    w = BigInt(trimmed);
+  } catch {
+    return "0";
+  }
   if (w === BigInt(0)) return "0";
   const asEth = Number(w) / 1e18;
   if (Number.isFinite(asEth) && asEth >= 1e-6) {

@@ -14,7 +14,7 @@ type SolanaTxParsed = {
         program?: string;
         parsed?: {
           type?: string;
-          info?: { destination?: string; lamports?: number | string };
+          info?: { source?: string; destination?: string; lamports?: number | string };
         };
       }>;
     };
@@ -29,6 +29,7 @@ async function solanaRpc<T>(method: string, params: unknown[]): Promise<T> {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
     cache: "no-store",
+    signal: AbortSignal.timeout(10_000),
   });
   if (!res.ok) {
     throw new Error(`Solana RPC HTTP ${res.status}`);
@@ -40,11 +41,33 @@ async function solanaRpc<T>(method: string, params: unknown[]): Promise<T> {
   return j.result as T;
 }
 
-export async function verifyDomainMintPayment(signature: string): Promise<boolean> {
+function parseLamportsBigInt(raw: number | string | undefined): bigint | null {
+  if (typeof raw === "string") {
+    if (!/^\d+$/.test(raw)) return null;
+    try {
+      return BigInt(raw);
+    } catch {
+      return null;
+    }
+  }
+  if (typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0) {
+    return BigInt(raw);
+  }
+  return null;
+}
+
+const MIN_LAMPORTS = BigInt(DOMAIN_MINT_LAMPORTS);
+
+export async function verifyDomainMintPayment(
+  signature: string,
+  expectedPayerWallet?: string | null,
+): Promise<boolean> {
+  if (!signature || signature.length > 128) return false;
   const result = await solanaRpc<SolanaTxParsed | null>("getTransaction", [
     signature,
     {
       encoding: "jsonParsed",
+      commitment: "finalized",
       maxSupportedTransactionVersion: 0,
     },
   ]);
@@ -54,19 +77,17 @@ export async function verifyDomainMintPayment(signature: string): Promise<boolea
   if (blockTime <= 0) return false;
   if (Date.now() / 1000 - blockTime > MAX_PAYMENT_AGE_SEC) return false;
 
+  const expectedPayer = expectedPayerWallet?.trim() || null;
   const instructions = result.transaction?.message?.instructions ?? [];
   return instructions.some((ix) => {
     if (ix.program !== "system") return false;
     const parsed = ix.parsed;
     if (!parsed || parsed.type !== "transfer") return false;
     const destination = parsed.info?.destination;
-    const lamportsRaw = parsed.info?.lamports;
-    const lamports =
-      typeof lamportsRaw === "string"
-        ? Number.parseInt(lamportsRaw, 10)
-        : typeof lamportsRaw === "number"
-          ? lamportsRaw
-          : 0;
-    return destination === DOMAIN_MINT_RECIPIENT && lamports >= DOMAIN_MINT_LAMPORTS;
+    if (expectedPayer && parsed.info?.source !== expectedPayer) {
+      return false;
+    }
+    const lamports = parseLamportsBigInt(parsed.info?.lamports);
+    return destination === DOMAIN_MINT_RECIPIENT && lamports !== null && lamports >= MIN_LAMPORTS;
   });
 }

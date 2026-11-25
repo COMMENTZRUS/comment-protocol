@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { getAuthedDbUser } from "@/lib/auth-user";
 import { buildCommentTree } from "@/lib/comments";
@@ -23,8 +24,19 @@ export async function GET(req: NextRequest) {
       kalshiMarketId: null,
       chainTransactionId: null,
     },
-    include: { user: true },
+    include: {
+      user: {
+        select: {
+          id: true,
+          username: true,
+          karma: true,
+          humanityTier: true,
+          protocolReputationScore: true,
+        },
+      },
+    },
     orderBy: { createdAt: "asc" },
+    take: 500,
   });
   return NextResponse.json({ podcast, comments: buildCommentTree(rows) });
 }
@@ -76,19 +88,26 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Parent comment not found" }, { status: 400 });
     }
   }
-  const comment = await prisma.comment.create({
-    data: {
-      podcastId: podcast.id,
-      domainId: null,
-      mapPlaceId: null,
-      starObjectId: null,
-      kalshiMarketId: null,
-      chainTransactionId: null,
-      userId: user.id,
-      parentId,
-      body: text,
-      score: 1,
-    },
-  });
-  return NextResponse.json({ id: comment.id }, { status: 201 });
+  try {
+    const comment = await prisma.comment.create({
+      data: {
+        podcastId: podcast.id,
+        domainId: null,
+        mapPlaceId: null,
+        starObjectId: null,
+        kalshiMarketId: null,
+        chainTransactionId: null,
+        userId: user.id,
+        parentId,
+        body: text,
+        score: 1,
+      },
+    });
+    return NextResponse.json({ id: comment.id }, { status: 201 });
+  } catch (err) {
+    if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
+      return NextResponse.json({ error: "Duplicate comment conflict" }, { status: 409 });
+    }
+    throw err;
+  }
 }

@@ -27,3 +27,28 @@ export async function verifyBearerAccessToken(
     return null;
   }
 }
+
+export async function verifyPrivyUserOwnsSolanaWallet(
+  privyDid: string,
+  walletAddress: string
+): Promise<boolean> {
+  const did = privyDid.trim();
+  const target = walletAddress.trim();
+  if (!did || !target) return false;
+  const privy = getPrivyClient();
+  if (!privy) return false;
+  try {
+    const user = await privy.users()._get(did);
+    const linked = user?.linked_accounts;
+    if (!Array.isArray(linked)) return false;
+    return linked.some(
+      (acc) =>
+        acc.type === "wallet" &&
+        acc.chain_type === "solana" &&
+        typeof acc.address === "string" &&
+        acc.address === target
+    );
+  } catch {
+    return false;
+  }
+}

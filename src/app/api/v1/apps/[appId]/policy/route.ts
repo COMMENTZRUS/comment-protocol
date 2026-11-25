@@ -2,8 +2,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { withV1Cors, v1CorsHeaders } from "@/lib/protocol/cors";
 import { getAppPolicy } from "@/lib/protocol/app-policy";
 
-export async function OPTIONS() {
-  return new NextResponse(null, { status: 204, headers: v1CorsHeaders(null) });
+export async function OPTIONS(req: NextRequest) {
+  return new NextResponse(null, { status: 204, headers: v1CorsHeaders(req.headers.get("origin")) });
 }
 
 export async function GET(

@@ -7,6 +7,7 @@ import { CommentThreadClient } from "@/components/comment-thread-client";
 import { CommentForm } from "@/components/comment-form";
 import { prisma } from "@/lib/prisma";
 import { buildCommentTree } from "@/lib/comments";
+import { isSafePodcastEmbedUrl } from "@/lib/podcast-link";
 
 export const dynamic = "force-dynamic";
 
@@ -42,8 +43,19 @@ export default async function PodcastsPage({
         kalshiMarketId: null,
         chainTransactionId: null,
       },
-      include: { user: true },
+      include: {
+        user: {
+          select: {
+            id: true,
+            username: true,
+            karma: true,
+            humanityTier: true,
+            protocolReputationScore: true,
+          },
+        },
+      },
       orderBy: { createdAt: "asc" },
+      take: 500,
     });
     tree = buildCommentTree(rows);
     parentId = replyId && rows.some((r) => r.id === replyId) ? replyId : null;
@@ -52,6 +64,10 @@ export default async function PodcastsPage({
   const threadContext = selected
     ? ({ mode: "podcast" as const, podcastId: selected.id })
     : null;
+  const safeEmbedUrl =
+    selected && isSafePodcastEmbedUrl(selected.embedUrl) ? selected.embedUrl : null;
+  const safeSourceHref =
+    selected && /^https?:\/\//i.test(selected.sourceUrl) ? selected.sourceUrl : null;
 
   return (
     <AppShell wide>
@@ -94,14 +110,16 @@ export default async function PodcastsPage({
             <p className="mt-1 text-sm font-semibold text-zinc-900">
               {selected.title || selected.sourceUrl}
             </p>
-            <a
-              href={selected.sourceUrl}
-              target="_blank"
-              rel="noreferrer"
-              className="text-xs text-blue-700 underline"
-            >
-              open source link
-            </a>
+            {safeSourceHref ? (
+              <a
+                href={safeSourceHref}
+                target="_blank"
+                rel="noreferrer noopener"
+                className="text-xs text-blue-700 underline"
+              >
+                open source link
+              </a>
+            ) : null}
           </div>
           <div className="grid gap-0 border-t-2 border-zinc-900 lg:grid-cols-2">
             <div className="border-b-2 border-zinc-900 bg-zinc-950 p-4 lg:border-b-0 lg:border-r-2">
@@ -109,13 +127,21 @@ export default async function PodcastsPage({
                 Embed
               </h3>
               <div className="relative w-full overflow-hidden rounded-md border border-zinc-700 bg-black">
-                <iframe
-                  src={selected.embedUrl}
-                  title={selected.title || "podcast embed"}
-                  className="h-[420px] w-full"
-                  allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture"
-                  allowFullScreen
-                />
+                {safeEmbedUrl ? (
+                  <iframe
+                    src={safeEmbedUrl}
+                    title={selected.title || "podcast embed"}
+                    className="h-[420px] w-full"
+                    sandbox="allow-scripts allow-same-origin allow-presentation allow-popups"
+                    referrerPolicy="no-referrer"
+                    allow="autoplay; encrypted-media; fullscreen; picture-in-picture"
+                    allowFullScreen
+                  />
+                ) : (
+                  <p className="p-4 text-xs text-zinc-400">
+                    Embed unavailable for this link.
+                  </p>
+                )}
               </div>
             </div>
             <div className="flex min-h-0 flex-col gap-3 bg-transparent p-3">

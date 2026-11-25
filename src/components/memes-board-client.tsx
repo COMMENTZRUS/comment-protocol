@@ -26,6 +26,22 @@ type CommentNode = {
   children: CommentNode[];
 };
 
+const EVM_ADDRESS_RE = /^0x[a-fA-F0-9]{40}$/;
+const ETH_DECIMAL_RE = /^(?:\d+(?:\.\d{1,18})?|\.\d{1,18})$/;
+const WEI_PER_ETH = BigInt("1000000000000000000");
+
+function parseEthToWei(raw: string): bigint | null {
+  const trimmed = raw.trim();
+  if (!ETH_DECIMAL_RE.test(trimmed)) {
+    return null;
+  }
+  const [wholePart, fracPart = ""] = trimmed.split(".");
+  const whole = wholePart ? BigInt(wholePart) : BigInt(0);
+  const frac = fracPart ? BigInt(fracPart.padEnd(18, "0")) : BigInt(0);
+  const wei = whole * WEI_PER_ETH + frac;
+  return wei > BigInt(0) ? wei : null;
+}
+
 export function MemesBoardClient() {
   const searchParams = useSearchParams();
   const { ready, authenticated, login, logout, getAccessToken } = useAppAuth();
@@ -177,18 +193,18 @@ export function MemesBoardClient() {
       login();
       return;
     }
-    if (!meme.authorWalletAddress) {
+    const recipient = meme.authorWalletAddress?.trim() ?? "";
+    if (!recipient) {
       setTipError("No wallet linked for this meme yet.");
       return;
     }
-    const amount = Number(tipAmount.trim());
-    if (!Number.isFinite(amount) || amount <= 0) {
-      setTipError("Enter a valid positive SOL amount.");
+    if (!EVM_ADDRESS_RE.test(recipient)) {
+      setTipError("Creator wallet is not a valid EVM (0x) address.");
       return;
     }
-    const wei = BigInt(Math.floor(amount * 1e18));
-    if (wei <= BigInt(0)) {
-      setTipError("Tip amount is too small.");
+    const wei = parseEthToWei(tipAmount);
+    if (wei === null) {
+      setTipError("Enter a valid positive ETH amount (up to 18 decimals).");
       return;
     }
 
@@ -197,7 +213,7 @@ export function MemesBoardClient() {
     setTipSuccess(null);
     try {
       const tx = await sendTransaction({
-        to: meme.authorWalletAddress as `0x${string}`,
+        to: recipient as `0x${string}`,
         value: wei,
       });
       setTipSuccess(`Sent: ${tx.hash}`);
@@ -349,12 +365,12 @@ export function MemesBoardClient() {
         <div className="meme-tip-modal-backdrop" onClick={() => setTipMemeId(null)}>
           <div className="meme-tip-modal" onClick={(e) => e.stopPropagation()}>
             <h4>Tip Meme Creator</h4>
-            <p className="meme-tip-modal-sub">Enter amount in SOL and sign with Privy.</p>
+            <p className="meme-tip-modal-sub">Enter amount in ETH and sign with Privy.</p>
             <input
               className="meme-inline-textarea"
               value={tipAmount}
               onChange={(e) => setTipAmount(e.target.value)}
-              placeholder="0.42"
+              placeholder="0.01"
               inputMode="decimal"
             />
             {tipError ? <p className="meme-board-error">{tipError}</p> : null}

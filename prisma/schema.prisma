@@ -69,6 +69,8 @@ model Meme {
   createdAt DateTime  @default(now())
   comments  Comment[]
   votes     MemeVote[]
+
+  @@index([userId])
 }
 
 model MapPlace {
@@ -167,6 +169,7 @@ model Comment {
   @@index([kalshiMarketId])
   @@index([chainTransactionId])
   @@index([parentId])
+  @@index([userId, createdAt])
 }
 
 model CommentVote {
@@ -224,7 +227,7 @@ model ProtocolComment {
   replies          ProtocolComment[]     @relation("ProtocolThread")
   cid              String
   cidHash          String
-  signature        String
+  signature        String                @unique
   nonce            String
   body             String                @db.Text
   bodyFormat       String                @default("plain_text")
@@ -255,6 +258,7 @@ model ProtocolComment {
   tips             ProtocolCommentTip[]
   stakedClaims     ProtocolStakedClaim[]
 
+  @@unique([authorWallet, nonce])
   @@index([appId, targetHash])
   @@index([appId, createdAt])
   @@index([appId, categoryTag, createdAt])

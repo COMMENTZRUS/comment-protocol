@@ -4,6 +4,7 @@ import {
   kalshiGetMarkets,
   type KalshiMarketJson,
 } from "@/lib/kalshi-public";
+import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 
 export const dynamic = "force-dynamic";
 
@@ -27,11 +28,19 @@ function matchesQuery(m: KalshiMarketJson, q: string): boolean {
 }
 
 export async function GET(req: NextRequest) {
+  const rl = await checkRateLimit(`kalshi:search:${getClientIp(req)}`, 30, 60);
+  if (!rl.allowed) {
+    return rateLimitResponse(rl.retryAfterSeconds);
+  }
+
   const q = (req.nextUrl.searchParams.get("q") ?? "").trim();
-  const want = Math.min(
-    Math.max(Number(req.nextUrl.searchParams.get("limit") ?? "40"), 1),
-    80
-  );
+  if (q.length > 100) {
+    return NextResponse.json({ error: "Query too long" }, { status: 400 });
+  }
+  const rawLimit = Number(req.nextUrl.searchParams.get("limit") ?? "40");
+  const want = Number.isFinite(rawLimit)
+    ? Math.min(Math.max(Math.trunc(rawLimit), 1), 80)
+    : 40;
 
   const collected: KalshiMarketJson[] = [];
   let cursor: string | undefined;
@@ -59,9 +68,11 @@ export async function GET(req: NextRequest) {
       cursor = next;
       if (!q && collected.length >= want) break;
     }
-  } catch (e: unknown) {
-    const msg = e instanceof Error ? e.message : "Kalshi request failed";
-    return NextResponse.json({ error: msg }, { status: 502 });
+  } catch {
+    return NextResponse.json(
+      { error: "Kalshi search temporarily unavailable" },
+      { status: 502 }
+    );
   }
 
   return NextResponse.json({

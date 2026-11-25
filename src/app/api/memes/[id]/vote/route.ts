@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { getAuthedDbUser } from "@/lib/auth-user";
 
@@ -12,9 +13,18 @@ export async function POST(
   }
 
   const { id } = await context.params;
-  const meme = await prisma.meme.findUnique({ where: { id }, select: { id: true } });
+  const meme = await prisma.meme.findUnique({
+    where: { id },
+    select: { id: true, userId: true },
+  });
   if (!meme) {
     return NextResponse.json({ error: "Meme not found" }, { status: 404 });
+  }
+  if (meme.userId === authedUser.id) {
+    return NextResponse.json(
+      { error: "Cannot vote on your own meme" },
+      { status: 400 }
+    );
   }
 
   try {
@@ -33,12 +43,8 @@ export async function POST(
       return updated;
     });
     return NextResponse.json({ score: result.score }, { status: 200 });
-  } catch {
-    const existing = await prisma.memeVote.findFirst({
-      where: { memeId: id, userId: authedUser.id },
-      select: { id: true },
-    });
-    if (existing) {
+  } catch (err) {
+    if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
       const current = await prisma.meme.findUnique({
         where: { id },
         select: { score: true },

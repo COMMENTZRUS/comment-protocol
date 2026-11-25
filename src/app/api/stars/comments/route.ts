@@ -3,6 +3,7 @@ import { prisma } from "@/lib/prisma";
 import { getAuthedDbUser } from "@/lib/auth-user";
 import { buildCommentTree } from "@/lib/comments";
 import { ensureStarObjectByOid } from "@/lib/star-object";
+import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 
 export const dynamic = "force-dynamic";
 
@@ -10,12 +11,12 @@ const MAX_BODY = 8000;
 
 export async function GET(req: NextRequest) {
   const oid = (req.nextUrl.searchParams.get("oid") ?? "").trim();
-  if (!oid) {
+  if (!oid || oid.length > 128) {
     return NextResponse.json({ error: "oid required" }, { status: 400 });
   }
-  const star = await ensureStarObjectByOid(oid);
+  const star = await prisma.starObject.findUnique({ where: { simbadOid: oid } });
   if (!star) {
-    return NextResponse.json({ error: "Object not found" }, { status: 404 });
+    return NextResponse.json({ star: null, comments: [] });
   }
   const rows = await prisma.comment.findMany({
     where: {
@@ -25,8 +26,9 @@ export async function GET(req: NextRequest) {
       kalshiMarketId: null,
       chainTransactionId: null,
     },
-    include: { user: true },
+    include: { user: { select: { id: true, username: true, karma: true } } },
     orderBy: { createdAt: "asc" },
+    take: 500,
   });
   return NextResponse.json({
     star: {
@@ -42,6 +44,11 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
+  const rl = await checkRateLimit(`stars:comments:post:${getClientIp(req)}`, 30, 60);
+  if (!rl.allowed) {
+    return rateLimitResponse(rl.retryAfterSeconds);
+  }
+
   const authedUser = await getAuthedDbUser(req.headers.get("authorization"));
   if (!authedUser) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });

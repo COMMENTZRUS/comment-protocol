@@ -1,5 +1,80 @@
 import { prisma } from "@/lib/prisma";
+import { getRedis } from "@/lib/redis";
 import { tryLlmTargetSummary } from "./intelligence-llm";
+
+const LLM_CACHE_TTL_SECONDS = 30 * 60;
+const LLM_CACHE_TTL_MS = LLM_CACHE_TTL_SECONDS * 1000;
+const LLM_MEMORY_CACHE_MAX = 500;
+
+const llmMemoryCache = new Map<string, { value: string; expiresAt: number }>();
+
+function getMemoryCachedSummary(key: string): string | null {
+  const entry = llmMemoryCache.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    llmMemoryCache.delete(key);
+    return null;
+  }
+  return entry.value;
+}
+
+function setMemoryCachedSummary(key: string, value: string): void {
+  const now = Date.now();
+  if (llmMemoryCache.size >= LLM_MEMORY_CACHE_MAX) {
+    for (const [k, v] of llmMemoryCache) {
+      if (v.expiresAt <= now) {
+        llmMemoryCache.delete(k);
+      }
+    }
+    while (llmMemoryCache.size >= LLM_MEMORY_CACHE_MAX) {
+      const oldestKey = llmMemoryCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      llmMemoryCache.delete(oldestKey);
+    }
+  }
+  llmMemoryCache.set(key, { value, expiresAt: now + LLM_CACHE_TTL_MS });
+}
+
+async function getCachedLlmSummary(
+  appId: string,
+  targetHash: string,
+  latestCommentId: string,
+  input: {
+    urlHint: string;
+    commentCount: number;
+    verifiedHumanCount: number;
+    topBodies: string[];
+  },
+): Promise<string | null> {
+  if (!process.env.OPENAI_API_KEY?.trim() || input.commentCount < 2 || input.topBodies.length === 0) {
+    return null;
+  }
+  const cacheKey = `intelligence:llm:${appId}:${targetHash}:${latestCommentId}`;
+  const redis = getRedis();
+  if (redis) {
+    try {
+      const cached = await redis.get(cacheKey);
+      if (cached) return cached;
+    } catch {
+      /* fallback to in-memory cache */
+    }
+  }
+  const memCached = getMemoryCachedSummary(cacheKey);
+  if (memCached) return memCached;
+
+  const summary = await tryLlmTargetSummary(input);
+  if (!summary) return null;
+
+  if (redis) {
+    try {
+      await redis.set(cacheKey, summary, "EX", LLM_CACHE_TTL_SECONDS);
+    } catch {
+      /* fallback to in-memory cache */
+    }
+  }
+  setMemoryCachedSummary(cacheKey, summary);
+  return summary;
+}
 
 export type TargetIntelligence = {
   targetHash: string;
@@ -54,6 +129,7 @@ export async function getTargetIntelligence(
       upvotes: true,
       downvotes: true,
       score: true,
+      createdAt: true,
       user: { select: { humanityTier: true, protocolReputationScore: true } },
       authorWallet: true,
     },
@@ -112,9 +188,19 @@ export async function getTargetIntelligence(
     .slice(0, 5)
     .map((r) => r.body);
 
+  let latestCommentId = "none";
+  let latestCreatedAt = -1;
+  for (const row of rows) {
+    const ts = row.createdAt.getTime();
+    if (ts > latestCreatedAt) {
+      latestCreatedAt = ts;
+      latestCommentId = row.id;
+    }
+  }
+
   const heuristic = buildHeuristicSummary(commentCount, verifiedHumanCount, topBodies);
   const llm =
-    (await tryLlmTargetSummary({
+    (await getCachedLlmSummary(appId, targetHash, latestCommentId, {
       urlHint: targetHash.slice(0, 16),
       commentCount,
       verifiedHumanCount,

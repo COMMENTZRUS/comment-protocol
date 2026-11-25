@@ -2,10 +2,10 @@ services:
   postgres:
     image: postgres:16-alpine
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     environment:
       POSTGRES_USER: commentprotocol
-      POSTGRES_PASSWORD: commentprotocol
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-commentprotocol}
       POSTGRES_DB: commentprotocol
     volumes:
       - cp_pg_data:/var/lib/postgresql/data

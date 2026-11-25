@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { Prisma } from "@prisma/client";
 import { Connection, Keypair, PublicKey, Transaction } from "@solana/web3.js";
 import bs58 from "bs58";
 import { prisma } from "@/lib/prisma";
@@ -56,6 +56,12 @@ function treeIdHashForBatch(appId: string, onChainBatchId: bigint): Uint8Array {
   return hexToBytes32(sha256Hex(`batch:${appId}:${onChainBatchId.toString()}`));
 }
 
+/** Redact query strings (e.g. `?api-key=...`) from RPC error messages before logging. */
+function redactRpcError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  return raw.replace(/(https?:\/\/[^\s?#]+)\?[^\s"'<>]*/gi, "$1?[REDACTED]");
+}
+
 type PendingComment = {
   id: string;
   appId: string;
@@ -69,58 +75,69 @@ type PendingComment = {
 async function commitAppBatch(rows: PendingComment[]): Promise<number> {
   if (rows.length === 0) return 0;
 
-  const appId = rows[0].appId;
+  const candidateIds = rows.map((r) => r.id);
+  const claimedRows = await prisma.$queryRaw<Array<{ id: string }>>(
+    Prisma.sql`UPDATE "ProtocolComment" SET "commitmentStatus" = 'committing' WHERE "id" IN (${Prisma.join(candidateIds)}) AND "commitmentStatus" = 'pending' RETURNING "id"`,
+  );
+  if (claimedRows.length === 0) return 0;
+
+  const claimedIdSet = new Set(claimedRows.map((r) => r.id));
+  const claimed = rows.filter((r) => claimedIdSet.has(r.id));
+  if (claimed.length === 0) return 0;
+
+  const appId = claimed[0].appId;
   const keypair = loadCommitterKeypair();
   const programId = getProgramId();
   const rpc = defaultRpcUrl();
 
+  const sorted = [...claimed].sort((a, b) => a.id.localeCompare(b.id));
+  const commentIds = sorted.map((r) => r.id);
+
   if (!keypair || !programId) {
     await prisma.protocolComment.updateMany({
-      where: { id: { in: rows.map((r) => r.id) } },
+      where: { id: { in: commentIds }, commitmentStatus: "committing" },
       data: { commitmentStatus: "indexed" },
     });
-    return rows.length;
+    return sorted.length;
   }
 
-  const sorted = [...rows].sort((a, b) => a.id.localeCompare(b.id));
-  const commentIds = sorted.map((r) => r.id);
-  const onChainBatchId = batchIdFromCommentIds(commentIds);
-
-  const leafMetas: CommentLeafMeta[] = sorted.map((r) => ({
-    id: r.id,
-    appId: r.appId,
-    targetHash: r.targetHash,
-    cidHash: r.cidHash,
-    author: r.authorWallet,
-  }));
-  const leafBuffers = leafMetas.map(leafHashForComment);
-  const { root, layers } = buildMerkleTree(leafBuffers);
-  const merkleRootHex = root.toString("hex");
-  const treeIdHashHex = sha256Hex(`batch:${appId}:${onChainBatchId.toString()}`);
-
-  const manifestLeaves = leafMetas.map((meta, leafIndex) => ({
-    leafIndex,
-    leafHash: leafBuffers[leafIndex].toString("hex"),
-    commentId: meta.id,
-    cidHash: meta.cidHash,
-    targetHash: meta.targetHash,
-    author: meta.author,
-  }));
-
-  const { cid: manifestCid, cidHash: manifestCidHash } = await pinJsonObject(
-    "comment-protocol-batch-manifest.v1",
-    {
-      version: 1,
-      appId,
-      onChainBatchId: onChainBatchId.toString(),
-      merkleRoot: merkleRootHex,
-      treeIdHash: treeIdHashHex,
-      leafCount: sorted.length,
-      leaves: manifestLeaves,
-    },
-  );
-
   try {
+    const onChainBatchId = batchIdFromCommentIds(commentIds);
+
+    const leafMetas: CommentLeafMeta[] = sorted.map((r) => ({
+      id: r.id,
+      appId: r.appId,
+      targetHash: r.targetHash,
+      cidHash: r.cidHash,
+      author: r.authorWallet,
+    }));
+    const leafBuffers = leafMetas.map(leafHashForComment);
+    const { root, layers } = buildMerkleTree(leafBuffers);
+    const merkleRootHex = root.toString("hex");
+    const treeIdHashHex = sha256Hex(`batch:${appId}:${onChainBatchId.toString()}`);
+
+    const manifestLeaves = leafMetas.map((meta, leafIndex) => ({
+      leafIndex,
+      leafHash: leafBuffers[leafIndex].toString("hex"),
+      commentId: meta.id,
+      cidHash: meta.cidHash,
+      targetHash: meta.targetHash,
+      author: meta.author,
+    }));
+
+    const { cid: manifestCid, cidHash: manifestCidHash } = await pinJsonObject(
+      "comment-protocol-batch-manifest.v1",
+      {
+        version: 1,
+        appId,
+        onChainBatchId: onChainBatchId.toString(),
+        merkleRoot: merkleRootHex,
+        treeIdHash: treeIdHashHex,
+        leafCount: sorted.length,
+        leaves: manifestLeaves,
+      },
+    );
+
     const connection = new Connection(rpc, "confirmed");
     const configPda = findConfigPda(programId);
     const appRegistryPda = findAppRegistryPda(programId, configPda, appId);
@@ -135,8 +152,8 @@ async function commitAppBatch(rows: PendingComment[]): Promise<number> {
           batchAuthority?.toBase58() ?? "missing",
         );
         await prisma.protocolComment.updateMany({
-          where: { id: { in: commentIds } },
-          data: { commitmentStatus: "indexed" },
+          where: { id: { in: commentIds }, commitmentStatus: "committing" },
+          data: { commitmentStatus: "pending" },
         });
         return 0;
       }
@@ -144,6 +161,13 @@ async function commitAppBatch(rows: PendingComment[]): Promise<number> {
 
     const existing = await connection.getAccountInfo(commentBatchPda);
     if (existing) {
+      const existingData = Buffer.from(existing.data);
+      if (!existingData.includes(root)) {
+        throw new Error(
+          `Existing on-chain CommentBatch PDA ${commentBatchPda.toBase58()} does not match expected merkleRoot`,
+        );
+      }
+
       const batchRow = await prisma.protocolBatch.upsert({
         where: { appId_onChainBatchId: { appId, onChainBatchId } },
         create: {
@@ -239,10 +263,10 @@ async function commitAppBatch(rows: PendingComment[]): Promise<number> {
 
     return sorted.length;
   } catch (err) {
-    console.error("[committer] multi-leaf commit_batch failed for app", appId, err);
+    console.error("[committer] multi-leaf commit_batch failed for app", appId, redactRpcError(err));
     await prisma.protocolComment.updateMany({
-      where: { id: { in: commentIds }, commitmentStatus: "pending" },
-      data: { commitmentStatus: "indexed" },
+      where: { id: { in: commentIds }, commitmentStatus: "committing" },
+      data: { commitmentStatus: "pending" },
     });
     return 0;
   }

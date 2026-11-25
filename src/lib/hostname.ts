@@ -9,6 +9,6 @@ export function normalizeHostnameInput(raw: string): string | null {
   s = s.replace(/^https?:\/\//, "");
   s = s.split("/")[0] ?? "";
   s = s.split(":")[0] ?? "";
-  if (!HOST_RE.test(s)) return null;
+  if (s.length === 0 || s.length > 253 || !HOST_RE.test(s)) return null;
   return s;
 }

@@ -7,7 +7,13 @@ export async function GET(
   context: { params: Promise<{ username: string }> }
 ) {
   const { username: raw } = await context.params;
-  const username = normalizeUsername(decodeURIComponent(raw));
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    return NextResponse.json({ error: "Invalid username" }, { status: 400 });
+  }
+  const username = normalizeUsername(decoded);
   if (!isValidUsername(username)) {
     return NextResponse.json({ error: "Invalid username" }, { status: 400 });
   }

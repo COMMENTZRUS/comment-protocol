@@ -44,10 +44,10 @@ export async function kalshiGetMarkets(
   const res = await fetch(u.toString(), {
     headers: { Accept: "application/json" },
     cache: "no-store",
+    signal: AbortSignal.timeout(8_000),
   });
   if (!res.ok) {
-    const t = await res.text().catch(() => "");
-    throw new Error(`Kalshi markets error ${res.status}: ${t.slice(0, 200)}`);
+    throw new Error(`Kalshi markets error ${res.status}`);
   }
   return (await res.json()) as GetMarketsResponse;
 }

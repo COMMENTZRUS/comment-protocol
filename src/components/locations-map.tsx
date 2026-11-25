@@ -19,6 +19,12 @@ function fixLeafletIcons() {
   });
 }
 
+function createPopupNode(text: string): HTMLElement {
+  const el = document.createElement("span");
+  el.textContent = text;
+  return el;
+}
+
 export function LocationsMap({ place }: { place: MapPlace }) {
   const elRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<L.Map | null>(null);
@@ -27,6 +33,7 @@ export function LocationsMap({ place }: { place: MapPlace }) {
   useEffect(() => {
     if (!elRef.current) return;
     const z = place.zoom ?? 15;
+    const labelText = place.label || `${place.lat}, ${place.lng}`;
     if (!mapRef.current) {
       fixLeafletIcons();
       const map = L.map(elRef.current, {
@@ -37,7 +44,7 @@ export function LocationsMap({ place }: { place: MapPlace }) {
         attribution: "&copy; OpenStreetMap contributors",
       }).addTo(map);
       const marker = L.marker([place.lat, place.lng]).addTo(map);
-      marker.bindPopup(place.label || `${place.lat}, ${place.lng}`);
+      marker.bindPopup(createPopupNode(labelText));
       mapRef.current = map;
       markerRef.current = marker;
     } else {
@@ -46,7 +53,7 @@ export function LocationsMap({ place }: { place: MapPlace }) {
       map.setView([place.lat, place.lng], z);
       if (marker) {
         marker.setLatLng([place.lat, place.lng]);
-        marker.setPopupContent(place.label || `${place.lat}, ${place.lng}`);
+        marker.setPopupContent(createPopupNode(labelText));
       }
     }
   }, [place.lat, place.lng, place.label, place.zoom]);

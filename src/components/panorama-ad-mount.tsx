@@ -76,8 +76,25 @@ export function PanoramaAdMount({
   const effectiveConsent = consentGranted === false ? false : measurementAllowed;
 
   useEffect(() => {
+    if (!effectiveConsent) {
+      delete window.__PANORAMA_AD__;
+      return;
+    }
+
     const apiUrl = (process.env.NEXT_PUBLIC_PANORAMA_MARKET_API || "").trim();
     if (!apiUrl) return;
+
+    const rawLoaderOrigin = (
+      process.env.NEXT_PUBLIC_PANORAMA_LOADER_ORIGIN || "https://panoramaprotocol.com"
+    ).trim();
+    let loaderOrigin: string;
+    try {
+      const parsed = new URL(rawLoaderOrigin);
+      if (parsed.protocol !== "https:") return;
+      loaderOrigin = parsed.origin;
+    } catch {
+      return;
+    }
 
     window.__PANORAMA_AD__ = {
       apiUrl,
@@ -94,9 +111,6 @@ export function PanoramaAdMount({
       consentGranted: effectiveConsent,
     };
 
-    const loaderOrigin = (
-      process.env.NEXT_PUBLIC_PANORAMA_LOADER_ORIGIN || "https://panoramaprotocol.com"
-    ).replace(/\/$/, "");
     const s = document.createElement("script");
     s.src = `${loaderOrigin}/embed/panorama-display-loader.js`;
     s.async = true;
