@@ -13,6 +13,9 @@ const DEV_ORIGINS = [
   "http://localhost:3000",
 ];
 
+const BROWSER_EXTENSION_ORIGIN_RE =
+  /^(?:chrome-extension:\/\/[a-p]{32}|moz-extension:\/\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+
 function getDefaultOrigins(): string[] {
   return process.env.NODE_ENV !== "production"
     ? [...DEV_ORIGINS, ...PROD_ORIGINS]
@@ -27,7 +30,18 @@ function allowedOrigins(): string[] {
   return fromEnv.length > 0 ? fromEnv : getDefaultOrigins();
 }
 
-/** CORS headers for v1 API. Only reflects Origin when it is on the allowlist. */
+function isAllowedExtensionOrigin(origin: string): boolean {
+  const pinned = (process.env.EXTENSION_ALLOWED_ORIGINS ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (pinned.length > 0) {
+    return pinned.includes(origin);
+  }
+  return BROWSER_EXTENSION_ORIGIN_RE.test(origin);
+}
+
+/** CORS headers for v1 API. Only reflects Origin when it is on the allowlist or a valid browser extension origin. */
 export function v1CorsHeaders(requestOrigin: string | null): HeadersInit {
   const origins = allowedOrigins();
   const headers: Record<string, string> = {
@@ -35,7 +49,10 @@ export function v1CorsHeaders(requestOrigin: string | null): HeadersInit {
     "Access-Control-Allow-Headers": "Content-Type, Authorization",
     Vary: "Origin",
   };
-  if (requestOrigin && origins.includes(requestOrigin)) {
+  if (
+    requestOrigin &&
+    (origins.includes(requestOrigin) || isAllowedExtensionOrigin(requestOrigin))
+  ) {
     headers["Access-Control-Allow-Origin"] = requestOrigin;
   }
   return headers;
