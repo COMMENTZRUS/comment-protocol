@@ -49,10 +49,11 @@ contract AdminControlledSplitter is AutoPullSplitter, InitializableSplitter {
         require(supportedTokens.length == 0, AlreadyInitialized());
         // factory clones will have initializer = 0 and owner = 0
         require(owner == address(0) || owner == msg.sender, NotInitializer());
-        if(owner == address(0)) {
+        if (owner == address(0)) {
             _setOwner(newOwnerIfUnset);
         }
-        if(address(upstreamSplitter) != address(0)) _setUpstreamSplitter(ISplitter(upstreamSplitter_));
+        // Fix Bug #2: check upstreamSplitter_ parameter, not the uninitialized state variable
+        if (upstreamSplitter_ != address(0)) _setUpstreamSplitter(ISplitter(upstreamSplitter_));
         configOptions = configOptions_;
         for (uint i = 0; i < tokens.length; i++) {
             _addSupportedToken(tokens[i]);
@@ -64,8 +65,9 @@ contract AdminControlledSplitter is AutoPullSplitter, InitializableSplitter {
     }
 
     function _setSharesMulti(HolderAndShares[] calldata hs) internal {
-        for(uint i = 0; i < hs.length; i++) {
-            setShares(hs[i].shareholder, hs[i].shares);
+        for (uint i = 0; i < hs.length; i++) {
+            // Fix Bug #3: call internal _setShares so setSharesMultiMeta works via relayer
+            _setShares(hs[i].shareholder, hs[i].shares);
         }
     }
 
@@ -95,7 +97,15 @@ contract AdminControlledSplitter is AutoPullSplitter, InitializableSplitter {
         bytes32 s
     ) public {
         require(block.timestamp < deadline, "expired");
-        bytes32 structHash = keccak256(abi.encode(_SETSHARES_TYPEHASH, _encodeHolderAndSharesArray(hsm), deadline, _useNonce(owner)));
+        // Fix Bug #4: encode (updates, nonce, deadline) matching _SETSHARES_TYPEHASH field order
+        bytes32 structHash = keccak256(
+            abi.encode(
+                _SETSHARES_TYPEHASH,
+                _encodeHolderAndSharesArray(hsm),
+                _useNonce(owner),
+                deadline
+            )
+        );
         bytes32 hash = _hashTypedDataV4(structHash);
         require(owner == ECDSA.recover(hash, v, r, s), InvalidSignature());
         _setSharesMulti(hsm);
@@ -103,11 +113,15 @@ contract AdminControlledSplitter is AutoPullSplitter, InitializableSplitter {
 
 
     function setShares(address shareholder, uint newShares) public onlyOwner() {
+        _setShares(shareholder, newShares);
+    }
+
+    function _setShares(address shareholder, uint newShares) internal {
         saveRPS();
         saveAccrual(shareholder);
-        if(newShares == _shares[shareholder]) return;
+        if (newShares == _shares[shareholder]) return;
         // unsigned
-        if(newShares > _shares[shareholder]) {        
+        if (newShares > _shares[shareholder]) {        
             _totalShares += newShares - _shares[shareholder];
         } else {
             _totalShares -= _shares[shareholder] - newShares;

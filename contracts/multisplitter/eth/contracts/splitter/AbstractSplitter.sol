@@ -10,6 +10,8 @@ import "./Errors.sol";
 //bitset of config options
 
 uint256 constant CONFIG_REQUIRE_SELF_WITHDRAW = 1;
+/// High-precision fixed-point scale (1e27) for receiptsPerShare accounting.
+uint256 constant RPS_SCALE = 10 ** 27;
 
 abstract contract AbstractSplitter is IShared, Beneficiary, ISplitter {
     event NewAmountAccounted(address indexed token, uint256 amount);
@@ -96,17 +98,17 @@ abstract contract AbstractSplitter is IShared, Beneficiary, ISplitter {
     }
     /*
      the global accounting param RPS. see README.
-     output is fixed point with 18 digits after decimal
+     output is fixed point with 27 digits after decimal (RPS_SCALE = 1e27)
     */
     function receiptsPerShare(
         address tokenAddress
     ) public virtual view returns (uint) {
         // if no shares exist, ignore tokens that have arrived since totalShares was zeroed
         // tokens will be noticed when next shares are issued
-        if(totalShares() == 0) return lastRecordedRPS[tokenAddress];
-        uint unaccounted_receipts_per_share = (10 ** 18 *
-            _unaccountedTokens(tokenAddress)) /
-            totalShares();
+        uint256 ts = totalShares();
+        if (ts == 0) return lastRecordedRPS[tokenAddress];
+        uint256 unaccounted_receipts_per_share = (RPS_SCALE *
+            _unaccountedTokens(tokenAddress)) / ts;
         return
             lastRecordedRPS[tokenAddress] +
             unaccounted_receipts_per_share;
@@ -124,7 +126,7 @@ abstract contract AbstractSplitter is IShared, Beneficiary, ISplitter {
         return
             (shares(shareholder) *
                 (receiptsPerShare(tokenAddress) -
-                    bal.RPS_atLastShareChange)) / (10 ** 18);
+                    bal.RPS_atLastShareChange)) / RPS_SCALE;
     }
 
     function totalAllotment(
@@ -222,17 +224,22 @@ abstract contract AbstractSplitter is IShared, Beneficiary, ISplitter {
     function saveRPS() public virtual override {
         // if no shares exist, ignore tokens that have arrived since totalShares was zeroed
         // tokens will be noticed when next shares are issued
-        if(totalShares() == 0) return;
+        uint256 ts = totalShares();
+        if (ts == 0) return;
         for (uint256 i = 0; i < supportedTokens.length; i++) {
             address token = supportedTokens[i];
-            uint unaccountedTokens = _unaccountedTokens(token);
-            // update RPS with latest token receipts
-            if (unaccountedTokens == 0)  return;
-            lastRecordedTotalReceipts[token] += unaccountedTokens;
-            emit NewAmountAccounted(token, unaccountedTokens);
-            lastRecordedRPS[token] +=
-                (10 ** 18 * unaccountedTokens) /
-                totalShares();
+            uint256 unaccountedTokens = _unaccountedTokens(token);
+            // Fix Bug #1: continue (not return) so later tokens in supportedTokens are never skipped
+            if (unaccountedTokens == 0) continue;
+            uint256 deltaRPS = (RPS_SCALE * unaccountedTokens) / ts;
+            // Fix Bug #5: if payment is too small to increment RPS, leave it unaccounted until enough accumulates
+            if (deltaRPS == 0) continue;
+            // Only mark as accounted the exact ceiling of tokens represented by deltaRPS:
+            // guaranteed <= unaccountedTokens AND leaves remainder strictly < ts/RPS_SCALE (idempotent & solvent).
+            uint256 accountedTokens = (deltaRPS * ts + RPS_SCALE - 1) / RPS_SCALE;
+            lastRecordedTotalReceipts[token] += accountedTokens;
+            emit NewAmountAccounted(token, accountedTokens);
+            lastRecordedRPS[token] += deltaRPS;
         }
     }
     /*

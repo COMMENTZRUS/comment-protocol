@@ -22,7 +22,8 @@ contract ERC20SharesSplitter is AutoPullSplitter, InitializableSplitter {
         // factory clones will have initializer = 0
         require(initializer == address(0) || msg.sender == initializer, NotInitializer());
         sharesToken = sharesToken_;
-        if(address(upstreamSplitter) != address(0)) _setUpstreamSplitter(ISplitter(upstreamSplitter_));
+        // Fix Bug #2: check upstreamSplitter_ parameter, not the uninitialized state variable
+        if (upstreamSplitter_ != address(0)) _setUpstreamSplitter(ISplitter(upstreamSplitter_));
         configOptions = configOptions_;
         for (uint i = 0; i < tokens.length; i++) {
             _addSupportedToken(tokens[i]);

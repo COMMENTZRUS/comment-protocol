@@ -247,11 +247,27 @@ fn save_rps(pool: &mut PrizePoolState, splitter_bal: u64) -> Result<()> {
     if unaccounted == 0 {
         return Ok(());
     }
+    let ts = pool.total_shares as u128;
     let delta_rps = (unaccounted as u128)
         .checked_mul(RPS_SCALE)
         .ok_or(PrizeSplitterError::MathOverflow)?
-        / (pool.total_shares as u128);
-    pool.last_recorded_total_received = total_received;
+        / ts;
+    // Fix Bug #5: preserve small payments that truncate delta_rps to 0 until enough accumulates,
+    // and only mark ceiling(delta_rps * total_shares / RPS_SCALE) as accounted (idempotent & solvent).
+    if delta_rps == 0 {
+        return Ok(());
+    }
+    let accounted_u128 = delta_rps
+        .checked_mul(ts)
+        .ok_or(PrizeSplitterError::MathOverflow)?
+        .checked_add(RPS_SCALE - 1)
+        .ok_or(PrizeSplitterError::MathOverflow)?
+        / RPS_SCALE;
+    let accounted = u64::try_from(accounted_u128).map_err(|_| PrizeSplitterError::MathOverflow)?;
+    pool.last_recorded_total_received = pool
+        .last_recorded_total_received
+        .checked_add(accounted)
+        .ok_or(PrizeSplitterError::MathOverflow)?;
     pool.last_recorded_rps = pool
         .last_recorded_rps
         .checked_add(delta_rps)
