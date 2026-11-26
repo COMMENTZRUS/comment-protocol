@@ -3,20 +3,59 @@ import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { getAuthedDbUser } from "@/lib/auth-user";
 import { normalizeHostnameInput } from "@/lib/hostname";
-import { verifyDomainMintPaymentDetailed } from "@/lib/domain-mint-payment";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
+import {
+  ETH_PRIZE_CHAIN_ID,
+  ETH_USDC_ADDRESS,
+  getEthPrizeTreasuryAddress,
+  getSolanaPrizeTreasuryAddress,
+  isValidPayoutChain,
+  SOLANA_USDC_MINT,
+  type PayoutChain,
+} from "@/lib/prize-pools/config";
 import {
   provisionPrizePoolWithSplitter,
   seedPoolsFromDomainMint,
+  verifyDomainMintUsdcPayment,
 } from "@/lib/prize-pools/service";
+import {
+  DOMAIN_MINT_FEE_MICRO_USDC,
+  DOMAIN_MINT_MICRO_USDC,
+  DOMAIN_MINT_POOL_SEED_MICRO_USDC,
+  DOMAIN_MINT_USDC,
+} from "@/lib/domain-mint-payment";
+
+function buildMintConfig() {
+  return {
+    mintUsdc: DOMAIN_MINT_USDC,
+    mintMicroUsdc: DOMAIN_MINT_MICRO_USDC.toString(),
+    poolSeedMicroUsdc: DOMAIN_MINT_POOL_SEED_MICRO_USDC.toString(),
+    feeMicroUsdc: DOMAIN_MINT_FEE_MICRO_USDC.toString(),
+    solanaTreasury: getSolanaPrizeTreasuryAddress(),
+    ethTreasury: getEthPrizeTreasuryAddress(),
+    solanaUsdcMint: SOLANA_USDC_MINT,
+    ethUsdcAddress: ETH_USDC_ADDRESS,
+    ethChainId: ETH_PRIZE_CHAIN_ID,
+  };
+}
 
 export async function GET(req: NextRequest) {
+  if (req.nextUrl.searchParams.get("config") === "1") {
+    return NextResponse.json(buildMintConfig());
+  }
+
   const checkRaw = req.nextUrl.searchParams.get("check");
   if (checkRaw !== null) {
     const normalized = normalizeHostnameInput(checkRaw);
     if (!normalized) {
       return NextResponse.json(
-        { valid: false, exists: false, hostname: null, error: "Enter a valid domain (e.g. example.com)." },
+        {
+          valid: false,
+          exists: false,
+          hostname: null,
+          error: "Enter a valid domain (e.g. example.com).",
+          config: buildMintConfig(),
+        },
         { status: 200 }
       );
     }
@@ -28,6 +67,7 @@ export async function GET(req: NextRequest) {
       valid: true,
       exists: Boolean(found),
       hostname: normalized,
+      config: buildMintConfig(),
     });
   }
 
@@ -76,18 +116,39 @@ export async function POST(req: NextRequest) {
     typeof (body as { paymentSignature?: unknown }).paymentSignature !== "string"
   ) {
     return NextResponse.json(
-      { error: "Expected { hostname: string, paymentSignature: string }" },
+      { error: "Expected { hostname: string, paymentSignature: string, paymentChain?: 'solana' | 'ethereum' }" },
       { status: 400 }
     );
   }
-  const payload = body as { hostname: string; paymentSignature: string };
+  const payload = body as {
+    hostname: string;
+    paymentSignature: string;
+    paymentChain?: unknown;
+  };
   const host = normalizeHostnameInput(payload.hostname);
-  const paymentSignature = payload.paymentSignature.trim();
+  const rawChain =
+    typeof payload.paymentChain === "string"
+      ? payload.paymentChain.trim().toLowerCase()
+      : payload.paymentSignature.trim().startsWith("0x")
+        ? "ethereum"
+        : "solana";
+
+  if (!isValidPayoutChain(rawChain)) {
+    return NextResponse.json(
+      { error: "paymentChain must be 'solana' or 'ethereum'." },
+      { status: 400 }
+    );
+  }
+  const paymentChain: PayoutChain = rawChain;
+  const rawSig = payload.paymentSignature.trim();
+  const paymentSignature =
+    paymentChain === "ethereum" ? rawSig.toLowerCase() : rawSig;
+
   if (!host) {
     return NextResponse.json({ error: "Invalid hostname" }, { status: 400 });
   }
-  if (!paymentSignature) {
-    return NextResponse.json({ error: "Missing payment signature" }, { status: 400 });
+  if (!paymentSignature || paymentSignature.length > 140) {
+    return NextResponse.json({ error: "Missing payment transaction hash" }, { status: 400 });
   }
 
   const existing = await prisma.domain.findUnique({ where: { hostname: host } });
@@ -95,37 +156,73 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Domain already exists" }, { status: 409 });
   }
 
-  const reusedPayment = await prisma.domain.findFirst({
-    where: { creationTxSignature: paymentSignature },
-    select: { id: true },
-  });
-  if (reusedPayment) {
-    return NextResponse.json({ error: "Payment signature already used" }, { status: 409 });
-  }
-
-  // Verify the finalized, non-reused (< 20m old) 2.00 SOL transfer to Comment Protocol treasury.
-  // Allows paying from a user's Phantom Solana extension even when signed in via Phantom ETH or email.
-  const verification = await verifyDomainMintPaymentDetailed(
-    paymentSignature,
-    null
-  ).catch(() => ({
-    ok: false as const,
-    code: "not_finalized" as const,
-    error: "Temporary Solana RPC error verifying payment — please click Retry.",
-  }));
-  if (!verification.ok) {
+  // Prevent tx replay across Domain mints, PrizePoolDonations, and UserWalletLedger
+  const [reusedDomainTx, reusedDonationTx, reusedWalletTx] = await Promise.all([
+    prisma.domain.findFirst({
+      where: { creationTxSignature: paymentSignature },
+      select: { id: true },
+    }),
+    prisma.prizePoolDonation.findFirst({
+      where: {
+        OR: [
+          { txHash: paymentSignature },
+          { txHash: `${paymentSignature}:domain-seed` },
+        ],
+      },
+      select: { id: true },
+    }),
+    prisma.userWalletLedger.findUnique({
+      where: { txHash: paymentSignature },
+      select: { id: true },
+    }),
+  ]);
+  if (reusedDomainTx || reusedDonationTx || reusedWalletTx) {
     return NextResponse.json(
-      { error: verification.error, code: verification.code },
-      { status: verification.code === "not_finalized" ? 202 : 402 }
+      { error: "Payment transaction has already been used." },
+      { status: 409 }
     );
   }
 
-  // Persist verified payer wallet if the user doesn't have a saved Solana wallet yet
-  if (!user.walletAddress && verification.payerAddress) {
+  const verification = await verifyDomainMintUsdcPayment({
+    chain: paymentChain,
+    txHash: paymentSignature,
+  }).catch(() => ({
+    ok: false as const,
+    code: "not_confirmed" as const,
+    error: "Temporary RPC error verifying USDC payment — please click Retry.",
+  }));
+
+  if (!verification.ok) {
+    return NextResponse.json(
+      { error: verification.error, code: verification.code },
+      {
+        status:
+          verification.code === "not_confirmed"
+            ? 202
+            : verification.code === "misconfigured"
+              ? 503
+              : 402,
+      }
+    );
+  }
+
+  // Persist verified wallet on User if unset (matching paid chain)
+  if (paymentChain === "solana" && !user.walletAddress && verification.donorAddress) {
     await prisma.user
       .update({
         where: { id: user.id },
-        data: { walletAddress: verification.payerAddress },
+        data: { walletAddress: verification.donorAddress },
+      })
+      .catch(() => {});
+  } else if (
+    paymentChain === "ethereum" &&
+    !user.ethWalletAddress &&
+    verification.donorAddress.startsWith("0x")
+  ) {
+    await prisma.user
+      .update({
+        where: { id: user.id },
+        data: { ethWalletAddress: verification.donorAddress.toLowerCase() },
       })
       .catch(() => {});
   }
@@ -150,22 +247,25 @@ export async function POST(req: NextRequest) {
   } catch (err) {
     if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
       return NextResponse.json(
-        { error: "Domain or payment signature already exists" },
+        { error: "Domain or payment transaction already exists" },
         { status: 409 }
       );
     }
     throw err;
   }
 
-  // Provision the domain's USDC Prize Pool & deploy/initialize its Multi-Splitter instance
+  // Provision the domain's USDC Prize Pool & Multi-Splitter instance
   const { pool: prizePool, onChainInitTxSig } =
     await provisionPrizePoolWithSplitter("domain", domain.hostname, domain.hostname);
 
-  // Auto-seed 97.3% (1.946 SOL) of the 2.00 SOL mint fee into this domain's prize pool (2.7% protocol fee)
+  // Auto-seed 97.3% ($97.30 USDC) of the 100 USDC mint directly into this domain's prize pool (2.7% protocol fee)
   const mintSplit = await seedPoolsFromDomainMint({
     hostname: domain.hostname,
-    txSignature: paymentSignature,
-    donorAddress: verification.payerAddress ?? user.walletAddress ?? "solana-minter",
+    chain: verification.chain,
+    txHash: verification.txHash,
+    donorAddress: verification.donorAddress,
+    poolSeedMicroUsdc: verification.poolSeedMicroUsdc,
+    protocolFeeMicroUsdc: verification.protocolFeeMicroUsdc,
     userId: user.id,
   }).catch((err) => {
     console.error("[api/domains] mint pool auto-seed failed:", err);

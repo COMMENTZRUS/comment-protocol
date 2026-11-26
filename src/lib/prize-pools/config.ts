@@ -21,8 +21,8 @@ export const DEFAULT_DAILY_DISTRIBUTION_BPS = 100; // 1.00% per day
 export const DEFAULT_TOP_N = 30;
 export const MICRO_USDC_PER_USDC = BigInt(1000000);
 
-/** Minimum pool balance ($100 USDC) required before daily 1% payouts activate. */
-export const MIN_POOL_DISTRIBUTION_MICRO_USDC = BigInt(100_000_000);
+/** Minimum pool balance ($97.30 USDC — net seed of a $100 USDC domain mint after 2.7% fee) required before daily 1% payouts activate. */
+export const MIN_POOL_DISTRIBUTION_MICRO_USDC = BigInt(97_300_000);
 /** Minimum user claim threshold ($1 USDC on Solana, $10 USDC on Ethereum) to avoid dust gas waste. */
 export const MIN_CLAIM_SOLANA_MICRO_USDC = BigInt(1_000_000);
 export const MIN_CLAIM_ETH_MICRO_USDC = BigInt(10_000_000);

@@ -13,16 +13,17 @@ import {
 import { prisma } from "@/lib/prisma";
 import { getSolanaRpcUrl } from "@/lib/solana-json-rpc";
 import {
-  DOMAIN_MINT_POOL_SEED_LAMPORTS,
-  DOMAIN_MINT_TREASURY_LAMPORTS,
-  fetchSolUsdPrice,
-  lamportsToMicroUsdc,
+  DOMAIN_MINT_MICRO_USDC,
+  splitDomainMintUsdc,
 } from "@/lib/domain-mint-payment";
 import {
   DEFAULT_DAILY_DISTRIBUTION_BPS,
   DEFAULT_TOP_N,
   deriveSolanaPoolAddresses,
+  ETH_PRIZE_CHAIN_ID,
+  ETH_USDC_ADDRESS,
   getEthPrizeTreasuryAddress,
+  getSolanaPrizeTreasuryAddress,
   getUtcEpochDate,
   isValidEthAddress,
   isValidSolanaAddress,
@@ -35,6 +36,10 @@ import {
   type PayoutChain,
   type PrizePoolTopicType,
 } from "./config";
+import {
+  verifyEthUsdcDeposit,
+  verifySolanaUsdcDeposit,
+} from "./verify-usdc";
 import { computeTopNPoolSplit, getTopCommentersForPool } from "./ranking";
 import {
   initializeSolanaMultiSplitterPool,
@@ -118,46 +123,137 @@ export async function provisionPrizePoolWithSplitter(
   return { pool, onChainInitTxSig };
 }
 
+export type VerifiedDomainMintUsdc =
+  | {
+      ok: true;
+      chain: PayoutChain;
+      txHash: string;
+      donorAddress: string;
+      totalAmountMicroUsdc: bigint;
+      poolSeedMicroUsdc: bigint;
+      protocolFeeMicroUsdc: bigint;
+    }
+  | {
+      ok: false;
+      code: "not_confirmed" | "misconfigured" | "mismatch";
+      error: string;
+    };
+
 /**
- * Credits the 97.3% / 2.7% split of a verified 2.00 SOL domain mint:
- *  - 97.3% (1.946 SOL) immediately pre-funds the newly minted domain's PrizePool
- *  - 2.7% (0.054 SOL) retained as protocol fee
+ * Verifies a 100+ USDC domain mint payment on Solana (SPL USDC) or Ethereum (ERC-20 USDC).
+ */
+export async function verifyDomainMintUsdcPayment(params: {
+  chain: PayoutChain;
+  txHash: string;
+}): Promise<VerifiedDomainMintUsdc> {
+  const txHash =
+    params.chain === "ethereum"
+      ? params.txHash.trim().toLowerCase()
+      : params.txHash.trim();
+
+  if (!txHash) {
+    return { ok: false, code: "mismatch", error: "Missing transaction hash." };
+  }
+
+  let verified;
+  if (params.chain === "solana") {
+    const solTreasury = getSolanaPrizeTreasuryAddress();
+    verified = await verifySolanaUsdcDeposit({
+      txSignature: txHash,
+      expectedRecipientOwner: solTreasury,
+      usdcMint: SOLANA_USDC_MINT,
+    });
+  } else {
+    const ethTreasury = getEthPrizeTreasuryAddress();
+    if (!ethTreasury) {
+      return {
+        ok: false,
+        code: "misconfigured",
+        error:
+          "Ethereum USDC treasury address is not configured yet. Please use USDC (Solana) or configure the Ethereum treasury.",
+      };
+    }
+    verified = await verifyEthUsdcDeposit({
+      txHash,
+      expectedRecipientAddress: ethTreasury,
+      usdcContract: ETH_USDC_ADDRESS,
+      chainId: ETH_PRIZE_CHAIN_ID,
+    });
+  }
+
+  if (!verified.ok) {
+    const lower = verified.error.toLowerCase();
+    const isPending =
+      lower.includes("not found yet") ||
+      lower.includes("confirmation") ||
+      lower.includes("rpc lookup failed");
+    return {
+      ok: false,
+      code: isPending ? "not_confirmed" : "mismatch",
+      error: verified.error,
+    };
+  }
+
+  if (verified.amountMicroUsdc < DOMAIN_MINT_MICRO_USDC) {
+    const sentUsd = (Number(verified.amountMicroUsdc) / 1_000_000).toFixed(2);
+    return {
+      ok: false,
+      code: "mismatch",
+      error: `Domain mint requires at least $100.00 USDC (verified $${sentUsd} USDC).`,
+    };
+  }
+
+  const { poolSeedMicroUsdc, protocolFeeMicroUsdc } = splitDomainMintUsdc(
+    verified.amountMicroUsdc
+  );
+
+  return {
+    ok: true,
+    chain: params.chain,
+    txHash,
+    donorAddress: verified.donorAddress,
+    totalAmountMicroUsdc: verified.amountMicroUsdc,
+    poolSeedMicroUsdc,
+    protocolFeeMicroUsdc,
+  };
+}
+
+/**
+ * Credits the 97.3% / 2.7% split of a verified 100 USDC domain mint (Solana or Ethereum):
+ *  - 97.3% ($97.30 USDC) immediately pre-funds the newly minted domain's PrizePool splitter
+ *  - 2.7% ($2.70 USDC) retained as protocol fee
  */
 export async function seedPoolsFromDomainMint(params: {
   hostname: string;
-  txSignature: string;
+  chain: PayoutChain;
+  txHash: string;
   donorAddress: string;
+  poolSeedMicroUsdc: bigint;
+  protocolFeeMicroUsdc: bigint;
   userId?: string | null;
 }) {
-  const solUsdPrice = await fetchSolUsdPrice();
-  const domainSeedMicroUsdc = lamportsToMicroUsdc(
-    DOMAIN_MINT_POOL_SEED_LAMPORTS,
-    solUsdPrice
-  );
-
-  const domainSeedTxKey = `${params.txSignature}:domain-seed`;
+  const domainSeedTxKey = `${params.txHash}:domain-seed`;
   const existingDomainSeed = await prisma.prizePoolDonation.findUnique({
     where: { txHash: domainSeedTxKey },
     select: { id: true },
   });
-  if (!existingDomainSeed && domainSeedMicroUsdc > BigInt(0)) {
+  if (!existingDomainSeed && params.poolSeedMicroUsdc > BigInt(0)) {
     await recordVerifiedDonation({
       topicType: "domain",
       topicKey: params.hostname,
       label: params.hostname,
-      chain: "solana",
+      chain: params.chain,
       txHash: domainSeedTxKey,
       donorAddress: params.donorAddress,
-      amountMicroUsdc: domainSeedMicroUsdc,
+      amountMicroUsdc: params.poolSeedMicroUsdc,
       userId: params.userId ?? null,
     });
   }
 
   return {
-    solUsdPrice,
-    domainSeedLamports: DOMAIN_MINT_POOL_SEED_LAMPORTS,
-    domainSeedMicroUsdc: domainSeedMicroUsdc.toString(),
-    treasuryLamports: DOMAIN_MINT_TREASURY_LAMPORTS,
+    chain: params.chain,
+    poolSeedMicroUsdc: params.poolSeedMicroUsdc.toString(),
+    protocolFeeMicroUsdc: params.protocolFeeMicroUsdc.toString(),
   };
 }
 

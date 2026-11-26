@@ -2,59 +2,42 @@
 
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
+import { Connection, PublicKey, Transaction } from "@solana/web3.js";
 import {
-  Connection,
-  PublicKey,
-  SystemProgram,
-  Transaction,
-} from "@solana/web3.js";
+  createAssociatedTokenAccountIdempotentInstruction,
+  createTransferInstruction,
+  getAssociatedTokenAddressSync,
+} from "@solana/spl-token";
 import { useAppAuth } from "@/components/app-auth-context";
 import { PrivyConfigPlaceholder } from "@/components/privy-config-placeholder";
 import { getPrivyStatus, PRIVY_SERVER_SECRET_MISSING } from "@/lib/privy-status-client";
-import { getDomainMintSplitLegs } from "@/lib/domain-mint-payment";
 import { normalizeHostnameInput } from "@/lib/hostname";
 import {
   getBrowserSolanaRpcUrl,
   waitForSolanaTxStatus,
 } from "@/lib/solana-client-rpc";
+import type { PayoutChain } from "@/lib/prize-pools/config";
 
-const PENDING_MINT_STORAGE_KEY = "cp_pending_domain_mint_v1";
+const PENDING_MINT_STORAGE_KEY = "cp_pending_domain_usdc_mint_v1";
+const DOMAIN_MINT_MICRO_USDC = BigInt(100_000_000); // $100.00 USDC
+const CANONICAL_SOLANA_USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+const CANONICAL_ETH_USDC_CONTRACT = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
+
+type MintConfig = {
+  mintUsdc: number;
+  solanaTreasury: string;
+  ethTreasury: string | null;
+  solanaUsdcMint: string;
+  ethUsdcAddress: string;
+  ethChainId: number;
+};
 
 type PendingMint = {
   hostname: string;
   paymentSignature: string;
+  paymentChain: PayoutChain;
   createdAt: number;
 };
-
-function buildDomainMintSplitTx(
-  from: PublicKey,
-  blockhash: string,
-  lastValidBlockHeight: number
-): Transaction {
-  const tx = new Transaction({
-    feePayer: from,
-    blockhash,
-    lastValidBlockHeight,
-  });
-  // Aggregate lamports per distinct recipient so the 97.3% / 2.7% split executes atomically in 1 tx
-  const byRecipient = new Map<string, number>();
-  for (const leg of getDomainMintSplitLegs()) {
-    byRecipient.set(
-      leg.recipient,
-      (byRecipient.get(leg.recipient) ?? 0) + leg.lamports
-    );
-  }
-  for (const [recipient, lamports] of byRecipient.entries()) {
-    tx.add(
-      SystemProgram.transfer({
-        fromPubkey: from,
-        toPubkey: new PublicKey(recipient),
-        lamports,
-      })
-    );
-  }
-  return tx;
-}
 
 type SolanaProvider = {
   publicKey?: PublicKey;
@@ -63,8 +46,18 @@ type SolanaProvider = {
   signAndSendTransaction: (
     tx: Transaction,
     options?: { skipPreflight?: boolean }
-  ) => Promise<{ signature: string }>;
+  ) => Promise<{ signature: string } | string>;
 };
+
+function encodeErc20Transfer(toAddress: string, amountMicro: bigint): `0x${string}` {
+  const cleanAddr = toAddress.trim().toLowerCase();
+  if (!/^0x[0-9a-f]{40}$/.test(cleanAddr)) {
+    throw new Error("Invalid Ethereum treasury address.");
+  }
+  const toPadded = cleanAddr.slice(2).padStart(64, "0");
+  const amtHex = amountMicro.toString(16).padStart(64, "0");
+  return `0xa9059cbb${toPadded}${amtHex}` as `0x${string}`;
+}
 
 function loadPendingMint(): PendingMint | null {
   if (typeof window === "undefined") return null;
@@ -75,15 +68,16 @@ function loadPendingMint(): PendingMint | null {
     if (
       typeof parsed.hostname === "string" &&
       typeof parsed.paymentSignature === "string" &&
+      (parsed.paymentChain === "solana" || parsed.paymentChain === "ethereum") &&
       parsed.hostname &&
       parsed.paymentSignature
     ) {
-      // Discard stale entries older than 30 minutes
       const ageMs = Date.now() - (typeof parsed.createdAt === "number" ? parsed.createdAt : 0);
-      if (ageMs < 30 * 60 * 1000) {
+      if (ageMs < 60 * 60 * 1000) {
         return {
           hostname: parsed.hostname,
           paymentSignature: parsed.paymentSignature,
+          paymentChain: parsed.paymentChain,
           createdAt: parsed.createdAt ?? Date.now(),
         };
       }
@@ -117,20 +111,24 @@ export function AddDomainForm() {
     privyClientConfigured,
     solanaWalletAddress,
     isExternalSolanaWallet,
+    ethWalletAddress,
     sendPrivySolanaTransaction,
+    sendPrivyEthTransaction,
   } = useAppAuth();
   const router = useRouter();
 
   const [host, setHost] = useState("");
+  const [payChain, setPayChain] = useState<PayoutChain>("solana");
+  const [mintConfig, setMintConfig] = useState<MintConfig | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
 
-  // Saved in-progress / paid signature for safe zero-cost retry
+  // Saved in-progress / paid tx for safe zero-cost retry
   const [pendingMint, setPendingMint] = useState<PendingMint | null>(null);
   const [copiedSig, setCopiedSig] = useState(false);
 
-  // Optional manual signature verification drawer
+  // Optional manual tx hash verification drawer
   const [showManualSig, setShowManualSig] = useState(false);
   const [manualSig, setManualSig] = useState("");
 
@@ -139,7 +137,25 @@ export function AddDomainForm() {
     if (saved) {
       setPendingMint(saved);
       setHost((cur) => cur || saved.hostname);
+      setPayChain(saved.paymentChain);
     }
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      try {
+        const res = await fetch("/api/domains?config=1", { cache: "no-store" });
+        if (!res.ok || !active) return;
+        const cfg = (await res.json()) as MintConfig;
+        setMintConfig(cfg);
+      } catch {
+        // Will also be returned from pre-flight ?check=
+      }
+    })();
+    return () => {
+      active = false;
+    };
   }, []);
 
   if (!privyClientConfigured) {
@@ -153,24 +169,28 @@ export function AddDomainForm() {
 
   async function submitRegistration(
     normalizedHost: string,
-    paymentSignature: string
+    paymentSignature: string,
+    paymentChain: PayoutChain
   ): Promise<boolean> {
-    setStatusMsg("3/3 Verifying finalized 2.00 SOL payment & seeding prize pool…");
+    setStatusMsg("3/3 Verifying 100 USDC payment & seeding domain prize pool…");
     const token = await getAccessToken();
     if (!token) {
       setMsg("Could not read session. Sign in and click Retry Registration below.");
       return false;
     }
 
-    // Retry up to 3 times if Solana RPC hasn't indexed the finalized tx yet (HTTP 202)
-    for (let attempt = 0; attempt < 4; attempt++) {
+    for (let attempt = 0; attempt < 5; attempt++) {
       const res = await fetch("/api/domains", {
         method: "POST",
         headers: {
           Authorization: `Bearer ${token}`,
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ hostname: normalizedHost, paymentSignature }),
+        body: JSON.stringify({
+          hostname: normalizedHost,
+          paymentSignature,
+          paymentChain,
+        }),
       });
       const j = (await res.json().catch(() => null)) as {
         error?: string;
@@ -178,9 +198,11 @@ export function AddDomainForm() {
         hostname?: string;
       } | null;
 
-      if (res.status === 202 && attempt < 3) {
+      if (res.status === 202 && attempt < 4) {
         setStatusMsg(
-          `3/3 Waiting for RPC finalization index (${attempt + 1}/3)…`
+          `3/3 Waiting for ${
+            paymentChain === "ethereum" ? "Ethereum" : "Solana"
+          } confirmation index (${attempt + 1}/4)…`
         );
         await new Promise((r) => setTimeout(r, 4_000));
         continue;
@@ -198,7 +220,6 @@ export function AddDomainForm() {
         return false;
       }
 
-      // Success! Clear saved signature and navigate to the brand-new domain thread
       savePendingMint(null);
       setPendingMint(null);
       setHost("");
@@ -213,9 +234,196 @@ export function AddDomainForm() {
     }
 
     setMsg(
-      "Transaction is taking longer than expected to finalize — click Retry Registration below in a few seconds."
+      "Transaction is still confirming — wait a few seconds and click Retry Registration below (0 USDC)."
     );
     return false;
+  }
+
+  async function chargeUsdcMint(
+    normalizedHost: string,
+    chain: PayoutChain,
+    cfg: MintConfig
+  ): Promise<string | null> {
+    if (typeof window === "undefined") return null;
+
+    try {
+      if (chain === "solana") {
+        if (cfg.solanaUsdcMint !== CANONICAL_SOLANA_USDC_MINT) {
+          throw new Error("Unexpected Solana USDC mint configuration.");
+        }
+        const connection = new Connection(getBrowserSolanaRpcUrl(), "confirmed");
+        const mintPk = new PublicKey(CANONICAL_SOLANA_USDC_MINT);
+        const destOwnerPk = new PublicKey(cfg.solanaTreasury);
+
+        const win = window as Window & {
+          phantom?: { solana?: SolanaProvider };
+          solana?: SolanaProvider;
+        };
+        const injectedSol = win.phantom?.solana ?? win.solana ?? null;
+
+        let signature: string;
+        if (sendPrivySolanaTransaction && solanaWalletAddress && isExternalSolanaWallet) {
+          setStatusMsg("1/3 Approve 100 USDC transfer in your Solana wallet…");
+          const fromPk = new PublicKey(solanaWalletAddress);
+          const fromAta = getAssociatedTokenAddressSync(mintPk, fromPk, false);
+          const toAta = getAssociatedTokenAddressSync(mintPk, destOwnerPk, true);
+          const tx = new Transaction().add(
+            createAssociatedTokenAccountIdempotentInstruction(fromPk, toAta, destOwnerPk, mintPk),
+            createTransferInstruction(fromAta, toAta, fromPk, DOMAIN_MINT_MICRO_USDC)
+          );
+          const { blockhash } = await connection.getLatestBlockhash("confirmed");
+          tx.recentBlockhash = blockhash;
+          tx.feePayer = fromPk;
+          signature = await sendPrivySolanaTransaction(tx, connection);
+        } else if (injectedSol) {
+          setStatusMsg("1/3 Approve 100 USDC transfer in your Phantom / Solana wallet…");
+          const connected = injectedSol.publicKey
+            ? { publicKey: injectedSol.publicKey }
+            : await injectedSol.connect();
+          const fromPk = connected.publicKey;
+          const fromAta = getAssociatedTokenAddressSync(mintPk, fromPk, false);
+          const toAta = getAssociatedTokenAddressSync(mintPk, destOwnerPk, true);
+          const tx = new Transaction().add(
+            createAssociatedTokenAccountIdempotentInstruction(fromPk, toAta, destOwnerPk, mintPk),
+            createTransferInstruction(fromAta, toAta, fromPk, DOMAIN_MINT_MICRO_USDC)
+          );
+          const { blockhash } = await connection.getLatestBlockhash("confirmed");
+          tx.recentBlockhash = blockhash;
+          tx.feePayer = fromPk;
+          const sent = await injectedSol.signAndSendTransaction(tx, {
+            skipPreflight: false,
+          });
+          signature = typeof sent === "string" ? sent : sent.signature;
+        } else if (sendPrivySolanaTransaction && solanaWalletAddress) {
+          setStatusMsg("1/3 Approve 100 USDC transfer in your Privy Solana wallet…");
+          const fromPk = new PublicKey(solanaWalletAddress);
+          const fromAta = getAssociatedTokenAddressSync(mintPk, fromPk, false);
+          const toAta = getAssociatedTokenAddressSync(mintPk, destOwnerPk, true);
+          const tx = new Transaction().add(
+            createAssociatedTokenAccountIdempotentInstruction(fromPk, toAta, destOwnerPk, mintPk),
+            createTransferInstruction(fromAta, toAta, fromPk, DOMAIN_MINT_MICRO_USDC)
+          );
+          const { blockhash } = await connection.getLatestBlockhash("confirmed");
+          tx.recentBlockhash = blockhash;
+          tx.feePayer = fromPk;
+          signature = await sendPrivySolanaTransaction(tx, connection);
+        } else {
+          setMsg(
+            "Connect a Solana wallet (Phantom/Solflare or Privy) to pay 100 USDC on Solana, or switch to USDC (Ethereum)."
+          );
+          return null;
+        }
+
+        const saved: PendingMint = {
+          hostname: normalizedHost,
+          paymentSignature: signature,
+          paymentChain: "solana",
+          createdAt: Date.now(),
+        };
+        setPendingMint(saved);
+        savePendingMint(saved);
+
+        setStatusMsg("2/3 100 USDC sent! Waiting for Solana confirmation…");
+        await waitForSolanaTxStatus(connection, signature, "confirmed", 60_000);
+        return signature;
+      } else {
+        // Ethereum USDC (ERC-20)
+        if (!cfg.ethTreasury) {
+          setMsg(
+            "Ethereum USDC treasury address is not configured yet. Switch to USDC (Solana) or set NEXT_PUBLIC_ETH_PRIZE_TREASURY_ADDRESS."
+          );
+          return null;
+        }
+        if (cfg.ethUsdcAddress.toLowerCase() !== CANONICAL_ETH_USDC_CONTRACT) {
+          throw new Error("Unexpected Ethereum USDC contract configuration.");
+        }
+
+        const callData = encodeErc20Transfer(cfg.ethTreasury, DOMAIN_MINT_MICRO_USDC);
+        const targetChainId = cfg.ethChainId || 1;
+        const targetChainHex = `0x${targetChainId.toString(16)}`;
+
+        setStatusMsg("1/3 Approve 100 USDC transfer in your Ethereum wallet…");
+        let txHash: string;
+        if (sendPrivyEthTransaction && ethWalletAddress) {
+          txHash = await sendPrivyEthTransaction({
+            to: CANONICAL_ETH_USDC_CONTRACT as `0x${string}`,
+            data: callData,
+            chainId: targetChainId,
+          });
+        } else {
+          const ethProvider = (
+            window as unknown as {
+              ethereum?: {
+                request: (args: { method: string; params?: unknown[] }) => Promise<unknown>;
+              };
+            }
+          ).ethereum;
+          if (!ethProvider) {
+            setMsg(
+              "Connect an Ethereum wallet (Phantom ETH, MetaMask, or Privy) to pay 100 USDC on Ethereum."
+            );
+            return null;
+          }
+          const accounts = (await ethProvider.request({
+            method: "eth_requestAccounts",
+          })) as string[];
+          const from = accounts?.[0];
+          if (!from) throw new Error("No Ethereum account connected.");
+
+          const currentChain = String(
+            (await ethProvider.request({ method: "eth_chainId" })) ?? ""
+          ).toLowerCase();
+          if (currentChain !== targetChainHex) {
+            try {
+              await ethProvider.request({
+                method: "wallet_switchEthereumChain",
+                params: [{ chainId: targetChainHex }],
+              });
+            } catch {
+              throw new Error(
+                `Please switch your Ethereum wallet to chain ${targetChainHex} before sending 100 USDC.`
+              );
+            }
+            const verifiedChain = String(
+              (await ethProvider.request({ method: "eth_chainId" })) ?? ""
+            ).toLowerCase();
+            if (verifiedChain !== targetChainHex) {
+              throw new Error(`Wallet must be on Ethereum chain ${targetChainHex}.`);
+            }
+          }
+
+          txHash = (await ethProvider.request({
+            method: "eth_sendTransaction",
+            params: [
+              {
+                from,
+                to: CANONICAL_ETH_USDC_CONTRACT,
+                data: callData,
+                value: "0x0",
+              },
+            ],
+          })) as string;
+        }
+
+        const normalizedHash = txHash.trim().toLowerCase();
+        const saved: PendingMint = {
+          hostname: normalizedHost,
+          paymentSignature: normalizedHash,
+          paymentChain: "ethereum",
+          createdAt: Date.now(),
+        };
+        setPendingMint(saved);
+        savePendingMint(saved);
+
+        setStatusMsg("2/3 100 USDC sent! Waiting for Ethereum confirmation (~15s)…");
+        await new Promise((r) => setTimeout(r, 12_000));
+        return normalizedHash;
+      }
+    } catch (e) {
+      const m = e instanceof Error ? e.message : "Payment cancelled or failed.";
+      setMsg(m);
+      return null;
+    }
   }
 
   async function onSubmit(e: React.FormEvent) {
@@ -234,20 +442,23 @@ export function AddDomainForm() {
       return;
     }
 
-    // If user already paid for this exact domain, retry registration without charging again!
     if (pendingMint && pendingMint.hostname === normalized) {
       setPending(true);
       try {
-        await submitRegistration(pendingMint.hostname, pendingMint.paymentSignature);
+        await submitRegistration(
+          pendingMint.hostname,
+          pendingMint.paymentSignature,
+          pendingMint.paymentChain
+        );
       } finally {
         setPending(false);
+        setStatusMsg(null);
       }
       return;
     }
 
     setPending(true);
     try {
-      // Pre-flight check: verify session + domain availability BEFORE opening the 2.00 SOL wallet prompt
       setStatusMsg("Checking domain availability…");
       const token = await getAccessToken();
       if (!token) {
@@ -258,107 +469,44 @@ export function AddDomainForm() {
         `/api/domains?check=${encodeURIComponent(normalized)}`,
         { cache: "no-store" }
       );
+      let activeCfg = mintConfig;
       if (checkRes.ok) {
         const checkJson = (await checkRes.json().catch(() => null)) as {
           valid?: boolean;
           exists?: boolean;
           error?: string;
+          config?: MintConfig;
         } | null;
+        if (checkJson?.config) {
+          activeCfg = checkJson.config;
+          setMintConfig(checkJson.config);
+        }
         if (checkJson && !checkJson.valid) {
           setMsg(checkJson.error || "Invalid hostname.");
           return;
         }
         if (checkJson?.exists) {
           setMsg(
-            `${normalized} already exists! Open /thread/${normalized} to join or donate to its prize pool.`
+            `${normalized} already exists! Open /thread/${normalized} to join or donate USDC to its prize pool.`
           );
           return;
         }
       }
 
-      const paymentSignature = await chargeDomainMint(normalized);
+      if (!activeCfg) {
+        setMsg("Could not load USDC mint treasury config. Please refresh and try again.");
+        return;
+      }
+
+      const paymentSignature = await chargeUsdcMint(normalized, payChain, activeCfg);
       if (!paymentSignature) {
         return;
       }
 
-      await submitRegistration(normalized, paymentSignature);
+      await submitRegistration(normalized, paymentSignature, payChain);
     } finally {
       setPending(false);
       setStatusMsg(null);
-    }
-  }
-
-  async function chargeDomainMint(normalizedHost: string): Promise<string | null> {
-    if (typeof window === "undefined") return null;
-    const connection = new Connection(getBrowserSolanaRpcUrl(), "confirmed");
-
-    try {
-      let signature: string;
-      const win = window as Window & {
-        phantom?: { solana?: SolanaProvider };
-        solana?: SolanaProvider;
-      };
-      const injectedSol = win.phantom?.solana ?? win.solana ?? null;
-
-      // 1. If connected via Privy external Solana wallet (e.g. Phantom/Solflare), sign via Privy
-      if (sendPrivySolanaTransaction && solanaWalletAddress && isExternalSolanaWallet) {
-        setStatusMsg("1/3 Approve 2.00 SOL transfer in your Solana wallet…");
-        const from = new PublicKey(solanaWalletAddress);
-        const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash(
-          "confirmed"
-        );
-        const tx = buildDomainMintSplitTx(from, blockhash, lastValidBlockHeight);
-        signature = await sendPrivySolanaTransaction(tx, connection);
-      } else if (injectedSol) {
-        // 2. If signed in via Phantom ETH / Email while Phantom Solana extension is installed,
-        // use the funded browser Solana extension directly instead of an empty embedded wallet!
-        setStatusMsg("1/3 Approve 2.00 SOL transfer in your Phantom / Solana wallet…");
-        const connected = injectedSol.publicKey
-          ? { publicKey: injectedSol.publicKey }
-          : await injectedSol.connect();
-        const from = connected.publicKey;
-        const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash(
-          "confirmed"
-        );
-        const tx = buildDomainMintSplitTx(from, blockhash, lastValidBlockHeight);
-        const sent = await injectedSol.signAndSendTransaction(tx, {
-          skipPreflight: false,
-        });
-        signature = sent.signature;
-      } else if (sendPrivySolanaTransaction && solanaWalletAddress) {
-        // 3. Fallback: Privy embedded Solana wallet
-        setStatusMsg("1/3 Approve 2.00 SOL transfer in your Privy Solana wallet…");
-        const from = new PublicKey(solanaWalletAddress);
-        const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash(
-          "confirmed"
-        );
-        const tx = buildDomainMintSplitTx(from, blockhash, lastValidBlockHeight);
-        signature = await sendPrivySolanaTransaction(tx, connection);
-      } else {
-        setMsg(
-          "Connect a Privy Solana wallet or install Phantom/Solflare to mint a thread + prize pool."
-        );
-        return null;
-      }
-
-      // Immediately persist the broadcast signature so the user can NEVER lose a paid mint
-      const saved: PendingMint = {
-        hostname: normalizedHost,
-        paymentSignature: signature,
-        createdAt: Date.now(),
-      };
-      setPendingMint(saved);
-      savePendingMint(saved);
-
-      setStatusMsg(
-        "2/3 Payment sent! Waiting for Solana finalization (~12–20 seconds)…"
-      );
-      await waitForSolanaTxStatus(connection, signature, "finalized", 75_000);
-      return signature;
-    } catch (e) {
-      const m = e instanceof Error ? e.message : "Payment cancelled or failed.";
-      setMsg(m);
-      return null;
     }
   }
 
@@ -367,7 +515,11 @@ export function AddDomainForm() {
     setMsg(null);
     setPending(true);
     try {
-      await submitRegistration(pendingMint.hostname, pendingMint.paymentSignature);
+      await submitRegistration(
+        pendingMint.hostname,
+        pendingMint.paymentSignature,
+        pendingMint.paymentChain
+      );
     } finally {
       setPending(false);
       setStatusMsg(null);
@@ -383,12 +535,18 @@ export function AddDomainForm() {
       return;
     }
     if (!sig) {
-      setMsg("Paste the finalized 2.00 SOL Solana transaction signature.");
+      setMsg(
+        payChain === "ethereum"
+          ? "Paste the confirmed Ethereum 0x tx hash for 100 USDC."
+          : "Paste the confirmed Solana tx signature for 100 USDC."
+      );
       return;
     }
+    const chain: PayoutChain = sig.startsWith("0x") ? "ethereum" : payChain;
     const saved: PendingMint = {
       hostname: normalized,
-      paymentSignature: sig,
+      paymentSignature: chain === "ethereum" ? sig.toLowerCase() : sig,
+      paymentChain: chain,
       createdAt: Date.now(),
     };
     setPendingMint(saved);
@@ -396,24 +554,64 @@ export function AddDomainForm() {
 
     setPending(true);
     try {
-      await submitRegistration(normalized, sig);
+      await submitRegistration(normalized, saved.paymentSignature, chain);
     } finally {
       setPending(false);
       setStatusMsg(null);
     }
   }
 
+  const explorerUrl = pendingMint
+    ? pendingMint.paymentChain === "ethereum"
+      ? `https://etherscan.io/tx/${encodeURIComponent(pendingMint.paymentSignature)}`
+      : `https://solscan.io/tx/${encodeURIComponent(pendingMint.paymentSignature)}`
+    : null;
+
   return (
     <section id="add-domain" className="space-y-2">
       <div className="card add-domain-card-compact">
-        <p className="info-text font-semibold text-zinc-900 add-domain-title-inline">
-          Start a Discussion: Add a Prize Pool to any Domain
-        </p>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="info-text font-semibold text-zinc-900 add-domain-title-inline">
+            Start a Discussion: Add a Prize Pool to any Domain
+          </p>
+          <div className="inline-flex overflow-hidden rounded border-2 border-zinc-900 text-xs">
+            <button
+              type="button"
+              onClick={() => {
+                setPayChain("solana");
+                setMsg(null);
+              }}
+              className={`cursor-pointer px-2.5 py-1 font-bold ${
+                payChain === "solana"
+                  ? "bg-zinc-900 text-white"
+                  : "bg-white text-zinc-800 hover:bg-zinc-100"
+              }`}
+            >
+              USDC (Solana)
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setPayChain("ethereum");
+                setMsg(null);
+              }}
+              className={`cursor-pointer px-2.5 py-1 font-bold ${
+                payChain === "ethereum"
+                  ? "bg-zinc-900 text-white"
+                  : "bg-white text-zinc-800 hover:bg-zinc-100"
+              }`}
+            >
+              USDC (Ethereum)
+            </button>
+          </div>
+        </div>
+
         <p className="info-text-secondary !mt-2 !text-zinc-600">
-          Birth a new comment space + pre-funded prize pool for <strong>2.00 SOL</strong> —{" "}
-          <strong>97.3% (1.946 SOL)</strong> immediately seeds this domain&apos;s prize pool on day 1
-          and <strong>2.7% (0.054 SOL)</strong> is the Comment Protocol fee.
+          Start a new domain prize pool for <strong>100 USDC</strong> (Solana or Ethereum) —{" "}
+          <strong>97.3% ($97.30 USDC)</strong> immediately seeds this domain&apos;s prize pool splitter
+          on day 1 and <strong>2.7% ($2.70 USDC)</strong> is the Comment Protocol fee.
         </p>
+
         <form
           onSubmit={onSubmit}
           className="mt-4 flex flex-col gap-2 sm:flex-row sm:items-end"
@@ -429,18 +627,14 @@ export function AddDomainForm() {
           </label>
           <button
             type="submit"
-            disabled={
-              pending ||
-              !ready ||
-              (authenticated && !host.trim())
-            }
+            disabled={pending || !ready || (authenticated && !host.trim())}
             className="cta cta-inline disabled:cursor-not-allowed disabled:opacity-50"
           >
             {!authenticated
               ? "mint a thread"
               : pending
                 ? "Processing…"
-                : "mint a thread"}
+                : `mint ($100 ${payChain === "ethereum" ? "USDC-ETH" : "USDC-SOL"})`}
           </button>
         </form>
 
@@ -449,14 +643,15 @@ export function AddDomainForm() {
         ) : null}
         {msg ? <p className="mt-2 text-sm font-semibold text-red-600">{msg}</p> : null}
 
-        {/* Saved Paid Signature Recovery Panel (prevents double-charging 2 SOL) */}
+        {/* Saved Paid Tx Recovery Panel (prevents double-charging 100 USDC) */}
         {pendingMint && (
           <div className="mt-3 space-y-2 rounded border-2 border-emerald-700 bg-emerald-50 p-3 text-xs text-zinc-900">
             <p className="font-bold text-emerald-900">
-              Saved 2.00 SOL Payment for <code>{pendingMint.hostname}</code>
+              Saved 100 USDC ({pendingMint.paymentChain === "ethereum" ? "ETH" : "SOL"}) Payment for{" "}
+              <code>{pendingMint.hostname}</code>
             </p>
             <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
-              <span className="break-all rounded bg-white px-1.5 py-0.5 border border-emerald-200">
+              <span className="break-all rounded border border-emerald-200 bg-white px-1.5 py-0.5">
                 {pendingMint.paymentSignature}
               </span>
               <button
@@ -470,14 +665,18 @@ export function AddDomainForm() {
               >
                 {copiedSig ? "Copied" : "Copy"}
               </button>
-              <a
-                href={`https://solscan.io/tx/${encodeURIComponent(pendingMint.paymentSignature)}`}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="font-sans text-[11px] font-semibold text-blue-700 underline"
-              >
-                View on Solscan ↗
-              </a>
+              {explorerUrl && (
+                <a
+                  href={explorerUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="font-sans text-[11px] font-semibold text-blue-700 underline"
+                >
+                  {pendingMint.paymentChain === "ethereum"
+                    ? "View on Etherscan ↗"
+                    : "View on Solscan ↗"}
+                </a>
+              )}
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <button
@@ -486,7 +685,7 @@ export function AddDomainForm() {
                 onClick={() => void handleRetrySavedMint()}
                 className="cursor-pointer border-2 border-zinc-900 bg-emerald-600 px-3 py-1 text-xs font-black text-white hover:bg-emerald-700 disabled:opacity-50"
               >
-                {pending ? "Verifying…" : "Retry Registration (Already Paid — 0 SOL)"}
+                {pending ? "Verifying…" : "Retry Registration (Already Paid — 0 USDC)"}
               </button>
               <button
                 type="button"
@@ -503,7 +702,7 @@ export function AddDomainForm() {
           </div>
         )}
 
-        {/* Collapsible manual signature verification */}
+        {/* Collapsible manual tx verification */}
         {authenticated && (
           <div className="mt-2">
             <button
@@ -512,8 +711,8 @@ export function AddDomainForm() {
               className="cursor-pointer text-[11px] text-zinc-500 underline hover:text-zinc-800"
             >
               {showManualSig
-                ? "Hide manual signature recovery"
-                : "Already sent 2.00 SOL? Paste signature to finish minting"}
+                ? "Hide manual tx verification"
+                : "Already sent 100 USDC? Paste tx hash / signature to finish minting"}
             </button>
             {showManualSig && (
               <div className="mt-2 flex flex-wrap items-center gap-2">
@@ -521,7 +720,11 @@ export function AddDomainForm() {
                   type="text"
                   value={manualSig}
                   onChange={(e) => setManualSig(e.target.value)}
-                  placeholder="Paste confirmed Solana tx signature…"
+                  placeholder={
+                    payChain === "ethereum"
+                      ? "Paste confirmed Ethereum 0x tx hash…"
+                      : "Paste confirmed Solana signature…"
+                  }
                   className="min-w-[220px] flex-1 rounded border border-zinc-400 bg-white px-2 py-1 font-mono text-[11px] text-zinc-900"
                 />
                 <button
