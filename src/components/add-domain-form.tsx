@@ -608,8 +608,8 @@ export function AddDomainForm() {
 
         <p className="info-text-secondary !mt-2 !text-zinc-600">
           Start a new domain prize pool for <strong>100 USDC</strong> (Solana or Ethereum) —{" "}
-          <strong>97.3% ($97.30 USDC)</strong> immediately seeds this domain&apos;s prize pool splitter
-          on day 1 and <strong>2.7% ($2.70 USDC)</strong> is the Comment Protocol fee.
+          <strong>97.3% ($97.30 USDC)</strong>{" "}immediately seeds this domain&apos;s prize pool splitter
+          on day 1 and <strong>2.7% ($2.70 USDC)</strong>{" "}is the Comment Protocol fee.
         </p>
 
         <form

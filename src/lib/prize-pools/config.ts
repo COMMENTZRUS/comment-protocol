@@ -53,10 +53,13 @@ export function getSolanaPrizeTreasuryAddress(): string {
   return DOMAIN_MINT_RECIPIENT;
 }
 
-export function getEthPrizeTreasuryAddress(): string | null {
+export const DEFAULT_ETH_PRIZE_TREASURY_ADDRESS =
+  "0xeA29541942612907Af7774d285Ac45F774efdaC4";
+
+export function getEthPrizeTreasuryAddress(): string {
   const envAddr = process.env.NEXT_PUBLIC_ETH_PRIZE_TREASURY_ADDRESS?.trim();
   if (envAddr && isValidEthAddress(envAddr)) return envAddr;
-  return null;
+  return DEFAULT_ETH_PRIZE_TREASURY_ADDRESS;
 }
 
 export function getEthPrizeFactoryAddress(): string | null {
