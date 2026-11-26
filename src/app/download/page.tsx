@@ -8,13 +8,17 @@ export const metadata: Metadata = {
     "Get the Comment Protocol browser extension for Chrome, Brave, or Firefox.",
 };
 
-/** Until store URLs are set in env, all three point at the GitHub repo (source + README). */
+/** Store URLs (override via env; Chrome/Brave fall back to the GitHub repo until published). */
+const DEFAULT_FIREFOX_AMO_URL =
+  "https://addons.mozilla.org/en-US/firefox/addon/comment-protocol/";
+
 function extUrl(kind: "chrome" | "firefox" | "brave"): string {
   const base = "https://github.com/COMMENTZRUS/comment-protocol-extensions";
   const chrome =
     process.env.NEXT_PUBLIC_EXTENSION_CHROME_WEBSTORE_URL?.trim() || base;
   const firefox =
-    process.env.NEXT_PUBLIC_EXTENSION_FIREFOX_AMO_URL?.trim() || base;
+    process.env.NEXT_PUBLIC_EXTENSION_FIREFOX_AMO_URL?.trim() ||
+    DEFAULT_FIREFOX_AMO_URL;
   const brave =
     process.env.NEXT_PUBLIC_EXTENSION_BRAVE_WEBSTORE_URL?.trim() || chrome;
   if (kind === "firefox") return firefox;
