@@ -116,10 +116,10 @@ export async function DomainTable() {
   return (
     <ul className="domain-table-mock">
       {enriched.map(({ domain: d, memberCount, commentCount, dailyBps, displayMicroUsdc, configured }) => (
-        <li key={d.id}>
+        <li key={d.id} className="flex items-stretch gap-2">
           <Link
             href={`/thread/${encodeURIComponent(d.hostname)}`}
-            className="domain-row-mock"
+            className="domain-row-mock flex-1"
           >
             <span className="domain-row-host">{d.hostname}</span>
             {configured ? (
@@ -160,6 +160,14 @@ export async function DomainTable() {
                 </div>
               </>
             )}
+          </Link>
+          <Link
+            href={`/thread/${encodeURIComponent(d.hostname)}?donate=1`}
+            title={`Donate USDC to ${d.hostname} prize pool`}
+            aria-label={`Donate USDC to ${d.hostname} prize pool`}
+            className="inline-flex shrink-0 items-center justify-center rounded-md border-2 border-zinc-900 bg-green-500 px-3 text-xl font-black leading-none text-white shadow-[2px_2px_0_#18181b] transition hover:bg-green-600"
+          >
+            +
           </Link>
         </li>
       ))}

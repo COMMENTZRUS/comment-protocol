@@ -53,6 +53,7 @@ export function MemesBoardClient() {
   const [postingFor, setPostingFor] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [commentMemeId, setCommentMemeId] = useState<string | null>(null);
+  const [donateMemeId, setDonateMemeId] = useState<string | null>(null);
   const [tipMemeId, setTipMemeId] = useState<string | null>(null);
   const [tipAmount, setTipAmount] = useState("");
   const [tipPending, setTipPending] = useState(false);
@@ -311,6 +312,15 @@ export function MemesBoardClient() {
               >
                 {votedMemeIds.has(meme.id) ? "✅" : "⬆️"}
               </button>
+              <button
+                type="button"
+                title="Donate USDC to this meme's prize pool"
+                aria-label="Donate USDC to this meme's prize pool"
+                onClick={() => setDonateMemeId(meme.id)}
+                className="inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-md border-2 border-zinc-900 bg-green-500 text-xl font-black leading-none text-white shadow-[2px_2px_0_#18181b] hover:bg-green-600"
+              >
+                +
+              </button>
             </div>
             <p className="meme-stats-inline">
               💬 {totalComments(commentsByMeme[meme.id] ?? [])} · ⬆️{" "}
@@ -319,6 +329,29 @@ export function MemesBoardClient() {
           </article>
         ))}
       </div>
+      {donateMemeId ? (
+        <div className="meme-tip-modal-backdrop" onClick={() => setDonateMemeId(null)}>
+          <div className="meme-tip-modal !max-w-2xl" onClick={(e) => e.stopPropagation()}>
+            <div className="mb-2 flex items-center justify-between">
+              <h4>Fund Meme USDC Prize Pool</h4>
+              <button
+                type="button"
+                className="meme-inline-btn ghost"
+                onClick={() => setDonateMemeId(null)}
+              >
+                Close
+              </button>
+            </div>
+            <PrizePoolPanel
+              topicType="meme"
+              topicKey={donateMemeId}
+              label={memes.find((m) => m.id === donateMemeId)?.title || donateMemeId}
+              defaultOpenDonate
+              embedded
+            />
+          </div>
+        </div>
+      ) : null}
       {commentMemeId ? (
         <div className="meme-tip-modal-backdrop" onClick={() => setCommentMemeId(null)}>
           <div className="meme-tip-modal" onClick={(e) => e.stopPropagation()}>

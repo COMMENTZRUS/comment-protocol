@@ -140,12 +140,14 @@ export function PrizePoolPanel({
   topicKey,
   label,
   embedded = false,
+  defaultOpenDonate = false,
   headerBar,
 }: {
   topicType: PrizePoolTopicType;
   topicKey: string;
   label?: string;
   embedded?: boolean;
+  defaultOpenDonate?: boolean;
   /** Single-row domain header bar matching the homepage mock (`hostname | members | comments | 1% daily | $X.XX PRIZE POOL`). */
   headerBar?: {
     title: string;
@@ -167,7 +169,17 @@ export function PrizePoolPanel({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const [activeTab, setActiveTab] = useState<"none" | "donate" | "leaderboard" | "claim">("none");
+  const [activeTab, setActiveTab] = useState<"none" | "donate" | "leaderboard" | "claim">(
+    defaultOpenDonate ? "donate" : "none"
+  );
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("donate") === "1") {
+      setActiveTab("donate");
+    }
+  }, []);
 
   // Donate state
   const [donateChain, setDonateChain] = useState<PayoutChain>("solana");
@@ -585,27 +597,31 @@ export function PrizePoolPanel({
             </span>
           </div>
 
-          <div className="flex flex-wrap items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={() => setActiveTab(activeTab === "donate" ? "none" : "donate")}
-              className="cursor-pointer border-2 border-zinc-900 bg-green-600 px-2.5 py-0.5 text-[11px] font-black text-white hover:bg-green-700"
+              title="Donate USDC (Solana or Ethereum) to this prize pool"
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded border-2 border-zinc-900 bg-green-500 px-3.5 py-1.5 text-sm font-black text-white shadow-[3px_3px_0_#18181b] transition hover:bg-green-600 active:translate-x-[1px] active:translate-y-[1px]"
             >
-              + Add USDC
+              <span className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-white text-base font-black leading-none text-green-600">
+                +
+              </span>
+              <span>Donate USDC</span>
             </button>
             <button
               type="button"
               onClick={() =>
                 setActiveTab(activeTab === "leaderboard" ? "none" : "leaderboard")
               }
-              className="cursor-pointer border-2 border-zinc-900 bg-white px-2.5 py-0.5 text-[11px] font-bold text-zinc-900 hover:bg-zinc-100"
+              className="cursor-pointer border-2 border-zinc-900 bg-white px-2.5 py-1 text-xs font-bold text-zinc-900 shadow-[2px_2px_0_#18181b] hover:bg-zinc-100"
             >
               🏆 Top {pool.topN} ({leaderboard.length})
             </button>
             <button
               type="button"
               onClick={() => setActiveTab(activeTab === "claim" ? "none" : "claim")}
-              className="cursor-pointer border-2 border-zinc-900 bg-amber-200 px-2.5 py-0.5 text-[11px] font-black text-zinc-900 hover:bg-amber-300"
+              className="cursor-pointer border-2 border-zinc-900 bg-amber-200 px-2.5 py-1 text-xs font-black text-zinc-900 shadow-[2px_2px_0_#18181b] hover:bg-amber-300"
             >
               💸 Collect{myPoolAccrued > BigInt(0) ? ` (${fmtUsdc(myPoolAccrued)})` : ""}
             </button>
@@ -641,23 +657,27 @@ export function PrizePoolPanel({
             <button
               type="button"
               onClick={() => setActiveTab(activeTab === "donate" ? "none" : "donate")}
-              className="cursor-pointer border-2 border-zinc-900 bg-emerald-500 px-3 py-1 text-xs font-black text-white shadow-[2px_2px_0_#18181b] hover:bg-emerald-600"
+              title="Donate USDC (Solana or Ethereum) to this prize pool"
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded border-2 border-zinc-900 bg-green-500 px-3.5 py-1.5 text-sm font-black text-white shadow-[3px_3px_0_#18181b] transition hover:bg-green-600 active:translate-x-[1px] active:translate-y-[1px]"
             >
-              + Donate USDC
+              <span className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-white text-base font-black leading-none text-green-600">
+                +
+              </span>
+              <span>Donate USDC</span>
             </button>
             <button
               type="button"
               onClick={() =>
                 setActiveTab(activeTab === "leaderboard" ? "none" : "leaderboard")
               }
-              className="cursor-pointer border-2 border-zinc-900 bg-white px-3 py-1 text-xs font-bold text-zinc-900 shadow-[2px_2px_0_#18181b] hover:bg-zinc-100"
+              className="cursor-pointer border-2 border-zinc-900 bg-white px-3 py-1.5 text-xs font-bold text-zinc-900 shadow-[2px_2px_0_#18181b] hover:bg-zinc-100"
             >
               🏆 Top {pool.topN} ({leaderboard.length})
             </button>
             <button
               type="button"
               onClick={() => setActiveTab(activeTab === "claim" ? "none" : "claim")}
-              className="cursor-pointer border-2 border-zinc-900 bg-amber-200 px-3 py-1 text-xs font-black text-zinc-900 shadow-[2px_2px_0_#18181b] hover:bg-amber-300"
+              className="cursor-pointer border-2 border-zinc-900 bg-amber-200 px-3 py-1.5 text-xs font-black text-zinc-900 shadow-[2px_2px_0_#18181b] hover:bg-amber-300"
             >
               💸 Collect{myPoolAccrued > BigInt(0) ? ` (${fmtUsdc(myPoolAccrued)})` : ""}
             </button>
