@@ -124,7 +124,7 @@ export async function POST(req: NextRequest) {
   const { pool: prizePool, onChainInitTxSig } =
     await provisionPrizePoolWithSplitter("domain", domain.hostname, domain.hostname);
 
-  // Auto-seed 50% (1.00 SOL) of the 2.00 SOL mint fee into this domain's prize pool (other 50% goes to treasury)
+  // Auto-seed 97.3% (1.946 SOL) of the 2.00 SOL mint fee into this domain's prize pool (2.7% protocol fee)
   const mintSplit = await seedPoolsFromDomainMint({
     hostname: domain.hostname,
     txSignature: paymentSignature,

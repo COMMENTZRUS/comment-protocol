@@ -197,8 +197,8 @@ export function AddDomainForm() {
         </p>
         <p className="info-text-secondary !mt-2 !text-zinc-600">
           Birth a new comment space + pre-funded prize pool for <strong>2.00 SOL</strong> —{" "}
-          <strong>50% (1.00 SOL)</strong> immediately seeds this domain&apos;s prize pool on day 1
-          and <strong>50% (1.00 SOL)</strong> supports Comment Protocol treasury.
+          <strong>97.3% (1.946 SOL)</strong> immediately seeds this domain&apos;s prize pool on day 1
+          and <strong>2.7% (0.054 SOL)</strong> is the Comment Protocol fee.
         </p>
         <form
           onSubmit={onSubmit}

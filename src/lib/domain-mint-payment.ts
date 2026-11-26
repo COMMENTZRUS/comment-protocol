@@ -5,12 +5,12 @@ export const DOMAIN_MINT_SOL = 2;
 export const DOMAIN_MINT_LAMPORTS = 2_000_000_000;
 export const DOMAIN_MINT_RECIPIENT = "6ZcvTkx4n2VKr24ce2AnKpo55iXKNudRdyLYwkZEVDEh";
 
-/** 50% -> New Domain Prize Pool Seed | 50% -> Protocol Treasury */
-export const DOMAIN_MINT_POOL_SEED_BPS = 5000;
-export const DOMAIN_MINT_TREASURY_BPS = 5000;
+/** 97.3% -> New Domain Prize Pool Seed | 2.7% -> Protocol Treasury */
+export const DOMAIN_MINT_POOL_SEED_BPS = 9730;
+export const DOMAIN_MINT_TREASURY_BPS = 270;
 
-export const DOMAIN_MINT_POOL_SEED_LAMPORTS = 1_000_000_000; // 1.00 SOL (50%)
-export const DOMAIN_MINT_TREASURY_LAMPORTS = 1_000_000_000; // 1.00 SOL (50%)
+export const DOMAIN_MINT_POOL_SEED_LAMPORTS = 1_946_000_000; // 1.946 SOL (97.3%)
+export const DOMAIN_MINT_TREASURY_LAMPORTS = 54_000_000; // 0.054 SOL (2.7%)
 
 const MAX_PAYMENT_AGE_SEC = 60 * 20;
 
@@ -34,7 +34,7 @@ export type DomainMintSplitLeg = {
 
 /**
  * Returns the 2 atomic SOL transfer legs for a 2.00 SOL domain mint:
- * 50% (1.00 SOL) new domain prize pool seed, 50% (1.00 SOL) protocol treasury.
+ * 97.3% (1.946 SOL) new domain prize pool seed, 2.7% (0.054 SOL) protocol fee.
  */
 export function getDomainMintSplitLegs(): DomainMintSplitLeg[] {
   const domainPoolRecipient =
@@ -112,8 +112,8 @@ function parseLamportsBigInt(raw: number | string | undefined): bigint | null {
 }
 
 /**
- * Verifies the finalized 2.00 SOL domain mint transaction across the 50/50 split recipients
- * (50% domain prize pool seed, 50% protocol treasury).
+ * Verifies the finalized 2.00 SOL domain mint transaction across the 97.3% / 2.7% split recipients
+ * (97.3% domain prize pool seed, 2.7% protocol fee).
  */
 export async function verifyDomainMintPayment(
   signature: string,

@@ -119,9 +119,9 @@ export async function provisionPrizePoolWithSplitter(
 }
 
 /**
- * Credits the 50% / 50% split of a verified 2.00 SOL domain mint:
- *  - 50% (1.00 SOL) immediately pre-funds the newly minted domain's PrizePool
- *  - 50% (1.00 SOL) retained as protocol treasury revenue
+ * Credits the 97.3% / 2.7% split of a verified 2.00 SOL domain mint:
+ *  - 97.3% (1.946 SOL) immediately pre-funds the newly minted domain's PrizePool
+ *  - 2.7% (0.054 SOL) retained as protocol fee
  */
 export async function seedPoolsFromDomainMint(params: {
   hostname: string;
