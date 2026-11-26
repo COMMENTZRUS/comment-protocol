@@ -26,7 +26,7 @@ import {
   type PayoutChain,
   type PrizePoolTopicType,
 } from "./config";
-import { computeScoreWeightedSplit, getTopCommentersForPool } from "./ranking";
+import { computeTopNPoolSplit, getTopCommentersForPool } from "./ranking";
 import {
   initializeSolanaMultiSplitterPool,
   syncSolanaMultiSplitterDaily,
@@ -219,10 +219,10 @@ export async function distributePoolForEpoch(
   }
 
   const totalBalance = pool.solanaBalanceMicroUsdc + pool.ethBalanceMicroUsdc;
-  const dailyDistribution =
+  const fullDailyBudget =
     (totalBalance * BigInt(pool.dailyDistributionBps)) / BigInt(10000);
 
-  if (totalBalance <= BigInt(0) || dailyDistribution <= BigInt(0)) {
+  if (totalBalance <= BigInt(0) || fullDailyBudget <= BigInt(0)) {
     return {
       poolId: pool.id,
       topicType: pool.topicType,
@@ -239,8 +239,13 @@ export async function distributePoolForEpoch(
     pool.topicKey,
     pool.topN
   );
-  const allocations = computeScoreWeightedSplit(ranked, dailyDistribution);
-  if (allocations.length === 0) {
+  // Each Top-30 commenter receives 1/30th of 1% daily; if < 30 commenters, unused slots stay in reserve
+  const allocations = computeTopNPoolSplit(ranked, fullDailyBudget, pool.topN);
+  const actualDailyDistribution = allocations.reduce(
+    (sum, a) => sum + a.amountMicroUsdc,
+    BigInt(0)
+  );
+  if (allocations.length === 0 || actualDailyDistribution <= BigInt(0)) {
     return {
       poolId: pool.id,
       topicType: pool.topicType,
@@ -252,20 +257,20 @@ export async function distributePoolForEpoch(
     };
   }
 
-  // Deduct proportionally from Solana and Ethereum reserves (handles single-chain pools seamlessly!)
-  let solDrip = (pool.solanaBalanceMicroUsdc * BigInt(pool.dailyDistributionBps)) / BigInt(10000);
-  let ethDrip = (pool.ethBalanceMicroUsdc * BigInt(pool.dailyDistributionBps)) / BigInt(10000);
-  const dripDiff = dailyDistribution - (solDrip + ethDrip);
-  if (dripDiff > BigInt(0)) {
-    if (pool.solanaBalanceMicroUsdc - solDrip >= dripDiff) {
-      solDrip += dripDiff;
-    } else if (pool.ethBalanceMicroUsdc - ethDrip >= dripDiff) {
-      ethDrip += dripDiff;
-    }
+  // Deduct ONLY what is actually distributed (proportional across Solana & Ethereum reserves)
+  let solDrip =
+    totalBalance > BigInt(0)
+      ? (actualDailyDistribution * pool.solanaBalanceMicroUsdc) / totalBalance
+      : BigInt(0);
+  if (solDrip > pool.solanaBalanceMicroUsdc) solDrip = pool.solanaBalanceMicroUsdc;
+  let ethDrip = actualDailyDistribution - solDrip;
+  if (ethDrip > pool.ethBalanceMicroUsdc) {
+    ethDrip = pool.ethBalanceMicroUsdc;
+    solDrip = actualDailyDistribution - ethDrip;
   }
 
   // If the on-chain Solana Multi-Splitter program + operator key are configured,
-  // sync Top-30 share weights and execute the 1% daily drip on-chain first.
+  // sync Top-30 equal share weights (1 share each = 1/30th of 1% per commenter) and trigger drip_daily.
   let solanaOnChainTxSig: string | null = null;
   let solanaSplitterPda: string | null = pool.solanaSplitterPda;
   try {
@@ -277,7 +282,7 @@ export async function distributePoolForEpoch(
         .filter((a) => Boolean(a.walletAddress))
         .map((a) => ({
           walletAddress: a.walletAddress as string,
-          shares: a.score,
+          shares: 1,
         })),
       operator: loadSolanaOperatorKeypair(),
     });
@@ -295,7 +300,7 @@ export async function distributePoolForEpoch(
         poolId: pool.id,
         epochDate,
         poolBalanceMicroUsdc: totalBalance,
-        distributedMicroUsdc: dailyDistribution,
+        distributedMicroUsdc: actualDailyDistribution,
         solanaDripMicroUsdc: solDrip,
         ethDripMicroUsdc: ethDrip,
         recipientCount: allocations.length,
@@ -327,7 +332,7 @@ export async function distributePoolForEpoch(
         solanaSplitterPda,
         solanaBalanceMicroUsdc: { decrement: solDrip },
         ethBalanceMicroUsdc: { decrement: ethDrip },
-        totalDistributedMicroUsdc: { increment: dailyDistribution },
+        totalDistributedMicroUsdc: { increment: actualDailyDistribution },
         lastDistributedAt: new Date(),
       },
     });
@@ -343,7 +348,7 @@ export async function distributePoolForEpoch(
     topicKey: pool.topicKey,
     epochDate,
     status: "distributed",
-    distributedMicroUsdc: dailyDistribution.toString(),
+    distributedMicroUsdc: actualDailyDistribution.toString(),
     recipientCount: allocations.length,
   };
 }

@@ -241,7 +241,7 @@ function hostMatchesDomain(candidateHost: string, domainHost: string): boolean {
     })
     .slice(0, limit);
 
-  const totalScore = sorted.reduce((acc, r) => acc + r.score, 0);
+  const perSlotBps = Math.round(10_000 / limit);
 
   return sorted.map((entry, idx) => ({
     rank: idx + 1,
@@ -252,32 +252,42 @@ function hostMatchesDomain(candidateHost: string, domainHost: string): boolean {
     preferredPayoutChain: entry.preferredPayoutChain,
     score: entry.score,
     commentCount: entry.commentCount,
-    shareBps: totalScore > 0 ? Math.round((entry.score / totalScore) * 10_000) : 0,
+    shareBps: perSlotBps,
   }));
 }
 
 /**
- * Exact BigInt proportional split across the Top N commenters.
- * Any indivisible micro-USDC dust goes to rank #1 so sum(allocations) === totalPayoutMicroUsdc.
+ * Exact BigInt split for the Top N (default 30) commenters receiving 1% of the pool daily:
+ * - Each ranked commenter receives 1/30th of the 1% daily budget (`floor(fullDaily / topN)`).
+ * - If fewer than 30 commenters exist (N < 30), each gets exactly 1/30th of 1%, and the
+ *   remaining (30 - N)/30 stays untouched in the prize pool reserve.
+ * - If all 30 slots are filled (N === 30), any sub-cent rounding dust (< 30 micro-USDC)
+ *   goes to rank #1 so sum(allocations) === exact 1% daily budget.
  */
-export function computeScoreWeightedSplit(
+export function computeTopNPoolSplit(
   ranked: RankedCommenter[],
-  totalPayoutMicroUsdc: bigint
+  fullDailyPayoutMicroUsdc: bigint,
+  topN = 30
 ): CommenterAllocation[] {
-  if (ranked.length === 0 || totalPayoutMicroUsdc <= BigInt(0)) return [];
-  const totalScore = ranked.reduce((acc, r) => acc + BigInt(r.score), BigInt(0));
-  if (totalScore <= BigInt(0)) return [];
+  if (ranked.length === 0 || fullDailyPayoutMicroUsdc <= BigInt(0)) return [];
+  const slots = BigInt(Math.max(1, topN));
+  const perSlot = fullDailyPayoutMicroUsdc / slots;
+  if (perSlot <= BigInt(0)) return [];
 
-  let allocated = BigInt(0);
-  const rows: CommenterAllocation[] = ranked.map((r) => {
-    const share = (totalPayoutMicroUsdc * BigInt(r.score)) / totalScore;
-    allocated += share;
-    return { ...r, amountMicroUsdc: share };
-  });
+  const eligible = ranked.slice(0, Math.max(1, topN));
+  const rows: CommenterAllocation[] = eligible.map((r) => ({
+    ...r,
+    amountMicroUsdc: perSlot,
+  }));
 
-  const dust = totalPayoutMicroUsdc - allocated;
-  if (dust > BigInt(0) && rows.length > 0) {
-    rows[0].amountMicroUsdc += dust;
+  if (rows.length === Number(slots)) {
+    const dust = fullDailyPayoutMicroUsdc - perSlot * slots;
+    if (dust > BigInt(0)) {
+      rows[0].amountMicroUsdc += dust;
+    }
   }
+
   return rows.filter((r) => r.amountMicroUsdc > BigInt(0));
 }
+
+export const computeScoreWeightedSplit = computeTopNPoolSplit;

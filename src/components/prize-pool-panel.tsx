@@ -669,9 +669,14 @@ export function PrizePoolPanel({
       {activeTab === "donate" && (
         <div className="mt-3 rounded border-2 border-zinc-900 bg-white p-3.5 text-xs shadow-[3px_3px_0_#18181b]">
           <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
-            <p className="font-bold text-zinc-900">
-              Fund this pool in USDC (Solana or Ethereum) — 1% distributes daily to the Top {pool.topN} commenters
-            </p>
+            <div>
+              <p className="font-bold text-zinc-900">
+                Anyone can fund this pool in USDC (Solana or Ethereum) — no sign-in required
+              </p>
+              <p className="text-[11px] text-zinc-500">
+                1% distributes daily to the Top {pool.topN} commenters (1/{pool.topN}th of 1% each; if fewer than {pool.topN} commenters, unused slots stay in the pool).
+              </p>
+            </div>
             <div className="inline-flex overflow-hidden rounded border-2 border-zinc-900">
               <button
                 type="button"
@@ -820,11 +825,13 @@ export function PrizePoolPanel({
         <div className="mt-3 rounded border-2 border-zinc-900 bg-white p-3.5 text-xs shadow-[3px_3px_0_#18181b]">
           <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
             <p className="font-bold text-zinc-900">
-              Top {pool.topN} Commenters — Multi-Splitter Daily Share ({dailyPct}% ={" "}
-              {fmtUsdc(pool.dailyPayoutMicroUsdc)}/day)
+              Top {pool.topN} Commenters — 1/{pool.topN}th of {dailyPct}% Daily Each (
+              {fmtUsdc(BigInt(pool.dailyPayoutMicroUsdc) / BigInt(Math.max(1, pool.topN)))}/day per slot)
             </p>
             <span className="text-[11px] text-zinc-500">
-              Weighted by comment upvotes & score in this thread
+              {leaderboard.length < pool.topN
+                ? `${leaderboard.length}/${pool.topN} slots filled — remaining stays in pool`
+                : `All ${pool.topN}/${pool.topN} slots filled (${fmtUsdc(pool.dailyPayoutMicroUsdc)}/day total)`}
             </span>
           </div>
 

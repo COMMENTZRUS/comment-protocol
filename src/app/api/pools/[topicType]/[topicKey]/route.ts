@@ -13,7 +13,7 @@ import {
   SOLANA_USDC_MINT,
 } from "@/lib/prize-pools/config";
 import {
-  computeScoreWeightedSplit,
+  computeTopNPoolSplit,
   getTopCommentersForPool,
 } from "@/lib/prize-pools/ranking";
 import { ensurePrizePool } from "@/lib/prize-pools/service";
@@ -74,7 +74,7 @@ export async function GET(
     }),
   ]);
 
-  const projected = computeScoreWeightedSplit(ranked, dailyPayout);
+  const projected = computeTopNPoolSplit(ranked, dailyPayout, pool.topN);
   const projectedByUser = new Map(
     projected.map((p) => [p.userId, p.amountMicroUsdc.toString()])
   );

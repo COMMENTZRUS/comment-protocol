@@ -16,6 +16,7 @@ contract PrizePoolVault is Ownable {
     using SafeERC20 for IERC20;
 
     uint256 public constant BPS_DENOMINATOR = 10_000;
+    uint256 public constant MAX_TOP_SLOTS = 30;
     uint256 public constant MIN_DRIP_INTERVAL = 23 hours;
 
     IERC20 public immutable usdc;
@@ -60,28 +61,37 @@ contract PrizePoolVault is Ownable {
     }
 
     /**
-     * @notice Returns the exact USDC amount (in 6-decimal base units) scheduled for the next 1% daily drip.
+     * @notice Returns the exact USDC amount (in 6-decimal base units) scheduled for the next daily drip.
+     *         If activeSlots < 30, scales to (activeSlots * floor(1% / 30)) so each commenter receives
+     *         exactly 1/30th of 1% and unused slots remain in the reserve vault.
      */
-    function nextDripAmount() public view returns (uint256) {
+    function nextDripAmount(uint256 activeSlots) public view returns (uint256) {
+        if (activeSlots == 0) return 0;
         uint256 bal = usdc.balanceOf(address(this));
-        return (bal * dailyDistributionBps) / BPS_DENOMINATOR;
+        uint256 fullDaily = (bal * dailyDistributionBps) / BPS_DENOMINATOR;
+        if (activeSlots >= MAX_TOP_SLOTS) return fullDaily;
+        return (fullDaily / MAX_TOP_SLOTS) * activeSlots;
     }
 
     /**
      * @notice Atomically updates Top 30 commenter shares on the paired AdminControlledSplitter
-     *         and drips `dailyDistributionBps` (1%) of the USDC reserve into the splitter.
-     *         Past accruals are snapshotted automatically by AdminControlledSplitter.setShares().
+     *         and drips up to `dailyDistributionBps` (1%) of the USDC reserve into the splitter
+     *         (1/30th of 1% per active commenter when fewer than 30 commenters exist).
      */
     function syncSharesAndDrip(HolderAndShares[] calldata topCommenters) external onlyOwner {
         if (lastDripAt != 0 && block.timestamp < uint256(lastDripAt) + MIN_DRIP_INTERVAL) {
             revert TooSoonToDrip(uint64(uint256(lastDripAt) + MIN_DRIP_INTERVAL));
         }
 
+        uint256 activeSlots = 0;
         if (topCommenters.length > 0) {
             splitter.setSharesMulti(topCommenters);
+            for (uint256 i = 0; i < topCommenters.length; i++) {
+                if (topCommenters[i].shares > 0) activeSlots++;
+            }
         }
 
-        uint256 drip = nextDripAmount();
+        uint256 drip = nextDripAmount(activeSlots);
         lastDripAt = uint64(block.timestamp);
 
         if (drip > 0) {
@@ -93,13 +103,13 @@ contract PrizePoolVault is Ownable {
     }
 
     /**
-     * @notice Trigger the daily drip without modifying shares (e.g. if shares were updated separately).
+     * @notice Trigger the daily drip without modifying shares (supplying active commenter count <= 30).
      */
-    function dripDaily() external onlyOwner {
+    function dripDaily(uint256 activeSlots) external onlyOwner {
         if (lastDripAt != 0 && block.timestamp < uint256(lastDripAt) + MIN_DRIP_INTERVAL) {
             revert TooSoonToDrip(uint64(uint256(lastDripAt) + MIN_DRIP_INTERVAL));
         }
-        uint256 drip = nextDripAmount();
+        uint256 drip = nextDripAmount(activeSlots);
         lastDripAt = uint64(block.timestamp);
         if (drip > 0) {
             usdc.safeTransfer(address(splitter), drip);

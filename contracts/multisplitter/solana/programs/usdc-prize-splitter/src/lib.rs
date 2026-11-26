@@ -8,6 +8,7 @@ declare_id!("11111111111111111111111111111111");
 /// Fixed-point precision for reward-per-share accounting (1e18) — avoids f64 rounding drift.
 pub const RPS_SCALE: u128 = 1_000_000_000_000_000_000;
 pub const BPS_DENOMINATOR: u64 = 10_000;
+pub const MAX_TOP_SLOTS: u64 = 30;
 pub const MIN_DRIP_INTERVAL_SECS: i64 = 23 * 60 * 60; // 23h guard for daily cron jitter
 
 #[program]
@@ -121,10 +122,19 @@ pub mod usdc_prize_splitter {
         require!(pool.total_shares > 0, PrizeSplitterError::NoActiveShareholders);
 
         let reserve_bal = ctx.accounts.reserve_vault.amount;
-        let drip_amount = ((reserve_bal as u128)
+        let full_daily = ((reserve_bal as u128)
             .checked_mul(pool.daily_bps as u128)
             .ok_or(PrizeSplitterError::MathOverflow)?
             / (BPS_DENOMINATOR as u128)) as u64;
+        // If fewer than 30 commenters are active, each gets 1/30th of 1% and the rest stays in reserve.
+        let active_slots = pool.total_users.min(MAX_TOP_SLOTS);
+        let drip_amount = if active_slots >= MAX_TOP_SLOTS {
+            full_daily
+        } else {
+            (full_daily / MAX_TOP_SLOTS)
+                .checked_mul(active_slots)
+                .ok_or(PrizeSplitterError::MathOverflow)?
+        };
 
         pool.last_drip_ts = clock.unix_timestamp;
         if drip_amount == 0 {
