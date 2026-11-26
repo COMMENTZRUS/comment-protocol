@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import { SiteHeader } from "@/components/site-header";
 import { AppShell } from "@/components/app-shell";
 import { NavPills } from "@/components/nav-pills";
+import { PrizePoolPanel } from "@/components/prize-pool-panel";
 
 export const metadata: Metadata = {
   title: "Comment of the Year",
@@ -32,6 +33,13 @@ export default function HallOfFamePage() {
           </figure>
         </div>
       </section>
+      <div className="mt-4">
+        <PrizePoolPanel
+          topicType="topic"
+          topicKey="hall-of-fame-og-collection"
+          label="Hall of Fame & The OG Collection (30% of every domain mint)"
+        />
+      </div>
     </AppShell>
   );
 }

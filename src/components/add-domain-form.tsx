@@ -12,9 +12,37 @@ import {
 import { useAppAuth } from "@/components/app-auth-context";
 import { PrivyConfigPlaceholder } from "@/components/privy-config-placeholder";
 import { getPrivyStatus, PRIVY_SERVER_SECRET_MISSING } from "@/lib/privy-status-client";
+import { getDomainMintSplitLegs } from "@/lib/domain-mint-payment";
 
-const DOMAIN_MINT_RECIPIENT = "6ZcvTkx4n2VKr24ce2AnKpo55iXKNudRdyLYwkZEVDEh";
-const DOMAIN_MINT_LAMPORTS = 420_690_000;
+function buildDomainMintSplitTx(
+  from: PublicKey,
+  blockhash: string,
+  lastValidBlockHeight: number
+): Transaction {
+  const tx = new Transaction({
+    feePayer: from,
+    blockhash,
+    lastValidBlockHeight,
+  });
+  // Aggregate lamports per distinct recipient so the 50% / 30% / 20% split executes atomically in 1 tx
+  const byRecipient = new Map<string, number>();
+  for (const leg of getDomainMintSplitLegs()) {
+    byRecipient.set(
+      leg.recipient,
+      (byRecipient.get(leg.recipient) ?? 0) + leg.lamports
+    );
+  }
+  for (const [recipient, lamports] of byRecipient.entries()) {
+    tx.add(
+      SystemProgram.transfer({
+        fromPubkey: from,
+        toPubkey: new PublicKey(recipient),
+        lamports,
+      })
+    );
+  }
+  return tx;
+}
 
 type SolanaProvider = {
   publicKey?: PublicKey;
@@ -106,7 +134,6 @@ export function AddDomainForm() {
     if (typeof window === "undefined") return null;
     const rpc = process.env.NEXT_PUBLIC_SOLANA_RPC_URL?.trim() || clusterApiUrl("mainnet-beta");
     const connection = new Connection(rpc, "confirmed");
-    const to = new PublicKey(DOMAIN_MINT_RECIPIENT);
 
     try {
       // Primary path: Privy embedded or Privy-connected Solana wallet
@@ -115,17 +142,7 @@ export function AddDomainForm() {
         const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash(
           "confirmed"
         );
-        const tx = new Transaction({
-          feePayer: from,
-          blockhash,
-          lastValidBlockHeight,
-        }).add(
-          SystemProgram.transfer({
-            fromPubkey: from,
-            toPubkey: to,
-            lamports: DOMAIN_MINT_LAMPORTS,
-          })
-        );
+        const tx = buildDomainMintSplitTx(from, blockhash, lastValidBlockHeight);
         const signature = await sendPrivySolanaTransaction(tx, connection);
         await connection.confirmTransaction(
           { signature, blockhash, lastValidBlockHeight },
@@ -151,17 +168,7 @@ export function AddDomainForm() {
         "confirmed"
       );
 
-      const tx = new Transaction({
-        feePayer: from,
-        blockhash,
-        lastValidBlockHeight,
-      }).add(
-        SystemProgram.transfer({
-          fromPubkey: from,
-          toPubkey: to,
-          lamports: DOMAIN_MINT_LAMPORTS,
-        })
-      );
+      const tx = buildDomainMintSplitTx(from, blockhash, lastValidBlockHeight);
 
       const sent = await provider.signAndSendTransaction(tx, {
         skipPreflight: false,
@@ -189,8 +196,10 @@ export function AddDomainForm() {
           Start a Discussion: Add a Prize Pool to any Domain
         </p>
         <p className="info-text-secondary !mt-2 !text-zinc-600">
-          Birth a new comment space + incentive pool . Deploy a rewards contract for your
-          commenters today for .42069 SOL
+          Birth a new comment space + pre-funded prize pool for <strong>.42069 SOL</strong> —{" "}
+          <strong>50%</strong> seeds this domain&apos;s prize pool on day 1, <strong>30%</strong>{" "}
+          funds Hall of Fame &amp; The OG Collection, and <strong>20%</strong> supports protocol
+          treasury.
         </p>
         <form
           onSubmit={onSubmit}

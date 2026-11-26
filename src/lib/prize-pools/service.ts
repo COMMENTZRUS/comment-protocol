@@ -13,6 +13,13 @@ import {
 import { prisma } from "@/lib/prisma";
 import { getSolanaRpcUrl } from "@/lib/solana-json-rpc";
 import {
+  DOMAIN_MINT_OG_SPLITTER_LAMPORTS,
+  DOMAIN_MINT_POOL_SEED_LAMPORTS,
+  DOMAIN_MINT_TREASURY_LAMPORTS,
+  fetchSolUsdPrice,
+  lamportsToMicroUsdc,
+} from "@/lib/domain-mint-payment";
+import {
   DEFAULT_DAILY_DISTRIBUTION_BPS,
   DEFAULT_TOP_N,
   deriveSolanaPoolAddresses,
@@ -107,6 +114,79 @@ export async function provisionPrizePoolWithSplitter(
   }
 
   return { pool, onChainInitTxSig };
+}
+
+export const HALL_OF_FAME_OG_POOL_KEY = "hall-of-fame-og-collection";
+export const HALL_OF_FAME_OG_POOL_LABEL = "Hall of Fame & The OG Collection";
+
+/**
+ * Credits the 50% / 30% / 20% split of a verified .42069 SOL domain mint:
+ *  - 50% (0.210345 SOL) immediately pre-funds the newly minted domain's PrizePool
+ *  - 30% (0.126207 SOL) streams into the global Hall of Fame & OG Collection PrizePool
+ *  - 20% (0.084138 SOL) retained as protocol treasury revenue
+ */
+export async function seedPoolsFromDomainMint(params: {
+  hostname: string;
+  txSignature: string;
+  donorAddress: string;
+  userId?: string | null;
+}) {
+  const solUsdPrice = await fetchSolUsdPrice();
+  const domainSeedMicroUsdc = lamportsToMicroUsdc(
+    DOMAIN_MINT_POOL_SEED_LAMPORTS,
+    solUsdPrice
+  );
+  const ogHofMicroUsdc = lamportsToMicroUsdc(
+    DOMAIN_MINT_OG_SPLITTER_LAMPORTS,
+    solUsdPrice
+  );
+
+  // 1. Seed 50% into the new domain's own PrizePool (idempotent via unique txHash suffix)
+  const domainSeedTxKey = `${params.txSignature}:domain-seed`;
+  const existingDomainSeed = await prisma.prizePoolDonation.findUnique({
+    where: { txHash: domainSeedTxKey },
+    select: { id: true },
+  });
+  if (!existingDomainSeed && domainSeedMicroUsdc > BigInt(0)) {
+    await recordVerifiedDonation({
+      topicType: "domain",
+      topicKey: params.hostname,
+      label: params.hostname,
+      chain: "solana",
+      txHash: domainSeedTxKey,
+      donorAddress: params.donorAddress,
+      amountMicroUsdc: domainSeedMicroUsdc,
+      userId: params.userId ?? null,
+    });
+  }
+
+  // 2. Route 30% into the global Hall of Fame & OG Collection PrizePool
+  const ogHofTxKey = `${params.txSignature}:og-hof-split`;
+  const existingOgSeed = await prisma.prizePoolDonation.findUnique({
+    where: { txHash: ogHofTxKey },
+    select: { id: true },
+  });
+  if (!existingOgSeed && ogHofMicroUsdc > BigInt(0)) {
+    await recordVerifiedDonation({
+      topicType: "topic",
+      topicKey: HALL_OF_FAME_OG_POOL_KEY,
+      label: HALL_OF_FAME_OG_POOL_LABEL,
+      chain: "solana",
+      txHash: ogHofTxKey,
+      donorAddress: params.donorAddress,
+      amountMicroUsdc: ogHofMicroUsdc,
+      userId: params.userId ?? null,
+    });
+  }
+
+  return {
+    solUsdPrice,
+    domainSeedLamports: DOMAIN_MINT_POOL_SEED_LAMPORTS,
+    domainSeedMicroUsdc: domainSeedMicroUsdc.toString(),
+    ogHofLamports: DOMAIN_MINT_OG_SPLITTER_LAMPORTS,
+    ogHofMicroUsdc: ogHofMicroUsdc.toString(),
+    treasuryLamports: DOMAIN_MINT_TREASURY_LAMPORTS,
+  };
 }
 
 /** Sync Domain.RewardPool.prizePoolCents so the existing homepage table reflects live USDC pool balances. */

@@ -5,7 +5,10 @@ import { getAuthedDbUser } from "@/lib/auth-user";
 import { normalizeHostnameInput } from "@/lib/hostname";
 import { verifyDomainMintPayment } from "@/lib/domain-mint-payment";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
-import { provisionPrizePoolWithSplitter } from "@/lib/prize-pools/service";
+import {
+  provisionPrizePoolWithSplitter,
+  seedPoolsFromDomainMint,
+} from "@/lib/prize-pools/service";
 
 export async function GET() {
   const domains = await prisma.domain.findMany({
@@ -121,6 +124,17 @@ export async function POST(req: NextRequest) {
   const { pool: prizePool, onChainInitTxSig } =
     await provisionPrizePoolWithSplitter("domain", domain.hostname, domain.hostname);
 
+  // Auto-seed 50% of the .42069 SOL mint fee into this domain's pool and 30% into Hall of Fame / OG Collection
+  const mintSplit = await seedPoolsFromDomainMint({
+    hostname: domain.hostname,
+    txSignature: paymentSignature,
+    donorAddress: user.walletAddress ?? "solana-minter",
+    userId: user.id,
+  }).catch((err) => {
+    console.error("[api/domains] mint pool auto-seed failed:", err);
+    return null;
+  });
+
   return NextResponse.json(
     {
       id: domain.id,
@@ -138,6 +152,7 @@ export async function POST(req: NextRequest) {
         ethVaultAddress: prizePool.ethVaultAddress,
         onChainInitTxSig,
       },
+      mintSplit,
     },
     { status: 201 }
   );
