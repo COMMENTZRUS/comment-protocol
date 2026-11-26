@@ -1,40 +1,65 @@
-import { NextResponse } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { getAuthedDbUser } from "@/lib/auth-user";
+import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 import { v1CorsHeaders, withV1Cors } from "@/lib/protocol/cors";
 import {
+  DEFAULT_DAILY_DISTRIBUTION_BPS,
+  DEFAULT_TOP_N,
   deriveSolanaPoolAddresses,
   ETH_PRIZE_CHAIN_ID,
   ETH_USDC_ADDRESS,
   getEthPrizeTreasuryAddress,
   getSolanaPrizeTreasuryAddress,
   isValidTopicType,
-  normalizeTopicKey,
+  parseTopicKey,
+  sanitizePoolLabel,
   SOLANA_USDC_MINT,
 } from "@/lib/prize-pools/config";
 import {
   computeTopNPoolSplit,
   getTopCommentersForPool,
 } from "@/lib/prize-pools/ranking";
-import { ensurePrizePool } from "@/lib/prize-pools/service";
 
 export const dynamic = "force-dynamic";
 
-export async function OPTIONS(req: Request) {
+export async function OPTIONS(req: NextRequest) {
   return new NextResponse(null, {
     status: 204,
     headers: v1CorsHeaders(req.headers.get("origin")),
   });
 }
 
+/**
+ * Strictly READ-ONLY pool detail endpoint.
+ * NEVER creates or mutates PrizePool rows on GET: when no pool exists in DB yet,
+ * returns a virtual zero-balance pool object matching the exact PrizePoolPanel schema.
+ */
 export async function GET(
-  req: Request,
+  req: NextRequest,
   context: { params: Promise<{ topicType: string; topicKey: string }> }
 ) {
   const origin = req.headers.get("origin");
+  const rl = await checkRateLimit(`pools:detail:${getClientIp(req)}`, 60, 60);
+  if (!rl.allowed) {
+    return rateLimitResponse(rl.retryAfterSeconds, v1CorsHeaders(origin));
+  }
+
   const { topicType: rawType, topicKey: rawKey } = await context.params;
-  const topicType = decodeURIComponent(rawType).trim().toLowerCase();
-  const decodedKey = decodeURIComponent(rawKey).trim();
+  let topicType: string;
+  let decodedKey: string;
+  try {
+    topicType = decodeURIComponent(rawType).trim().toLowerCase();
+    decodedKey = decodeURIComponent(rawKey).trim();
+  } catch {
+    return withV1Cors(
+      NextResponse.json(
+        { error: "Invalid URL encoding in topic parameters." },
+        { status: 400 }
+      ),
+      origin
+    );
+  }
 
   if (!isValidTopicType(topicType)) {
     return withV1Cors(
@@ -42,7 +67,9 @@ export async function GET(
       origin
     );
   }
-  if (!decodedKey || decodedKey.length > 256) {
+
+  const topicKey = parseTopicKey(topicType, decodedKey);
+  if (!topicKey) {
     return withV1Cors(
       NextResponse.json({ error: "Invalid topicKey." }, { status: 400 }),
       origin
@@ -50,41 +77,55 @@ export async function GET(
   }
 
   const { searchParams } = new URL(req.url);
-  const label = searchParams.get("label")?.trim() || undefined;
-  const topicKey = normalizeTopicKey(topicType, decodedKey);
+  const requestedLabel = sanitizePoolLabel(searchParams.get("label"), topicKey);
 
-  const pool = await ensurePrizePool(topicType, topicKey, label);
-  const totalBalance = pool.solanaBalanceMicroUsdc + pool.ethBalanceMicroUsdc;
-  const dailyPayout = (totalBalance * BigInt(pool.dailyDistributionBps)) / BigInt(10000);
+  // Strictly read-only lookup (never calls ensurePrizePool!)
+  const existingPool = await prisma.prizePool.findUnique({
+    where: { topicType_topicKey: { topicType, topicKey } },
+  });
+
+  const derivedSol = deriveSolanaPoolAddresses(topicType, topicKey);
+  const dailyDistributionBps =
+    existingPool?.dailyDistributionBps ?? DEFAULT_DAILY_DISTRIBUTION_BPS;
+  const topN = existingPool?.topN ?? DEFAULT_TOP_N;
+  const solanaBalance = existingPool?.solanaBalanceMicroUsdc ?? BigInt(0);
+  const ethBalance = existingPool?.ethBalanceMicroUsdc ?? BigInt(0);
+  const totalBalance = solanaBalance + ethBalance;
+  const dailyPayout =
+    (totalBalance * BigInt(dailyDistributionBps)) / BigInt(10000);
 
   const [ranked, recentDonations, recentDistributions] = await Promise.all([
-    getTopCommentersForPool(topicType, topicKey, pool.topN),
-    prisma.prizePoolDonation.findMany({
-      where: { poolId: pool.id },
-      orderBy: { createdAt: "desc" },
-      take: 15,
-      include: {
-        user: { select: { username: true } },
-      },
-    }),
-    prisma.prizePoolDistribution.findMany({
-      where: { poolId: pool.id },
-      orderBy: { createdAt: "desc" },
-      take: 10,
-    }),
+    getTopCommentersForPool(topicType, topicKey, topN),
+    existingPool
+      ? prisma.prizePoolDonation.findMany({
+          where: { poolId: existingPool.id },
+          orderBy: { createdAt: "desc" },
+          take: 15,
+          include: {
+            user: { select: { username: true } },
+          },
+        })
+      : Promise.resolve([]),
+    existingPool
+      ? prisma.prizePoolDistribution.findMany({
+          where: { poolId: existingPool.id },
+          orderBy: { createdAt: "desc" },
+          take: 10,
+        })
+      : Promise.resolve([]),
   ]);
 
-  const projected = computeTopNPoolSplit(ranked, dailyPayout, pool.topN);
+  const projected = computeTopNPoolSplit(ranked, dailyPayout, topN);
   const projectedByUser = new Map(
     projected.map((p) => [p.userId, p.amountMicroUsdc.toString()])
   );
 
-  const derivedSol = deriveSolanaPoolAddresses(topicType, topicKey);
   const solanaDepositOwner =
-    pool.solanaReserveAddress ||
+    existingPool?.solanaReserveAddress ||
     derivedSol.reserveAuthorityPda ||
     getSolanaPrizeTreasuryAddress();
-  const ethDepositAddress = pool.ethVaultAddress || getEthPrizeTreasuryAddress();
+  const ethDepositAddress =
+    existingPool?.ethVaultAddress || getEthPrizeTreasuryAddress();
 
   let me: {
     userId: string;
@@ -92,8 +133,11 @@ export async function GET(
     ethWalletAddress: string | null;
     preferredPayoutChain: string;
     poolAccruedMicroUsdc: string;
+    poolPendingClaimMicroUsdc: string;
+    poolOnchainClaimableMicroUsdc: string;
     poolClaimedMicroUsdc: string;
     globalAccruedMicroUsdc: string;
+    globalOnchainClaimableMicroUsdc: string;
     myRank: number | null;
   } | null = null;
 
@@ -101,30 +145,47 @@ export async function GET(
   if (authHeader) {
     const user = await getAuthedDbUser(authHeader).catch(() => null);
     if (user) {
-      const [poolEarnings, globalAccruedRows] = await Promise.all([
+      const [poolEarnings, globalRows] = await Promise.all([
+        existingPool
+          ? prisma.prizePoolEarning.findMany({
+              where: { userId: user.id, poolId: existingPool.id },
+              select: { status: true, amountMicroUsdc: true },
+            })
+          : Promise.resolve([]),
         prisma.prizePoolEarning.findMany({
-          where: { userId: user.id, poolId: pool.id },
+          where: {
+            userId: user.id,
+            status: { in: ["accrued", "onchain_claimable"] },
+          },
           select: { status: true, amountMicroUsdc: true },
-        }),
-        prisma.prizePoolEarning.findMany({
-          where: { userId: user.id, status: { in: ["accrued", "claiming"] } },
-          select: { amountMicroUsdc: true },
         }),
       ]);
 
       let poolAccrued = BigInt(0);
+      let poolPendingClaim = BigInt(0);
+      let poolOnchainClaimable = BigInt(0);
       let poolClaimed = BigInt(0);
       for (const e of poolEarnings) {
-        if (e.status === "accrued" || e.status === "claiming") {
+        if (e.status === "accrued") {
           poolAccrued += e.amountMicroUsdc;
+        } else if (e.status === "claiming" || e.status === "broadcast") {
+          poolPendingClaim += e.amountMicroUsdc;
+        } else if (e.status === "onchain_claimable") {
+          poolOnchainClaimable += e.amountMicroUsdc;
         } else if (e.status === "claimed") {
           poolClaimed += e.amountMicroUsdc;
         }
       }
-      const globalAccrued = globalAccruedRows.reduce(
-        (sum, r) => sum + r.amountMicroUsdc,
-        BigInt(0)
-      );
+
+      let globalAccrued = BigInt(0);
+      let globalOnchainClaimable = BigInt(0);
+      for (const r of globalRows) {
+        if (r.status === "accrued") globalAccrued += r.amountMicroUsdc;
+        else if (r.status === "onchain_claimable") {
+          globalOnchainClaimable += r.amountMicroUsdc;
+        }
+      }
+
       const myEntry = ranked.find((r) => r.userId === user.id);
 
       me = {
@@ -133,8 +194,11 @@ export async function GET(
         ethWalletAddress: user.ethWalletAddress,
         preferredPayoutChain: user.preferredPayoutChain,
         poolAccruedMicroUsdc: poolAccrued.toString(),
+        poolPendingClaimMicroUsdc: poolPendingClaim.toString(),
+        poolOnchainClaimableMicroUsdc: poolOnchainClaimable.toString(),
         poolClaimedMicroUsdc: poolClaimed.toString(),
         globalAccruedMicroUsdc: globalAccrued.toString(),
+        globalOnchainClaimableMicroUsdc: globalOnchainClaimable.toString(),
         myRank: myEntry?.rank ?? null,
       };
     }
@@ -143,24 +207,30 @@ export async function GET(
   return withV1Cors(
     NextResponse.json({
       pool: {
-        id: pool.id,
-        topicType: pool.topicType,
-        topicKey: pool.topicKey,
-        label: pool.label || pool.topicKey,
-        dailyDistributionBps: pool.dailyDistributionBps,
-        topN: pool.topN,
-        solanaBalanceMicroUsdc: pool.solanaBalanceMicroUsdc.toString(),
-        ethBalanceMicroUsdc: pool.ethBalanceMicroUsdc.toString(),
+        id: existingPool?.id ?? `virtual:${topicType}:${topicKey}`,
+        exists: Boolean(existingPool),
+        topicType,
+        topicKey,
+        label: existingPool?.label || requestedLabel,
+        dailyDistributionBps,
+        topN,
+        solanaBalanceMicroUsdc: solanaBalance.toString(),
+        ethBalanceMicroUsdc: ethBalance.toString(),
         totalBalanceMicroUsdc: totalBalance.toString(),
         dailyPayoutMicroUsdc: dailyPayout.toString(),
-        totalDonatedMicroUsdc: pool.totalDonatedMicroUsdc.toString(),
-        totalDistributedMicroUsdc: pool.totalDistributedMicroUsdc.toString(),
-        lastDistributedAt: pool.lastDistributedAt?.toISOString() ?? null,
-        solanaSplitterPda: pool.solanaSplitterPda,
+        totalDonatedMicroUsdc: (
+          existingPool?.totalDonatedMicroUsdc ?? BigInt(0)
+        ).toString(),
+        totalDistributedMicroUsdc: (
+          existingPool?.totalDistributedMicroUsdc ?? BigInt(0)
+        ).toString(),
+        lastDistributedAt: existingPool?.lastDistributedAt?.toISOString() ?? null,
+        solanaSplitterPda:
+          existingPool?.solanaSplitterPda ?? derivedSol.splitterPda,
         solanaDepositOwner,
         solanaDepositAta: derivedSol.reserveUsdcAta,
         solanaUsdcMint: SOLANA_USDC_MINT,
-        ethSplitterAddress: pool.ethSplitterAddress,
+        ethSplitterAddress: existingPool?.ethSplitterAddress ?? null,
         ethDepositAddress,
         ethUsdcAddress: ETH_USDC_ADDRESS,
         ethChainId: ETH_PRIZE_CHAIN_ID,

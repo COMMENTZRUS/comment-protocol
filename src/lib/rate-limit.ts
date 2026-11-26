@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
+import { isIP } from "node:net";
 import { NextRequest, NextResponse } from "next/server";
 import { getRedis } from "@/lib/redis";
 
 const MAX_MEMORY_ENTRIES = 5_000;
+const MAX_IP_LENGTH = 45;
 
 type MemoryBucket = {
   timestamps: number[];
@@ -43,14 +45,53 @@ end
 return {1, remaining, 0}
 `;
 
-export function getClientIp(req: NextRequest): string {
-  const forwarded = req.headers.get("x-forwarded-for");
-  if (forwarded) {
-    const first = forwarded.split(",")[0]?.trim();
-    if (first) return first;
+function normalizeAndValidateIp(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  let candidate = raw.trim();
+  if (!candidate) return null;
+
+  // Strip optional brackets around IPv6 (e.g. "[::1]" or "[::1]:12345")
+  if (candidate.startsWith("[")) {
+    const endBracket = candidate.indexOf("]");
+    if (endBracket === -1) return null;
+    candidate = candidate.slice(1, endBracket).trim();
+  } else if (/^\d{1,3}(?:\.\d{1,3}){3}:\d{1,5}$/.test(candidate)) {
+    // Strip optional :port suffix from IPv4
+    candidate = candidate.slice(0, candidate.lastIndexOf(":"));
   }
-  const realIp = req.headers.get("x-real-ip")?.trim();
+
+  if (!candidate || candidate.length > MAX_IP_LENGTH) return null;
+  if (isIP(candidate) === 0) return null;
+  return candidate.toLowerCase();
+}
+
+function extractRightmostValidIp(headerValue: string | null): string | null {
+  if (!headerValue) return null;
+  const parts = headerValue.split(",");
+  for (let i = parts.length - 1; i >= 0; i -= 1) {
+    const valid = normalizeAndValidateIp(parts[i]);
+    if (valid) return valid;
+  }
+  return null;
+}
+
+export function getClientIp(req: NextRequest): string {
+  // 1. Prefer Vercel's platform-set header (not spoofable by clients on Vercel edge)
+  const vercelIp = extractRightmostValidIp(req.headers.get("x-vercel-forwarded-for"));
+  if (vercelIp) return vercelIp;
+
+  // 2. Cloudflare connecting IP
+  const cfIp = normalizeAndValidateIp(req.headers.get("cf-connecting-ip"));
+  if (cfIp) return cfIp;
+
+  // 3. Proxy-overwritten x-real-ip
+  const realIp = normalizeAndValidateIp(req.headers.get("x-real-ip"));
   if (realIp) return realIp;
+
+  // 4. Fallback to rightmost valid IP in x-forwarded-for (avoiding leftmost client-spoofed entries)
+  const forwardedIp = extractRightmostValidIp(req.headers.get("x-forwarded-for"));
+  if (forwardedIp) return forwardedIp;
+
   return "unknown";
 }
 

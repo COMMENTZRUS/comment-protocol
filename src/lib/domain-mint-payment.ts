@@ -1,5 +1,11 @@
 import { PublicKey } from "@solana/web3.js";
 import { getSolanaRpcUrl } from "@/lib/solana-json-rpc";
+import {
+  fetchSolUsdPrice as fetchMultiSourceSolUsdPrice,
+  SolPriceUnavailableError,
+} from "@/lib/prize-pools/sol-price";
+
+export { SolPriceUnavailableError };
 
 export const DOMAIN_MINT_SOL = 4.2;
 export const DOMAIN_MINT_LAMPORTS = 4_200_000_000;
@@ -12,7 +18,13 @@ export const DOMAIN_MINT_TREASURY_BPS = 5000;
 export const DOMAIN_MINT_POOL_SEED_LAMPORTS = 2_100_000_000; // 2.10 SOL (50%)
 export const DOMAIN_MINT_TREASURY_LAMPORTS = 2_100_000_000; // 2.10 SOL (50%)
 
-const MAX_PAYMENT_AGE_SEC = 60 * 20;
+const MAX_PAYMENT_AGE_SEC = 60 * 30; // 30 minutes max tx age
+const MAX_FUTURE_SKEW_SEC = 300;
+const SOLANA_SIG_RE = /^[1-9A-HJ-NP-Za-km-z]{64,100}$/;
+const MEMO_PROGRAM_IDS = new Set([
+  "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
+  "Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo",
+]);
 
 function validSolPubkey(raw: string | undefined): string | null {
   const s = raw?.trim();
@@ -38,9 +50,11 @@ export type DomainMintSplitLeg = {
  */
 export function getDomainMintSplitLegs(): DomainMintSplitLeg[] {
   const domainPoolRecipient =
+    validSolPubkey(process.env.SOLANA_PRIZE_TREASURY_ADDRESS) ??
     validSolPubkey(process.env.NEXT_PUBLIC_SOLANA_PRIZE_TREASURY_ADDRESS) ??
     DOMAIN_MINT_RECIPIENT;
   const treasuryRecipient =
+    validSolPubkey(process.env.SOLANA_TREASURY_ADDRESS) ??
     validSolPubkey(process.env.NEXT_PUBLIC_SOLANA_TREASURY_ADDRESS) ??
     DOMAIN_MINT_RECIPIENT;
 
@@ -60,17 +74,31 @@ export function getDomainMintSplitLegs(): DomainMintSplitLeg[] {
   ];
 }
 
+type SolanaAccountKeyEntry = string | { pubkey?: string; signer?: boolean; writable?: boolean };
+
 type SolanaTxParsed = {
   blockTime?: number | null;
-  meta?: { err?: unknown } | null;
+  meta?: {
+    err?: unknown;
+    preBalances?: number[];
+    postBalances?: number[];
+    loadedAddresses?: {
+      writable?: string[];
+      readonly?: string[];
+    };
+  } | null;
   transaction?: {
     message?: {
+      accountKeys?: SolanaAccountKeyEntry[];
       instructions?: Array<{
         program?: string;
-        parsed?: {
-          type?: string;
-          info?: { source?: string; destination?: string; lamports?: number | string };
-        };
+        programId?: string;
+        parsed?:
+          | string
+          | {
+              type?: string;
+              info?: { source?: string; destination?: string; lamports?: number | string };
+            };
       }>;
     };
   };
@@ -113,15 +141,28 @@ function parseLamportsBigInt(raw: number | string | undefined): bigint | null {
 
 /**
  * Verifies the finalized 4.20 SOL domain mint transaction across the 50/50 split recipients
- * (50% domain prize pool seed, 50% protocol treasury).
+ * (50% domain prize pool seed, 50% protocol treasury):
+ * - ALWAYS requires a valid verified expectedPayerWallet (never skips payer verification)
+ * - Enforces commitment: "finalized", meta.err === null, and blockTime recency (<= 30 min)
+ * - Verifies expectedPayerWallet signed the transaction
+ * - Cross-checks BOTH parsed system transfer instructions AND net lamport deltas
+ *   (postBalances[idx] - preBalances[idx]) for every recipient vault (and payer debit)
+ * - If a domain-mint Memo instruction is present and expectedHostname is given, enforces exact match
  */
 export async function verifyDomainMintPayment(
   signature: string,
-  expectedPayerWallet?: string | null,
+  expectedPayerWallet: string | null | undefined,
+  options?: { expectedHostname?: string }
 ): Promise<boolean> {
-  if (!signature || signature.length > 128) return false;
+  const sig = signature?.trim() ?? "";
+  if (!SOLANA_SIG_RE.test(sig)) return false;
+
+  // NEVER skip payer verification: caller must provide a valid verified payer wallet
+  const expectedPayer = validSolPubkey(expectedPayerWallet ?? undefined);
+  if (!expectedPayer) return false;
+
   const result = await solanaRpc<SolanaTxParsed | null>("getTransaction", [
-    signature,
+    sig,
     {
       encoding: "jsonParsed",
       commitment: "finalized",
@@ -131,29 +172,89 @@ export async function verifyDomainMintPayment(
   if (!result || result.meta?.err != null) return false;
 
   const blockTime = result.blockTime ?? 0;
-  if (blockTime <= 0) return false;
-  if (Date.now() / 1000 - blockTime > MAX_PAYMENT_AGE_SEC) return false;
+  if (typeof blockTime !== "number" || !Number.isFinite(blockTime) || blockTime <= 0) {
+    return false;
+  }
+  const nowSec = Math.floor(Date.now() / 1000);
+  const ageSec = nowSec - blockTime;
+  if (ageSec > MAX_PAYMENT_AGE_SEC || ageSec < -MAX_FUTURE_SKEW_SEC) {
+    return false;
+  }
 
-  const expectedPayer = expectedPayerWallet?.trim() || null;
+  // Resolve full account keys (static + ALT loaded addresses) and verify payer was a signer
+  const staticEntries = result.transaction?.message?.accountKeys ?? [];
+  const staticKeys: string[] = [];
+  let payerIsSigner = false;
+  for (const entry of staticEntries) {
+    if (typeof entry === "string") {
+      staticKeys.push(entry);
+    } else {
+      const pk = entry?.pubkey ?? "";
+      staticKeys.push(pk);
+      if (pk === expectedPayer && entry?.signer === true) {
+        payerIsSigner = true;
+      }
+    }
+  }
+  if (!payerIsSigner) return false;
+
+  const allAccountKeys = [
+    ...staticKeys,
+    ...(result.meta?.loadedAddresses?.writable ?? []),
+    ...(result.meta?.loadedAddresses?.readonly ?? []),
+  ];
+
+  const preBalances = result.meta?.preBalances;
+  const postBalances = result.meta?.postBalances;
+  if (
+    !Array.isArray(preBalances) ||
+    !Array.isArray(postBalances) ||
+    preBalances.length !== postBalances.length
+  ) {
+    return false;
+  }
+
+  // If a domain-mint memo is present and expectedHostname was supplied, enforce binding
+  const instructions = result.transaction?.message?.instructions ?? [];
+  if (options?.expectedHostname) {
+    const expectedMemo = `comment-protocol:domain-mint:${options.expectedHostname.toLowerCase()}`;
+    const mintMemos: string[] = [];
+    for (const ix of instructions) {
+      const isMemo =
+        ix.program === "spl-memo" ||
+        (typeof ix.programId === "string" && MEMO_PROGRAM_IDS.has(ix.programId));
+      if (isMemo && typeof ix.parsed === "string") {
+        const m = ix.parsed.trim();
+        if (m.startsWith("comment-protocol:domain-mint:")) {
+          mintMemos.push(m.toLowerCase());
+        }
+      }
+    }
+    if (mintMemos.length > 0 && !mintMemos.includes(expectedMemo)) {
+      return false;
+    }
+  }
+
   const legs = getDomainMintSplitLegs();
-
   const requiredByRecipient = new Map<string, bigint>();
+  let totalRequiredLamports = BigInt(0);
   for (const leg of legs) {
+    const amt = BigInt(leg.lamports);
+    totalRequiredLamports += amt;
     requiredByRecipient.set(
       leg.recipient,
-      (requiredByRecipient.get(leg.recipient) ?? BigInt(0)) + BigInt(leg.lamports)
+      (requiredByRecipient.get(leg.recipient) ?? BigInt(0)) + amt
     );
   }
 
   const receivedByRecipient = new Map<string, bigint>();
-  const instructions = result.transaction?.message?.instructions ?? [];
   for (const ix of instructions) {
     if (ix.program !== "system") continue;
     const parsed = ix.parsed;
-    if (!parsed || parsed.type !== "transfer") continue;
+    if (!parsed || typeof parsed !== "object" || parsed.type !== "transfer") continue;
     const destination = parsed.info?.destination;
     if (!destination || !requiredByRecipient.has(destination)) continue;
-    if (expectedPayer && parsed.info?.source !== expectedPayer) continue;
+    if (parsed.info?.source !== expectedPayer) continue;
     const lamports = parseLamportsBigInt(parsed.info?.lamports);
     if (lamports === null || lamports <= BigInt(0)) continue;
     receivedByRecipient.set(
@@ -162,42 +263,44 @@ export async function verifyDomainMintPayment(
     );
   }
 
+  // Verify BOTH instruction sums AND net lamport balance deltas (postBalances - preBalances)
   for (const [recipient, minRequired] of requiredByRecipient.entries()) {
-    const got = receivedByRecipient.get(recipient) ?? BigInt(0);
-    if (got < minRequired) return false;
+    const gotFromIx = receivedByRecipient.get(recipient) ?? BigInt(0);
+    if (gotFromIx < minRequired) return false;
+
+    const recipientIdx = allAccountKeys.indexOf(recipient);
+    if (recipientIdx < 0 || recipientIdx >= preBalances.length) return false;
+    const pre = parseLamportsBigInt(preBalances[recipientIdx]);
+    const post = parseLamportsBigInt(postBalances[recipientIdx]);
+    if (pre === null || post === null) return false;
+
+    // If the payer is not the recipient itself, require strict net lamport increase >= minRequired
+    if (recipient !== expectedPayer) {
+      const netDelta = post - pre;
+      if (netDelta < minRequired) return false;
+    }
+  }
+
+  // Cross-check net lamport debit on expectedPayer (unless payer is also one of the recipients)
+  if (!requiredByRecipient.has(expectedPayer)) {
+    const payerIdx = allAccountKeys.indexOf(expectedPayer);
+    if (payerIdx < 0 || payerIdx >= preBalances.length) return false;
+    const payerPre = parseLamportsBigInt(preBalances[payerIdx]);
+    const payerPost = parseLamportsBigInt(postBalances[payerIdx]);
+    if (payerPre === null || payerPost === null) return false;
+    const netOutflow = payerPre - payerPost;
+    if (netOutflow < totalRequiredLamports) return false;
   }
 
   return true;
 }
 
-let cachedSolPrice: { usd: number; fetchedAt: number } | null = null;
-const SOL_PRICE_TTL_MS = 5 * 60 * 1000;
-const FALLBACK_SOL_USD = 150;
-
-/** Fetches live SOL/USD spot price (cached 5m) to value SOL mint seeds in USDC micro-units. */
+/**
+ * Fetches live SOL/USD spot price via multi-source median (CoinGecko, Coinbase, Kraken).
+ * Fails closed (throws SolPriceUnavailableError) when no fresh price is available.
+ */
 export async function fetchSolUsdPrice(): Promise<number> {
-  if (cachedSolPrice && Date.now() - cachedSolPrice.fetchedAt < SOL_PRICE_TTL_MS) {
-    return cachedSolPrice.usd;
-  }
-
-  try {
-    const res = await fetch(
-      "https://api.coingecko.com/api/v3/simple/price?ids=solana&vs_currencies=usd",
-      { cache: "no-store", signal: AbortSignal.timeout(4_000) }
-    );
-    if (res.ok) {
-      const j = (await res.json()) as { solana?: { usd?: number } };
-      const p = j?.solana?.usd;
-      if (typeof p === "number" && Number.isFinite(p) && p > 1 && p < 100_000) {
-        cachedSolPrice = { usd: p, fetchedAt: Date.now() };
-        return p;
-      }
-    }
-  } catch {
-    // Fall through to fallback
-  }
-
-  return cachedSolPrice?.usd ?? FALLBACK_SOL_USD;
+  return fetchMultiSourceSolUsdPrice();
 }
 
 /** Converts lamports to exact micro-USDC (6 decimals) using integer cent precision. */

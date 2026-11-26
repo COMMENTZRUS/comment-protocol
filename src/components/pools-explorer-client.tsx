@@ -40,6 +40,7 @@ type PoolsApiResponse = {
     preferredPayoutChain: string;
     accruedMicroUsdc: string;
     claimedMicroUsdc: string;
+    onchainClaimableMicroUsdc?: string;
   } | null;
 };
 
@@ -112,7 +113,6 @@ export function PoolsExplorerClient() {
 
   // Global claim across all pools
   const [claimChain, setClaimChain] = useState<PayoutChain>("solana");
-  const [claimAddr, setClaimAddr] = useState("");
   const [claimBusy, setClaimBusy] = useState(false);
   const [claimStatus, setClaimStatus] = useState<string | null>(null);
 
@@ -133,11 +133,6 @@ export function PoolsExplorerClient() {
         const pref: PayoutChain =
           json.me.preferredPayoutChain === "ethereum" ? "ethereum" : "solana";
         setClaimChain(pref);
-        setClaimAddr(
-          pref === "ethereum"
-            ? json.me.ethWalletAddress ?? ""
-            : json.me.walletAddress ?? ""
-        );
       }
     } finally {
       setLoading(false);
@@ -148,9 +143,20 @@ export function PoolsExplorerClient() {
     void loadPools();
   }, [loadPools]);
 
+  const verifiedClaimAddr =
+    claimChain === "ethereum"
+      ? data?.me?.ethWalletAddress?.trim() || ""
+      : data?.me?.walletAddress?.trim() || "";
+
   async function handleClaimAll() {
     if (!authenticated) {
       login();
+      return;
+    }
+    if (!verifiedClaimAddr) {
+      setClaimStatus(
+        `Link and verify your ${claimChain === "ethereum" ? "Ethereum" : "Solana"} wallet via Privy first before claiming.`
+      );
       return;
     }
     setClaimStatus(null);
@@ -166,7 +172,7 @@ export function PoolsExplorerClient() {
         },
         body: JSON.stringify({
           chain: claimChain,
-          destinationAddress: claimAddr.trim(),
+          destinationAddress: verifiedClaimAddr,
         }),
       });
       const j = (await res.json().catch(() => ({}))) as {
@@ -187,6 +193,7 @@ export function PoolsExplorerClient() {
   }
 
   const accruedAll = BigInt(data?.me?.accruedMicroUsdc ?? "0");
+  const onchainClaimableAll = BigInt(data?.me?.onchainClaimableMicroUsdc ?? "0");
 
   return (
     <div className="space-y-4">
@@ -247,6 +254,12 @@ export function PoolsExplorerClient() {
             <p className="mt-0.5 text-lg font-black text-emerald-700">
               {authenticated ? `${fmtUsdc(accruedAll)} USDC claimable` : "Sign in to view & collect rewards"}
             </p>
+            {authenticated && onchainClaimableAll > BigInt(0) && (
+              <p className="mt-0.5 text-xs font-semibold text-indigo-700">
+                + {fmtUsdc(onchainClaimableAll)} USDC claimable directly from on-chain Multi-Splitter
+                vaults
+              </p>
+            )}
           </div>
           {!authenticated ? (
             <button
@@ -261,10 +274,7 @@ export function PoolsExplorerClient() {
               <div className="inline-flex overflow-hidden rounded border-2 border-zinc-900 text-xs">
                 <button
                   type="button"
-                  onClick={() => {
-                    setClaimChain("solana");
-                    setClaimAddr(data?.me?.walletAddress ?? "");
-                  }}
+                  onClick={() => setClaimChain("solana")}
                   className={`cursor-pointer px-2.5 py-1 font-bold ${
                     claimChain === "solana"
                       ? "bg-zinc-900 text-white"
@@ -275,10 +285,7 @@ export function PoolsExplorerClient() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
-                    setClaimChain("ethereum");
-                    setClaimAddr(data?.me?.ethWalletAddress ?? "");
-                  }}
+                  onClick={() => setClaimChain("ethereum")}
                   className={`cursor-pointer px-2.5 py-1 font-bold ${
                     claimChain === "ethereum"
                       ? "bg-zinc-900 text-white"
@@ -288,16 +295,22 @@ export function PoolsExplorerClient() {
                   USDC-ETH
                 </button>
               </div>
-              <input
-                type="text"
-                value={claimAddr}
-                onChange={(e) => setClaimAddr(e.target.value)}
-                placeholder={claimChain === "ethereum" ? "0x... ETH address" : "Solana address"}
-                className="w-56 rounded border-2 border-zinc-900 bg-white px-2.5 py-1 font-mono text-xs text-zinc-900"
-              />
+              {verifiedClaimAddr ? (
+                <span
+                  title={verifiedClaimAddr}
+                  className="max-w-[260px] truncate rounded border-2 border-zinc-900 bg-white px-2.5 py-1 font-mono text-xs text-zinc-900"
+                >
+                  {verifiedClaimAddr}
+                </span>
+              ) : (
+                <span className="rounded border border-amber-600 bg-amber-100 px-2.5 py-1 text-xs font-semibold text-amber-950">
+                  Link &amp; verify a {claimChain === "ethereum" ? "Ethereum" : "Solana"} wallet in
+                  Privy to claim
+                </span>
+              )}
               <button
                 type="button"
-                disabled={claimBusy || accruedAll <= BigInt(0)}
+                disabled={claimBusy || accruedAll <= BigInt(0) || !verifiedClaimAddr}
                 onClick={handleClaimAll}
                 className="cursor-pointer border-2 border-zinc-900 bg-emerald-600 px-3 py-1 text-xs font-black text-white hover:bg-emerald-700 disabled:opacity-50"
               >

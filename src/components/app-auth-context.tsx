@@ -135,25 +135,57 @@ function PrivyBridge({ children }: { children: ReactNode }) {
       data: `0x${string}`;
       chainId?: number;
     }): Promise<string> => {
+      if (!/^0x[0-9a-fA-F]{40}$/.test(params.to)) {
+        throw new Error("Invalid Ethereum destination address.");
+      }
+      if (!/^0x[0-9a-fA-F]*$/.test(params.data)) {
+        throw new Error("Invalid Ethereum transaction calldata.");
+      }
+      const expectedChainId =
+        params.chainId ??
+        (() => {
+          const parsed = Number(process.env.NEXT_PUBLIC_ETH_PRIZE_CHAIN_ID ?? "1");
+          return Number.isInteger(parsed) && parsed > 0 ? parsed : 1;
+        })();
+
       // Embedded Privy Ethereum wallet: use Privy native sendTransaction modal
       if (activeEthWallet && activeEthWallet.walletClientType === "privy") {
         const res = await privySendEth({
           to: params.to,
           data: params.data,
-          ...(params.chainId ? { chainId: params.chainId } : {}),
+          chainId: expectedChainId,
         });
         return res.hash;
       }
       // External Ethereum wallet connected via Privy (MetaMask, Coinbase, Rainbow)
       if (activeEthWallet) {
-        if (params.chainId) {
-          try {
-            await activeEthWallet.switchChain(params.chainId);
-          } catch {
-            // Wallet may already be on target chain or prompt user directly
-          }
-        }
         const provider = await activeEthWallet.getEthereumProvider();
+        const readChainId = async (): Promise<number> => {
+          const hex = (await provider.request({ method: "eth_chainId" })) as string;
+          const parsed = Number.parseInt(String(hex), 16);
+          return Number.isFinite(parsed) ? parsed : -1;
+        };
+
+        let currentChainId = await readChainId();
+        if (currentChainId !== expectedChainId) {
+          try {
+            await activeEthWallet.switchChain(expectedChainId);
+          } catch (switchErr) {
+            const reason =
+              switchErr instanceof Error ? switchErr.message : "Network switch was cancelled.";
+            throw new Error(
+              `Please switch your Ethereum wallet to chain ID ${expectedChainId} before sending (${reason}).`
+            );
+          }
+          currentChainId = await readChainId();
+        }
+
+        if (currentChainId !== expectedChainId) {
+          throw new Error(
+            `Wallet is still on wrong Ethereum network (detected chain ID ${currentChainId}, expected ${expectedChainId}). Transaction aborted.`
+          );
+        }
+
         const txHash = (await provider.request({
           method: "eth_sendTransaction",
           params: [
@@ -171,7 +203,7 @@ function PrivyBridge({ children }: { children: ReactNode }) {
       const res = await privySendEth({
         to: params.to,
         data: params.data,
-        ...(params.chainId ? { chainId: params.chainId } : {}),
+        chainId: expectedChainId,
       });
       return res.hash;
     },

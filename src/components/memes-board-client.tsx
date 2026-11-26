@@ -28,8 +28,13 @@ type CommentNode = {
 };
 
 const EVM_ADDRESS_RE = /^0x[a-fA-F0-9]{40}$/;
-const ETH_DECIMAL_RE = /^(?:\d+(?:\.\d{1,18})?|\.\d{1,18})$/;
+const ETH_DECIMAL_RE = /^(?:\d{1,12}(?:\.\d{1,18})?|\.\d{1,18})$/;
 const WEI_PER_ETH = BigInt("1000000000000000000");
+const MAX_ETH_TIP_WEI = BigInt("1000000") * WEI_PER_ETH;
+const EXPECTED_ETH_CHAIN_ID = (() => {
+  const raw = Number(process.env.NEXT_PUBLIC_ETH_PRIZE_CHAIN_ID ?? "1");
+  return Number.isInteger(raw) && raw > 0 ? raw : 1;
+})();
 
 function parseEthToWei(raw: string): bigint | null {
   const trimmed = raw.trim();
@@ -37,10 +42,14 @@ function parseEthToWei(raw: string): bigint | null {
     return null;
   }
   const [wholePart, fracPart = ""] = trimmed.split(".");
-  const whole = wholePart ? BigInt(wholePart) : BigInt(0);
-  const frac = fracPart ? BigInt(fracPart.padEnd(18, "0")) : BigInt(0);
-  const wei = whole * WEI_PER_ETH + frac;
-  return wei > BigInt(0) ? wei : null;
+  try {
+    const whole = wholePart ? BigInt(wholePart) : BigInt(0);
+    const frac = fracPart ? BigInt(fracPart.padEnd(18, "0")) : BigInt(0);
+    const wei = whole * WEI_PER_ETH + frac;
+    return wei > BigInt(0) && wei <= MAX_ETH_TIP_WEI ? wei : null;
+  } catch {
+    return null;
+  }
 }
 
 export function MemesBoardClient() {
@@ -217,6 +226,7 @@ export function MemesBoardClient() {
       const tx = await sendTransaction({
         to: recipient as `0x${string}`,
         value: wei,
+        chainId: EXPECTED_ETH_CHAIN_ID,
       });
       setTipSuccess(`Sent: ${tx.hash}`);
       setTipAmount("");

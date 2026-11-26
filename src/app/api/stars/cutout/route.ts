@@ -7,6 +7,53 @@ export const dynamic = "force-dynamic";
 const SKYVIEW_TIMEOUT_MS = 18_000;
 const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
 
+async function readBytesWithLimit(
+  res: Response,
+  maxBytes: number,
+): Promise<Uint8Array | null> {
+  const declaredRaw = res.headers.get("content-length");
+  if (declaredRaw) {
+    const declared = Number(declaredRaw);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      await res.body?.cancel().catch(() => {});
+      return null;
+    }
+  }
+
+  if (!res.body) {
+    const fallback = new Uint8Array(await res.arrayBuffer());
+    return fallback.byteLength <= maxBytes ? fallback : null;
+  }
+
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          return null;
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return combined;
+}
+
 export async function GET(req: NextRequest) {
   const rl = await checkRateLimit(`stars:cutout:${getClientIp(req)}`, 30, 60);
   if (!rl.allowed) {
@@ -62,19 +109,17 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    const contentLength = Number(res.headers.get("content-length") ?? "0");
-    if (Number.isFinite(contentLength) && contentLength > MAX_IMAGE_BYTES) {
+    const buf = await readBytesWithLimit(res, MAX_IMAGE_BYTES);
+    if (!buf) {
       return NextResponse.json(
         { error: "SkyView cutout exceeded size limit" },
         { status: 502 }
       );
     }
 
-    const buf = new Uint8Array(await res.arrayBuffer());
-    // Verify JPEG SOI marker (0xFF 0xD8) and size bound.
+    // Verify JPEG SOI marker (0xFF 0xD8) and minimum size.
     if (
       buf.byteLength < 4 ||
-      buf.byteLength > MAX_IMAGE_BYTES ||
       buf[0] !== 0xff ||
       buf[1] !== 0xd8
     ) {
@@ -84,7 +129,7 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    return new NextResponse(buf, {
+    return new NextResponse(Buffer.from(buf), {
       status: 200,
       headers: {
         "Content-Type": "image/jpeg",

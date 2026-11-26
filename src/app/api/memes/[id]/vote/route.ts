@@ -2,14 +2,25 @@ import { NextRequest, NextResponse } from "next/server";
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { getAuthedDbUser } from "@/lib/auth-user";
+import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 
 export async function POST(
   req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
+  const ipRl = await checkRateLimit(`votes:meme:ip:${getClientIp(req)}`, 60, 60);
+  if (!ipRl.allowed) {
+    return rateLimitResponse(ipRl.retryAfterSeconds);
+  }
+
   const authedUser = await getAuthedDbUser(req.headers.get("authorization"));
   if (!authedUser) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+
+  const userRl = await checkRateLimit(`votes:meme:user:${authedUser.id}`, 30, 60);
+  if (!userRl.allowed) {
+    return rateLimitResponse(userRl.retryAfterSeconds);
   }
 
   const { id } = await context.params;

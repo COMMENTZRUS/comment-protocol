@@ -42,10 +42,13 @@ function isAllowedExtensionOrigin(origin: string): boolean {
 }
 
 /** CORS headers for v1 API. Only reflects Origin when it is on the allowlist or a valid browser extension origin. */
-export function v1CorsHeaders(requestOrigin: string | null): HeadersInit {
+export function v1CorsHeaders(
+  requestOrigin: string | null,
+  allowedMethods = "GET, POST, PATCH, DELETE, OPTIONS",
+): HeadersInit {
   const origins = allowedOrigins();
   const headers: Record<string, string> = {
-    "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
+    "Access-Control-Allow-Methods": allowedMethods,
     "Access-Control-Allow-Headers": "Content-Type, Authorization",
     Vary: "Origin",
   };
@@ -58,8 +61,12 @@ export function v1CorsHeaders(requestOrigin: string | null): HeadersInit {
   return headers;
 }
 
-export function withV1Cors<T extends Response>(res: T, requestOrigin: string | null): T {
-  const headers = v1CorsHeaders(requestOrigin);
+export function withV1Cors<T extends Response>(
+  res: T,
+  requestOrigin: string | null,
+  allowedMethods?: string,
+): T {
+  const headers = v1CorsHeaders(requestOrigin, allowedMethods);
   for (const [key, value] of Object.entries(headers)) {
     res.headers.set(key, value);
   }

@@ -1,6 +1,7 @@
-import { NextResponse } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { getAuthedDbUser } from "@/lib/auth-user";
+import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 import {
   ETH_PRIZE_CHAIN_ID,
   ETH_USDC_ADDRESS,
@@ -13,7 +14,12 @@ import {
 
 export const dynamic = "force-dynamic";
 
-export async function GET(req: Request) {
+export async function GET(req: NextRequest) {
+  const rl = await checkRateLimit(`pools:list:${getClientIp(req)}`, 60, 60);
+  if (!rl.allowed) {
+    return rateLimitResponse(rl.retryAfterSeconds);
+  }
+
   const { searchParams } = new URL(req.url);
   const topicTypeParam = searchParams.get("topicType")?.trim() || null;
 
@@ -21,17 +27,44 @@ export async function GET(req: Request) {
     return NextResponse.json({ error: "Invalid topicType filter." }, { status: 400 });
   }
 
-  const pools = await prisma.prizePool.findMany({
-    where: topicTypeParam ? { topicType: topicTypeParam } : undefined,
-    include: {
-      _count: {
-        select: { donations: true, distributions: true },
-      },
-    },
-    take: 200,
-  });
+  const baseWhere = topicTypeParam ? { topicType: topicTypeParam } : {};
 
-  // Sort by combined USDC balance descending, then total distributed descending
+  // Filter & order funded/active pools directly in SQL so empty pools cannot evict funded pools
+  const [pools, totals] = await Promise.all([
+    prisma.prizePool.findMany({
+      where: {
+        ...baseWhere,
+        OR: [
+          { solanaBalanceMicroUsdc: { gt: BigInt(0) } },
+          { ethBalanceMicroUsdc: { gt: BigInt(0) } },
+          { totalDistributedMicroUsdc: { gt: BigInt(0) } },
+        ],
+      },
+      orderBy: [
+        { solanaBalanceMicroUsdc: "desc" },
+        { ethBalanceMicroUsdc: "desc" },
+        { totalDistributedMicroUsdc: "desc" },
+        { updatedAt: "desc" },
+      ],
+      include: {
+        _count: {
+          select: { donations: true, distributions: true },
+        },
+      },
+      take: 200,
+    }),
+    prisma.prizePool.aggregate({
+      where: baseWhere,
+      _sum: {
+        solanaBalanceMicroUsdc: true,
+        ethBalanceMicroUsdc: true,
+        totalDistributedMicroUsdc: true,
+      },
+      _count: { _all: true },
+    }),
+  ]);
+
+  // Final tie-break sort by combined Solana + ETH balance descending
   const sorted = [...pools].sort((a, b) => {
     const balA = a.solanaBalanceMicroUsdc + a.ethBalanceMicroUsdc;
     const balB = b.solanaBalanceMicroUsdc + b.ethBalanceMicroUsdc;
@@ -42,16 +75,13 @@ export async function GET(req: Request) {
     return b.updatedAt.getTime() - a.updatedAt.getTime();
   });
 
-  let totalSolana = BigInt(0);
-  let totalEth = BigInt(0);
-  let totalDistributed = BigInt(0);
+  const totalSolana = totals._sum.solanaBalanceMicroUsdc ?? BigInt(0);
+  const totalEth = totals._sum.ethBalanceMicroUsdc ?? BigInt(0);
+  const totalDistributed = totals._sum.totalDistributedMicroUsdc ?? BigInt(0);
 
   const serialized = sorted.map((p) => {
     const totalBal = p.solanaBalanceMicroUsdc + p.ethBalanceMicroUsdc;
     const dailyPayout = (totalBal * BigInt(p.dailyDistributionBps)) / BigInt(10000);
-    totalSolana += p.solanaBalanceMicroUsdc;
-    totalEth += p.ethBalanceMicroUsdc;
-    totalDistributed += p.totalDistributedMicroUsdc;
 
     return {
       id: p.id,
@@ -79,6 +109,8 @@ export async function GET(req: Request) {
     ethWalletAddress: string | null;
     preferredPayoutChain: string;
     accruedMicroUsdc: string;
+    pendingClaimMicroUsdc: string;
+    onchainClaimableMicroUsdc: string;
     claimedMicroUsdc: string;
   } | null = null;
 
@@ -91,10 +123,18 @@ export async function GET(req: Request) {
         select: { status: true, amountMicroUsdc: true },
       });
       let accrued = BigInt(0);
+      let pendingClaim = BigInt(0);
+      let onchainClaimable = BigInt(0);
       let claimed = BigInt(0);
       for (const e of earnings) {
-        if (e.status === "accrued" || e.status === "claiming") accrued += e.amountMicroUsdc;
-        else if (e.status === "claimed") claimed += e.amountMicroUsdc;
+        if (e.status === "accrued") accrued += e.amountMicroUsdc;
+        else if (e.status === "claiming" || e.status === "broadcast") {
+          pendingClaim += e.amountMicroUsdc;
+        } else if (e.status === "onchain_claimable") {
+          onchainClaimable += e.amountMicroUsdc;
+        } else if (e.status === "claimed") {
+          claimed += e.amountMicroUsdc;
+        }
       }
       me = {
         userId: user.id,
@@ -102,6 +142,8 @@ export async function GET(req: Request) {
         ethWalletAddress: user.ethWalletAddress,
         preferredPayoutChain: user.preferredPayoutChain,
         accruedMicroUsdc: accrued.toString(),
+        pendingClaimMicroUsdc: pendingClaim.toString(),
+        onchainClaimableMicroUsdc: onchainClaimable.toString(),
         claimedMicroUsdc: claimed.toString(),
       };
     }
@@ -110,6 +152,7 @@ export async function GET(req: Request) {
   return NextResponse.json({
     summary: {
       poolCount: serialized.length,
+      totalPoolCount: totals._count._all,
       totalTvlMicroUsdc: (totalSolana + totalEth).toString(),
       totalSolanaMicroUsdc: totalSolana.toString(),
       totalEthMicroUsdc: totalEth.toString(),

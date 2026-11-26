@@ -52,3 +52,38 @@ export async function verifyPrivyUserOwnsSolanaWallet(
     return false;
   }
 }
+
+export async function verifyPrivyUserOwnsEvmWallet(
+  privyDid: string,
+  ethAddress: string
+): Promise<boolean> {
+  const did = privyDid.trim();
+  const target = ethAddress.trim().toLowerCase();
+  if (!did || !/^0x[0-9a-f]{40}$/.test(target)) return false;
+  const privy = getPrivyClient();
+  if (!privy) return false;
+  try {
+    const user = await privy.users()._get(did);
+    const linked = user?.linked_accounts;
+    if (!Array.isArray(linked)) return false;
+    return linked.some((acc) => {
+      if (
+        acc.type === "wallet" &&
+        acc.chain_type === "ethereum" &&
+        typeof acc.address === "string"
+      ) {
+        return acc.address.toLowerCase() === target;
+      }
+      if (
+        acc.type === "smart_wallet" &&
+        "address" in acc &&
+        typeof acc.address === "string"
+      ) {
+        return acc.address.toLowerCase() === target;
+      }
+      return false;
+    });
+  } catch {
+    return false;
+  }
+}

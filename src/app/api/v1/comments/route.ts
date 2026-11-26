@@ -3,6 +3,10 @@ import { prisma } from "@/lib/prisma";
 import { getAuthedDbUser } from "@/lib/auth-user";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 import { withV1Cors, v1CorsHeaders } from "@/lib/protocol/cors";
+import {
+  MULTI_TENANT_OR_PUBLIC_SUFFIX_DOMAINS,
+  parseTopicKey,
+} from "@/lib/prize-pools/config";
 import { ensurePrizePool } from "@/lib/prize-pools/service";
 import {
   DuplicateCommentError,
@@ -16,15 +20,13 @@ function extractDomainHostFromTarget(
   targetId: string
 ): string | null {
   if (targetType === "domain") {
-    const clean = targetId.trim().toLowerCase().replace(/^www\./, "");
-    return clean.includes(".") ? clean : null;
+    return parseTopicKey("domain", targetId);
   }
   if (targetType === "url") {
     try {
       const u = new URL(targetId);
       if (u.protocol !== "http:" && u.protocol !== "https:") return null;
-      const clean = u.hostname.toLowerCase().replace(/^www\./, "");
-      return clean.includes(".") ? clean : null;
+      return parseTopicKey("domain", u.hostname);
     } catch {
       return null;
     }
@@ -33,22 +35,32 @@ function extractDomainHostFromTarget(
 }
 
 /**
- * Links browser-extension comments (target.type = "url" | "domain") back to the
- * domain's RewardPool & PrizePool so extension commenters immediately count toward
- * the domain's Top 30 leaderboard and 1%/day USDC Multi-Splitter payouts.
+ * Links human browser-extension comments (target.type = "url" | "domain") back to
+ * an existing domain's RewardPool & PrizePool.
+ * Avoids naive 2-label rollup across multi-part public suffixes / multi-tenant hosts.
  */
 async function syncExtensionCommentToDomainPool(
   targetType: string,
-  targetId: string
+  targetId: string,
+  commentKind: string
 ): Promise<void> {
+  if (commentKind !== "human") return;
   const host = extractDomainHostFromTarget(targetType, targetId);
   if (!host) return;
 
-  // Match exact host or parent registrable domain (e.g. sub.example.com -> example.com)
-  const parts = host.split(".");
   const candidates = [host];
+  const parts = host.split(".");
   if (parts.length > 2) {
-    candidates.push(parts.slice(-2).join("."));
+    const lastTwo = parts.slice(-2).join(".");
+    const lastThree = parts.slice(-3).join(".");
+    if (MULTI_TENANT_OR_PUBLIC_SUFFIX_DOMAINS.has(lastTwo)) {
+      // e.g. sub.example.co.uk -> example.co.uk (3 labels), never co.uk or github.io
+      if (parts.length > 3 && !MULTI_TENANT_OR_PUBLIC_SUFFIX_DOMAINS.has(lastThree)) {
+        candidates.push(lastThree);
+      }
+    } else {
+      candidates.push(lastTwo);
+    }
   }
 
   const domain = await prisma.domain.findFirst({
@@ -57,12 +69,15 @@ async function syncExtensionCommentToDomainPool(
   });
   if (!domain) return;
 
+  const canonicalDomain = parseTopicKey("domain", domain.hostname);
+  if (!canonicalDomain) return;
+
   await Promise.allSettled([
     prisma.rewardPool.updateMany({
       where: { domainId: domain.id },
       data: { commentCount: { increment: 1 } },
     }),
-    ensurePrizePool("domain", domain.hostname, domain.hostname),
+    ensurePrizePool("domain", canonicalDomain, canonicalDomain),
   ]);
 }
 
@@ -143,7 +158,27 @@ export async function POST(req: NextRequest) {
     );
   }
 
+  // Per-wallet rate limit prevents comment-spam farming even behind rotating IPs
+  const walletRl = await checkRateLimit(
+    `v1:comments:post:wallet:${signed.author}`,
+    20,
+    60
+  );
+  if (!walletRl.allowed) {
+    return rateLimitResponse(walletRl.retryAfterSeconds, v1CorsHeaders(origin));
+  }
+
   const authedUser = await getAuthedDbUser(req.headers.get("authorization"));
+  if (authedUser) {
+    const userRl = await checkRateLimit(
+      `v1:comments:post:user:${authedUser.id}`,
+      20,
+      60
+    );
+    if (!userRl.allowed) {
+      return rateLimitResponse(userRl.retryAfterSeconds, v1CorsHeaders(origin));
+    }
+  }
 
   try {
     const result = await ingestSignedComment(signed, {
@@ -151,10 +186,12 @@ export async function POST(req: NextRequest) {
       userId: authedUser?.id ?? null,
       parentProtocolId,
     });
-    // Sync browser extension URL/domain comments into any matching domain's prize pool
-    void syncExtensionCommentToDomainPool(signed.target.type, signed.target.id).catch(
-      () => {}
-    );
+    // Sync human browser extension URL/domain comments into any matching domain's prize pool
+    void syncExtensionCommentToDomainPool(
+      signed.target.type,
+      signed.target.id,
+      signed.comment_kind ?? "human"
+    ).catch(() => {});
     return withV1Cors(
       NextResponse.json(
         {

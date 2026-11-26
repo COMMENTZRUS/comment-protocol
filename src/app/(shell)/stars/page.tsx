@@ -9,10 +9,65 @@ import { StarThreadStrip } from "@/components/context-thread-strip";
 import { PrizePoolPanel } from "@/components/prize-pool-panel";
 import { prisma } from "@/lib/prisma";
 import { buildCommentTree } from "@/lib/comments";
-import { ensureStarObjectByOid } from "@/lib/star-object";
+import { constellationOid, getConstellationByOid } from "@/lib/constellations";
+import { simbadFetchByOid } from "@/lib/simbad-tap";
 import { buildSkyViewDssUrl, buildSkyViewProxyUrl } from "@/lib/skyview-url";
 
 export const dynamic = "force-dynamic";
+
+type DisplayStarObject = {
+  id: string | null;
+  simbadOid: string;
+  mainId: string;
+  raDeg: number;
+  decDeg: number;
+  otype: string;
+  label: string;
+};
+
+const VALID_OID_RE = /^(?:\d{1,18}|const:[a-z0-9-]{1,40})$/i;
+
+/** Read-only star lookup for GET /stars (never writes to DB during unauthenticated page render). */
+async function loadStarReadOnly(oid: string): Promise<DisplayStarObject | null> {
+  const cleaned = oid.trim();
+  const constellation = getConstellationByOid(cleaned);
+  if (constellation) {
+    const constOid = constellationOid(constellation.slug);
+    const existing = await prisma.starObject.findUnique({
+      where: { simbadOid: constOid },
+    });
+    if (existing) {
+      return existing;
+    }
+    return {
+      id: null,
+      simbadOid: constOid,
+      mainId: constellation.name,
+      raDeg: constellation.raDeg,
+      decDeg: constellation.decDeg,
+      otype: "Constellation",
+      label: "constellation",
+    };
+  }
+
+  if (!/^\d{1,18}$/.test(cleaned)) return null;
+  const existing = await prisma.starObject.findUnique({
+    where: { simbadOid: cleaned },
+  });
+  if (existing) return existing;
+
+  const row = await simbadFetchByOid(cleaned);
+  if (!row) return null;
+  return {
+    id: null,
+    simbadOid: row.simbadOid,
+    mainId: row.mainId,
+    raDeg: row.raDeg,
+    decDeg: row.decDeg,
+    otype: row.otype,
+    label: row.commonName?.trim() ?? "",
+  };
+}
 
 export default async function StarsPage({
   searchParams,
@@ -24,22 +79,22 @@ export default async function StarsPage({
   const replyId =
     typeof sp.reply === "string" && sp.reply.length > 0 ? sp.reply : null;
 
-  const oid = /^(?:\d+|const:[a-z0-9-]+)$/i.test(oidRaw) ? oidRaw : "";
-  let star: Awaited<ReturnType<typeof ensureStarObjectByOid>> = null;
+  const oid = VALID_OID_RE.test(oidRaw) ? oidRaw : "";
+  let star: DisplayStarObject | null = null;
   let loadError: string | null = null;
   if (oid) {
     try {
-      star = await ensureStarObjectByOid(oid);
+      star = await loadStarReadOnly(oid);
     } catch (e) {
-      loadError =
-        e instanceof Error ? e.message : "Could not load object from SIMBAD";
+      console.error("[stars/page] failed to load star oid:", oid, e);
+      loadError = "Could not load astronomical object data right now. Please try again later.";
     }
   }
 
   let tree: ReturnType<typeof buildCommentTree> = [];
   let parentId: string | null = null;
 
-  if (star) {
+  if (star?.id) {
     const rows = await prisma.comment.findMany({
       where: {
         starObjectId: star.id,
