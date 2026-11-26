@@ -4,7 +4,6 @@ import { prisma } from "@/lib/prisma";
 import { getAuthedDbUser } from "@/lib/auth-user";
 import { normalizeHostnameInput } from "@/lib/hostname";
 import { verifyDomainMintPaymentDetailed } from "@/lib/domain-mint-payment";
-import { getPrivyUserSolanaWallets } from "@/lib/privy";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 import {
   provisionPrizePoolWithSplitter,
@@ -104,15 +103,11 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Payment signature already used" }, { status: 409 });
   }
 
-  // Allow any Solana wallet linked to this Privy user (embedded OR external) plus DB walletAddress
-  const allowedPayers = new Set<string>();
-  if (user.walletAddress) allowedPayers.add(user.walletAddress);
-  const privySolWallets = await getPrivyUserSolanaWallets(user.privyDid).catch(() => []);
-  for (const w of privySolWallets) allowedPayers.add(w);
-
+  // Verify the finalized, non-reused (< 20m old) 2.00 SOL transfer to Comment Protocol treasury.
+  // Allows paying from a user's Phantom Solana extension even when signed in via Phantom ETH or email.
   const verification = await verifyDomainMintPaymentDetailed(
     paymentSignature,
-    allowedPayers.size > 0 ? Array.from(allowedPayers) : null
+    null
   ).catch(() => ({
     ok: false as const,
     code: "not_finalized" as const,

@@ -4,12 +4,15 @@ import {
   PrivyProvider,
   usePrivy,
   useSendTransaction,
-  useSolanaWallets,
-  useWallets,
+  useWallets as useEvmWallets,
   type PrivyClientConfig,
   type PrivyInterface,
 } from "@privy-io/react-auth";
-import { toSolanaWalletConnectors } from "@privy-io/react-auth/solana";
+import {
+  toSolanaWalletConnectors,
+  useSignTransaction as useSolanaSignTransaction,
+  useWallets as useSolanaWallets,
+} from "@privy-io/react-auth/solana";
 import { createSolanaRpc, createSolanaRpcSubscriptions } from "@solana/kit";
 import type { Connection, Transaction } from "@solana/web3.js";
 import {
@@ -36,6 +39,8 @@ type AppAuthContextValue = Pick<
   privyClientConfigured: boolean;
   /** Active Privy Solana wallet address (external wallet preferred over embedded). */
   solanaWalletAddress: string | null;
+  /** True when the active Privy Solana wallet is an external extension (e.g. Phantom/Solflare), not an embedded wallet. */
+  isExternalSolanaWallet: boolean;
   /** Active Privy Ethereum wallet address (external wallet preferred over embedded). */
   ethWalletAddress: string | null;
   /** Send a Solana Transaction via the active Privy Solana wallet. */
@@ -114,6 +119,7 @@ const stubAuth: AppAuthContextValue = {
   getAccessToken: async () => null,
   privyClientConfigured: false,
   solanaWalletAddress: null,
+  isExternalSolanaWallet: false,
   ethWalletAddress: null,
   sendPrivySolanaTransaction: null,
   sendPrivyEthTransaction: null,
@@ -125,17 +131,28 @@ const hydratingAuth: AppAuthContextValue = {
   privyClientConfigured: true,
 };
 
+function isExternalSolana(wallet: {
+  standardWallet?: { name?: string };
+}): boolean {
+  const name = wallet.standardWallet?.name?.toLowerCase() ?? "";
+  return Boolean(name && !name.includes("privy"));
+}
+
 function PrivyBridge({ children }: { children: ReactNode }) {
   const privy = usePrivy();
   const { wallets: solanaWallets } = useSolanaWallets();
-  const { wallets: ethWallets } = useWallets();
+  const { signTransaction: signSolanaTx } = useSolanaSignTransaction();
+  const { wallets: ethWallets } = useEvmWallets();
   const { sendTransaction: privySendEth } = useSendTransaction();
 
-  // Prefer connected external wallets (e.g. Phantom, Solflare, MetaMask) over Privy embedded wallet
+  // Prefer connected external wallets (Phantom, Solflare, Backpack, MetaMask) over Privy embedded wallet
   const activeSolWallet =
-    solanaWallets.find((w) => w.walletClientType !== "privy") ??
+    solanaWallets.find((w) => isExternalSolana(w)) ??
     solanaWallets[0] ??
     null;
+  const activeSolIsExternal = activeSolWallet
+    ? isExternalSolana(activeSolWallet)
+    : false;
   const activeEthWallet =
     ethWallets.find((w) => w.walletClientType !== "privy") ??
     ethWallets[0] ??
@@ -146,9 +163,22 @@ function PrivyBridge({ children }: { children: ReactNode }) {
       if (!activeSolWallet) {
         throw new Error("No Privy Solana wallet connected.");
       }
-      return activeSolWallet.sendTransaction(tx, connection);
+      const rawBytes = tx.serialize({
+        requireAllSignatures: false,
+        verifySignatures: false,
+      });
+      const { signedTransaction } = await signSolanaTx({
+        transaction: new Uint8Array(rawBytes),
+        wallet: activeSolWallet,
+        chain: "solana:mainnet",
+      });
+      const sig = await connection.sendRawTransaction(signedTransaction, {
+        skipPreflight: false,
+        preflightCommitment: "confirmed",
+      });
+      return sig;
     },
-    [activeSolWallet]
+    [activeSolWallet, signSolanaTx]
   );
 
   const sendPrivyEthTransaction = useCallback(
@@ -166,7 +196,7 @@ function PrivyBridge({ children }: { children: ReactNode }) {
         });
         return res.hash;
       }
-      // External Ethereum wallet connected via Privy (MetaMask, Coinbase, Rainbow)
+      // External Ethereum wallet connected via Privy (MetaMask, Coinbase, Rainbow, Phantom ETH)
       if (activeEthWallet) {
         if (params.chainId) {
           await activeEthWallet.switchChain(params.chainId);
@@ -217,6 +247,7 @@ function PrivyBridge({ children }: { children: ReactNode }) {
       getAccessToken: privy.getAccessToken,
       privyClientConfigured: true,
       solanaWalletAddress: activeSolWallet?.address ?? null,
+      isExternalSolanaWallet: activeSolIsExternal,
       ethWalletAddress: activeEthWallet?.address ?? null,
       sendPrivySolanaTransaction: activeSolWallet
         ? sendPrivySolanaTransaction
@@ -231,6 +262,7 @@ function PrivyBridge({ children }: { children: ReactNode }) {
       privy.logout,
       privy.getAccessToken,
       activeSolWallet,
+      activeSolIsExternal,
       activeEthWallet,
       sendPrivySolanaTransaction,
       sendPrivyEthTransaction,

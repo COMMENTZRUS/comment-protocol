@@ -116,6 +116,7 @@ export function AddDomainForm() {
     getAccessToken,
     privyClientConfigured,
     solanaWalletAddress,
+    isExternalSolanaWallet,
     sendPrivySolanaTransaction,
   } = useAppAuth();
   const router = useRouter();
@@ -293,9 +294,39 @@ export function AddDomainForm() {
 
     try {
       let signature: string;
+      const win = window as Window & {
+        phantom?: { solana?: SolanaProvider };
+        solana?: SolanaProvider;
+      };
+      const injectedSol = win.phantom?.solana ?? win.solana ?? null;
 
-      // Primary path: Privy embedded or Privy-connected Solana wallet
-      if (sendPrivySolanaTransaction && solanaWalletAddress) {
+      // 1. If connected via Privy external Solana wallet (e.g. Phantom/Solflare), sign via Privy
+      if (sendPrivySolanaTransaction && solanaWalletAddress && isExternalSolanaWallet) {
+        setStatusMsg("1/3 Approve 2.00 SOL transfer in your Solana wallet…");
+        const from = new PublicKey(solanaWalletAddress);
+        const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash(
+          "confirmed"
+        );
+        const tx = buildDomainMintSplitTx(from, blockhash, lastValidBlockHeight);
+        signature = await sendPrivySolanaTransaction(tx, connection);
+      } else if (injectedSol) {
+        // 2. If signed in via Phantom ETH / Email while Phantom Solana extension is installed,
+        // use the funded browser Solana extension directly instead of an empty embedded wallet!
+        setStatusMsg("1/3 Approve 2.00 SOL transfer in your Phantom / Solana wallet…");
+        const connected = injectedSol.publicKey
+          ? { publicKey: injectedSol.publicKey }
+          : await injectedSol.connect();
+        const from = connected.publicKey;
+        const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash(
+          "confirmed"
+        );
+        const tx = buildDomainMintSplitTx(from, blockhash, lastValidBlockHeight);
+        const sent = await injectedSol.signAndSendTransaction(tx, {
+          skipPreflight: false,
+        });
+        signature = sent.signature;
+      } else if (sendPrivySolanaTransaction && solanaWalletAddress) {
+        // 3. Fallback: Privy embedded Solana wallet
         setStatusMsg("1/3 Approve 2.00 SOL transfer in your Privy Solana wallet…");
         const from = new PublicKey(solanaWalletAddress);
         const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash(
@@ -304,28 +335,10 @@ export function AddDomainForm() {
         const tx = buildDomainMintSplitTx(from, blockhash, lastValidBlockHeight);
         signature = await sendPrivySolanaTransaction(tx, connection);
       } else {
-        // Fallback: injected browser Solana wallet (Phantom / Solflare / Backpack)
-        const provider = (window as Window & { solana?: SolanaProvider }).solana;
-        if (!provider) {
-          setMsg(
-            "Connect a Privy Solana wallet or install Phantom/Solflare to mint a thread + prize pool."
-          );
-          return null;
-        }
-
-        setStatusMsg("1/3 Approve 2.00 SOL transfer in your Solana wallet…");
-        const connected = provider.publicKey
-          ? { publicKey: provider.publicKey }
-          : await provider.connect();
-        const from = connected.publicKey;
-        const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash(
-          "confirmed"
+        setMsg(
+          "Connect a Privy Solana wallet or install Phantom/Solflare to mint a thread + prize pool."
         );
-        const tx = buildDomainMintSplitTx(from, blockhash, lastValidBlockHeight);
-        const sent = await provider.signAndSendTransaction(tx, {
-          skipPreflight: false,
-        });
-        signature = sent.signature;
+        return null;
       }
 
       // Immediately persist the broadcast signature so the user can NEVER lose a paid mint
