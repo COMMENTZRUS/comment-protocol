@@ -3,6 +3,7 @@ import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { getAuthedDbUser } from "@/lib/auth-user";
 import { buildCommentTree } from "@/lib/comments";
+import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 
 const MAX_BODY = 8000;
 
@@ -42,9 +43,19 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
+  const ipRl = await checkRateLimit(`comments:podcast:ip:${getClientIp(req)}`, 30, 60);
+  if (!ipRl.allowed) {
+    return rateLimitResponse(ipRl.retryAfterSeconds);
+  }
+
   const user = await getAuthedDbUser(req.headers.get("authorization"));
   if (!user) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+
+  const userRl = await checkRateLimit(`comments:podcast:user:${user.id}`, 15, 60);
+  if (!userRl.allowed) {
+    return rateLimitResponse(userRl.retryAfterSeconds);
   }
   let body: unknown;
   try {

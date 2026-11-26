@@ -9,8 +9,8 @@ const COMMON_SECURITY_HEADERS: Record<string, string> = {
   "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
 };
 
-const EMBED_CSP = "frame-ancestors https:";
-const DEFAULT_CSP = "frame-ancestors 'none'; object-src 'none'; base-uri 'self'";
+const EMBED_CSP = "frame-ancestors https:; object-src 'none'; base-uri 'self'; form-action 'self'";
+const DEFAULT_CSP = "frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'";
 
 export function middleware(req: NextRequest) {
   const host = req.headers.get("host")?.toLowerCase() ?? "";

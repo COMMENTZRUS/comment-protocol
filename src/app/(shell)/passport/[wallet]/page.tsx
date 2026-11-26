@@ -10,7 +10,12 @@ type Props = { params: Promise<{ wallet: string }> };
 
 export default async function PassportPage({ params }: Props) {
   const { wallet: raw } = await params;
-  const wallet = decodeURIComponent(raw);
+  let wallet: string;
+  try {
+    wallet = decodeURIComponent(raw);
+  } catch {
+    notFound();
+  }
   if (wallet.length < 32) notFound();
 
   const passport = await getReputationPassport(wallet);

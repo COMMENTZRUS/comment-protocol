@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { getAuthedDbUser } from "@/lib/auth-user";
 import { buildCommentTree } from "@/lib/comments";
+import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 
 const MAX_BODY = 8000;
 
@@ -45,10 +46,20 @@ export async function POST(
   req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
+  const ipRl = await checkRateLimit(`comments:meme:ip:${getClientIp(req)}`, 30, 60);
+  if (!ipRl.allowed) {
+    return rateLimitResponse(ipRl.retryAfterSeconds);
+  }
+
   const { id } = await context.params;
   const authedUser = await getAuthedDbUser(req.headers.get("authorization"));
   if (!authedUser) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+
+  const userRl = await checkRateLimit(`comments:meme:user:${authedUser.id}`, 15, 60);
+  if (!userRl.allowed) {
+    return rateLimitResponse(userRl.retryAfterSeconds);
   }
 
   let body: unknown;

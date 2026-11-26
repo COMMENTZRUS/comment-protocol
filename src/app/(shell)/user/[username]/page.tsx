@@ -14,9 +14,21 @@ type PageProps = {
   params: Promise<{ username: string }>;
 };
 
+function safeDecodeParam(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
 export async function generateMetadata({ params }: PageProps): Promise<Metadata> {
   const { username: raw } = await params;
-  const username = normalizeUsername(decodeURIComponent(raw));
+  const decoded = safeDecodeParam(raw);
+  if (!decoded) {
+    return { title: "User — Comment Protocol" };
+  }
+  const username = normalizeUsername(decoded);
   if (!isValidUsername(username)) {
     return { title: "User — Comment Protocol" };
   }
@@ -28,7 +40,9 @@ export async function generateMetadata({ params }: PageProps): Promise<Metadata>
 
 export default async function UserProfilePage({ params }: PageProps) {
   const { username: raw } = await params;
-  const username = normalizeUsername(decodeURIComponent(raw));
+  const decoded = safeDecodeParam(raw);
+  if (!decoded) notFound();
+  const username = normalizeUsername(decoded);
   if (!isValidUsername(username)) notFound();
 
   const profile = await getUserPublicProfile(username);

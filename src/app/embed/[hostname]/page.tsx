@@ -17,7 +17,12 @@ export default async function EmbedThreadPage({
 }) {
   const { hostname: raw } = await params;
   const sp = await searchParams;
-  const hostname = decodeURIComponent(raw).toLowerCase();
+  let hostname: string;
+  try {
+    hostname = decodeURIComponent(raw).toLowerCase();
+  } catch {
+    notFound();
+  }
   const replyId = typeof sp.reply === "string" && sp.reply.length > 0 ? sp.reply : null;
   const pageUrl = normalizePageUrl(sp.url);
 

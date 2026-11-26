@@ -65,7 +65,9 @@ type MeRewards = {
   preferredPayoutChain: string;
   poolAccruedMicroUsdc: string;
   poolClaimedMicroUsdc: string;
+  poolOnchainClaimableMicroUsdc?: string;
   globalAccruedMicroUsdc: string;
+  globalOnchainClaimableMicroUsdc?: string;
   myRank: number | null;
 };
 
@@ -75,6 +77,16 @@ type PoolApiResponse = {
   recentDonations: DonationRow[];
   me: MeRewards | null;
 };
+
+const MAINNET_SOLANA_USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+const MAINNET_ETH_USDC_ADDRESS = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
+const EVM_ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
+const MAX_UINT64 = BigInt("18446744073709551615");
+const MAX_UINT256 = (BigInt(1) << BigInt(256)) - BigInt(1);
+const EXPECTED_ETH_CHAIN_ID = (() => {
+  const raw = Number(process.env.NEXT_PUBLIC_ETH_PRIZE_CHAIN_ID ?? "1");
+  return Number.isInteger(raw) && raw > 0 ? raw : 1;
+})();
 
 function fmtUsdc(microStr: string | bigint): string {
   const raw = typeof microStr === "bigint" ? microStr : BigInt(microStr || "0");
@@ -87,21 +99,28 @@ function fmtUsdc(microStr: string | bigint): string {
   return `$${whole.toLocaleString("en-US")}.${cents.toString().padStart(2, "0")}`;
 }
 
-function parseUsdcMicro(input: string): bigint | null {
+function parseUsdcMicro(input: string, maxAmount: bigint = MAX_UINT64): bigint | null {
   const clean = input.trim().replace(/[$,\s]/g, "");
-  if (!/^\d+(\.\d{1,6})?$/.test(clean)) return null;
+  if (!/^\d{1,15}(\.\d{1,6})?$/.test(clean)) return null;
   const [whole, frac = ""] = clean.split(".");
   try {
     const v = BigInt(whole) * BigInt(1000000) + BigInt(frac.padEnd(6, "0"));
-    return v > BigInt(0) ? v : null;
+    return v > BigInt(0) && v <= maxAmount ? v : null;
   } catch {
     return null;
   }
 }
 
 function encodeErc20Transfer(toAddress: string, amountMicroUsdc: bigint): string {
+  const trimmed = toAddress.trim();
+  if (!EVM_ADDRESS_RE.test(trimmed)) {
+    throw new Error("Invalid Ethereum recipient address.");
+  }
+  if (amountMicroUsdc <= BigInt(0) || amountMicroUsdc > MAX_UINT256) {
+    throw new Error("USDC transfer amount is out of valid bounds.");
+  }
   const selector = "a9059cbb";
-  const addrHex = toAddress.toLowerCase().replace(/^0x/, "").padStart(64, "0");
+  const addrHex = trimmed.toLowerCase().replace(/^0x/, "").padStart(64, "0");
   const amtHex = amountMicroUsdc.toString(16).padStart(64, "0");
   return `0x${selector}${addrHex}${amtHex}`;
 }
@@ -188,11 +207,14 @@ export function PrizePoolPanel({
   const [donateBusy, setDonateBusy] = useState(false);
   const [donateMsg, setDonateMsg] = useState<string | null>(null);
   const [donateErr, setDonateErr] = useState<string | null>(null);
+  const [pendingDonateTx, setPendingDonateTx] = useState<{
+    chain: PayoutChain;
+    txHash: string;
+  } | null>(null);
+  const [copiedTx, setCopiedTx] = useState(false);
 
   // Claim & payout preference state
   const [payoutChain, setPayoutChain] = useState<PayoutChain>("solana");
-  const [solDest, setSolDest] = useState("");
-  const [ethDest, setEthDest] = useState("");
   const [claimBusy, setClaimBusy] = useState(false);
   const [claimMsg, setClaimMsg] = useState<string | null>(null);
   const [claimErr, setClaimErr] = useState<string | null>(null);
@@ -237,18 +259,13 @@ export function PrizePoolPanel({
         setPayoutChain(
           json.me.preferredPayoutChain === "ethereum" ? "ethereum" : "solana"
         );
-        setSolDest((prev) => prev || json.me?.walletAddress || privyWallets.sol);
-        setEthDest((prev) => prev || json.me?.ethWalletAddress || privyWallets.eth);
-      } else {
-        setSolDest((prev) => prev || privyWallets.sol);
-        setEthDest((prev) => prev || privyWallets.eth);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not load prize pool");
     } finally {
       setLoading(false);
     }
-  }, [authenticated, getAccessToken, label, privyWallets.eth, privyWallets.sol, topicKey, topicType]);
+  }, [authenticated, getAccessToken, label, topicKey, topicType]);
 
   useEffect(() => {
     void loadPool();
@@ -281,7 +298,10 @@ export function PrizePoolPanel({
     const credited = j.donation?.amountMicroUsdc
       ? fmtUsdc(j.donation.amountMicroUsdc)
       : "USDC";
-    setDonateMsg(`Verified on-chain! Added ${credited} (${chain === "solana" ? "USDC-SOL" : "USDC-ETH"}) to this prize pool.`);
+    setDonateMsg(
+      `Verified on-chain! Added ${credited} (${chain === "solana" ? "USDC-SOL" : "USDC-ETH"}) to this prize pool.`
+    );
+    setPendingDonateTx(null);
     setManualTxHash("");
     await loadPool();
   }
@@ -290,24 +310,36 @@ export function PrizePoolPanel({
     if (!data) return;
     setDonateErr(null);
     setDonateMsg(null);
-    const micro = parseUsdcMicro(donateAmount);
+    const maxAmount = donateChain === "solana" ? MAX_UINT64 : MAX_UINT256;
+    const micro = parseUsdcMicro(donateAmount, maxAmount);
     if (!micro) {
-      setDonateErr("Enter a valid USDC amount (up to 6 decimals).");
+      setDonateErr("Enter a valid positive USDC amount (up to 6 decimals).");
       return;
     }
 
     setDonateBusy(true);
     try {
       if (donateChain === "solana") {
+        const expectedSolMint =
+          process.env.NEXT_PUBLIC_SOLANA_USDC_MINT?.trim() || MAINNET_SOLANA_USDC_MINT;
+        if (data.pool.solanaUsdcMint !== expectedSolMint) {
+          throw new Error(
+            "Unexpected Solana USDC mint returned by server. Transaction aborted for your safety."
+          );
+        }
+
         const rpcUrl =
           process.env.NEXT_PUBLIC_SOLANA_RPC_URL?.trim() ||
           "https://api.mainnet-beta.solana.com";
-        const connection = new Connection(rpcUrl, "confirmed");
-        const mintPk = new PublicKey(data.pool.solanaUsdcMint);
+        const connection = new Connection(rpcUrl, "finalized");
+        const mintPk = new PublicKey(expectedSolMint);
         const destOwnerPk = new PublicKey(data.pool.solanaDepositOwner);
 
         let payerStr: string | undefined;
         let sig: string;
+        const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash(
+          "finalized"
+        );
 
         if (sendPrivySolanaTransaction && privySolAddress) {
           // Primary path: Privy embedded or Privy-connected Solana wallet
@@ -316,7 +348,11 @@ export function PrizePoolPanel({
           const fromAta = getAssociatedTokenAddressSync(mintPk, payerPk);
           const toAta = getAssociatedTokenAddressSync(mintPk, destOwnerPk, true);
 
-          const tx = new Transaction();
+          const tx = new Transaction({
+            feePayer: payerPk,
+            blockhash,
+            lastValidBlockHeight,
+          });
           const toAtaInfo = await connection.getAccountInfo(toAta);
           if (!toAtaInfo) {
             tx.add(
@@ -324,9 +360,6 @@ export function PrizePoolPanel({
             );
           }
           tx.add(createTransferInstruction(fromAta, toAta, payerPk, micro));
-          const { blockhash } = await connection.getLatestBlockhash("confirmed");
-          tx.recentBlockhash = blockhash;
-          tx.feePayer = payerPk;
 
           sig = await sendPrivySolanaTransaction(tx, connection);
         } else {
@@ -346,7 +379,11 @@ export function PrizePoolPanel({
           const fromAta = getAssociatedTokenAddressSync(mintPk, payerPk);
           const toAta = getAssociatedTokenAddressSync(mintPk, destOwnerPk, true);
 
-          const tx = new Transaction();
+          const tx = new Transaction({
+            feePayer: payerPk,
+            blockhash,
+            lastValidBlockHeight,
+          });
           const toAtaInfo = await connection.getAccountInfo(toAta);
           if (!toAtaInfo) {
             tx.add(
@@ -354,33 +391,60 @@ export function PrizePoolPanel({
             );
           }
           tx.add(createTransferInstruction(fromAta, toAta, payerPk, micro));
-          const { blockhash } = await connection.getLatestBlockhash("confirmed");
-          tx.recentBlockhash = blockhash;
-          tx.feePayer = payerPk;
 
           const sent = await provider.signAndSendTransaction(tx);
           sig = typeof sent === "string" ? sent : sent.signature;
         }
 
-        setDonateMsg(`Sent Solana tx ${sig.slice(0, 12)}… waiting for confirmation…`);
-        await connection.confirmTransaction(sig, "confirmed");
+        // Preserve full tx signature immediately after broadcast
+        setPendingDonateTx({ chain: "solana", txHash: sig });
+        setManualTxHash(sig);
+        setDonateMsg(`Sent Solana tx ${sig} — waiting for finalized confirmation…`);
+        await connection.confirmTransaction(
+          { signature: sig, blockhash, lastValidBlockHeight },
+          "finalized"
+        );
         await verifyAndCreditTx("solana", sig);
       } else {
-        const ethRecipient = data.pool.ethDepositAddress;
+        const ethRecipient = data.pool.ethDepositAddress?.trim() ?? "";
         if (!ethRecipient) {
           throw new Error(
-            "Ethereum USDC vault address is not configured yet (set NEXT_PUBLIC_ETH_PRIZE_TREASURY_ADDRESS)."
+            "Ethereum USDC deposits are not enabled yet. Solana USDC donations are live now."
           );
         }
+        if (!EVM_ADDRESS_RE.test(ethRecipient)) {
+          throw new Error("Invalid Ethereum vault address. Transaction aborted.");
+        }
+        if (!EVM_ADDRESS_RE.test(data.pool.ethUsdcAddress)) {
+          throw new Error("Invalid Ethereum USDC contract address. Transaction aborted.");
+        }
+        if (data.pool.ethChainId !== EXPECTED_ETH_CHAIN_ID) {
+          throw new Error(
+            `Ethereum network mismatch (server chain ID ${data.pool.ethChainId}, expected ${EXPECTED_ETH_CHAIN_ID}). Transaction aborted.`
+          );
+        }
+        const expectedEthUsdc =
+          EXPECTED_ETH_CHAIN_ID === 1
+            ? MAINNET_ETH_USDC_ADDRESS
+            : (
+                process.env.NEXT_PUBLIC_ETH_USDC_ADDRESS?.trim() ||
+                MAINNET_ETH_USDC_ADDRESS
+              ).toLowerCase();
+        if (data.pool.ethUsdcAddress.toLowerCase() !== expectedEthUsdc) {
+          throw new Error(
+            "Unexpected Ethereum USDC contract address returned by server. Transaction aborted for your safety."
+          );
+        }
+
         const calldata = encodeErc20Transfer(ethRecipient, micro) as `0x${string}`;
         let txHash: string;
 
         if (sendPrivyEthTransaction && privyEthAddress) {
           // Primary path: Privy embedded or Privy-connected Ethereum wallet
           txHash = await sendPrivyEthTransaction({
-            to: data.pool.ethUsdcAddress as `0x${string}`,
+            to: expectedEthUsdc as `0x${string}`,
             data: calldata,
-            chainId: data.pool.ethChainId,
+            chainId: EXPECTED_ETH_CHAIN_ID,
           });
         } else {
           // Fallback: direct injected EVM wallet (MetaMask / Coinbase / Rainbow)
@@ -394,16 +458,40 @@ export function PrizePoolPanel({
             method: "eth_requestAccounts",
           })) as string[];
           const from = accounts?.[0];
-          if (!from) throw new Error("Could not connect Ethereum wallet.");
+          if (!from || !EVM_ADDRESS_RE.test(from)) {
+            throw new Error("Could not connect a valid Ethereum wallet.");
+          }
 
-          const targetChainHex = `0x${data.pool.ethChainId.toString(16)}`;
-          try {
-            await eth.request({
-              method: "wallet_switchEthereumChain",
-              params: [{ chainId: targetChainHex }],
-            });
-          } catch {
-            // User may already be on target chain or handle switch manually
+          const targetChainHex = `0x${EXPECTED_ETH_CHAIN_ID.toString(16)}`;
+          const readInjectedChainId = async (): Promise<number> => {
+            const chainHex = (await eth.request({ method: "eth_chainId" })) as string;
+            const parsed = Number.parseInt(String(chainHex), 16);
+            return Number.isFinite(parsed) ? parsed : -1;
+          };
+
+          let activeChainId = await readInjectedChainId();
+          if (activeChainId !== EXPECTED_ETH_CHAIN_ID) {
+            try {
+              await eth.request({
+                method: "wallet_switchEthereumChain",
+                params: [{ chainId: targetChainHex }],
+              });
+            } catch (switchErr) {
+              const reason =
+                switchErr instanceof Error
+                  ? switchErr.message
+                  : "Network switch was rejected.";
+              throw new Error(
+                `Please switch your Ethereum wallet to chain ID ${EXPECTED_ETH_CHAIN_ID} before sending (${reason}).`
+              );
+            }
+            activeChainId = await readInjectedChainId();
+          }
+
+          if (activeChainId !== EXPECTED_ETH_CHAIN_ID) {
+            throw new Error(
+              `Wallet is on the wrong Ethereum network (detected chain ID ${activeChainId}, expected ${EXPECTED_ETH_CHAIN_ID}). Transaction aborted.`
+            );
           }
 
           txHash = (await eth.request({
@@ -411,7 +499,7 @@ export function PrizePoolPanel({
             params: [
               {
                 from,
-                to: data.pool.ethUsdcAddress,
+                to: expectedEthUsdc,
                 data: calldata,
                 value: "0x0",
               },
@@ -419,14 +507,31 @@ export function PrizePoolPanel({
           })) as string;
         }
 
+        // Preserve full tx hash immediately after broadcast
+        setPendingDonateTx({ chain: "ethereum", txHash });
+        setManualTxHash(txHash);
         setDonateMsg(
-          `Submitted Ethereum tx ${txHash.slice(0, 14)}… verifying on-chain receipt…`
+          `Submitted Ethereum tx ${txHash} — waiting for confirmations before verifying…`
         );
         await new Promise((r) => setTimeout(r, 4000));
         await verifyAndCreditTx("ethereum", txHash);
       }
     } catch (err) {
       setDonateErr(err instanceof Error ? err.message : "Donation failed.");
+    } finally {
+      setDonateBusy(false);
+    }
+  }
+
+  async function handleRetryPendingDonate() {
+    if (!pendingDonateTx || donateBusy) return;
+    setDonateErr(null);
+    setDonateMsg(null);
+    setDonateBusy(true);
+    try {
+      await verifyAndCreditTx(pendingDonateTx.chain, pendingDonateTx.txHash);
+    } catch (err) {
+      setDonateErr(err instanceof Error ? err.message : "Verification failed.");
     } finally {
       setDonateBusy(false);
     }
@@ -457,17 +562,26 @@ export function PrizePoolPanel({
     try {
       const token = await getAccessToken();
       if (!token) throw new Error("Sign in required.");
+      // Only send Privy-connected wallets for server-side ownership verification
+      const bodyPayload: {
+        preferredPayoutChain: PayoutChain;
+        walletAddress?: string;
+        ethWalletAddress?: string;
+      } = { preferredPayoutChain: payoutChain };
+      if (privyWallets.sol && !data?.me?.walletAddress) {
+        bodyPayload.walletAddress = privyWallets.sol;
+      }
+      if (privyWallets.eth && !data?.me?.ethWalletAddress) {
+        bodyPayload.ethWalletAddress = privyWallets.eth;
+      }
+
       const res = await fetch("/api/me/payout-preference", {
         method: "PATCH",
         headers: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({
-          preferredPayoutChain: payoutChain,
-          ...(solDest.trim() ? { walletAddress: solDest.trim() } : {}),
-          ...(ethDest.trim() ? { ethWalletAddress: ethDest.trim() } : {}),
-        }),
+        body: JSON.stringify(bodyPayload),
       });
       const j = (await res.json().catch(() => ({}))) as { error?: string };
       if (!res.ok) throw new Error(j.error || "Could not save payout preference.");
@@ -490,13 +604,18 @@ export function PrizePoolPanel({
     if (!data) return;
     setClaimErr(null);
     setClaimMsg(null);
-    const dest = payoutChain === "ethereum" ? ethDest.trim() : solDest.trim();
-    if (!dest) {
+
+    const verifiedDest =
+      payoutChain === "ethereum"
+        ? data.me?.ethWalletAddress?.trim() || ""
+        : data.me?.walletAddress?.trim() || "";
+    if (!verifiedDest) {
       setClaimErr(
-        `Enter your ${payoutChain === "ethereum" ? "Ethereum (0x...)" : "Solana"} wallet address first.`
+        `Link and verify your ${payoutChain === "ethereum" ? "Ethereum (0x...)" : "Solana"} wallet via Privy first before claiming rewards.`
       );
       return;
     }
+
     setClaimBusy(true);
     try {
       const token = await getAccessToken();
@@ -509,7 +628,7 @@ export function PrizePoolPanel({
         },
         body: JSON.stringify({
           chain: payoutChain,
-          destinationAddress: dest,
+          destinationAddress: verifiedDest,
           poolId: data.pool.id,
         }),
       });
@@ -577,6 +696,19 @@ export function PrizePoolPanel({
     pool.dailyDistributionBps % 100 === 0 ? 0 : 2
   );
   const myPoolAccrued = BigInt(me?.poolAccruedMicroUsdc ?? "0");
+  const myPoolOnchainClaimable = BigInt(me?.poolOnchainClaimableMicroUsdc ?? "0");
+  const verifiedDestForChain =
+    payoutChain === "ethereum"
+      ? me?.ethWalletAddress?.trim() || ""
+      : me?.walletAddress?.trim() || "";
+  const unlinkedPrivyWalletForChain =
+    payoutChain === "ethereum"
+      ? !me?.ethWalletAddress && privyWallets.eth
+        ? privyWallets.eth
+        : ""
+      : !me?.walletAddress && privyWallets.sol
+        ? privyWallets.sol
+        : "";
 
   return (
     <div className={wrapperClass}>
@@ -785,7 +917,7 @@ export function PrizePoolPanel({
                 </>
               ) : (
                 <span className="text-amber-700">
-                  Ethereum USDC treasury vault address not configured yet (set NEXT_PUBLIC_ETH_PRIZE_TREASURY_ADDRESS). Solana USDC donations are live now!
+                  Ethereum USDC deposits are not enabled yet. Solana USDC donations are live now!
                 </span>
               )}
             </p>
@@ -813,10 +945,45 @@ export function PrizePoolPanel({
           </div>
 
           {donateMsg && (
-            <p className="mt-2 font-semibold text-emerald-700">{donateMsg}</p>
+            <p className="mt-2 break-all font-semibold text-emerald-700">{donateMsg}</p>
           )}
           {donateErr && (
             <p className="mt-2 font-semibold text-red-700">{donateErr}</p>
+          )}
+          {pendingDonateTx && (
+            <div className="mt-2 rounded border border-amber-500 bg-amber-50 p-2.5 text-[11px] text-zinc-900">
+              <p className="font-bold text-amber-900">
+                Submitted {pendingDonateTx.chain === "solana" ? "Solana" : "Ethereum"} transaction
+                hash (save or retry verification):
+              </p>
+              <code className="mt-1 block break-all rounded bg-white p-1 font-mono text-[11px]">
+                {pendingDonateTx.txHash}
+              </code>
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={donateBusy}
+                  onClick={() => void handleRetryPendingDonate()}
+                  className="cursor-pointer rounded border border-zinc-900 bg-emerald-600 px-2.5 py-1 font-bold text-white hover:bg-emerald-700 disabled:opacity-50"
+                >
+                  {donateBusy ? "Verifying…" : "Retry Verification"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard
+                      ?.writeText(pendingDonateTx.txHash)
+                      .then(() => {
+                        setCopiedTx(true);
+                        setTimeout(() => setCopiedTx(false), 2000);
+                      });
+                  }}
+                  className="cursor-pointer rounded border border-zinc-900 bg-white px-2.5 py-1 font-bold text-zinc-900 hover:bg-zinc-100"
+                >
+                  {copiedTx ? "Copied!" : "Copy Tx Hash"}
+                </button>
+              </div>
+            </div>
           )}
 
           {recentDonations.length > 0 && (
@@ -949,6 +1116,13 @@ export function PrizePoolPanel({
                       </span>
                     ) : null}
                   </p>
+                  {myPoolOnchainClaimable > BigInt(0) && (
+                    <p className="mt-0.5 text-[11px] font-semibold text-indigo-700">
+                      On-chain Multi-Splitter balance: {fmtUsdc(myPoolOnchainClaimable)} USDC
+                      (claimable directly from the on-chain splitter vault; separate from off-chain
+                      accrued claims).
+                    </p>
+                  )}
                   <p className="text-[11px] text-zinc-500">
                     {me?.myRank
                       ? `Currently ranked #${me.myRank} in Top ${pool.topN} on this thread.`
@@ -984,32 +1158,38 @@ export function PrizePoolPanel({
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                <input
-                  type="text"
-                  value={payoutChain === "ethereum" ? ethDest : solDest}
-                  onChange={(e) =>
-                    payoutChain === "ethereum"
-                      ? setEthDest(e.target.value)
-                      : setSolDest(e.target.value)
-                  }
-                  placeholder={
-                    payoutChain === "ethereum"
-                      ? "Your Ethereum 0x... wallet address"
-                      : "Your Solana wallet address"
-                  }
-                  className="min-w-[260px] flex-1 rounded border-2 border-zinc-900 px-2.5 py-1 font-mono text-[11px] text-zinc-900"
-                />
+                {verifiedDestForChain ? (
+                  <div className="min-w-[260px] flex-1 rounded border-2 border-zinc-900 bg-zinc-50 px-2.5 py-1 font-mono text-[11px] text-zinc-900">
+                    <span className="mr-1.5 font-sans font-bold text-emerald-700">
+                      Verified:
+                    </span>
+                    <span className="break-all">{verifiedDestForChain}</span>
+                  </div>
+                ) : unlinkedPrivyWalletForChain ? (
+                  <div className="min-w-[260px] flex-1 rounded border-2 border-amber-600 bg-amber-50 px-2.5 py-1 text-[11px] text-amber-950">
+                    Privy wallet detected (
+                    <span className="font-mono">{unlinkedPrivyWalletForChain}</span>) — click{" "}
+                    <strong>Link &amp; Save Preference</strong> to verify it for payouts.
+                  </div>
+                ) : (
+                  <div className="min-w-[260px] flex-1 rounded border-2 border-amber-600 bg-amber-50 px-2.5 py-1 text-[11px] text-amber-950">
+                    No verified {payoutChain === "ethereum" ? "Ethereum" : "Solana"} wallet linked
+                    to your account yet. Connect and verify a{" "}
+                    {payoutChain === "ethereum" ? "Ethereum" : "Solana"} wallet in Privy to receive
+                    payouts.
+                  </div>
+                )}
                 <button
                   type="button"
                   disabled={claimBusy}
                   onClick={handleSavePayoutPref}
                   className="cursor-pointer border-2 border-zinc-900 bg-white px-3 py-1 font-bold text-zinc-900 hover:bg-zinc-100 disabled:opacity-50"
                 >
-                  Save Preference
+                  {unlinkedPrivyWalletForChain ? "Link & Save Preference" : "Save Preference"}
                 </button>
                 <button
                   type="button"
-                  disabled={claimBusy || myPoolAccrued <= BigInt(0)}
+                  disabled={claimBusy || myPoolAccrued <= BigInt(0) || !verifiedDestForChain}
                   onClick={handleClaim}
                   className="cursor-pointer border-2 border-zinc-900 bg-emerald-600 px-3 py-1 font-black text-white hover:bg-emerald-700 disabled:opacity-50"
                 >

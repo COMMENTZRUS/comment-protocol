@@ -517,13 +517,14 @@ model PrizePool {
 
   @@unique([topicType, topicKey])
   @@index([topicType])
+  @@index([solanaBalanceMicroUsdc, ethBalanceMicroUsdc])
 }
 
 /// Verified USDC deposit (Solana SPL or Ethereum ERC-20) funding a prize pool.
 model PrizePoolDonation {
   id              String    @id @default(cuid())
   poolId          String
-  pool            PrizePool @relation(fields: [poolId], references: [id], onDelete: Cascade)
+  pool            PrizePool @relation(fields: [poolId], references: [id], onDelete: Restrict)
   userId          String?
   user            User?     @relation(fields: [userId], references: [id], onDelete: SetNull)
   /// "solana" | "ethereum"
@@ -542,7 +543,7 @@ model PrizePoolDonation {
 model PrizePoolDistribution {
   id                   String             @id @default(cuid())
   poolId               String
-  pool                 PrizePool          @relation(fields: [poolId], references: [id], onDelete: Cascade)
+  pool                 PrizePool          @relation(fields: [poolId], references: [id], onDelete: Restrict)
   /// UTC YYYY-MM-DD epoch key preventing duplicate daily distributions.
   epochDate            String
   poolBalanceMicroUsdc BigInt
@@ -552,6 +553,7 @@ model PrizePoolDistribution {
   recipientCount       Int
   solanaTxSig          String?
   ethTxHash            String?
+  /// "processing" | "completed" | "failed"
   status               String             @default("completed")
   createdAt            DateTime           @default(now())
   earnings             PrizePoolEarning[]
@@ -564,18 +566,18 @@ model PrizePoolDistribution {
 model PrizePoolEarning {
   id              String                @id @default(cuid())
   distributionId  String
-  distribution    PrizePoolDistribution @relation(fields: [distributionId], references: [id], onDelete: Cascade)
+  distribution    PrizePoolDistribution @relation(fields: [distributionId], references: [id], onDelete: Restrict)
   poolId          String
-  pool            PrizePool             @relation(fields: [poolId], references: [id], onDelete: Cascade)
+  pool            PrizePool             @relation(fields: [poolId], references: [id], onDelete: Restrict)
   userId          String
-  user            User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user            User                  @relation(fields: [userId], references: [id], onDelete: Restrict)
   rank            Int
   scoreWeight     Int
   amountMicroUsdc BigInt
   /// User's chosen payout chain ("solana" | "ethereum") at claim or distribution time.
   payoutChain     String                @default("solana")
   payoutAddress   String?
-  /// "accrued" | "claiming" | "claimed"
+  /// "accrued" | "claiming" | "broadcast" | "claimed" | "onchain_claimable"
   status          String                @default("accrued")
   claimTxHash     String?
   claimedAt       DateTime?

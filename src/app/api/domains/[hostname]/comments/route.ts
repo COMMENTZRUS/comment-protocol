@@ -5,6 +5,7 @@ import { bumpDomainCommentCount } from "@/lib/redis";
 import { buildCommentTree } from "@/lib/comments";
 import { normalizePageUrl } from "@/lib/page-url";
 import { isThreadRef, normalizeCorrelationId } from "@/lib/ecosystem-contracts";
+import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 
 function normalizeHostname(raw: string): string | null {
   try {
@@ -75,6 +76,11 @@ export async function POST(
   req: NextRequest,
   context: { params: Promise<{ hostname: string }> }
 ) {
+  const ipRl = await checkRateLimit(`comments:domain:ip:${getClientIp(req)}`, 30, 60);
+  if (!ipRl.allowed) {
+    return rateLimitResponse(ipRl.retryAfterSeconds);
+  }
+
   const { hostname: raw } = await context.params;
   const hostname = normalizeHostname(raw);
   if (!hostname) {
@@ -83,6 +89,11 @@ export async function POST(
   const authedUser = await getAuthedDbUser(req.headers.get("authorization"));
   if (!authedUser) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+
+  const userRl = await checkRateLimit(`comments:domain:user:${authedUser.id}`, 15, 60);
+  if (!userRl.allowed) {
+    return rateLimitResponse(userRl.retryAfterSeconds);
   }
 
   let body: unknown;

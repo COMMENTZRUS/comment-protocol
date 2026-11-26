@@ -5,7 +5,10 @@ import { requireProtocolAdmin } from "@/lib/protocol/admin-auth";
 import { isValidSolanaPubkey } from "@/lib/protocol/signature";
 
 export async function OPTIONS(req: NextRequest) {
-  return new NextResponse(null, { status: 204, headers: v1CorsHeaders(req.headers.get("origin")) });
+  return new NextResponse(null, {
+    status: 204,
+    headers: v1CorsHeaders(req.headers.get("origin"), "GET, OPTIONS"),
+  });
 }
 
 export async function GET(req: NextRequest) {
@@ -14,7 +17,11 @@ export async function GET(req: NextRequest) {
   const targetHash = req.nextUrl.searchParams.get("targetHash")?.trim();
 
   if (!targetHash || !/^[a-f0-9]{64}$/.test(targetHash)) {
-    return withV1Cors(NextResponse.json({ error: "Invalid targetHash" }, { status: 400 }), origin);
+    return withV1Cors(
+      NextResponse.json({ error: "Invalid targetHash" }, { status: 400 }),
+      origin,
+      "GET, OPTIONS",
+    );
   }
 
   const gate = await getThreadGate(appId, targetHash);
@@ -33,15 +40,15 @@ export async function GET(req: NextRequest) {
         : null,
     }),
     origin,
+    "GET, OPTIONS",
   );
 }
 
-/** Admin — configure reputation/token gates (latent, no mod UI). */
+/** Admin — configure reputation/token gates (same-origin only; latent, no mod UI). */
 export async function POST(req: NextRequest) {
-  const origin = req.headers.get("origin");
   const admin = await requireProtocolAdmin(req.headers.get("authorization"));
   if (!admin) {
-    return withV1Cors(NextResponse.json({ error: "Forbidden" }, { status: 403 }), origin);
+    return NextResponse.json({ error: "Forbidden" }, { status: 403 });
   }
 
   const body = (await req.json().catch(() => null)) as {
@@ -57,11 +64,11 @@ export async function POST(req: NextRequest) {
   const appId = body?.appId?.trim() ?? "topnews";
   const targetHash = body?.targetHash?.trim();
   if (!targetHash || !/^[a-f0-9]{64}$/.test(targetHash)) {
-    return withV1Cors(NextResponse.json({ error: "Invalid targetHash" }, { status: 400 }), origin);
+    return NextResponse.json({ error: "Invalid targetHash" }, { status: 400 });
   }
 
   if (body?.requiredTokenMint && !isValidSolanaPubkey(body.requiredTokenMint)) {
-    return withV1Cors(NextResponse.json({ error: "Invalid token mint" }, { status: 400 }), origin);
+    return NextResponse.json({ error: "Invalid token mint" }, { status: 400 });
   }
 
   const minHumanityTier = body?.minHumanityTier ?? 0;
@@ -71,9 +78,9 @@ export async function POST(req: NextRequest) {
     !Number.isInteger(minHumanityTier) ||
     minHumanityTier < 0
   ) {
-    return withV1Cors(
-      NextResponse.json({ error: "minHumanityTier must be a non-negative integer" }, { status: 400 }),
-      origin,
+    return NextResponse.json(
+      { error: "minHumanityTier must be a non-negative integer" },
+      { status: 400 },
     );
   }
 
@@ -84,9 +91,9 @@ export async function POST(req: NextRequest) {
     !Number.isInteger(minReputation) ||
     minReputation < 0
   ) {
-    return withV1Cors(
-      NextResponse.json({ error: "minReputation must be a non-negative integer" }, { status: 400 }),
-      origin,
+    return NextResponse.json(
+      { error: "minReputation must be a non-negative integer" },
+      { status: 400 },
     );
   }
 
@@ -97,10 +104,7 @@ export async function POST(req: NextRequest) {
     body.minTokenBalance !== ""
   ) {
     if (typeof body.minTokenBalance !== "string" && typeof body.minTokenBalance !== "number") {
-      return withV1Cors(
-        NextResponse.json({ error: "Invalid minTokenBalance" }, { status: 400 }),
-        origin,
-      );
+      return NextResponse.json({ error: "Invalid minTokenBalance" }, { status: 400 });
     }
     try {
       const raw =
@@ -109,15 +113,12 @@ export async function POST(req: NextRequest) {
           : body.minTokenBalance;
       minTokenBalance = BigInt(raw);
     } catch {
-      return withV1Cors(
-        NextResponse.json({ error: "Invalid minTokenBalance" }, { status: 400 }),
-        origin,
-      );
+      return NextResponse.json({ error: "Invalid minTokenBalance" }, { status: 400 });
     }
     if (minTokenBalance < BigInt(0)) {
-      return withV1Cors(
-        NextResponse.json({ error: "minTokenBalance must be non-negative" }, { status: 400 }),
-        origin,
+      return NextResponse.json(
+        { error: "minTokenBalance must be non-negative" },
+        { status: 400 },
       );
     }
   }
@@ -132,13 +133,10 @@ export async function POST(req: NextRequest) {
     enabled: body?.enabled ?? true,
   });
 
-  return withV1Cors(
-    NextResponse.json({
-      gate: {
-        ...gate,
-        minTokenBalance: gate.minTokenBalance?.toString() ?? null,
-      },
-    }),
-    origin,
-  );
+  return NextResponse.json({
+    gate: {
+      ...gate,
+      minTokenBalance: gate.minTokenBalance?.toString() ?? null,
+    },
+  });
 }

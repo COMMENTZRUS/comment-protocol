@@ -3,6 +3,7 @@ import { getAuthedDbUser } from "@/lib/auth-user";
 import { prisma } from "@/lib/prisma";
 import { isValidUsername, normalizeUsername } from "@/lib/username";
 import { getEarnedBadges } from "@/lib/badges";
+import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 
 export async function GET(req: NextRequest) {
   const user = await getAuthedDbUser(req.headers.get("authorization"));
@@ -18,9 +19,19 @@ export async function GET(req: NextRequest) {
 }
 
 export async function PATCH(req: NextRequest) {
+  const ipRl = await checkRateLimit(`me:patch:ip:${getClientIp(req)}`, 20, 60);
+  if (!ipRl.allowed) {
+    return rateLimitResponse(ipRl.retryAfterSeconds);
+  }
+
   const user = await getAuthedDbUser(req.headers.get("authorization"));
   if (!user) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+
+  const userRl = await checkRateLimit(`me:patch:user:${user.id}`, 10, 60);
+  if (!userRl.allowed) {
+    return rateLimitResponse(userRl.retryAfterSeconds);
   }
 
   let body: unknown;

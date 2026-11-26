@@ -3,6 +3,7 @@ import { getAuthedDbUser } from "@/lib/auth-user";
 import { verifyPrivyUserOwnsSolanaWallet } from "@/lib/privy";
 import { withV1Cors, v1CorsHeaders } from "@/lib/protocol/cors";
 import { isValidSolanaPubkey } from "@/lib/protocol/signature";
+import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 import {
   confirmCommentTip,
   isValidSolanaSignature,
@@ -14,7 +15,7 @@ import {
 export async function OPTIONS(req: NextRequest) {
   return new NextResponse(null, {
     status: 204,
-    headers: v1CorsHeaders(req.headers.get("origin")),
+    headers: v1CorsHeaders(req.headers.get("origin"), "POST, OPTIONS"),
   });
 }
 
@@ -23,6 +24,11 @@ export async function POST(
   context: { params: Promise<{ id: string }> },
 ) {
   const origin = req.headers.get("origin");
+  const ipRl = await checkRateLimit(`v1:tip:prepare:ip:${getClientIp(req)}`, 20, 60);
+  if (!ipRl.allowed) {
+    return withV1Cors(rateLimitResponse(ipRl.retryAfterSeconds), origin, "POST, OPTIONS");
+  }
+
   const { id: commentId } = await context.params;
   const body = (await req.json().catch(() => null)) as {
     fromWallet?: string;
@@ -42,6 +48,11 @@ export async function POST(
     const user = await getAuthedDbUser(req.headers.get("authorization"));
     if (!user) {
       return withV1Cors(NextResponse.json({ error: "Unauthorized" }, { status: 401 }), origin);
+    }
+
+    const userRl = await checkRateLimit(`v1:tip:confirm:user:${user.id}`, 20, 60);
+    if (!userRl.allowed) {
+      return withV1Cors(rateLimitResponse(userRl.retryAfterSeconds), origin, "POST, OPTIONS");
     }
 
     const ownsWallet =

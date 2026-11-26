@@ -36,6 +36,7 @@ contract Beneficiary is EIP712, IBeneficiary, Nonces {
         bytes32 r,
         bytes32 s
     ) public {
+        require(user != address(0), "SetBeneficiary: zero user");
         require(block.timestamp < deadline, "expired");
         bytes32 structHash = keccak256(abi.encode(_SETBENEFICIARY_TYPEHASH, user, beneficiary_, deadline, _useNonce(user)));
         bytes32 hash = _hashTypedDataV4(structHash);

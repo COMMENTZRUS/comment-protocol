@@ -13,19 +13,7 @@ function pctFromBps(bps: number) {
 function schemaMissingMessage() {
   return (
     <div className="card card-warn text-center">
-      Database tables are missing (Prisma{" "}
-      <code className="rounded bg-amber-200/80 px-1 font-mono">P2021</code>). Apply the
-      schema, then redeploy:
-      <span className="mt-3 block font-mono text-xs">npx prisma migrate deploy</span>
-      <span className="mt-2 block text-xs opacity-90">
-        Best: set <code className="rounded bg-amber-200/60 px-1">DATABASE_URL</code> and run
-        the command locally or let Vercel build run it. If you already ran the SQL in Neon,
-        mark it applied with{" "}
-        <code className="rounded bg-amber-200/60 px-1 text-[10px] sm:text-xs">
-          npx prisma migrate resolve --applied 20260404140000_init
-        </code>
-        .
-      </span>
+      The domain directory is temporarily unavailable while the service initializes. Please check back shortly.
     </div>
   );
 }
@@ -59,6 +47,7 @@ export async function DomainTable() {
       .catch(() => []);
   } catch (e) {
     if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === "P2021") {
+      console.error("[DomainTable] Database tables missing (P2021)");
       return schemaMissingMessage();
     }
     throw e;
@@ -68,12 +57,7 @@ export async function DomainTable() {
     return (
       <div className="card text-center">
         <p className="info-text">
-          No domains yet. Run{" "}
-          <code className="rounded bg-zinc-100 px-1 font-mono text-xs">
-            npx prisma migrate deploy
-          </code>{" "}
-          then{" "}
-          <code className="rounded bg-zinc-100 px-1 font-mono text-xs">npm run db:seed</code>.
+          No domains listed yet. Mint the first domain above to start a discussion.
         </p>
       </div>
     );

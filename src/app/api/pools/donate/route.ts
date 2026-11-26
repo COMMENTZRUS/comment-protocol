@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { getAuthedDbUser } from "@/lib/auth-user";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
@@ -9,18 +10,18 @@ import {
   getEthPrizeTreasuryAddress,
   getSolanaPrizeTreasuryAddress,
   isValidPayoutChain,
+  isValidSolanaSignature,
   isValidTopicType,
-  normalizeTopicKey,
+  normalizeEthTxHash,
+  parseTopicKey,
+  sanitizePoolLabel,
   SOLANA_USDC_MINT,
 } from "@/lib/prize-pools/config";
 import {
   verifyEthUsdcDeposit,
   verifySolanaUsdcDeposit,
 } from "@/lib/prize-pools/verify-usdc";
-import {
-  ensurePrizePool,
-  recordVerifiedDonation,
-} from "@/lib/prize-pools/service";
+import { recordVerifiedDonation } from "@/lib/prize-pools/service";
 
 export async function POST(req: NextRequest) {
   const rl = await checkRateLimit(`pool-donate:${getClientIp(req)}`, 20, 60);
@@ -41,15 +42,16 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Invalid JSON body." }, { status: 400 });
   }
 
-  const rawType = (body.topicType ?? "").trim().toLowerCase();
-  const rawKey = (body.topicKey ?? "").trim();
-  const rawChain = (body.chain ?? "").trim().toLowerCase();
-  const txHash = (body.txHash ?? "").trim();
+  const rawType = typeof body.topicType === "string" ? body.topicType.trim().toLowerCase() : "";
+  const rawKey = typeof body.topicKey === "string" ? body.topicKey.trim() : "";
+  const rawChain = typeof body.chain === "string" ? body.chain.trim().toLowerCase() : "";
+  const rawTxHash = typeof body.txHash === "string" ? body.txHash.trim() : "";
 
   if (!isValidTopicType(rawType)) {
     return NextResponse.json({ error: "Invalid topicType." }, { status: 400 });
   }
-  if (!rawKey || rawKey.length > 256) {
+  const topicKey = parseTopicKey(rawType, rawKey);
+  if (!topicKey) {
     return NextResponse.json({ error: "Invalid topicKey." }, { status: 400 });
   }
   if (!isValidPayoutChain(rawChain)) {
@@ -58,12 +60,30 @@ export async function POST(req: NextRequest) {
       { status: 400 }
     );
   }
-  if (!txHash || txHash.length > 140) {
-    return NextResponse.json({ error: "Missing or invalid txHash." }, { status: 400 });
+
+  // Canonicalize & strictly validate txHash before any DB query (PB-01)
+  let canonicalTxHash: string;
+  if (rawChain === "ethereum") {
+    const normalized = normalizeEthTxHash(rawTxHash);
+    if (!normalized) {
+      return NextResponse.json(
+        { error: "Invalid Ethereum transaction hash format." },
+        { status: 400 }
+      );
+    }
+    canonicalTxHash = normalized;
+  } else {
+    if (!isValidSolanaSignature(rawTxHash)) {
+      return NextResponse.json(
+        { error: "Invalid Solana transaction signature format." },
+        { status: 400 }
+      );
+    }
+    canonicalTxHash = rawTxHash;
   }
 
   const existingTx = await prisma.prizePoolDonation.findUnique({
-    where: { txHash },
+    where: { txHash: canonicalTxHash },
     select: { id: true },
   });
   if (existingTx) {
@@ -73,37 +93,43 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const topicKey = normalizeTopicKey(rawType, rawKey);
-  const pool = await ensurePrizePool(rawType, topicKey, body.label);
+  const sanitizedLabel = sanitizePoolLabel(body.label, topicKey);
 
-  // Verify USDC transfer strictly on-chain before crediting the prize pool
+  // Read-only lookup BEFORE on-chain verification so unverified requests cannot create PrizePool rows
+  const existingPool = await prisma.prizePool.findUnique({
+    where: { topicType_topicKey: { topicType: rawType, topicKey } },
+    select: {
+      solanaReserveAddress: true,
+      ethVaultAddress: true,
+    },
+  });
+
+  // Verify USDC transfer strictly on-chain before creating/crediting the prize pool
   let verified;
   if (rawChain === "solana") {
     const derivedSol = deriveSolanaPoolAddresses(rawType, topicKey);
     const expectedOwner =
-      pool.solanaReserveAddress ||
+      existingPool?.solanaReserveAddress ||
       derivedSol.reserveAuthorityPda ||
       getSolanaPrizeTreasuryAddress();
     verified = await verifySolanaUsdcDeposit({
-      txSignature: txHash,
+      txSignature: canonicalTxHash,
       expectedRecipientOwner: expectedOwner,
       expectedRecipientAta: derivedSol.reserveUsdcAta,
       usdcMint: SOLANA_USDC_MINT,
+      expectedPoolMemo: `comment-protocol:pool:${rawType}:${topicKey}`,
     });
   } else {
     const expectedEthRecipient =
-      pool.ethVaultAddress || getEthPrizeTreasuryAddress();
+      existingPool?.ethVaultAddress || getEthPrizeTreasuryAddress();
     if (!expectedEthRecipient) {
       return NextResponse.json(
-        {
-          error:
-            "Ethereum USDC treasury address is not configured yet (NEXT_PUBLIC_ETH_PRIZE_TREASURY_ADDRESS).",
-        },
+        { error: "Ethereum USDC donations are not enabled yet." },
         { status: 503 }
       );
     }
     verified = await verifyEthUsdcDeposit({
-      txHash,
+      txHash: canonicalTxHash,
       expectedRecipientAddress: expectedEthRecipient,
       usdcContract: ETH_USDC_ADDRESS,
       chainId: ETH_PRIZE_CHAIN_ID,
@@ -122,9 +148,9 @@ export async function POST(req: NextRequest) {
     const { donation, pool: updatedPool } = await recordVerifiedDonation({
       topicType: rawType,
       topicKey,
-      label: body.label,
+      label: sanitizedLabel,
       chain: rawChain,
-      txHash,
+      txHash: verified.normalizedTxHash,
       donorAddress: verified.donorAddress,
       amountMicroUsdc: verified.amountMicroUsdc,
       userId: user?.id ?? null,
@@ -151,6 +177,15 @@ export async function POST(req: NextRequest) {
       },
     });
   } catch (err) {
+    if (
+      err instanceof Prisma.PrismaClientKnownRequestError &&
+      err.code === "P2002"
+    ) {
+      return NextResponse.json(
+        { error: "This transaction has already been credited to a prize pool." },
+        { status: 409 }
+      );
+    }
     console.error("[api/pools/donate] error:", err);
     return NextResponse.json(
       { error: "Failed to record verified donation." },

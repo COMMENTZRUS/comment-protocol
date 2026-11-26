@@ -1,7 +1,6 @@
 import { Prisma } from "@prisma/client";
 import { NextRequest, NextResponse } from "next/server";
 import { requireProtocolAdmin } from "@/lib/protocol/admin-auth";
-import { withV1Cors, v1CorsHeaders } from "@/lib/protocol/cors";
 import { prisma } from "@/lib/prisma";
 
 const MAX_NOTE_LENGTH = 1000;
@@ -17,46 +16,41 @@ function parseModerationAction(raw: unknown): ModerationAction | null {
   return null;
 }
 
-export async function OPTIONS(req: NextRequest) {
-  return new NextResponse(null, { status: 204, headers: v1CorsHeaders(req.headers.get("origin")) });
-}
-
 export async function POST(req: NextRequest) {
-  const origin = req.headers.get("origin");
   const admin = await requireProtocolAdmin(req.headers.get("authorization"));
   if (!admin) {
-    return withV1Cors(NextResponse.json({ error: "Forbidden" }, { status: 403 }), origin);
+    return NextResponse.json({ error: "Forbidden" }, { status: 403 });
   }
 
   let body: unknown;
   try {
     body = await req.json();
   } catch {
-    return withV1Cors(NextResponse.json({ error: "Invalid JSON" }, { status: 400 }), origin);
+    return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
   }
 
   const payload = body && typeof body === "object" ? (body as Record<string, unknown>) : {};
   const commentId = typeof payload.commentId === "string" ? payload.commentId.trim() : "";
   if (!commentId) {
-    return withV1Cors(NextResponse.json({ error: "commentId required" }, { status: 400 }), origin);
+    return NextResponse.json({ error: "commentId required" }, { status: 400 });
   }
 
   const action = parseModerationAction(payload.action);
   if (!action) {
-    return withV1Cors(
-      NextResponse.json({ error: "Invalid action; must be hide, unhide, or warn" }, { status: 400 }),
-      origin,
+    return NextResponse.json(
+      { error: "Invalid action; must be hide, unhide, or warn" },
+      { status: 400 },
     );
   }
 
   if (payload.note !== undefined && typeof payload.note !== "string") {
-    return withV1Cors(NextResponse.json({ error: "note must be a string" }, { status: 400 }), origin);
+    return NextResponse.json({ error: "note must be a string" }, { status: 400 });
   }
   const note = typeof payload.note === "string" ? payload.note.trim() : undefined;
   if (note && note.length > MAX_NOTE_LENGTH) {
-    return withV1Cors(
-      NextResponse.json({ error: `note must be at most ${MAX_NOTE_LENGTH} characters` }, { status: 400 }),
-      origin,
+    return NextResponse.json(
+      { error: `note must be at most ${MAX_NOTE_LENGTH} characters` },
+      { status: 400 },
     );
   }
 
@@ -71,7 +65,7 @@ export async function POST(req: NextRequest) {
       },
     });
     if (!existing) {
-      return withV1Cors(NextResponse.json({ error: "Comment not found" }, { status: 404 }), origin);
+      return NextResponse.json({ error: "Comment not found" }, { status: 404 });
     }
 
     if (action === "hide") {
@@ -106,10 +100,10 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    return withV1Cors(NextResponse.json({ ok: true }), origin);
+    return NextResponse.json({ ok: true });
   } catch (err) {
     if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2025") {
-      return withV1Cors(NextResponse.json({ error: "Comment not found" }, { status: 404 }), origin);
+      return NextResponse.json({ error: "Comment not found" }, { status: 404 });
     }
     throw err;
   }

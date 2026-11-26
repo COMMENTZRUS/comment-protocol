@@ -6,17 +6,25 @@ import {
   isValidPayoutChain,
   isValidSolanaAddress,
 } from "@/lib/prize-pools/config";
-import { claimUserRewards } from "@/lib/prize-pools/service";
+import { ClaimUserError, claimUserRewards } from "@/lib/prize-pools/service";
 
 export async function POST(req: NextRequest) {
-  const rl = await checkRateLimit(`pool-claim:${getClientIp(req)}`, 10, 60);
-  if (!rl.allowed) {
-    return rateLimitResponse(rl.retryAfterSeconds);
+  const ipRl = await checkRateLimit(`pool-claim:${getClientIp(req)}`, 10, 60);
+  if (!ipRl.allowed) {
+    return rateLimitResponse(ipRl.retryAfterSeconds);
   }
 
   const user = await getAuthedDbUser(req.headers.get("authorization"));
   if (!user) {
-    return NextResponse.json({ error: "Sign in required to claim USDC rewards." }, { status: 401 });
+    return NextResponse.json(
+      { error: "Sign in required to claim USDC rewards." },
+      { status: 401 }
+    );
+  }
+
+  const userRl = await checkRateLimit(`pool-claim:user:${user.id}`, 5, 60);
+  if (!userRl.allowed) {
+    return rateLimitResponse(userRl.retryAfterSeconds);
   }
 
   let body: {
@@ -30,7 +38,11 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Invalid JSON body." }, { status: 400 });
   }
 
-  const chainRaw = (body.chain ?? user.preferredPayoutChain ?? "solana")
+  const chainRaw = (
+    typeof body.chain === "string"
+      ? body.chain
+      : user.preferredPayoutChain ?? "solana"
+  )
     .trim()
     .toLowerCase();
   if (!isValidPayoutChain(chainRaw)) {
@@ -40,31 +52,60 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const destinationAddress = (
-    body.destinationAddress?.trim() ||
-    (chainRaw === "ethereum" ? user.ethWalletAddress : user.walletAddress) ||
-    ""
-  ).trim();
+  // Strictly restrict payouts to the authenticated user's verified linked wallet (PB-09 / WA-10)
+  const verifiedWallet = (
+    chainRaw === "ethereum" ? user.ethWalletAddress : user.walletAddress
+  )?.trim();
 
-  if (chainRaw === "solana" && !isValidSolanaAddress(destinationAddress)) {
+  if (
+    !verifiedWallet ||
+    (chainRaw === "solana" && !isValidSolanaAddress(verifiedWallet)) ||
+    (chainRaw === "ethereum" && !isValidEthAddress(verifiedWallet))
+  ) {
     return NextResponse.json(
-      { error: "Connect or enter a valid Solana wallet address to receive USDC on Solana." },
+      {
+        error:
+          chainRaw === "ethereum"
+            ? "Connect and verify your Ethereum wallet in payout preferences before claiming."
+            : "Connect and verify your Solana wallet in payout preferences before claiming.",
+      },
       { status: 400 }
     );
   }
-  if (chainRaw === "ethereum" && !isValidEthAddress(destinationAddress)) {
-    return NextResponse.json(
-      { error: "Connect or enter a valid Ethereum (0x...) wallet address to receive USDC on Ethereum." },
-      { status: 400 }
-    );
+
+  // Reject any client-supplied destinationAddress that does not match the user's verified wallet
+  if (
+    typeof body.destinationAddress === "string" &&
+    body.destinationAddress.trim() !== ""
+  ) {
+    const supplied = body.destinationAddress.trim();
+    const matches =
+      chainRaw === "ethereum"
+        ? supplied.toLowerCase() === verifiedWallet.toLowerCase()
+        : supplied === verifiedWallet;
+    if (!matches) {
+      return NextResponse.json(
+        {
+          error:
+            "Payout destination address must match your verified linked wallet address.",
+        },
+        { status: 403 }
+      );
+    }
   }
+
+  const canonicalDestination =
+    chainRaw === "ethereum" ? verifiedWallet.toLowerCase() : verifiedWallet;
 
   try {
     const result = await claimUserRewards({
       userId: user.id,
       chain: chainRaw,
-      destinationAddress,
-      poolId: body.poolId?.trim() || undefined,
+      destinationAddress: canonicalDestination,
+      poolId:
+        typeof body.poolId === "string" && body.poolId.trim()
+          ? body.poolId.trim()
+          : undefined,
     });
 
     return NextResponse.json({
@@ -76,7 +117,16 @@ export async function POST(req: NextRequest) {
       txHash: result.txHash,
     });
   } catch (err) {
-    const message = err instanceof Error ? err.message : "Claim failed.";
-    return NextResponse.json({ error: message }, { status: 400 });
+    if (err instanceof ClaimUserError) {
+      return NextResponse.json(
+        { error: err.message },
+        { status: err.statusCode }
+      );
+    }
+    console.error("[api/pools/claim] unexpected error:", err);
+    return NextResponse.json(
+      { error: "Unable to process reward claim right now. Please try again later." },
+      { status: 500 }
+    );
   }
 }

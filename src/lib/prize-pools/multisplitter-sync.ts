@@ -37,11 +37,59 @@ function encodeU16LE(value: number): Buffer {
   return buf;
 }
 
+function buildSetUserSharesIx(params: {
+  programId: PublicKey;
+  operatorPubkey: PublicKey;
+  poolPda: PublicKey;
+  splitterVault: PublicKey;
+  userPubkey: PublicKey;
+  shares: number;
+}): TransactionInstruction {
+  const [userSharePda] = PublicKey.findProgramAddressSync(
+    [Buffer.from("user_share"), params.poolPda.toBuffer(), params.userPubkey.toBuffer()],
+    params.programId
+  );
+  return new TransactionInstruction({
+    programId: params.programId,
+    keys: [
+      { pubkey: params.operatorPubkey, isSigner: true, isWritable: true },
+      { pubkey: params.poolPda, isSigner: false, isWritable: true },
+      { pubkey: params.userPubkey, isSigner: false, isWritable: false },
+      { pubkey: userSharePda, isSigner: false, isWritable: true },
+      { pubkey: params.splitterVault, isSigner: false, isWritable: false },
+      { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+    ],
+    data: Buffer.concat([
+      anchorDiscriminator("set_user_shares"),
+      encodeU64LE(BigInt(params.shares)),
+    ]),
+  });
+}
+
+async function sendAndVerifyChunk(
+  connection: Connection,
+  tx: Transaction,
+  operator: Keypair,
+  label: string
+): Promise<string> {
+  const sig = await sendAndConfirmTransaction(connection, tx, [operator], {
+    commitment: "confirmed",
+  });
+  if (!sig) {
+    throw new Error(`Solana multisplitter ${label} returned an empty signature.`);
+  }
+  const statusRes = await connection.getSignatureStatus(sig);
+  if (statusRes?.value?.err != null) {
+    throw new Error(`Solana multisplitter ${label} failed on-chain (sig=${sig}).`);
+  }
+  return sig;
+}
+
 /**
  * Deploys / initializes an on-chain Solana USDC Multi-Splitter PDA (`initialize_pool`)
  * for a newly created domain or discussion topic.
  * Idempotent: if the PDA already exists on-chain, returns its addresses with `txSig: null`.
- * Returns `null` cleanly if `NEXT_PUBLIC_SOLANA_PRIZE_SPLITTER_PROGRAM_ID` or operator key is unset.
+ * Returns `null` cleanly if `SOLANA_PRIZE_SPLITTER_PROGRAM_ID` or operator key is unset.
  */
 export async function initializeSolanaMultiSplitterPool(params: {
   topicType: string;
@@ -63,6 +111,10 @@ export async function initializeSolanaMultiSplitterPool(params: {
   const usdcMint = new PublicKey(SOLANA_USDC_MINT);
   const topicHash = computeTopicHash(params.topicType, params.topicKey);
 
+  const [configPda] = PublicKey.findProgramAddressSync(
+    [Buffer.from("protocol_config")],
+    programId
+  );
   const [poolPda] = PublicKey.findProgramAddressSync(
     [Buffer.from("splitter"), topicHash],
     programId
@@ -89,6 +141,7 @@ export async function initializeSolanaMultiSplitterPool(params: {
     programId,
     keys: [
       { pubkey: params.operator.publicKey, isSigner: true, isWritable: true },
+      { pubkey: configPda, isSigner: false, isWritable: false },
       { pubkey: usdcMint, isSigner: false, isWritable: false },
       { pubkey: poolPda, isSigner: false, isWritable: true },
       { pubkey: reserveAuthority, isSigner: false, isWritable: false },
@@ -105,9 +158,7 @@ export async function initializeSolanaMultiSplitterPool(params: {
     ]),
   });
   const initTx = new Transaction().add(initIx);
-  const txSig = await sendAndConfirmTransaction(connection, initTx, [params.operator], {
-    commitment: "confirmed",
-  });
+  const txSig = await sendAndVerifyChunk(connection, initTx, params.operator, "initialize_pool");
 
   return {
     splitterPda: poolPda.toBase58(),
@@ -119,33 +170,61 @@ export async function initializeSolanaMultiSplitterPool(params: {
 }
 
 /**
- * Syncs Top-30 commenter share weights to the deployed Solana USDC Multi-Splitter
- * program (`contracts/multisplitter/solana`) and triggers `drip_daily` (1% from
- * Reserve Vault ATA -> Splitter Vault ATA).
+ * Syncs Top-30 Solana-rail commenter share weights to the deployed Solana USDC Multi-Splitter
+ * program (`contracts/multisplitter/solana`):
+ * 1. Ensures pool PDA is initialized on-chain.
+ * 2. Zeroes out (`set_user_shares(wallet, 0)`) any wallets from `previousShareholders` that
+ *    dropped out of Top-30 BEFORE setting new Top-30 shares and BEFORE calling `drip_daily`.
+ * 3. Sets `set_user_shares(wallet, shares)` for the new Top-30 Solana-rail commenters.
+ * 4. Calls `drip_daily` (1% from Reserve Vault ATA -> Splitter Vault ATA).
  *
- * Returns null cleanly if `NEXT_PUBLIC_SOLANA_PRIZE_SPLITTER_PROGRAM_ID` or operator
- * keypair is not configured yet.
+ * Throws on any RPC / on-chain confirmation failure (fail-closed; never swallows sync errors).
+ * Returns `null` cleanly ONLY when splitter program ID or operator key is not configured or there are no Solana shareholders.
  */
 export async function syncSolanaMultiSplitterDaily(params: {
   topicType: string;
   topicKey: string;
   dailyBps: number;
   topShareholders: Array<{ walletAddress: string; shares: number }>;
+  previousShareholders?: string[];
   operator: Keypair | null;
-}): Promise<{ txSig: string; splitterPda: string } | null> {
+}): Promise<{ txSig: string; splitterPda: string; syncedWallets: string[]; zeroedWallets: string[] } | null> {
   const programIdStr = getSolanaSplitterProgramId();
   if (!programIdStr || !params.operator) return null;
 
-  const validHolders = params.topShareholders.filter(
-    (h) => h.shares > 0 && isValidSolanaAddress(h.walletAddress)
-  );
+  // Deduplicate and strictly validate new Top-30 Solana shareholders
+  const holderMap = new Map<string, number>();
+  for (const h of params.topShareholders) {
+    const addr = h.walletAddress.trim();
+    if (h.shares > 0 && Number.isInteger(h.shares) && isValidSolanaAddress(addr)) {
+      holderMap.set(addr, Math.max(holderMap.get(addr) ?? 0, h.shares));
+    }
+  }
+  const validHolders = [...holderMap.entries()].map(([walletAddress, shares]) => ({
+    walletAddress,
+    shares,
+  }));
   if (validHolders.length === 0) return null;
+
+  // Identify wallets from the previous epoch that dropped out of Top-30 and must be zeroed
+  const droppedSet = new Set<string>();
+  for (const prev of params.previousShareholders ?? []) {
+    const addr = prev.trim();
+    if (isValidSolanaAddress(addr) && !holderMap.has(addr)) {
+      droppedSet.add(addr);
+    }
+  }
+  const droppedWallets = [...droppedSet];
 
   const connection = new Connection(getSolanaRpcUrl(), "confirmed");
   const programId = new PublicKey(programIdStr);
   const usdcMint = new PublicKey(SOLANA_USDC_MINT);
   const topicHash = computeTopicHash(params.topicType, params.topicKey);
 
+  const [configPda] = PublicKey.findProgramAddressSync(
+    [Buffer.from("protocol_config")],
+    programId
+  );
   const [poolPda] = PublicKey.findProgramAddressSync(
     [Buffer.from("splitter"), topicHash],
     programId
@@ -164,6 +243,7 @@ export async function syncSolanaMultiSplitterDaily(params: {
       programId,
       keys: [
         { pubkey: params.operator.publicKey, isSigner: true, isWritable: true },
+        { pubkey: configPda, isSigner: false, isWritable: false },
         { pubkey: usdcMint, isSigner: false, isWritable: false },
         { pubkey: poolPda, isSigner: false, isWritable: true },
         { pubkey: reserveAuthority, isSigner: false, isWritable: false },
@@ -180,43 +260,57 @@ export async function syncSolanaMultiSplitterDaily(params: {
       ]),
     });
     const initTx = new Transaction().add(initIx);
-    await sendAndConfirmTransaction(connection, initTx, [params.operator], {
-      commitment: "confirmed",
-    });
+    await sendAndVerifyChunk(connection, initTx, params.operator, "initialize_pool");
   }
 
-  // 2. Batch update Top-30 commenter share weights (8 per tx to stay well below tx size limit)
   const CHUNK_SIZE = 8;
+
+  // 2a. Zero out dropped Top-30 shareholders FIRST so they stop accruing before drip_daily
+  for (let i = 0; i < droppedWallets.length; i += CHUNK_SIZE) {
+    const slice = droppedWallets.slice(i, i + CHUNK_SIZE);
+    const tx = new Transaction();
+    for (const droppedWallet of slice) {
+      tx.add(
+        buildSetUserSharesIx({
+          programId,
+          operatorPubkey: params.operator.publicKey,
+          poolPda,
+          splitterVault,
+          userPubkey: new PublicKey(droppedWallet),
+          shares: 0,
+        })
+      );
+    }
+    await sendAndVerifyChunk(
+      connection,
+      tx,
+      params.operator,
+      `zero_dropped_shares[${i}..${i + slice.length - 1}]`
+    );
+  }
+
+  // 2b. Batch update new Top-30 Solana commenter share weights
   for (let i = 0; i < validHolders.length; i += CHUNK_SIZE) {
     const slice = validHolders.slice(i, i + CHUNK_SIZE);
     const tx = new Transaction();
     for (const holder of slice) {
-      const userPk = new PublicKey(holder.walletAddress);
-      const [userSharePda] = PublicKey.findProgramAddressSync(
-        [Buffer.from("user_share"), poolPda.toBuffer(), userPk.toBuffer()],
-        programId
-      );
       tx.add(
-        new TransactionInstruction({
+        buildSetUserSharesIx({
           programId,
-          keys: [
-            { pubkey: params.operator.publicKey, isSigner: true, isWritable: true },
-            { pubkey: poolPda, isSigner: false, isWritable: true },
-            { pubkey: userPk, isSigner: false, isWritable: false },
-            { pubkey: userSharePda, isSigner: false, isWritable: true },
-            { pubkey: splitterVault, isSigner: false, isWritable: false },
-            { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
-          ],
-          data: Buffer.concat([
-            anchorDiscriminator("set_user_shares"),
-            encodeU64LE(BigInt(holder.shares)),
-          ]),
+          operatorPubkey: params.operator.publicKey,
+          poolPda,
+          splitterVault,
+          userPubkey: new PublicKey(holder.walletAddress),
+          shares: holder.shares,
         })
       );
     }
-    await sendAndConfirmTransaction(connection, tx, [params.operator], {
-      commitment: "confirmed",
-    });
+    await sendAndVerifyChunk(
+      connection,
+      tx,
+      params.operator,
+      `set_user_shares[${i}..${i + slice.length - 1}]`
+    );
   }
 
   // 3. Trigger daily 1% drip from Reserve Vault -> Splitter Vault
@@ -233,9 +327,12 @@ export async function syncSolanaMultiSplitterDaily(params: {
     data: anchorDiscriminator("drip_daily"),
   });
   const dripTx = new Transaction().add(dripIx);
-  const txSig = await sendAndConfirmTransaction(connection, dripTx, [params.operator], {
-    commitment: "confirmed",
-  });
+  const txSig = await sendAndVerifyChunk(connection, dripTx, params.operator, "drip_daily");
 
-  return { txSig, splitterPda: poolPda.toBase58() };
+  return {
+    txSig,
+    splitterPda: poolPda.toBase58(),
+    syncedWallets: validHolders.map((h) => h.walletAddress),
+    zeroedWallets: droppedWallets,
+  };
 }

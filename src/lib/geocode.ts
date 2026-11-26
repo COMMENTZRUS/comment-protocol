@@ -24,13 +24,9 @@ function nominatimUserAgent() {
   );
 }
 
-/** Server-side Geocoding API; prefer secret key, else public (available on Vercel). */
+/** Server-side Geocoding API; strictly uses server-only GOOGLE_MAPS_API_KEY. */
 function googleGeocodingKey(): string {
-  return (
-    process.env.GOOGLE_MAPS_API_KEY?.trim() ||
-    process.env.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY?.trim() ||
-    ""
-  );
+  return process.env.GOOGLE_MAPS_API_KEY?.trim() || "";
 }
 
 async function geocodeGoogle(trimmed: string): Promise<GeocodeHit[] | null> {
