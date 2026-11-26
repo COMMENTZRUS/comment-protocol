@@ -712,8 +712,8 @@ export function PrizePoolPanel({
         <div className="mt-3 rounded border-2 border-zinc-900 bg-white p-3.5 text-xs shadow-[3px_3px_0_#18181b]">
           <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
             <p className="font-bold text-zinc-900">
-              Top {pool.topN} Commenters — 1/{pool.topN}th of {dailyPct}% Daily Each (
-              {fmtUsdc(BigInt(pool.dailyPayoutMicroUsdc) / BigInt(Math.max(1, pool.topN)))}/day per slot)
+              Today&apos;s Top {pool.topN} Commenters — 1/{pool.topN}th of {dailyPct}% Daily Each (
+              {fmtUsdc(BigInt(pool.dailyPayoutMicroUsdc) / BigInt(Math.max(1, pool.topN)))}/day per slot · paid 3:00 AM EST / Midnight PST)
             </p>
             <span className="text-[11px] text-zinc-500">
               {BigInt(pool.totalBalanceMicroUsdc) < BigInt(97_300_000)

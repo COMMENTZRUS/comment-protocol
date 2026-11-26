@@ -173,6 +173,42 @@ export function microUsdcToCents(micro: bigint): number {
   return Number(cents);
 }
 
+/** Daily distribution cutoff: 08:00 UTC = 3:00 AM EST / 12:00 AM (Midnight) PST. */
+export const DAILY_CUTOFF_UTC_HOUR = 8;
+const PST_OFFSET_MS = DAILY_CUTOFF_UTC_HOUR * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Returns the active PST day window (`[since, until)`) whose cutoff is 08:00 UTC
+ * (3:00 AM EST / Midnight PST), used for the live "Today's Top 30" leaderboard.
+ */
+export function getCurrentDailyWindow(now = new Date()): {
+  epochDate: string;
+  since: Date;
+  until: Date;
+} {
+  const shiftedMs = now.getTime() - PST_OFFSET_MS;
+  const startOfPstDayMs = Math.floor(shiftedMs / DAY_MS) * DAY_MS;
+  const since = new Date(startOfPstDayMs + PST_OFFSET_MS);
+  const until = new Date(startOfPstDayMs + DAY_MS + PST_OFFSET_MS);
+  const epochDate = new Date(startOfPstDayMs).toISOString().slice(0, 10);
+  return { epochDate, since, until };
+}
+
+/**
+ * Returns the just-completed 24-hour PST day window to settle when the
+ * 08:00 UTC (3:00 AM EST / Midnight PST) daily cron runs.
+ */
+export function getCompletedDailyWindow(now = new Date()): {
+  epochDate: string;
+  since: Date;
+  until: Date;
+} {
+  // Shift back 1 minute so a cron running right at 08:00:00 UTC settles the day that just closed
+  const probe = new Date(now.getTime() - 60_000);
+  return getCurrentDailyWindow(probe);
+}
+
 export function getUtcEpochDate(now = new Date()): string {
-  return now.toISOString().slice(0, 10);
+  return getCompletedDailyWindow(now).epochDate;
 }

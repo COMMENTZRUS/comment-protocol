@@ -22,6 +22,7 @@ import {
   deriveSolanaPoolAddresses,
   ETH_PRIZE_CHAIN_ID,
   ETH_USDC_ADDRESS,
+  getCompletedDailyWindow,
   getEthPrizeTreasuryAddress,
   getSolanaPrizeTreasuryAddress,
   getUtcEpochDate,
@@ -385,10 +386,12 @@ export async function distributePoolForEpoch(
     };
   }
 
+  const dayWindow = getCompletedDailyWindow();
   const ranked = await getTopCommentersForPool(
     pool.topicType as PrizePoolTopicType,
     pool.topicKey,
-    pool.topN
+    pool.topN,
+    { since: dayWindow.since, until: dayWindow.until }
   );
   // Each Top-30 commenter receives 1/30th of 1% daily; if < 30 commenters, unused slots stay in reserve
   const allocations = computeTopNPoolSplit(ranked, fullDailyBudget, pool.topN);

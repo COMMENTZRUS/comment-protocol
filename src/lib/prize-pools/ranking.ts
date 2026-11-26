@@ -17,17 +17,29 @@ export type CommenterAllocation = RankedCommenter & {
   amountMicroUsdc: bigint;
 };
 
+export type RankingTimeWindow = {
+  since: Date;
+  until?: Date;
+};
+
 /**
- * Fetches and ranks the Top N (default 30) commenters for any domain or discussion topic.
- * Score is aggregated across each author's comments in that topic (min weight 1 per comment
- * so active participants with score >= 1 always rank ahead of downvoted/0-score spam).
+ * Fetches and ranks the Top N (default 30) commenters of the day for any domain or topic.
+ * When `window` is provided, only comments posted within `[window.since, window.until)` count
+ * toward that day's Top 30 split (daily cutoff: 3:00 AM EST / Midnight PST = 08:00 UTC).
  */
 export async function getTopCommentersForPool(
   topicType: PrizePoolTopicType,
   topicKey: string,
-  topN = 30
+  topN = 30,
+  window?: RankingTimeWindow
 ): Promise<RankedCommenter[]> {
   const limit = Math.max(1, Math.min(100, topN));
+  const createdAtFilter = window
+    ? {
+        gte: window.since,
+        ...(window.until ? { lt: window.until } : {}),
+      }
+    : undefined;
   const scoresByUser = new Map<
     string,
     {
@@ -72,7 +84,10 @@ export async function getTopCommentersForPool(
 
   if (whereClause) {
     const comments = await prisma.comment.findMany({
-      where: whereClause,
+      where: {
+        ...whereClause,
+        ...(createdAtFilter ? { createdAt: createdAtFilter } : {}),
+      },
       select: {
         userId: true,
         score: true,
@@ -136,10 +151,12 @@ function hostMatchesDomain(candidateHost: string, domainHost: string): boolean {
         topicType === "topic"
           ? {
               hidden: false,
+              ...(createdAtFilter ? { createdAt: createdAtFilter } : {}),
               OR: [{ targetHash: topicKey }, { targetId: topicKey }],
             }
           : {
               hidden: false,
+              ...(createdAtFilter ? { createdAt: createdAtFilter } : {}),
               OR: [
                 { targetType: "domain", targetId: normDomain },
                 { targetType: "domain", targetId: `www.${normDomain}` },

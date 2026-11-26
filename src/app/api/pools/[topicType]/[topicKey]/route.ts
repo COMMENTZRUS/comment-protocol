@@ -6,6 +6,7 @@ import {
   deriveSolanaPoolAddresses,
   ETH_PRIZE_CHAIN_ID,
   ETH_USDC_ADDRESS,
+  getCurrentDailyWindow,
   getEthPrizeTreasuryAddress,
   getSolanaPrizeTreasuryAddress,
   isValidTopicType,
@@ -57,8 +58,12 @@ export async function GET(
   const totalBalance = pool.solanaBalanceMicroUsdc + pool.ethBalanceMicroUsdc;
   const dailyPayout = (totalBalance * BigInt(pool.dailyDistributionBps)) / BigInt(10000);
 
+  const todayWindow = getCurrentDailyWindow();
   const [ranked, recentDonations, recentDistributions] = await Promise.all([
-    getTopCommentersForPool(topicType, topicKey, pool.topN),
+    getTopCommentersForPool(topicType, topicKey, pool.topN, {
+      since: todayWindow.since,
+      until: todayWindow.until,
+    }),
     prisma.prizePoolDonation.findMany({
       where: { poolId: pool.id },
       orderBy: { createdAt: "desc" },
