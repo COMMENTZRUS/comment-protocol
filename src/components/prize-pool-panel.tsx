@@ -674,7 +674,7 @@ export function PrizePoolPanel({
                 Anyone can fund this pool in USDC (Solana or Ethereum) — no sign-in required
               </p>
               <p className="text-[11px] text-zinc-500">
-                Daily 1% payouts activate once a pool reaches $10 USDC (1/{pool.topN}th of 1% per Top {pool.topN} commenter; unused slots stay in the pool).
+                Daily 1% payouts activate once a pool reaches $100 USDC (1/{pool.topN}th of 1% per Top {pool.topN} commenter; unused slots stay in the pool).
               </p>
             </div>
             <div className="inline-flex overflow-hidden rounded border-2 border-zinc-900">
@@ -829,9 +829,11 @@ export function PrizePoolPanel({
               {fmtUsdc(BigInt(pool.dailyPayoutMicroUsdc) / BigInt(Math.max(1, pool.topN)))}/day per slot)
             </p>
             <span className="text-[11px] text-zinc-500">
-              {leaderboard.length < pool.topN
-                ? `${leaderboard.length}/${pool.topN} slots filled — remaining stays in pool`
-                : `All ${pool.topN}/${pool.topN} slots filled (${fmtUsdc(pool.dailyPayoutMicroUsdc)}/day total)`}
+              {BigInt(pool.totalBalanceMicroUsdc) < BigInt(100_000_000)
+                ? `Needs $100.00 USDC to activate daily payouts (${fmtUsdc(pool.totalBalanceMicroUsdc)} / $100.00)`
+                : leaderboard.length < pool.topN
+                  ? `${leaderboard.length}/${pool.topN} slots filled — remaining stays in pool`
+                  : `All ${pool.topN}/${pool.topN} slots filled (${fmtUsdc(pool.dailyPayoutMicroUsdc)}/day total)`}
             </span>
           </div>
 
