@@ -1,16 +1,16 @@
 import { PublicKey } from "@solana/web3.js";
 import { getSolanaRpcUrl } from "@/lib/solana-json-rpc";
 
-export const DOMAIN_MINT_SOL = 4.2;
-export const DOMAIN_MINT_LAMPORTS = 4_200_000_000;
+export const DOMAIN_MINT_SOL = 2;
+export const DOMAIN_MINT_LAMPORTS = 2_000_000_000;
 export const DOMAIN_MINT_RECIPIENT = "6ZcvTkx4n2VKr24ce2AnKpo55iXKNudRdyLYwkZEVDEh";
 
 /** 50% -> New Domain Prize Pool Seed | 50% -> Protocol Treasury */
 export const DOMAIN_MINT_POOL_SEED_BPS = 5000;
 export const DOMAIN_MINT_TREASURY_BPS = 5000;
 
-export const DOMAIN_MINT_POOL_SEED_LAMPORTS = 2_100_000_000; // 2.10 SOL (50%)
-export const DOMAIN_MINT_TREASURY_LAMPORTS = 2_100_000_000; // 2.10 SOL (50%)
+export const DOMAIN_MINT_POOL_SEED_LAMPORTS = 1_000_000_000; // 1.00 SOL (50%)
+export const DOMAIN_MINT_TREASURY_LAMPORTS = 1_000_000_000; // 1.00 SOL (50%)
 
 const MAX_PAYMENT_AGE_SEC = 60 * 20;
 
@@ -33,8 +33,8 @@ export type DomainMintSplitLeg = {
 };
 
 /**
- * Returns the 2 atomic SOL transfer legs for a 4.20 SOL domain mint:
- * 50% (2.10 SOL) new domain prize pool seed, 50% (2.10 SOL) protocol treasury.
+ * Returns the 2 atomic SOL transfer legs for a 2.00 SOL domain mint:
+ * 50% (1.00 SOL) new domain prize pool seed, 50% (1.00 SOL) protocol treasury.
  */
 export function getDomainMintSplitLegs(): DomainMintSplitLeg[] {
   const domainPoolRecipient =
@@ -112,7 +112,7 @@ function parseLamportsBigInt(raw: number | string | undefined): bigint | null {
 }
 
 /**
- * Verifies the finalized 4.20 SOL domain mint transaction across the 50/50 split recipients
+ * Verifies the finalized 2.00 SOL domain mint transaction across the 50/50 split recipients
  * (50% domain prize pool seed, 50% protocol treasury).
  */
 export async function verifyDomainMintPayment(
