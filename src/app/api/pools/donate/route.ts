@@ -44,7 +44,7 @@ export async function POST(req: NextRequest) {
   const rawType = (body.topicType ?? "").trim().toLowerCase();
   const rawKey = (body.topicKey ?? "").trim();
   const rawChain = (body.chain ?? "").trim().toLowerCase();
-  const txHash = (body.txHash ?? "").trim();
+  const rawTxHash = (body.txHash ?? "").trim();
 
   if (!isValidTopicType(rawType)) {
     return NextResponse.json({ error: "Invalid topicType." }, { status: 400 });
@@ -58,17 +58,24 @@ export async function POST(req: NextRequest) {
       { status: 400 }
     );
   }
+  const txHash = rawChain === "ethereum" ? rawTxHash.toLowerCase() : rawTxHash;
   if (!txHash || txHash.length > 140) {
     return NextResponse.json({ error: "Missing or invalid txHash." }, { status: 400 });
   }
 
-  const existingTx = await prisma.prizePoolDonation.findUnique({
-    where: { txHash },
-    select: { id: true },
-  });
-  if (existingTx) {
+  const [existingTx, existingWalletTx] = await Promise.all([
+    prisma.prizePoolDonation.findUnique({
+      where: { txHash },
+      select: { id: true },
+    }),
+    prisma.userWalletLedger.findUnique({
+      where: { txHash },
+      select: { id: true },
+    }),
+  ]);
+  if (existingTx || existingWalletTx) {
     return NextResponse.json(
-      { error: "This transaction has already been credited to a prize pool." },
+      { error: "This transaction has already been credited." },
       { status: 409 }
     );
   }

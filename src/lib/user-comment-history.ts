@@ -95,7 +95,9 @@ function threadMeta(row: CommentWithThreads): { threadTitle: string; threadUrl: 
 export type UserPublicProfile = {
   id: string;
   username: string;
+  about: string | null;
   karma: number;
+  reputationMicroUsdc: string;
   createdAt: string;
   comments: UserCommentHistoryItem[];
 };
@@ -115,7 +117,9 @@ export async function getUserPublicProfile(
     select: {
       id: true,
       username: true,
+      about: true,
       karma: true,
+      reputationMicroUsdc: true,
       createdAt: true,
     },
   });
@@ -153,7 +157,9 @@ export async function getUserPublicProfile(
   return {
     id: user.id,
     username: user.username,
+    about: user.about ?? null,
     karma: user.karma,
+    reputationMicroUsdc: user.reputationMicroUsdc.toString(),
     createdAt: user.createdAt.toISOString(),
     comments,
   };

@@ -1,10 +1,12 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { AppShell } from "@/components/app-shell";
 import { SiteHeader } from "@/components/site-header";
+import { NavPills } from "@/components/nav-pills";
 import { useAppAuth } from "@/components/app-auth-context";
+import { UsdcWalletsPanel } from "@/components/usdc-wallets-panel";
 
 type Badge = {
   key: string;
@@ -15,106 +17,473 @@ type Badge = {
 type MeResponse = {
   id: string;
   username: string | null;
+  about: string;
+  email: string | null;
+  emailNotifications: boolean;
   karma: number;
+  createdAt: string;
+  commentCount: number;
+  walletAddress: string | null;
+  ethWalletAddress: string | null;
+  preferredPayoutChain: string;
+  reputationMicroUsdc: string;
   badges: Badge[];
 };
 
+function fmtUsdc(microStr: string): string {
+  const raw = BigInt(microStr || "0");
+  const whole = raw / BigInt(1000000);
+  const cents = (raw % BigInt(1000000)) / BigInt(10000);
+  return `$${whole.toLocaleString("en-US")}.${cents.toString().padStart(2, "0")}`;
+}
+
 export default function ProfilePage() {
-  const { ready, authenticated, getAccessToken, privyClientConfigured } = useAppAuth();
+  const {
+    ready,
+    authenticated,
+    login,
+    getAccessToken,
+    privyClientConfigured,
+    solanaWalletAddress,
+    ethWalletAddress,
+  } = useAppAuth();
+
   const [me, setMe] = useState<MeResponse | null>(null);
+  const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (!ready || !privyClientConfigured || !authenticated) return;
-    let active = true;
-    void (async () => {
-      try {
-        const token = await getAccessToken();
-        if (!token || !active) return;
-        const res = await fetch("/api/me", {
-          headers: { Authorization: `Bearer ${token}` },
-        });
-        if (!active) return;
-        if (!res.ok) {
-          setError("Could not load profile.");
-          return;
-        }
-        const data = (await res.json()) as MeResponse;
-        setMe(data);
-      } catch {
-        if (active) setError("Could not load profile.");
+  // Account details form states (matching Top News profileContent)
+  const [editingUsername, setEditingUsername] = useState(false);
+  const [usernameInput, setUsernameInput] = useState("");
+  const [usernameError, setUsernameError] = useState<string | null>(null);
+  const [usernameSaving, setUsernameSaving] = useState(false);
+
+  const [aboutInput, setAboutInput] = useState("");
+  const [aboutSavedMsg, setAboutSavedMsg] = useState<string | null>(null);
+  const [aboutSaving, setAboutSaving] = useState(false);
+
+  const [changeEmail, setChangeEmail] = useState(false);
+  const [emailInput, setEmailInput] = useState("");
+  const [emailError, setEmailError] = useState<string | null>(null);
+  const [emailSaving, setEmailSaving] = useState(false);
+
+  const [emailNotifications, setEmailNotifications] = useState(true);
+  const [notifSavedMsg, setNotifSavedMsg] = useState<string | null>(null);
+
+  const loadProfile = useCallback(async () => {
+    if (!ready || !privyClientConfigured || !authenticated) {
+      setMe(null);
+      return;
+    }
+    setLoading(true);
+    setError(null);
+    try {
+      const token = await getAccessToken();
+      if (!token) return;
+      const res = await fetch("/api/me", {
+        headers: { Authorization: `Bearer ${token}` },
+        cache: "no-store",
+      });
+      if (!res.ok) {
+        setError("Could not load profile.");
+        return;
       }
-    })();
-    return () => {
-      active = false;
-    };
+      const data = (await res.json()) as MeResponse;
+      setMe(data);
+      setAboutInput(data.about || "");
+      setUsernameInput(data.username || "");
+      setEmailInput(data.email || "");
+      setEmailNotifications(Boolean(data.emailNotifications));
+    } catch {
+      setError("Could not load profile.");
+    } finally {
+      setLoading(false);
+    }
   }, [ready, privyClientConfigured, authenticated, getAccessToken]);
+
+  useEffect(() => {
+    void loadProfile();
+  }, [loadProfile]);
+
+  async function patchMe(payload: Record<string, unknown>): Promise<MeResponse | null> {
+    const token = await getAccessToken();
+    if (!token) {
+      login();
+      return null;
+    }
+    const res = await fetch("/api/me", {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(payload),
+    });
+    const json = (await res.json().catch(() => null)) as
+      | (MeResponse & { error?: string })
+      | null;
+    if (!res.ok) {
+      throw new Error(json?.error || `Update failed (${res.status})`);
+    }
+    if (json) {
+      setMe(json);
+    }
+    return json;
+  }
+
+  async function handleSaveUsername() {
+    setUsernameError(null);
+    setUsernameSaving(true);
+    try {
+      const updated = await patchMe({ username: usernameInput });
+      if (updated) {
+        setEditingUsername(false);
+      }
+    } catch (err) {
+      setUsernameError(err instanceof Error ? err.message : "Could not update username.");
+    } finally {
+      setUsernameSaving(false);
+    }
+  }
+
+  async function handleSaveAbout() {
+    setAboutSaving(true);
+    setAboutSavedMsg(null);
+    try {
+      const updated = await patchMe({ about: aboutInput });
+      if (updated) {
+        setAboutSavedMsg("Saved");
+        setTimeout(() => setAboutSavedMsg(null), 2000);
+      }
+    } catch {
+      setAboutSavedMsg("Error saving");
+    } finally {
+      setAboutSaving(false);
+    }
+  }
+
+  async function handleSaveEmail() {
+    const clean = emailInput.trim().toLowerCase();
+    if (clean && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean)) {
+      setEmailError("Please enter a valid email address.");
+      return;
+    }
+    setEmailError(null);
+    setEmailSaving(true);
+    try {
+      const updated = await patchMe({ email: clean });
+      if (updated) {
+        setChangeEmail(false);
+      }
+    } catch (err) {
+      setEmailError(err instanceof Error ? err.message : "Could not update email.");
+    } finally {
+      setEmailSaving(false);
+    }
+  }
+
+  async function handleToggleEmailNotifications(next: boolean) {
+    setEmailNotifications(next);
+    setNotifSavedMsg(null);
+    try {
+      await patchMe({ emailNotifications: next });
+      setNotifSavedMsg("Saved");
+      setTimeout(() => setNotifSavedMsg(null), 2000);
+    } catch {
+      setEmailNotifications(!next);
+    }
+  }
+
+  const displaySolWallet = me?.walletAddress || solanaWalletAddress;
+  const displayEthWallet = me?.ethWalletAddress || ethWalletAddress;
 
   return (
     <AppShell wide>
       <SiteHeader />
+      <NavPills active="domains" />
 
-      <section className="card space-y-4">
-        <h2 className="section-heading">Your Profile</h2>
-
-        {!ready || !privyClientConfigured ? (
+      {!ready || !privyClientConfigured ? (
+        <section className="card">
           <p className="info-text">Authentication is not configured.</p>
-        ) : !authenticated ? (
-          <p className="info-text">Sign in to view your profile.</p>
-        ) : error ? (
-          <p className="text-sm text-red-600">{error}</p>
-        ) : !me ? (
-          <p className="info-text">Loading profile...</p>
-        ) : (
-          <div className="space-y-4">
-            <div>
-              <p className="text-xs uppercase tracking-wide text-zinc-500">Username</p>
-              <p className="text-xl font-bold text-zinc-900">
-                {me.username || "No username yet"}
-              </p>
-              {me.username ? (
-                <p className="mt-2 text-sm">
-                  <Link
-                    href={`/user/${encodeURIComponent(me.username)}`}
-                    className="font-semibold text-blue-700 underline hover:text-blue-900"
-                  >
-                    View public comment history
-                  </Link>{" "}
-                  <span className="text-zinc-500">(like Hacker News)</span>
-                </p>
-              ) : null}
-            </div>
-
-            <div>
-              <p className="text-xs uppercase tracking-wide text-zinc-500">Karma</p>
-              <p className="text-lg font-semibold text-zinc-900">{me.karma}</p>
-            </div>
-
-            <div>
-              <p className="text-xs uppercase tracking-wide text-zinc-500">
-                Earned Badges
-              </p>
-              {me.badges.length === 0 ? (
-                <p className="info-text mt-1">No badges earned yet.</p>
-              ) : (
-                <div className="mt-2 flex flex-wrap gap-2">
+        </section>
+      ) : !authenticated ? (
+        <section className="card space-y-3">
+          <h2 className="section-heading">Your Profile</h2>
+          <p className="info-text">
+            Sign in to access your Comment Protocol profile dashboard, 3 USDC wallets (Comment
+            Earnings + Collect Rewards, Reputation Wallet, and Tip Jar), and account settings.
+          </p>
+          <button
+            type="button"
+            onClick={() => login()}
+            className="cursor-pointer border-2 border-zinc-900 bg-blue-700 px-4 py-2 text-xs font-black text-white shadow-[2px_2px_0_#18181b] hover:bg-blue-800"
+          >
+            Sign In / Connect
+          </button>
+        </section>
+      ) : error ? (
+        <section className="card space-y-2">
+          <p className="text-sm font-semibold text-red-700">{error}</p>
+          <button
+            type="button"
+            onClick={() => void loadProfile()}
+            className="cursor-pointer border-2 border-zinc-900 bg-white px-3 py-1 text-xs font-bold text-zinc-900 hover:bg-zinc-100"
+          >
+            Retry
+          </button>
+        </section>
+      ) : loading || !me ? (
+        <section className="card">
+          <p className="info-text">Loading profile…</p>
+        </section>
+      ) : (
+        <div className="space-y-4">
+          {/* 1. Profile Header & Quick Navigation Bar (mimicking Top News) */}
+          <section className="card">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-xl font-black text-zinc-900">
+                    {me.username || "No username yet"}
+                  </h2>
+                  {BigInt(me.reputationMicroUsdc || "0") > BigInt(0) && (
+                    <span className="rounded-full border border-blue-700 bg-blue-50 px-2 py-0.5 font-mono text-[11px] font-bold text-blue-800">
+                      {fmtUsdc(me.reputationMicroUsdc)} Rep
+                    </span>
+                  )}
                   {me.badges.map((badge) => (
                     <span
                       key={badge.key}
                       title={badge.label}
-                      className="inline-flex items-center gap-1 rounded-full border border-zinc-300 bg-white px-2 py-1 text-xs text-zinc-800"
+                      className="inline-flex items-center gap-1 rounded-full border border-zinc-300 bg-zinc-50 px-2 py-0.5 text-[11px] font-semibold text-zinc-800"
                     >
                       <span>{badge.emoji}</span>
                       <span>{badge.label}</span>
                     </span>
                   ))}
                 </div>
+                <p className="mt-1 text-xs text-zinc-600">
+                  Joined{" "}
+                  {new Date(me.createdAt).toLocaleDateString(undefined, {
+                    year: "numeric",
+                    month: "short",
+                    day: "numeric",
+                  })}{" "}
+                  · <strong className="text-zinc-900">{me.karma}</strong> karma ·{" "}
+                  <strong className="text-zinc-900">{me.commentCount}</strong>{" "}
+                  {me.commentCount === 1 ? "comment" : "comments"}
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <Link
+                  href="/pools"
+                  className="border-2 border-zinc-900 bg-emerald-600 px-3 py-1.5 font-black text-white shadow-[2px_2px_0_#18181b] hover:bg-emerald-700"
+                >
+                  💰 Prize Pools
+                </Link>
+                {me.username ? (
+                  <Link
+                    href={`/user/${encodeURIComponent(me.username)}`}
+                    className="border-2 border-zinc-900 bg-white px-3 py-1.5 font-bold text-zinc-900 shadow-[2px_2px_0_#18181b] hover:bg-zinc-100"
+                  >
+                    Public Profile
+                  </Link>
+                ) : null}
+                {displaySolWallet ? (
+                  <Link
+                    href={`/passport/${encodeURIComponent(displaySolWallet)}`}
+                    className="border-2 border-zinc-900 bg-white px-3 py-1.5 font-bold text-zinc-900 shadow-[2px_2px_0_#18181b] hover:bg-zinc-100"
+                  >
+                    Passport
+                  </Link>
+                ) : null}
+                <Link
+                  href="/hall-of-fame"
+                  className="border-2 border-zinc-900 bg-white px-3 py-1.5 font-bold text-zinc-900 shadow-[2px_2px_0_#18181b] hover:bg-zinc-100"
+                >
+                  Hall of Fame
+                </Link>
+              </div>
+            </div>
+          </section>
+
+          {/* 2. Three USDC Wallets + Collect Button next to Comment Earnings */}
+          <UsdcWalletsPanel />
+
+          {/* 3. Account Details (Username, About, Email, Alerts & Connected Wallets) */}
+          <section className="card space-y-4">
+            <h3 className="text-sm font-black uppercase tracking-wider text-zinc-900">
+              Account Details
+            </h3>
+
+            {/* Username */}
+            <div className="space-y-1.5">
+              <p className="text-xs font-bold text-zinc-700">Username</p>
+              {editingUsername ? (
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    value={usernameInput}
+                    onChange={(e) => setUsernameInput(e.target.value)}
+                    placeholder="Choose a username (3–20 chars)"
+                    className="w-56 rounded border-2 border-zinc-900 px-2.5 py-1 text-xs text-zinc-900"
+                  />
+                  <button
+                    type="button"
+                    disabled={usernameSaving}
+                    onClick={() => void handleSaveUsername()}
+                    className="cursor-pointer border-2 border-zinc-900 bg-zinc-900 px-3 py-1 text-xs font-bold text-white hover:bg-zinc-800 disabled:opacity-50"
+                  >
+                    {usernameSaving ? "Saving…" : "Save Username"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingUsername(false);
+                      setUsernameError(null);
+                      setUsernameInput(me.username || "");
+                    }}
+                    className="cursor-pointer border-2 border-zinc-900 bg-white px-3 py-1 text-xs font-bold text-zinc-900 hover:bg-zinc-100"
+                  >
+                    Cancel
+                  </button>
+                  {usernameError && (
+                    <p className="w-full text-xs font-semibold text-red-700">
+                      {usernameError}
+                    </p>
+                  )}
+                </div>
+              ) : (
+                <div className="flex flex-wrap items-center gap-3 text-sm">
+                  <span className="font-bold text-zinc-900">
+                    {me.username || "No username set"}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setEditingUsername(true)}
+                    className="cursor-pointer rounded border border-zinc-400 bg-white px-2.5 py-0.5 text-xs font-semibold text-zinc-800 hover:bg-zinc-100"
+                  >
+                    {me.username ? "Change Username" : "Set Username"}
+                  </button>
+                </div>
               )}
             </div>
-          </div>
-        )}
-      </section>
+
+            {/* About */}
+            <div className="space-y-1.5 border-t border-zinc-200 pt-3">
+              <p className="text-xs font-bold text-zinc-700">
+                About{" "}
+                {aboutSavedMsg ? (
+                  <span className="font-normal text-emerald-700">
+                    ({aboutSavedMsg})
+                  </span>
+                ) : null}
+              </p>
+              <textarea
+                value={aboutInput}
+                onChange={(e) => setAboutInput(e.target.value)}
+                rows={4}
+                maxLength={2000}
+                placeholder="Tell Comment Protocol about yourself…"
+                className="w-full max-w-xl rounded border-2 border-zinc-900 bg-white p-2 text-xs text-zinc-900"
+              />
+              <div>
+                <button
+                  type="button"
+                  disabled={aboutSaving}
+                  onClick={() => void handleSaveAbout()}
+                  className="cursor-pointer border-2 border-zinc-900 bg-white px-3 py-1 text-xs font-bold text-zinc-900 hover:bg-zinc-100 disabled:opacity-50"
+                >
+                  {aboutSaving ? "Saving…" : me.about ? "Update About" : "Save About"}
+                </button>
+              </div>
+            </div>
+
+            {/* Email & Notifications */}
+            <div className="space-y-2 border-t border-zinc-200 pt-3">
+              <p className="text-xs font-bold text-zinc-700">Email</p>
+              {changeEmail ? (
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="email"
+                    value={emailInput}
+                    onChange={(e) => setEmailInput(e.target.value)}
+                    placeholder={me.email || "Enter your email"}
+                    className="w-64 rounded border-2 border-zinc-900 px-2.5 py-1 text-xs text-zinc-900"
+                  />
+                  <button
+                    type="button"
+                    disabled={emailSaving}
+                    onClick={() => void handleSaveEmail()}
+                    className="cursor-pointer border-2 border-zinc-900 bg-zinc-900 px-3 py-1 text-xs font-bold text-white hover:bg-zinc-800 disabled:opacity-50"
+                  >
+                    {emailSaving ? "Saving…" : "Save Email"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setChangeEmail(false);
+                      setEmailError(null);
+                      setEmailInput(me.email || "");
+                    }}
+                    className="cursor-pointer border-2 border-zinc-900 bg-white px-3 py-1 text-xs font-bold text-zinc-900 hover:bg-zinc-100"
+                  >
+                    Cancel
+                  </button>
+                  {emailError && (
+                    <p className="w-full text-xs font-semibold text-red-700">
+                      {emailError}
+                    </p>
+                  )}
+                </div>
+              ) : (
+                <div className="flex flex-wrap items-center gap-3 text-xs">
+                  <span className="text-zinc-800">
+                    {me.email || "No email provided"}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setChangeEmail(true)}
+                    className="cursor-pointer rounded border border-zinc-400 bg-white px-2.5 py-0.5 text-xs font-semibold text-zinc-800 hover:bg-zinc-100"
+                  >
+                    {me.email ? "Change Email" : "Add Email"}
+                  </button>
+                </div>
+              )}
+
+              <label className="inline-flex cursor-pointer items-center gap-2 pt-1 text-xs text-zinc-800">
+                <input
+                  type="checkbox"
+                  checked={emailNotifications}
+                  onChange={(e) => void handleToggleEmailNotifications(e.target.checked)}
+                />
+                Email me for USDC tips, daily prize pool awards, and replies
+                {notifSavedMsg ? (
+                  <span className="text-emerald-700">({notifSavedMsg})</span>
+                ) : null}
+              </label>
+            </div>
+
+            {/* Linked Wallets */}
+            <div className="space-y-1 border-t border-zinc-200 pt-3 text-xs">
+              <p className="font-bold text-zinc-700">Connected Wallets</p>
+              <p className="font-mono text-[11px] text-zinc-700">
+                Solana:{" "}
+                <span className="text-zinc-900">
+                  {displaySolWallet || "Not connected"}
+                </span>
+              </p>
+              <p className="font-mono text-[11px] text-zinc-700">
+                Ethereum:{" "}
+                <span className="text-zinc-900">
+                  {displayEthWallet || "Not connected"}
+                </span>
+              </p>
+            </div>
+          </section>
+        </div>
+      )}
     </AppShell>
   );
 }
-

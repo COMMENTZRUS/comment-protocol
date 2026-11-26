@@ -11,10 +11,19 @@ model User {
   id         String        @id @default(cuid())
   privyDid   String        @unique
   username   String?       @unique
+  about      String?       @db.Text
+  email      String?
+  emailNotifications Boolean @default(true)
   karma      Int           @default(0)
   walletAddress String?    @unique
   ethWalletAddress String? @unique
   preferredPayoutChain String @default("solana")
+  /// 3 TopNews-compatible USDC wallet buckets (stored in micro-USDC, 6 decimals).
+  commentEarningsMicroUsdc BigInt @default(0)
+  reputationMicroUsdc      BigInt @default(0)
+  tipJarMicroUsdc          BigInt @default(0)
+  /// "comment_earnings" | "reputation" | "tip_jar"
+  tipDestination           String @default("comment_earnings")
   humanityTier Int          @default(0)
   protocolReputationScore Int @default(0)
   categoryReputation Json?
@@ -34,6 +43,8 @@ model User {
   protocolTipsSent ProtocolCommentTip[] @relation("TipFromUser")
   prizePoolDonations PrizePoolDonation[]
   prizePoolEarnings  PrizePoolEarning[]
+  walletLedger       UserWalletLedger[]
+  withdrawalRequests UserWithdrawalRequest[]
   worldIdNullifier String? @unique
   /// Separate reputation track for agent identities (Phase 3).
   agentReputationScore Int @default(0)
@@ -584,4 +595,44 @@ model PrizePoolEarning {
   @@unique([distributionId, userId])
   @@index([userId, status])
   @@index([poolId, userId])
+}
+
+/// Ledger of verified USDC movements across a user's 3 profile wallets
+/// (Comment Earnings, Reputation Wallet, Tip Jar).
+model UserWalletLedger {
+  id              String   @id @default(cuid())
+  userId          String
+  user            User     @relation(fields: [userId], references: [id], onDelete: Restrict)
+  /// "comment_earnings" | "reputation" | "tip_jar"
+  wallet          String
+  /// "fund_usdc_sol" | "fund_usdc_eth" | "prize_pool_claim" | "tip_received" | "tip_sent" | "withdrawal_requested" | "withdrawal_refunded"
+  kind            String
+  /// Signed micro-USDC (+credit, -debit)
+  amountMicroUsdc BigInt
+  /// "solana" | "ethereum" | null
+  chain           String?
+  txHash          String?  @unique
+  note            String?
+  createdAt       DateTime @default(now())
+
+  @@index([userId, createdAt])
+  @@index([kind, userId])
+}
+
+/// USDC withdrawal requests from Comment Earnings wallet only.
+model UserWithdrawalRequest {
+  id                 String   @id @default(cuid())
+  userId             String
+  user               User     @relation(fields: [userId], references: [id], onDelete: Restrict)
+  amountMicroUsdc    BigInt
+  /// "solana" | "ethereum"
+  chain              String
+  destinationAddress String
+  /// "pending" | "completed" | "rejected"
+  status             String   @default("pending")
+  payoutTxHash       String?
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  @@index([userId, createdAt])
 }

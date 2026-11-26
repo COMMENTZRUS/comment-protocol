@@ -1,6 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import Link from "next/link";
+import { useCallback, useEffect, useState } from "react";
 import { Connection, PublicKey, Transaction } from "@solana/web3.js";
 import {
   createAssociatedTokenAccountInstruction,
@@ -157,8 +158,6 @@ export function PrizePoolPanel({
 }) {
   const {
     authenticated,
-    user,
-    login,
     getAccessToken,
     solanaWalletAddress: privySolAddress,
     ethWalletAddress: privyEthAddress,
@@ -169,7 +168,7 @@ export function PrizePoolPanel({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const [activeTab, setActiveTab] = useState<"none" | "donate" | "leaderboard" | "claim">(
+  const [activeTab, setActiveTab] = useState<"none" | "donate" | "leaderboard">(
     defaultOpenDonate ? "donate" : "none"
   );
 
@@ -188,31 +187,6 @@ export function PrizePoolPanel({
   const [donateBusy, setDonateBusy] = useState(false);
   const [donateMsg, setDonateMsg] = useState<string | null>(null);
   const [donateErr, setDonateErr] = useState<string | null>(null);
-
-  // Claim & payout preference state
-  const [payoutChain, setPayoutChain] = useState<PayoutChain>("solana");
-  const [solDest, setSolDest] = useState("");
-  const [ethDest, setEthDest] = useState("");
-  const [claimBusy, setClaimBusy] = useState(false);
-  const [claimMsg, setClaimMsg] = useState<string | null>(null);
-  const [claimErr, setClaimErr] = useState<string | null>(null);
-
-  // Extract linked Privy wallets as convenient defaults
-  const privyWallets = useMemo(() => {
-    let sol = privySolAddress ?? "";
-    let eth = privyEthAddress ?? "";
-    const linked = (user?.linkedAccounts ?? []) as Array<{
-      type?: string;
-      chainType?: string;
-      address?: string;
-    }>;
-    for (const acct of linked) {
-      if (acct.type !== "wallet" || !acct.address) continue;
-      if (acct.chainType === "solana" && !sol) sol = acct.address;
-      if (acct.chainType === "ethereum" && !eth) eth = acct.address;
-    }
-    return { sol, eth };
-  }, [privyEthAddress, privySolAddress, user]);
 
   const loadPool = useCallback(async () => {
     try {
@@ -233,22 +207,12 @@ export function PrizePoolPanel({
       }
       const json = (await res.json()) as PoolApiResponse;
       setData(json);
-      if (json.me) {
-        setPayoutChain(
-          json.me.preferredPayoutChain === "ethereum" ? "ethereum" : "solana"
-        );
-        setSolDest((prev) => prev || json.me?.walletAddress || privyWallets.sol);
-        setEthDest((prev) => prev || json.me?.ethWalletAddress || privyWallets.eth);
-      } else {
-        setSolDest((prev) => prev || privyWallets.sol);
-        setEthDest((prev) => prev || privyWallets.eth);
-      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not load prize pool");
     } finally {
       setLoading(false);
     }
-  }, [authenticated, getAccessToken, label, privyWallets.eth, privyWallets.sol, topicKey, topicType]);
+  }, [authenticated, getAccessToken, label, topicKey, topicType]);
 
   useEffect(() => {
     void loadPool();
@@ -446,90 +410,6 @@ export function PrizePoolPanel({
     }
   }
 
-  async function handleSavePayoutPref() {
-    if (!authenticated) {
-      login();
-      return;
-    }
-    setClaimErr(null);
-    setClaimMsg(null);
-    setClaimBusy(true);
-    try {
-      const token = await getAccessToken();
-      if (!token) throw new Error("Sign in required.");
-      const res = await fetch("/api/me/payout-preference", {
-        method: "PATCH",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          preferredPayoutChain: payoutChain,
-          ...(solDest.trim() ? { walletAddress: solDest.trim() } : {}),
-          ...(ethDest.trim() ? { ethWalletAddress: ethDest.trim() } : {}),
-        }),
-      });
-      const j = (await res.json().catch(() => ({}))) as { error?: string };
-      if (!res.ok) throw new Error(j.error || "Could not save payout preference.");
-      setClaimMsg(
-        `Saved! Future daily payouts & claims default to ${payoutChain === "ethereum" ? "USDC (Ethereum)" : "USDC (Solana)"}.`
-      );
-      await loadPool();
-    } catch (err) {
-      setClaimErr(err instanceof Error ? err.message : "Failed to save preference.");
-    } finally {
-      setClaimBusy(false);
-    }
-  }
-
-  async function handleClaim() {
-    if (!authenticated) {
-      login();
-      return;
-    }
-    if (!data) return;
-    setClaimErr(null);
-    setClaimMsg(null);
-    const dest = payoutChain === "ethereum" ? ethDest.trim() : solDest.trim();
-    if (!dest) {
-      setClaimErr(
-        `Enter your ${payoutChain === "ethereum" ? "Ethereum (0x...)" : "Solana"} wallet address first.`
-      );
-      return;
-    }
-    setClaimBusy(true);
-    try {
-      const token = await getAccessToken();
-      if (!token) throw new Error("Sign in required.");
-      const res = await fetch("/api/pools/claim", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          chain: payoutChain,
-          destinationAddress: dest,
-          poolId: data.pool.id,
-        }),
-      });
-      const j = (await res.json().catch(() => ({}))) as {
-        error?: string;
-        claimedMicroUsdc?: string;
-        txHash?: string;
-      };
-      if (!res.ok) throw new Error(j.error || "Claim failed.");
-      setClaimMsg(
-        `Claimed ${fmtUsdc(j.claimedMicroUsdc ?? "0")} on ${payoutChain === "ethereum" ? "Ethereum" : "Solana"}! Tx: ${j.txHash ?? ""}`
-      );
-      await loadPool();
-    } catch (err) {
-      setClaimErr(err instanceof Error ? err.message : "Claim failed.");
-    } finally {
-      setClaimBusy(false);
-    }
-  }
-
   const wrapperClass = headerBar
     ? "border-b-2 border-zinc-900 bg-white px-4 py-2.5 text-zinc-900"
     : embedded
@@ -572,11 +452,10 @@ export function PrizePoolPanel({
     );
   }
 
-  const { pool, leaderboard, recentDonations, me } = data;
+  const { pool, leaderboard, recentDonations } = data;
   const dailyPct = (pool.dailyDistributionBps / 100).toFixed(
     pool.dailyDistributionBps % 100 === 0 ? 0 : 2
   );
-  const myPoolAccrued = BigInt(me?.poolAccruedMicroUsdc ?? "0");
 
   return (
     <div className={wrapperClass}>
@@ -617,13 +496,6 @@ export function PrizePoolPanel({
               className="cursor-pointer border-2 border-zinc-900 bg-white px-2.5 py-1 text-xs font-bold text-zinc-900 shadow-[2px_2px_0_#18181b] hover:bg-zinc-100"
             >
               🏆 Top {pool.topN} ({leaderboard.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab(activeTab === "claim" ? "none" : "claim")}
-              className="cursor-pointer border-2 border-zinc-900 bg-amber-200 px-2.5 py-1 text-xs font-black text-zinc-900 shadow-[2px_2px_0_#18181b] hover:bg-amber-300"
-            >
-              💸 Collect{myPoolAccrued > BigInt(0) ? ` (${fmtUsdc(myPoolAccrued)})` : ""}
             </button>
           </div>
         </div>
@@ -673,13 +545,6 @@ export function PrizePoolPanel({
               className="cursor-pointer border-2 border-zinc-900 bg-white px-3 py-1.5 text-xs font-bold text-zinc-900 shadow-[2px_2px_0_#18181b] hover:bg-zinc-100"
             >
               🏆 Top {pool.topN} ({leaderboard.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab(activeTab === "claim" ? "none" : "claim")}
-              className="cursor-pointer border-2 border-zinc-900 bg-amber-200 px-3 py-1.5 text-xs font-black text-zinc-900 shadow-[2px_2px_0_#18181b] hover:bg-amber-300"
-            >
-              💸 Collect{myPoolAccrued > BigInt(0) ? ` (${fmtUsdc(myPoolAccrued)})` : ""}
             </button>
           </div>
         </div>
@@ -915,118 +780,17 @@ export function PrizePoolPanel({
               </table>
             </div>
           )}
-        </div>
-      )}
 
-      {/* Collect Rewards & Payout Chain Choice Drawer */}
-      {activeTab === "claim" && (
-        <div className="mt-3 rounded border-2 border-zinc-900 bg-white p-3.5 text-xs shadow-[3px_3px_0_#18181b]">
-          {!authenticated ? (
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <p className="font-semibold text-zinc-700">
-                Sign in to choose your reward chain (USDC on Solana or Ethereum) and collect your Top {pool.topN} earnings.
-              </p>
-              <button
-                type="button"
-                onClick={() => login()}
-                className="cursor-pointer border-2 border-zinc-900 bg-zinc-900 px-3 py-1 font-bold text-white"
-              >
-                Sign in
-              </button>
-            </div>
-          ) : (
-            <div className="space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <p className="font-bold text-zinc-900">
-                    Your Rewards on this Pool:{" "}
-                    <span className="text-emerald-700">
-                      {fmtUsdc(me?.poolAccruedMicroUsdc ?? "0")} claimable
-                    </span>
-                    {me?.poolClaimedMicroUsdc && BigInt(me.poolClaimedMicroUsdc) > BigInt(0) ? (
-                      <span className="ml-2 text-zinc-500">
-                        ({fmtUsdc(me.poolClaimedMicroUsdc)} already claimed)
-                      </span>
-                    ) : null}
-                  </p>
-                  <p className="text-[11px] text-zinc-500">
-                    {me?.myRank
-                      ? `Currently ranked #${me.myRank} in Top ${pool.topN} on this thread.`
-                      : `Comment & earn upvotes on this thread to enter the Top ${pool.topN}!`}{" "}
-                    Rewards stack across all days &amp; domains (min claim: $1 USDC on Solana, $10 USDC on Ethereum).
-                  </p>
-                </div>
-
-                <div className="inline-flex overflow-hidden rounded border-2 border-zinc-900">
-                  <button
-                    type="button"
-                    onClick={() => setPayoutChain("solana")}
-                    className={`cursor-pointer px-3 py-1 font-bold ${
-                      payoutChain === "solana"
-                        ? "bg-zinc-900 text-white"
-                        : "bg-white text-zinc-800 hover:bg-zinc-100"
-                    }`}
-                  >
-                    Collect USDC (Solana)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setPayoutChain("ethereum")}
-                    className={`cursor-pointer px-3 py-1 font-bold ${
-                      payoutChain === "ethereum"
-                        ? "bg-zinc-900 text-white"
-                        : "bg-white text-zinc-800 hover:bg-zinc-100"
-                    }`}
-                  >
-                    Collect USDC (Ethereum)
-                  </button>
-                </div>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2">
-                <input
-                  type="text"
-                  value={payoutChain === "ethereum" ? ethDest : solDest}
-                  onChange={(e) =>
-                    payoutChain === "ethereum"
-                      ? setEthDest(e.target.value)
-                      : setSolDest(e.target.value)
-                  }
-                  placeholder={
-                    payoutChain === "ethereum"
-                      ? "Your Ethereum 0x... wallet address"
-                      : "Your Solana wallet address"
-                  }
-                  className="min-w-[260px] flex-1 rounded border-2 border-zinc-900 px-2.5 py-1 font-mono text-[11px] text-zinc-900"
-                />
-                <button
-                  type="button"
-                  disabled={claimBusy}
-                  onClick={handleSavePayoutPref}
-                  className="cursor-pointer border-2 border-zinc-900 bg-white px-3 py-1 font-bold text-zinc-900 hover:bg-zinc-100 disabled:opacity-50"
-                >
-                  Save Preference
-                </button>
-                <button
-                  type="button"
-                  disabled={claimBusy || myPoolAccrued <= BigInt(0)}
-                  onClick={handleClaim}
-                  className="cursor-pointer border-2 border-zinc-900 bg-emerald-600 px-3 py-1 font-black text-white hover:bg-emerald-700 disabled:opacity-50"
-                >
-                  {claimBusy
-                    ? "Claiming…"
-                    : `Claim ${fmtUsdc(myPoolAccrued)} (${payoutChain === "ethereum" ? "ETH" : "SOL"})`}
-                </button>
-              </div>
-
-              {claimMsg && (
-                <p className="font-semibold text-emerald-700">{claimMsg}</p>
-              )}
-              {claimErr && (
-                <p className="font-semibold text-red-700">{claimErr}</p>
-              )}
-            </div>
-          )}
+          <p className="mt-2.5 border-t border-zinc-200 pt-2 text-[11px] text-zinc-600">
+            Collect your daily prize pool earnings from your{" "}
+            <Link
+              href="/profile#collect"
+              className="font-bold text-blue-700 underline hover:text-blue-900"
+            >
+              Profile → Comment Earnings Wallet
+            </Link>
+            .
+          </p>
         </div>
       )}
     </div>

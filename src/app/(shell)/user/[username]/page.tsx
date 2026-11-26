@@ -42,7 +42,25 @@ export default async function UserProfilePage({ params }: PageProps) {
       <div className="card !bg-white !p-0 overflow-hidden border-2 border-zinc-900 shadow-[4px_4px_0_0_rgba(0,0,0,0.12)]">
         <div className="border-b-2 border-zinc-900 bg-[#f6f6ef] px-4 py-4">
           <h1 className="text-sm font-bold uppercase tracking-wider text-zinc-600">User</h1>
-          <p className="mt-1 text-2xl font-extrabold text-zinc-900">{profile.username}</p>
+          <div className="mt-1 flex flex-wrap items-center gap-2">
+            <p className="text-2xl font-extrabold text-zinc-900">{profile.username}</p>
+            {BigInt(profile.reputationMicroUsdc || "0") > BigInt(0) ? (
+              <span className="rounded-full border border-blue-700 bg-blue-50 px-2 py-0.5 font-mono text-xs font-bold text-blue-800">
+                $
+                {(
+                  BigInt(profile.reputationMicroUsdc) / BigInt(1000000)
+                ).toLocaleString("en-US")}
+                .
+                {(
+                  (BigInt(profile.reputationMicroUsdc) % BigInt(1000000)) /
+                  BigInt(10000)
+                )
+                  .toString()
+                  .padStart(2, "0")}{" "}
+                Rep
+              </span>
+            ) : null}
+          </div>
           <p className="mt-2 text-[12px] text-[#828282]">
             <span className="font-medium text-zinc-800">{profile.karma}</span> karma · joined{" "}
             {new Date(profile.createdAt).toLocaleDateString(undefined, {
@@ -51,6 +69,9 @@ export default async function UserProfilePage({ params }: PageProps) {
               day: "numeric",
             })}
           </p>
+          {profile.about ? (
+            <p className="mt-2 whitespace-pre-wrap text-xs text-zinc-800">{profile.about}</p>
+          ) : null}
         </div>
 
         <div className="border-b-2 border-zinc-900 bg-[#f6f6ef] px-4 py-3">

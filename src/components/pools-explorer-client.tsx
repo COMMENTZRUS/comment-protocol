@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { useAppAuth } from "@/components/app-auth-context";
 import { PrizePoolPanel } from "@/components/prize-pool-panel";
-import type { PayoutChain, PrizePoolTopicType } from "@/lib/prize-pools/config";
+import type { PrizePoolTopicType } from "@/lib/prize-pools/config";
 
 type PoolRow = {
   id: string;
@@ -110,12 +110,6 @@ export function PoolsExplorerClient() {
     label: string;
   } | null>(null);
 
-  // Global claim across all pools
-  const [claimChain, setClaimChain] = useState<PayoutChain>("solana");
-  const [claimAddr, setClaimAddr] = useState("");
-  const [claimBusy, setClaimBusy] = useState(false);
-  const [claimStatus, setClaimStatus] = useState<string | null>(null);
-
   const loadPools = useCallback(async () => {
     setLoading(true);
     try {
@@ -129,16 +123,6 @@ export function PoolsExplorerClient() {
       if (!res.ok) return;
       const json = (await res.json()) as PoolsApiResponse;
       setData(json);
-      if (json.me) {
-        const pref: PayoutChain =
-          json.me.preferredPayoutChain === "ethereum" ? "ethereum" : "solana";
-        setClaimChain(pref);
-        setClaimAddr(
-          pref === "ethereum"
-            ? json.me.ethWalletAddress ?? ""
-            : json.me.walletAddress ?? ""
-        );
-      }
     } finally {
       setLoading(false);
     }
@@ -147,44 +131,6 @@ export function PoolsExplorerClient() {
   useEffect(() => {
     void loadPools();
   }, [loadPools]);
-
-  async function handleClaimAll() {
-    if (!authenticated) {
-      login();
-      return;
-    }
-    setClaimStatus(null);
-    setClaimBusy(true);
-    try {
-      const token = await getAccessToken();
-      if (!token) throw new Error("Sign in required.");
-      const res = await fetch("/api/pools/claim", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          chain: claimChain,
-          destinationAddress: claimAddr.trim(),
-        }),
-      });
-      const j = (await res.json().catch(() => ({}))) as {
-        error?: string;
-        claimedMicroUsdc?: string;
-        txHash?: string;
-      };
-      if (!res.ok) throw new Error(j.error || "Claim failed.");
-      setClaimStatus(
-        `Claimed ${fmtUsdc(j.claimedMicroUsdc ?? "0")} on ${claimChain === "ethereum" ? "Ethereum" : "Solana"}! Tx: ${j.txHash ?? ""}`
-      );
-      await loadPools();
-    } catch (err) {
-      setClaimStatus(err instanceof Error ? err.message : "Claim failed.");
-    } finally {
-      setClaimBusy(false);
-    }
-  }
 
   const accruedAll = BigInt(data?.me?.accruedMicroUsdc ?? "0");
 
@@ -237,7 +183,7 @@ export function PoolsExplorerClient() {
         </div>
       </div>
 
-      {/* My Rewards Banner */}
+      {/* My Rewards Banner (routes to Profile -> Comment Earnings -> Collect) */}
       <div className="card !bg-amber-50">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -245,7 +191,9 @@ export function PoolsExplorerClient() {
               Your Accrued Commenter Rewards (All Pools)
             </p>
             <p className="mt-0.5 text-lg font-black text-emerald-700">
-              {authenticated ? `${fmtUsdc(accruedAll)} USDC claimable` : "Sign in to view & collect rewards"}
+              {authenticated
+                ? `${fmtUsdc(accruedAll)} USDC claimable`
+                : "Sign in to view & collect rewards"}
             </p>
           </div>
           {!authenticated ? (
@@ -257,58 +205,14 @@ export function PoolsExplorerClient() {
               Sign in with Solana or Ethereum
             </button>
           ) : (
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="inline-flex overflow-hidden rounded border-2 border-zinc-900 text-xs">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setClaimChain("solana");
-                    setClaimAddr(data?.me?.walletAddress ?? "");
-                  }}
-                  className={`cursor-pointer px-2.5 py-1 font-bold ${
-                    claimChain === "solana"
-                      ? "bg-zinc-900 text-white"
-                      : "bg-white text-zinc-900"
-                  }`}
-                >
-                  USDC-SOL
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setClaimChain("ethereum");
-                    setClaimAddr(data?.me?.ethWalletAddress ?? "");
-                  }}
-                  className={`cursor-pointer px-2.5 py-1 font-bold ${
-                    claimChain === "ethereum"
-                      ? "bg-zinc-900 text-white"
-                      : "bg-white text-zinc-900"
-                  }`}
-                >
-                  USDC-ETH
-                </button>
-              </div>
-              <input
-                type="text"
-                value={claimAddr}
-                onChange={(e) => setClaimAddr(e.target.value)}
-                placeholder={claimChain === "ethereum" ? "0x... ETH address" : "Solana address"}
-                className="w-56 rounded border-2 border-zinc-900 bg-white px-2.5 py-1 font-mono text-xs text-zinc-900"
-              />
-              <button
-                type="button"
-                disabled={claimBusy || accruedAll <= BigInt(0)}
-                onClick={handleClaimAll}
-                className="cursor-pointer border-2 border-zinc-900 bg-emerald-600 px-3 py-1 text-xs font-black text-white hover:bg-emerald-700 disabled:opacity-50"
-              >
-                {claimBusy ? "Claiming…" : `Claim All (${claimChain === "ethereum" ? "ETH" : "SOL"})`}
-              </button>
-            </div>
+            <Link
+              href="/profile#collect"
+              className="border-2 border-zinc-900 bg-amber-300 px-4 py-1.5 text-xs font-black text-zinc-900 shadow-[2px_2px_0_#18181b] hover:bg-amber-400"
+            >
+              💸 Collect in Profile →
+            </Link>
           )}
         </div>
-        {claimStatus && (
-          <p className="mt-2 text-xs font-semibold text-zinc-800">{claimStatus}</p>
-        )}
       </div>
 
       {/* Fund Any Domain or Topic Launcher */}
