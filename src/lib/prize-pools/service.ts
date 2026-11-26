@@ -13,7 +13,6 @@ import {
 import { prisma } from "@/lib/prisma";
 import { getSolanaRpcUrl } from "@/lib/solana-json-rpc";
 import {
-  DOMAIN_MINT_OG_SPLITTER_LAMPORTS,
   DOMAIN_MINT_POOL_SEED_LAMPORTS,
   DOMAIN_MINT_TREASURY_LAMPORTS,
   fetchSolUsdPrice,
@@ -28,6 +27,9 @@ import {
   isValidEthAddress,
   isValidSolanaAddress,
   microUsdcToCents,
+  MIN_CLAIM_ETH_MICRO_USDC,
+  MIN_CLAIM_SOLANA_MICRO_USDC,
+  MIN_POOL_DISTRIBUTION_MICRO_USDC,
   normalizeTopicKey,
   SOLANA_USDC_MINT,
   type PayoutChain,
@@ -116,14 +118,10 @@ export async function provisionPrizePoolWithSplitter(
   return { pool, onChainInitTxSig };
 }
 
-export const HALL_OF_FAME_OG_POOL_KEY = "hall-of-fame-og-collection";
-export const HALL_OF_FAME_OG_POOL_LABEL = "Hall of Fame & The OG Collection";
-
 /**
- * Credits the 50% / 30% / 20% split of a verified .42069 SOL domain mint:
+ * Credits the 50% / 50% split of a verified .42069 SOL domain mint:
  *  - 50% (0.210345 SOL) immediately pre-funds the newly minted domain's PrizePool
- *  - 30% (0.126207 SOL) streams into the global Hall of Fame & OG Collection PrizePool
- *  - 20% (0.084138 SOL) retained as protocol treasury revenue
+ *  - 50% (0.210345 SOL) retained as protocol treasury revenue
  */
 export async function seedPoolsFromDomainMint(params: {
   hostname: string;
@@ -136,12 +134,7 @@ export async function seedPoolsFromDomainMint(params: {
     DOMAIN_MINT_POOL_SEED_LAMPORTS,
     solUsdPrice
   );
-  const ogHofMicroUsdc = lamportsToMicroUsdc(
-    DOMAIN_MINT_OG_SPLITTER_LAMPORTS,
-    solUsdPrice
-  );
 
-  // 1. Seed 50% into the new domain's own PrizePool (idempotent via unique txHash suffix)
   const domainSeedTxKey = `${params.txSignature}:domain-seed`;
   const existingDomainSeed = await prisma.prizePoolDonation.findUnique({
     where: { txHash: domainSeedTxKey },
@@ -160,31 +153,10 @@ export async function seedPoolsFromDomainMint(params: {
     });
   }
 
-  // 2. Route 30% into the global Hall of Fame & OG Collection PrizePool
-  const ogHofTxKey = `${params.txSignature}:og-hof-split`;
-  const existingOgSeed = await prisma.prizePoolDonation.findUnique({
-    where: { txHash: ogHofTxKey },
-    select: { id: true },
-  });
-  if (!existingOgSeed && ogHofMicroUsdc > BigInt(0)) {
-    await recordVerifiedDonation({
-      topicType: "topic",
-      topicKey: HALL_OF_FAME_OG_POOL_KEY,
-      label: HALL_OF_FAME_OG_POOL_LABEL,
-      chain: "solana",
-      txHash: ogHofTxKey,
-      donorAddress: params.donorAddress,
-      amountMicroUsdc: ogHofMicroUsdc,
-      userId: params.userId ?? null,
-    });
-  }
-
   return {
     solUsdPrice,
     domainSeedLamports: DOMAIN_MINT_POOL_SEED_LAMPORTS,
     domainSeedMicroUsdc: domainSeedMicroUsdc.toString(),
-    ogHofLamports: DOMAIN_MINT_OG_SPLITTER_LAMPORTS,
-    ogHofMicroUsdc: ogHofMicroUsdc.toString(),
     treasuryLamports: DOMAIN_MINT_TREASURY_LAMPORTS,
   };
 }
@@ -302,7 +274,10 @@ export async function distributePoolForEpoch(
   const fullDailyBudget =
     (totalBalance * BigInt(pool.dailyDistributionBps)) / BigInt(10000);
 
-  if (totalBalance <= BigInt(0) || fullDailyBudget <= BigInt(0)) {
+  if (
+    totalBalance < MIN_POOL_DISTRIBUTION_MICRO_USDC ||
+    fullDailyBudget <= BigInt(0)
+  ) {
     return {
       poolId: pool.id,
       topicType: pool.topicType,
@@ -541,6 +516,11 @@ export async function claimUserRewards(params: {
     throw new Error("Invalid Ethereum destination wallet address (must start with 0x).");
   }
 
+  const minClaimMicro =
+    params.chain === "ethereum"
+      ? MIN_CLAIM_ETH_MICRO_USDC
+      : MIN_CLAIM_SOLANA_MICRO_USDC;
+
   // Atomically lock accrued earnings so concurrent requests cannot double-spend
   const locked = await prisma.$transaction(async (tx) => {
     const rows = await tx.prizePoolEarning.findMany({
@@ -552,6 +532,14 @@ export async function claimUserRewards(params: {
       select: { id: true, amountMicroUsdc: true },
     });
     if (rows.length === 0) return { ids: [] as string[], total: BigInt(0) };
+
+    const total = rows.reduce((sum, r) => sum + r.amountMicroUsdc, BigInt(0));
+    if (total < minClaimMicro) {
+      const minUsd = params.chain === "ethereum" ? "$10.00" : "$1.00";
+      throw new Error(
+        `Minimum claim on ${params.chain === "ethereum" ? "Ethereum" : "Solana"} is ${minUsd} USDC. Your rewards keep stacking across all days and domains until ready to claim.`
+      );
+    }
 
     const ids = rows.map((r) => r.id);
     const updated = await tx.prizePoolEarning.updateMany({
@@ -565,7 +553,6 @@ export async function claimUserRewards(params: {
     if (updated.count !== ids.length) {
       throw new Error("Claim already in progress — please refresh and try again.");
     }
-    const total = rows.reduce((sum, r) => sum + r.amountMicroUsdc, BigInt(0));
     return { ids, total };
   });
 

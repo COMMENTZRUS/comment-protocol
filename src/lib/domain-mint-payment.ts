@@ -5,14 +5,12 @@ export const DOMAIN_MINT_SOL = 0.42069;
 export const DOMAIN_MINT_LAMPORTS = 420_690_000;
 export const DOMAIN_MINT_RECIPIENT = "6ZcvTkx4n2VKr24ce2AnKpo55iXKNudRdyLYwkZEVDEh";
 
-/** 50% -> New Domain Prize Pool | 30% -> Hall of Fame & OG Collection Splitter | 20% -> Treasury */
+/** 50% -> New Domain Prize Pool Seed | 50% -> Protocol Treasury */
 export const DOMAIN_MINT_POOL_SEED_BPS = 5000;
-export const DOMAIN_MINT_OG_SPLITTER_BPS = 3000;
-export const DOMAIN_MINT_TREASURY_BPS = 2000;
+export const DOMAIN_MINT_TREASURY_BPS = 5000;
 
 export const DOMAIN_MINT_POOL_SEED_LAMPORTS = 210_345_000; // 0.210345 SOL (50%)
-export const DOMAIN_MINT_OG_SPLITTER_LAMPORTS = 126_207_000; // 0.126207 SOL (30%)
-export const DOMAIN_MINT_TREASURY_LAMPORTS = 84_138_000; // 0.084138 SOL (20%)
+export const DOMAIN_MINT_TREASURY_LAMPORTS = 210_345_000; // 0.210345 SOL (50%)
 
 const MAX_PAYMENT_AGE_SEC = 60 * 20;
 
@@ -28,22 +26,19 @@ function validSolPubkey(raw: string | undefined): string | null {
 }
 
 export type DomainMintSplitLeg = {
-  role: "domain_pool" | "og_hof_splitter" | "treasury";
+  role: "domain_pool" | "treasury";
   bps: number;
   lamports: number;
   recipient: string;
 };
 
 /**
- * Returns the 3 atomic SOL transfer legs for a .42069 SOL domain mint:
- * 50% domain prize pool seed, 30% global Hall of Fame / OG Collection splitter, 20% treasury.
+ * Returns the 2 atomic SOL transfer legs for a .42069 SOL domain mint:
+ * 50% new domain prize pool seed, 50% protocol treasury.
  */
 export function getDomainMintSplitLegs(): DomainMintSplitLeg[] {
   const domainPoolRecipient =
     validSolPubkey(process.env.NEXT_PUBLIC_SOLANA_PRIZE_TREASURY_ADDRESS) ??
-    DOMAIN_MINT_RECIPIENT;
-  const ogSplitterRecipient =
-    validSolPubkey(process.env.NEXT_PUBLIC_SOLANA_OG_SPLITTER_ADDRESS) ??
     DOMAIN_MINT_RECIPIENT;
   const treasuryRecipient =
     validSolPubkey(process.env.NEXT_PUBLIC_SOLANA_TREASURY_ADDRESS) ??
@@ -55,12 +50,6 @@ export function getDomainMintSplitLegs(): DomainMintSplitLeg[] {
       bps: DOMAIN_MINT_POOL_SEED_BPS,
       lamports: DOMAIN_MINT_POOL_SEED_LAMPORTS,
       recipient: domainPoolRecipient,
-    },
-    {
-      role: "og_hof_splitter",
-      bps: DOMAIN_MINT_OG_SPLITTER_BPS,
-      lamports: DOMAIN_MINT_OG_SPLITTER_LAMPORTS,
-      recipient: ogSplitterRecipient,
     },
     {
       role: "treasury",
@@ -123,8 +112,8 @@ function parseLamportsBigInt(raw: number | string | undefined): bigint | null {
 }
 
 /**
- * Verifies the finalized .42069 SOL domain mint transaction across all split recipients
- * (50% domain prize pool, 30% Hall of Fame / OG Collection splitter, 20% treasury).
+ * Verifies the finalized .42069 SOL domain mint transaction across the 50/50 split recipients
+ * (50% domain prize pool seed, 50% protocol treasury).
  */
 export async function verifyDomainMintPayment(
   signature: string,
@@ -148,7 +137,6 @@ export async function verifyDomainMintPayment(
   const expectedPayer = expectedPayerWallet?.trim() || null;
   const legs = getDomainMintSplitLegs();
 
-  // Required lamports aggregated per unique recipient address
   const requiredByRecipient = new Map<string, bigint>();
   for (const leg of legs) {
     requiredByRecipient.set(
@@ -157,7 +145,6 @@ export async function verifyDomainMintPayment(
     );
   }
 
-  // Actual transferred lamports aggregated per recipient in this tx
   const receivedByRecipient = new Map<string, bigint>();
   const instructions = result.transaction?.message?.instructions ?? [];
   for (const ix of instructions) {

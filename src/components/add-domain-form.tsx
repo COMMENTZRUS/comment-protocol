@@ -24,7 +24,7 @@ function buildDomainMintSplitTx(
     blockhash,
     lastValidBlockHeight,
   });
-  // Aggregate lamports per distinct recipient so the 50% / 30% / 20% split executes atomically in 1 tx
+  // Aggregate lamports per distinct recipient so the 50% / 50% split executes atomically in 1 tx
   const byRecipient = new Map<string, number>();
   for (const leg of getDomainMintSplitLegs()) {
     byRecipient.set(
@@ -197,9 +197,8 @@ export function AddDomainForm() {
         </p>
         <p className="info-text-secondary !mt-2 !text-zinc-600">
           Birth a new comment space + pre-funded prize pool for <strong>.42069 SOL</strong> —{" "}
-          <strong>50%</strong> seeds this domain&apos;s prize pool on day 1, <strong>30%</strong>{" "}
-          funds Hall of Fame &amp; The OG Collection, and <strong>20%</strong> supports protocol
-          treasury.
+          <strong>50%</strong> immediately seeds this domain&apos;s prize pool on day 1 and{" "}
+          <strong>50%</strong> supports Comment Protocol treasury.
         </p>
         <form
           onSubmit={onSubmit}

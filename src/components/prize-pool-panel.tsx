@@ -674,7 +674,7 @@ export function PrizePoolPanel({
                 Anyone can fund this pool in USDC (Solana or Ethereum) — no sign-in required
               </p>
               <p className="text-[11px] text-zinc-500">
-                1% distributes daily to the Top {pool.topN} commenters (1/{pool.topN}th of 1% each; if fewer than {pool.topN} commenters, unused slots stay in the pool).
+                Daily 1% payouts activate once a pool reaches $10 USDC (1/{pool.topN}th of 1% per Top {pool.topN} commenter; unused slots stay in the pool).
               </p>
             </div>
             <div className="inline-flex overflow-hidden rounded border-2 border-zinc-900">
@@ -931,7 +931,7 @@ export function PrizePoolPanel({
                     {me?.myRank
                       ? `Currently ranked #${me.myRank} in Top ${pool.topN} on this thread.`
                       : `Comment & earn upvotes on this thread to enter the Top ${pool.topN}!`}{" "}
-                    Collect rewards in either USDC-SOL or USDC-ETH regardless of how the pool was funded.
+                    Rewards stack across all days &amp; domains (min claim: $1 USDC on Solana, $10 USDC on Ethereum).
                   </p>
                 </div>
 
