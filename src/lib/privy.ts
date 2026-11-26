@@ -28,27 +28,40 @@ export async function verifyBearerAccessToken(
   }
 }
 
+export async function getPrivyUserSolanaWallets(
+  privyDid: string
+): Promise<string[]> {
+  const did = privyDid.trim();
+  if (!did) return [];
+  const privy = getPrivyClient();
+  if (!privy) return [];
+  try {
+    const user = await privy.users()._get(did);
+    const linked = user?.linked_accounts;
+    if (!Array.isArray(linked)) return [];
+    const out: string[] = [];
+    for (const acc of linked) {
+      if (
+        acc.type === "wallet" &&
+        acc.chain_type === "solana" &&
+        typeof acc.address === "string" &&
+        acc.address.trim()
+      ) {
+        out.push(acc.address.trim());
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 export async function verifyPrivyUserOwnsSolanaWallet(
   privyDid: string,
   walletAddress: string
 ): Promise<boolean> {
-  const did = privyDid.trim();
   const target = walletAddress.trim();
-  if (!did || !target) return false;
-  const privy = getPrivyClient();
-  if (!privy) return false;
-  try {
-    const user = await privy.users()._get(did);
-    const linked = user?.linked_accounts;
-    if (!Array.isArray(linked)) return false;
-    return linked.some(
-      (acc) =>
-        acc.type === "wallet" &&
-        acc.chain_type === "solana" &&
-        typeof acc.address === "string" &&
-        acc.address === target
-    );
-  } catch {
-    return false;
-  }
+  if (!target) return false;
+  const wallets = await getPrivyUserSolanaWallets(privyDid);
+  return wallets.includes(target);
 }

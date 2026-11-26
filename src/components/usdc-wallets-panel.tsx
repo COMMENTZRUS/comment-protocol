@@ -4,6 +4,10 @@ import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { useAppAuth } from "@/components/app-auth-context";
 import type { PayoutChain } from "@/lib/prize-pools/config";
+import {
+  getBrowserSolanaRpcUrl,
+  waitForSolanaTxStatus,
+} from "@/lib/solana-client-rpc";
 
 type WalletBucket = "comment_earnings" | "reputation" | "tip_jar";
 type FundableWallet = "reputation" | "tip_jar";
@@ -474,10 +478,7 @@ export function UsdcWalletsPanel() {
           getAssociatedTokenAddressSync,
         } = await import("@solana/spl-token");
 
-        const rpcUrl =
-          process.env.NEXT_PUBLIC_SOLANA_RPC_URL?.trim() ||
-          "https://api.mainnet-beta.solana.com";
-        const connection = new Connection(rpcUrl, "confirmed");
+        const connection = new Connection(getBrowserSolanaRpcUrl(), "confirmed");
 
         const win = window as unknown as {
           solana?: {
@@ -518,7 +519,7 @@ export function UsdcWalletsPanel() {
           createAssociatedTokenAccountIdempotentInstruction(fromPk, toAta, toPk, mintPk),
           createTransferInstruction(fromAta, toAta, fromPk, amountMicro)
         );
-        const { blockhash, lastValidBlockHeight } =
+        const { blockhash } =
           await connection.getLatestBlockhash("confirmed");
         tx.recentBlockhash = blockhash;
         tx.feePayer = fromPk;
@@ -536,10 +537,7 @@ export function UsdcWalletsPanel() {
 
         setManualTxHash(sig);
         setFundStatus("Confirming Solana USDC transfer…");
-        await connection.confirmTransaction(
-          { signature: sig, blockhash, lastValidBlockHeight },
-          "confirmed"
-        );
+        await waitForSolanaTxStatus(connection, sig, "confirmed", 60_000);
         await verifyCryptoDeposit(targetWallet, "solana", sig);
       } else {
         const treasury = data.config.ethereumTreasury;

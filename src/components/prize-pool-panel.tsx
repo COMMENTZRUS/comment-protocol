@@ -10,6 +10,10 @@ import {
 } from "@solana/spl-token";
 import { useAppAuth } from "@/components/app-auth-context";
 import type { PayoutChain, PrizePoolTopicType } from "@/lib/prize-pools/config";
+import {
+  getBrowserSolanaRpcUrl,
+  waitForSolanaTxStatus,
+} from "@/lib/solana-client-rpc";
 
 type PoolSnapshot = {
   id: string;
@@ -263,10 +267,7 @@ export function PrizePoolPanel({
     setDonateBusy(true);
     try {
       if (donateChain === "solana") {
-        const rpcUrl =
-          process.env.NEXT_PUBLIC_SOLANA_RPC_URL?.trim() ||
-          "https://api.mainnet-beta.solana.com";
-        const connection = new Connection(rpcUrl, "confirmed");
+        const connection = new Connection(getBrowserSolanaRpcUrl(), "confirmed");
         const mintPk = new PublicKey(data.pool.solanaUsdcMint);
         const destOwnerPk = new PublicKey(data.pool.solanaDepositOwner);
 
@@ -326,8 +327,9 @@ export function PrizePoolPanel({
           sig = typeof sent === "string" ? sent : sent.signature;
         }
 
+        setManualTxHash(sig);
         setDonateMsg(`Sent Solana tx ${sig.slice(0, 12)}… waiting for confirmation…`);
-        await connection.confirmTransaction(sig, "confirmed");
+        await waitForSolanaTxStatus(connection, sig, "confirmed", 60_000);
         await verifyAndCreditTx("solana", sig);
       } else {
         const ethRecipient = data.pool.ethDepositAddress;

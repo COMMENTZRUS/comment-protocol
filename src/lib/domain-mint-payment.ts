@@ -111,15 +111,21 @@ function parseLamportsBigInt(raw: number | string | undefined): bigint | null {
   return null;
 }
 
+export type VerifyDomainMintResult =
+  | { ok: true; payerAddress: string | null }
+  | { ok: false; code: "not_finalized" | "failed_tx" | "expired" | "mismatch"; error: string };
+
 /**
  * Verifies the finalized 2.00 SOL domain mint transaction across the 97.3% / 2.7% split recipients
  * (97.3% domain prize pool seed, 2.7% protocol fee).
  */
-export async function verifyDomainMintPayment(
+export async function verifyDomainMintPaymentDetailed(
   signature: string,
-  expectedPayerWallet?: string | null,
-): Promise<boolean> {
-  if (!signature || signature.length > 128) return false;
+  allowedPayerWallets?: string[] | string | null,
+): Promise<VerifyDomainMintResult> {
+  if (!signature || signature.length > 128) {
+    return { ok: false, code: "mismatch", error: "Invalid transaction signature." };
+  }
   const result = await solanaRpc<SolanaTxParsed | null>("getTransaction", [
     signature,
     {
@@ -128,15 +134,35 @@ export async function verifyDomainMintPayment(
       maxSupportedTransactionVersion: 0,
     },
   ]);
-  if (!result || result.meta?.err != null) return false;
+  if (!result) {
+    return {
+      ok: false,
+      code: "not_finalized",
+      error: "Transaction is not finalized on Solana yet — wait a few seconds and click Retry.",
+    };
+  }
+  if (result.meta?.err != null) {
+    return { ok: false, code: "failed_tx", error: "Transaction failed on-chain." };
+  }
 
   const blockTime = result.blockTime ?? 0;
-  if (blockTime <= 0) return false;
-  if (Date.now() / 1000 - blockTime > MAX_PAYMENT_AGE_SEC) return false;
+  if (blockTime <= 0) {
+    return { ok: false, code: "not_finalized", error: "Transaction timestamp unavailable yet." };
+  }
+  if (Date.now() / 1000 - blockTime > MAX_PAYMENT_AGE_SEC) {
+    return { ok: false, code: "expired", error: "Payment transaction is older than 20 minutes." };
+  }
 
-  const expectedPayer = expectedPayerWallet?.trim() || null;
+  const allowedSet = new Set<string>();
+  if (typeof allowedPayerWallets === "string" && allowedPayerWallets.trim()) {
+    allowedSet.add(allowedPayerWallets.trim());
+  } else if (Array.isArray(allowedPayerWallets)) {
+    for (const w of allowedPayerWallets) {
+      if (typeof w === "string" && w.trim()) allowedSet.add(w.trim());
+    }
+  }
+
   const legs = getDomainMintSplitLegs();
-
   const requiredByRecipient = new Map<string, bigint>();
   for (const leg of legs) {
     requiredByRecipient.set(
@@ -146,6 +172,7 @@ export async function verifyDomainMintPayment(
   }
 
   const receivedByRecipient = new Map<string, bigint>();
+  let detectedPayer: string | null = null;
   const instructions = result.transaction?.message?.instructions ?? [];
   for (const ix of instructions) {
     if (ix.program !== "system") continue;
@@ -153,9 +180,11 @@ export async function verifyDomainMintPayment(
     if (!parsed || parsed.type !== "transfer") continue;
     const destination = parsed.info?.destination;
     if (!destination || !requiredByRecipient.has(destination)) continue;
-    if (expectedPayer && parsed.info?.source !== expectedPayer) continue;
+    const source = parsed.info?.source?.trim() || null;
+    if (allowedSet.size > 0 && (!source || !allowedSet.has(source))) continue;
     const lamports = parseLamportsBigInt(parsed.info?.lamports);
     if (lamports === null || lamports <= BigInt(0)) continue;
+    if (!detectedPayer && source) detectedPayer = source;
     receivedByRecipient.set(
       destination,
       (receivedByRecipient.get(destination) ?? BigInt(0)) + lamports
@@ -164,10 +193,24 @@ export async function verifyDomainMintPayment(
 
   for (const [recipient, minRequired] of requiredByRecipient.entries()) {
     const got = receivedByRecipient.get(recipient) ?? BigInt(0);
-    if (got < minRequired) return false;
+    if (got < minRequired) {
+      return {
+        ok: false,
+        code: "mismatch",
+        error: "Could not verify 2.00 SOL transfer to the Comment Protocol mint recipient.",
+      };
+    }
   }
 
-  return true;
+  return { ok: true, payerAddress: detectedPayer };
+}
+
+export async function verifyDomainMintPayment(
+  signature: string,
+  expectedPayerWallet?: string | null,
+): Promise<boolean> {
+  const res = await verifyDomainMintPaymentDetailed(signature, expectedPayerWallet);
+  return res.ok;
 }
 
 let cachedSolPrice: { usd: number; fetchedAt: number } | null = null;

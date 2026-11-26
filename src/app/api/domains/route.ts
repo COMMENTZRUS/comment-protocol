@@ -3,14 +3,35 @@ import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { getAuthedDbUser } from "@/lib/auth-user";
 import { normalizeHostnameInput } from "@/lib/hostname";
-import { verifyDomainMintPayment } from "@/lib/domain-mint-payment";
+import { verifyDomainMintPaymentDetailed } from "@/lib/domain-mint-payment";
+import { getPrivyUserSolanaWallets } from "@/lib/privy";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 import {
   provisionPrizePoolWithSplitter,
   seedPoolsFromDomainMint,
 } from "@/lib/prize-pools/service";
 
-export async function GET() {
+export async function GET(req: NextRequest) {
+  const checkRaw = req.nextUrl.searchParams.get("check");
+  if (checkRaw !== null) {
+    const normalized = normalizeHostnameInput(checkRaw);
+    if (!normalized) {
+      return NextResponse.json(
+        { valid: false, exists: false, hostname: null, error: "Enter a valid domain (e.g. example.com)." },
+        { status: 200 }
+      );
+    }
+    const found = await prisma.domain.findUnique({
+      where: { hostname: normalized },
+      select: { id: true, hostname: true },
+    });
+    return NextResponse.json({
+      valid: true,
+      exists: Boolean(found),
+      hostname: normalized,
+    });
+  }
+
   const domains = await prisma.domain.findMany({
     orderBy: { hostname: "asc" },
     include: { pool: true },
@@ -83,14 +104,35 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Payment signature already used" }, { status: 409 });
   }
 
-  const paymentOk = await verifyDomainMintPayment(paymentSignature, user.walletAddress).catch(
-    () => false
-  );
-  if (!paymentOk) {
+  // Allow any Solana wallet linked to this Privy user (embedded OR external) plus DB walletAddress
+  const allowedPayers = new Set<string>();
+  if (user.walletAddress) allowedPayers.add(user.walletAddress);
+  const privySolWallets = await getPrivyUserSolanaWallets(user.privyDid).catch(() => []);
+  for (const w of privySolWallets) allowedPayers.add(w);
+
+  const verification = await verifyDomainMintPaymentDetailed(
+    paymentSignature,
+    allowedPayers.size > 0 ? Array.from(allowedPayers) : null
+  ).catch(() => ({
+    ok: false as const,
+    code: "not_finalized" as const,
+    error: "Temporary Solana RPC error verifying payment — please click Retry.",
+  }));
+  if (!verification.ok) {
     return NextResponse.json(
-      { error: "Could not verify 2.00 SOL payment to mint this thread" },
-      { status: 402 }
+      { error: verification.error, code: verification.code },
+      { status: verification.code === "not_finalized" ? 202 : 402 }
     );
+  }
+
+  // Persist verified payer wallet if the user doesn't have a saved Solana wallet yet
+  if (!user.walletAddress && verification.payerAddress) {
+    await prisma.user
+      .update({
+        where: { id: user.id },
+        data: { walletAddress: verification.payerAddress },
+      })
+      .catch(() => {});
   }
 
   let domain;
@@ -128,7 +170,7 @@ export async function POST(req: NextRequest) {
   const mintSplit = await seedPoolsFromDomainMint({
     hostname: domain.hostname,
     txSignature: paymentSignature,
-    donorAddress: user.walletAddress ?? "solana-minter",
+    donorAddress: verification.payerAddress ?? user.walletAddress ?? "solana-minter",
     userId: user.id,
   }).catch((err) => {
     console.error("[api/domains] mint pool auto-seed failed:", err);
