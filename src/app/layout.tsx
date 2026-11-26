@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import localFont from "next/font/local";
+import { Analytics } from "@vercel/analytics/next";
 import { Providers } from "@/components/providers";
 import "./globals.css";
 
@@ -40,6 +41,7 @@ export default function RootLayout({
     <html lang="en" className={`h-full antialiased ${comicRelief.variable}`}>
       <body className="min-h-full font-sans">
         <Providers>{children}</Providers>
+        <Analytics />
       </body>
     </html>
   );
