@@ -140,11 +140,18 @@ export function PrizePoolPanel({
   topicKey,
   label,
   embedded = false,
+  headerBar,
 }: {
   topicType: PrizePoolTopicType;
   topicKey: string;
   label?: string;
   embedded?: boolean;
+  /** Single-row domain header bar matching the homepage mock (`hostname | members | comments | 1% daily | $X.XX PRIZE POOL`). */
+  headerBar?: {
+    title: string;
+    memberCount: number;
+    commentCount: number;
+  };
 }) {
   const {
     authenticated,
@@ -511,16 +518,34 @@ export function PrizePoolPanel({
     }
   }
 
-  const wrapperClass = embedded
-    ? "border-b-2 border-zinc-900 bg-gradient-to-r from-emerald-50 via-white to-amber-50 px-4 py-3 text-zinc-900"
-    : "card !bg-gradient-to-r !from-emerald-50 !via-white !to-amber-50 text-zinc-900";
+  const wrapperClass = headerBar
+    ? "border-b-2 border-zinc-900 bg-white px-4 py-2.5 text-zinc-900"
+    : embedded
+      ? "border-b-2 border-zinc-900 bg-gradient-to-r from-emerald-50 via-white to-amber-50 px-4 py-3 text-zinc-900"
+      : "card !bg-gradient-to-r !from-emerald-50 !via-white !to-amber-50 text-zinc-900";
 
   if (loading) {
     return (
       <div className={wrapperClass}>
-        <p className="text-xs font-semibold text-zinc-600">
-          Loading USDC prize pool…
-        </p>
+        {headerBar ? (
+          <div className="flex flex-wrap items-center justify-between gap-x-5 gap-y-1 text-sm">
+            <span className="font-bold text-black">{headerBar.title}</span>
+            <span className="text-zinc-700">
+              {headerBar.memberCount.toLocaleString()} members
+            </span>
+            <span className="text-zinc-700">
+              {headerBar.commentCount.toLocaleString()} comments
+            </span>
+            <span className="font-semibold text-zinc-900">1% daily</span>
+            <span className="font-extrabold uppercase tracking-wide text-green-600">
+              Loading prize pool…
+            </span>
+          </div>
+        ) : (
+          <p className="text-xs font-semibold text-zinc-600">
+            Loading USDC prize pool…
+          </p>
+        )}
       </div>
     );
   }
@@ -544,57 +569,101 @@ export function PrizePoolPanel({
   return (
     <div className={wrapperClass}>
       {/* Top Summary Strip */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
-          <span className="inline-flex items-center gap-1 border-2 border-zinc-900 bg-amber-300 px-2 py-0.5 text-[11px] font-black uppercase tracking-wider text-zinc-900">
-            💰 USDC Prize Pool
-          </span>
-          <span className="text-lg font-black text-emerald-700">
-            {fmtUsdc(pool.totalBalanceMicroUsdc)}{" "}
-            <span className="text-xs font-bold text-zinc-600">USDC</span>
-          </span>
-          <span className="text-xs font-semibold text-zinc-700">
-            <strong className="text-zinc-900">{dailyPct}%/day</strong> (
-            {fmtUsdc(pool.dailyPayoutMicroUsdc)}/day) →{" "}
-            <strong className="text-zinc-900">Top {pool.topN}</strong> commenters
-          </span>
-          <span className="inline-flex items-center gap-1.5 text-[11px] text-zinc-600">
-            <span className="rounded border border-zinc-300 bg-white px-1.5 py-0.5 font-mono">
-              SOL {fmtUsdc(pool.solanaBalanceMicroUsdc)}
+      {headerBar ? (
+        <div className="flex flex-wrap items-center justify-between gap-x-5 gap-y-2">
+          <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-sm">
+            <span className="font-bold text-black">{headerBar.title}</span>
+            <span className="text-zinc-800">
+              {Math.max(headerBar.memberCount, leaderboard.length).toLocaleString()} members
             </span>
-            <span className="rounded border border-zinc-300 bg-white px-1.5 py-0.5 font-mono">
-              ETH {fmtUsdc(pool.ethBalanceMicroUsdc)}
+            <span className="text-zinc-800">
+              {headerBar.commentCount.toLocaleString()} comments
             </span>
-          </span>
-        </div>
+            <span className="font-semibold text-zinc-900">{dailyPct}% daily</span>
+            <span className="font-extrabold uppercase tracking-wide text-green-600">
+              {fmtUsdc(pool.totalBalanceMicroUsdc)} PRIZE POOL
+            </span>
+          </div>
 
-        {/* Action Buttons */}
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setActiveTab(activeTab === "donate" ? "none" : "donate")}
-            className="cursor-pointer border-2 border-zinc-900 bg-emerald-500 px-3 py-1 text-xs font-black text-white shadow-[2px_2px_0_#18181b] hover:bg-emerald-600"
-          >
-            + Donate USDC
-          </button>
-          <button
-            type="button"
-            onClick={() =>
-              setActiveTab(activeTab === "leaderboard" ? "none" : "leaderboard")
-            }
-            className="cursor-pointer border-2 border-zinc-900 bg-white px-3 py-1 text-xs font-bold text-zinc-900 shadow-[2px_2px_0_#18181b] hover:bg-zinc-100"
-          >
-            🏆 Top {pool.topN} ({leaderboard.length})
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab(activeTab === "claim" ? "none" : "claim")}
-            className="cursor-pointer border-2 border-zinc-900 bg-amber-200 px-3 py-1 text-xs font-black text-zinc-900 shadow-[2px_2px_0_#18181b] hover:bg-amber-300"
-          >
-            💸 Collect{myPoolAccrued > BigInt(0) ? ` (${fmtUsdc(myPoolAccrued)})` : ""}
-          </button>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setActiveTab(activeTab === "donate" ? "none" : "donate")}
+              className="cursor-pointer border-2 border-zinc-900 bg-green-600 px-2.5 py-0.5 text-[11px] font-black text-white hover:bg-green-700"
+            >
+              + Add USDC
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                setActiveTab(activeTab === "leaderboard" ? "none" : "leaderboard")
+              }
+              className="cursor-pointer border-2 border-zinc-900 bg-white px-2.5 py-0.5 text-[11px] font-bold text-zinc-900 hover:bg-zinc-100"
+            >
+              🏆 Top {pool.topN} ({leaderboard.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab(activeTab === "claim" ? "none" : "claim")}
+              className="cursor-pointer border-2 border-zinc-900 bg-amber-200 px-2.5 py-0.5 text-[11px] font-black text-zinc-900 hover:bg-amber-300"
+            >
+              💸 Collect{myPoolAccrued > BigInt(0) ? ` (${fmtUsdc(myPoolAccrued)})` : ""}
+            </button>
+          </div>
         </div>
-      </div>
+      ) : (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
+            <span className="inline-flex items-center gap-1 border-2 border-zinc-900 bg-amber-300 px-2 py-0.5 text-[11px] font-black uppercase tracking-wider text-zinc-900">
+              💰 USDC Prize Pool
+            </span>
+            <span className="text-lg font-black text-emerald-700">
+              {fmtUsdc(pool.totalBalanceMicroUsdc)}{" "}
+              <span className="text-xs font-bold text-zinc-600">USDC</span>
+            </span>
+            <span className="text-xs font-semibold text-zinc-700">
+              <strong className="text-zinc-900">{dailyPct}%/day</strong> (
+              {fmtUsdc(pool.dailyPayoutMicroUsdc)}/day) →{" "}
+              <strong className="text-zinc-900">Top {pool.topN}</strong> commenters
+            </span>
+            <span className="inline-flex items-center gap-1.5 text-[11px] text-zinc-600">
+              <span className="rounded border border-zinc-300 bg-white px-1.5 py-0.5 font-mono">
+                SOL {fmtUsdc(pool.solanaBalanceMicroUsdc)}
+              </span>
+              <span className="rounded border border-zinc-300 bg-white px-1.5 py-0.5 font-mono">
+                ETH {fmtUsdc(pool.ethBalanceMicroUsdc)}
+              </span>
+            </span>
+          </div>
+
+          {/* Action Buttons */}
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setActiveTab(activeTab === "donate" ? "none" : "donate")}
+              className="cursor-pointer border-2 border-zinc-900 bg-emerald-500 px-3 py-1 text-xs font-black text-white shadow-[2px_2px_0_#18181b] hover:bg-emerald-600"
+            >
+              + Donate USDC
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                setActiveTab(activeTab === "leaderboard" ? "none" : "leaderboard")
+              }
+              className="cursor-pointer border-2 border-zinc-900 bg-white px-3 py-1 text-xs font-bold text-zinc-900 shadow-[2px_2px_0_#18181b] hover:bg-zinc-100"
+            >
+              🏆 Top {pool.topN} ({leaderboard.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab(activeTab === "claim" ? "none" : "claim")}
+              className="cursor-pointer border-2 border-zinc-900 bg-amber-200 px-3 py-1 text-xs font-black text-zinc-900 shadow-[2px_2px_0_#18181b] hover:bg-amber-300"
+            >
+              💸 Collect{myPoolAccrued > BigInt(0) ? ` (${fmtUsdc(myPoolAccrued)})` : ""}
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Donate USDC Drawer (Solana OR Ethereum) */}
       {activeTab === "donate" && (

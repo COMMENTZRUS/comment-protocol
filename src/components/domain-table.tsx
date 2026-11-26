@@ -1,14 +1,7 @@
 import Link from "next/link";
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
-
-function formatUsd(cents: number) {
-  return (cents / 100).toLocaleString(undefined, {
-    style: "currency",
-    currency: "USD",
-    maximumFractionDigits: 2,
-  });
-}
+import { formatMicroUsdc } from "@/lib/prize-pools/config";
 
 function pctFromBps(bps: number) {
   return (bps / 100).toLocaleString(undefined, {
@@ -41,11 +34,29 @@ export async function DomainTable() {
   let domains: Awaited<
     ReturnType<typeof prisma.domain.findMany<{ include: { pool: true } }>>
   >;
+  let prizePools: Array<{
+    topicKey: string;
+    dailyDistributionBps: number;
+    solanaBalanceMicroUsdc: bigint;
+    ethBalanceMicroUsdc: bigint;
+  }> = [];
+
   try {
     domains = await prisma.domain.findMany({
       orderBy: { hostname: "asc" },
       include: { pool: true },
     });
+    prizePools = await prisma.prizePool
+      .findMany({
+        where: { topicType: "domain" },
+        select: {
+          topicKey: true,
+          dailyDistributionBps: true,
+          solanaBalanceMicroUsdc: true,
+          ethBalanceMicroUsdc: true,
+        },
+      })
+      .catch(() => []);
   } catch (e) {
     if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === "P2021") {
       return schemaMissingMessage();
@@ -68,59 +79,90 @@ export async function DomainTable() {
     );
   }
 
+  const prizeByHost = new Map(
+    prizePools.map((pp) => [pp.topicKey.toLowerCase(), pp])
+  );
+
+  const enriched = domains
+    .map((d) => {
+      const p = d.pool;
+      const pp = prizeByHost.get(d.hostname.toLowerCase());
+      const liveMicroUsdc = pp
+        ? pp.solanaBalanceMicroUsdc + pp.ethBalanceMicroUsdc
+        : BigInt(p?.prizePoolCents ?? 0) * BigInt(10000);
+      const fallbackMicro = BigInt(p?.prizePoolCents ?? 0) * BigInt(10000);
+      const displayMicroUsdc =
+        liveMicroUsdc > fallbackMicro ? liveMicroUsdc : fallbackMicro;
+      const dailyBps = pp?.dailyDistributionBps ?? p?.dailyDistributionBps ?? 100;
+      return {
+        domain: d,
+        memberCount: p?.memberCount ?? 0,
+        commentCount: p?.commentCount ?? 0,
+        dailyBps,
+        displayMicroUsdc,
+        configured: Boolean(p || pp),
+      };
+    })
+    .sort((a, b) => {
+      if (b.displayMicroUsdc !== a.displayMicroUsdc) {
+        return b.displayMicroUsdc > a.displayMicroUsdc ? 1 : -1;
+      }
+      if (b.commentCount !== a.commentCount) {
+        return b.commentCount - a.commentCount;
+      }
+      return a.domain.hostname.localeCompare(b.domain.hostname);
+    });
+
   return (
     <ul className="domain-table-mock">
-      {domains.map((d) => {
-        const p = d.pool;
-        return (
-          <li key={d.id}>
-            <Link
-              href={`/thread/${encodeURIComponent(d.hostname)}`}
-              className="domain-row-mock"
-            >
-              <span className="domain-row-host">{d.hostname}</span>
-              {p ? (
-                <>
-                  <div className="col-span-full flex flex-wrap gap-x-3 gap-y-1 text-xs text-zinc-700 md:hidden">
-                    <span>{p.memberCount.toLocaleString()} members</span>
-                    <span>{p.commentCount.toLocaleString()} comments</span>
-                    <span>{pctFromBps(p.dailyDistributionBps)}% daily</span>
-                    <span className="font-extrabold uppercase tracking-wide text-green-600">
-                      {formatUsd(p.prizePoolCents)} prize pool
-                    </span>
-                  </div>
-                  <div className="hidden md:contents">
-                    <span className="text-zinc-800">
-                      {p.memberCount.toLocaleString()} members
-                    </span>
-                    <span className="text-zinc-800">
-                      {p.commentCount.toLocaleString()} comments
-                    </span>
-                    <span className="text-zinc-800">
-                      {pctFromBps(p.dailyDistributionBps)}% daily
-                    </span>
-                    <span className="domain-row-prize">
-                      {formatUsd(p.prizePoolCents)} prize pool
-                    </span>
-                  </div>
-                </>
-              ) : (
-                <>
-                  <p className="col-span-full text-sm text-zinc-500 md:hidden">
-                    Pool not configured
-                  </p>
-                  <div className="hidden md:contents">
-                    <span className="text-zinc-400">—</span>
-                    <span className="text-zinc-400">—</span>
-                    <span className="text-zinc-400">—</span>
-                    <span className="domain-row-prize !text-zinc-500">Pool n/a</span>
-                  </div>
-                </>
-              )}
-            </Link>
-          </li>
-        );
-      })}
+      {enriched.map(({ domain: d, memberCount, commentCount, dailyBps, displayMicroUsdc, configured }) => (
+        <li key={d.id}>
+          <Link
+            href={`/thread/${encodeURIComponent(d.hostname)}`}
+            className="domain-row-mock"
+          >
+            <span className="domain-row-host">{d.hostname}</span>
+            {configured ? (
+              <>
+                <div className="col-span-full flex flex-wrap gap-x-3 gap-y-1 text-xs text-zinc-700 md:hidden">
+                  <span>{memberCount.toLocaleString()} members</span>
+                  <span>{commentCount.toLocaleString()} comments</span>
+                  <span>{pctFromBps(dailyBps)}% daily</span>
+                  <span className="font-extrabold uppercase tracking-wide text-green-600">
+                    {formatMicroUsdc(displayMicroUsdc)} prize pool
+                  </span>
+                </div>
+                <div className="hidden md:contents">
+                  <span className="text-zinc-800">
+                    {memberCount.toLocaleString()} members
+                  </span>
+                  <span className="text-zinc-800">
+                    {commentCount.toLocaleString()} comments
+                  </span>
+                  <span className="text-zinc-800">
+                    {pctFromBps(dailyBps)}% daily
+                  </span>
+                  <span className="domain-row-prize">
+                    {formatMicroUsdc(displayMicroUsdc)} prize pool
+                  </span>
+                </div>
+              </>
+            ) : (
+              <>
+                <p className="col-span-full text-sm text-zinc-500 md:hidden">
+                  Pool not configured
+                </p>
+                <div className="hidden md:contents">
+                  <span className="text-zinc-400">—</span>
+                  <span className="text-zinc-400">—</span>
+                  <span className="text-zinc-400">—</span>
+                  <span className="domain-row-prize !text-zinc-500">Pool n/a</span>
+                </div>
+              </>
+            )}
+          </Link>
+        </li>
+      ))}
     </ul>
   );
 }
