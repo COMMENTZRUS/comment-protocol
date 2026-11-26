@@ -196,9 +196,9 @@ export function AddDomainForm() {
           Start a Discussion: Add a Prize Pool to any Domain
         </p>
         <p className="info-text-secondary !mt-2 !text-zinc-600">
-          Birth a new comment space + pre-funded prize pool for <strong>.42069 SOL</strong> —{" "}
-          <strong>50%</strong> immediately seeds this domain&apos;s prize pool on day 1 and{" "}
-          <strong>50%</strong> supports Comment Protocol treasury.
+          Birth a new comment space + pre-funded prize pool for <strong>4.20 SOL</strong> —{" "}
+          <strong>50% (2.10 SOL)</strong> immediately seeds this domain&apos;s prize pool on day 1
+          and <strong>50% (2.10 SOL)</strong> supports Comment Protocol treasury.
         </p>
         <form
           onSubmit={onSubmit}

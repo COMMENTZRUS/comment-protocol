@@ -88,7 +88,7 @@ export async function POST(req: NextRequest) {
   );
   if (!paymentOk) {
     return NextResponse.json(
-      { error: "Could not verify .42069 SOL payment to mint this thread" },
+      { error: "Could not verify 4.20 SOL payment to mint this thread" },
       { status: 402 }
     );
   }
@@ -124,7 +124,7 @@ export async function POST(req: NextRequest) {
   const { pool: prizePool, onChainInitTxSig } =
     await provisionPrizePoolWithSplitter("domain", domain.hostname, domain.hostname);
 
-  // Auto-seed 50% of the .42069 SOL mint fee into this domain's prize pool (other 50% goes to treasury)
+  // Auto-seed 50% (2.10 SOL) of the 4.20 SOL mint fee into this domain's prize pool (other 50% goes to treasury)
   const mintSplit = await seedPoolsFromDomainMint({
     hostname: domain.hostname,
     txSignature: paymentSignature,
