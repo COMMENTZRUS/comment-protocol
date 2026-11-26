@@ -87,19 +87,21 @@ export async function POST(req: NextRequest) {
   let verified;
   if (rawChain === "solana") {
     const derivedSol = deriveSolanaPoolAddresses(rawType, topicKey);
-    const expectedOwner =
-      pool.solanaReserveAddress ||
-      derivedSol.reserveAuthorityPda ||
-      getSolanaPrizeTreasuryAddress();
+    const expectedOwner = pool.solanaSplitterPda
+      ? pool.solanaReserveAddress ||
+        derivedSol.reserveAuthorityPda ||
+        getSolanaPrizeTreasuryAddress()
+      : getSolanaPrizeTreasuryAddress();
     verified = await verifySolanaUsdcDeposit({
       txSignature: txHash,
       expectedRecipientOwner: expectedOwner,
-      expectedRecipientAta: derivedSol.reserveUsdcAta,
+      expectedRecipientAta: pool.solanaSplitterPda ? derivedSol.reserveUsdcAta : null,
       usdcMint: SOLANA_USDC_MINT,
     });
   } else {
-    const expectedEthRecipient =
-      pool.ethVaultAddress || getEthPrizeTreasuryAddress();
+    const expectedEthRecipient = pool.ethSplitterAddress
+      ? pool.ethVaultAddress || getEthPrizeTreasuryAddress()
+      : getEthPrizeTreasuryAddress();
     if (!expectedEthRecipient) {
       return NextResponse.json(
         {

@@ -85,11 +85,14 @@ export async function GET(
   );
 
   const derivedSol = deriveSolanaPoolAddresses(topicType, topicKey);
-  const solanaDepositOwner =
-    pool.solanaReserveAddress ||
-    derivedSol.reserveAuthorityPda ||
-    getSolanaPrizeTreasuryAddress();
-  const ethDepositAddress = pool.ethVaultAddress || getEthPrizeTreasuryAddress();
+  const solanaDepositOwner = pool.solanaSplitterPda
+    ? pool.solanaReserveAddress ||
+      derivedSol.reserveAuthorityPda ||
+      getSolanaPrizeTreasuryAddress()
+    : getSolanaPrizeTreasuryAddress();
+  const ethDepositAddress = pool.ethSplitterAddress
+    ? pool.ethVaultAddress || getEthPrizeTreasuryAddress()
+    : getEthPrizeTreasuryAddress();
 
   let me: {
     userId: string;

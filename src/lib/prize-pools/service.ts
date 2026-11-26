@@ -13,9 +13,17 @@ import {
 import { prisma } from "@/lib/prisma";
 import { getSolanaRpcUrl } from "@/lib/solana-json-rpc";
 import {
+  DOMAIN_MINT_FEE_MICRO_USDC,
   DOMAIN_MINT_MICRO_USDC,
+  DOMAIN_MINT_POOL_SEED_MICRO_USDC,
   splitDomainMintUsdc,
 } from "@/lib/domain-mint-payment";
+import {
+  getPrivyEthServerWallet,
+  getPrivySolanaServerWallet,
+  sendEthUsdcFromPrivyServerWallet,
+  sendSolanaUsdcFromPrivyServerWallet,
+} from "@/lib/privy-server-wallets";
 import {
   DEFAULT_DAILY_DISTRIBUTION_BPS,
   DEFAULT_TOP_N,
@@ -24,6 +32,7 @@ import {
   ETH_USDC_ADDRESS,
   getCompletedDailyWindow,
   getEthPrizeTreasuryAddress,
+  getSolanaFeeAddress,
   getSolanaPrizeTreasuryAddress,
   getUtcEpochDate,
   isValidEthAddress,
@@ -60,11 +69,30 @@ export async function ensurePrizePool(
     where: { topicType_topicKey: { topicType, topicKey } },
   });
   if (existing) {
-    // Keep display label updated if previously empty
+    const patch: {
+      label?: string;
+      solanaReserveAddress?: string | null;
+      ethVaultAddress?: string | null;
+    } = {};
     if (!existing.label && label) {
+      patch.label = label;
+    }
+    // Keep pooled reserve addresses synced with the active Privy Server Wallets when no
+    // dedicated per-pool on-chain splitter PDA/contract is deployed yet.
+    if (
+      !existing.solanaSplitterPda &&
+      derivedSol.reserveAuthorityPda &&
+      existing.solanaReserveAddress !== derivedSol.reserveAuthorityPda
+    ) {
+      patch.solanaReserveAddress = derivedSol.reserveAuthorityPda;
+    }
+    if (!existing.ethSplitterAddress && existing.ethVaultAddress !== ethTreasury) {
+      patch.ethVaultAddress = ethTreasury;
+    }
+    if (Object.keys(patch).length > 0) {
       return prisma.prizePool.update({
         where: { id: existing.id },
-        data: { label },
+        data: patch,
       });
     }
     return existing;
@@ -142,6 +170,9 @@ export type VerifiedDomainMintUsdc =
 
 /**
  * Verifies a 100+ USDC domain mint payment on Solana (SPL USDC) or Ethereum (ERC-20 USDC).
+ * On Solana, when the Privy Server Wallet prize reserve and the 2.7% protocol fee wallet are
+ * distinct addresses, verifies the atomic 2-leg split ($97.30 USDC to Privy reserve + $2.70 USDC
+ * to fee wallet) and also accepts a manual $100+ USDC deposit sent directly to the Privy reserve.
  */
 export async function verifyDomainMintUsdcPayment(params: {
   chain: PayoutChain;
@@ -156,34 +187,8 @@ export async function verifyDomainMintUsdcPayment(params: {
     return { ok: false, code: "mismatch", error: "Missing transaction hash." };
   }
 
-  let verified;
-  if (params.chain === "solana") {
-    const solTreasury = getSolanaPrizeTreasuryAddress();
-    verified = await verifySolanaUsdcDeposit({
-      txSignature: txHash,
-      expectedRecipientOwner: solTreasury,
-      usdcMint: SOLANA_USDC_MINT,
-    });
-  } else {
-    const ethTreasury = getEthPrizeTreasuryAddress();
-    if (!ethTreasury) {
-      return {
-        ok: false,
-        code: "misconfigured",
-        error:
-          "Ethereum USDC treasury address is not configured yet. Please use USDC (Solana) or configure the Ethereum treasury.",
-      };
-    }
-    verified = await verifyEthUsdcDeposit({
-      txHash,
-      expectedRecipientAddress: ethTreasury,
-      usdcContract: ETH_USDC_ADDRESS,
-      chainId: ETH_PRIZE_CHAIN_ID,
-    });
-  }
-
-  if (!verified.ok) {
-    const lower = verified.error.toLowerCase();
+  const mapVerifyFailure = (error: string): VerifiedDomainMintUsdc => {
+    const lower = error.toLowerCase();
     const isPending =
       lower.includes("not found yet") ||
       lower.includes("confirmation") ||
@@ -191,9 +196,127 @@ export async function verifyDomainMintUsdcPayment(params: {
     return {
       ok: false,
       code: isPending ? "not_confirmed" : "mismatch",
-      error: verified.error,
+      error,
+    };
+  };
+
+  if (params.chain === "solana") {
+    const solReserve = getSolanaPrizeTreasuryAddress();
+    const solFee = getSolanaFeeAddress();
+
+    if (solReserve !== solFee) {
+      const [reserveVerified, feeVerified] = await Promise.all([
+        verifySolanaUsdcDeposit({
+          txSignature: txHash,
+          expectedRecipientOwner: solReserve,
+          usdcMint: SOLANA_USDC_MINT,
+        }),
+        verifySolanaUsdcDeposit({
+          txSignature: txHash,
+          expectedRecipientOwner: solFee,
+          usdcMint: SOLANA_USDC_MINT,
+        }),
+      ]);
+
+      if (!reserveVerified.ok) {
+        return mapVerifyFailure(reserveVerified.error);
+      }
+
+      // Allow full $100+ USDC manual deposit directly to the Privy prize reserve wallet
+      if (reserveVerified.amountMicroUsdc >= DOMAIN_MINT_MICRO_USDC) {
+        const { poolSeedMicroUsdc, protocolFeeMicroUsdc } = splitDomainMintUsdc(
+          reserveVerified.amountMicroUsdc
+        );
+        return {
+          ok: true,
+          chain: "solana",
+          txHash,
+          donorAddress: reserveVerified.donorAddress,
+          totalAmountMicroUsdc: reserveVerified.amountMicroUsdc,
+          poolSeedMicroUsdc,
+          protocolFeeMicroUsdc,
+        };
+      }
+
+      // Atomic 2-leg split: >= $97.30 USDC to Privy Server Wallet reserve AND >= $2.70 USDC to fee wallet
+      if (reserveVerified.amountMicroUsdc < DOMAIN_MINT_POOL_SEED_MICRO_USDC) {
+        const sentUsd = (Number(reserveVerified.amountMicroUsdc) / 1_000_000).toFixed(2);
+        return {
+          ok: false,
+          code: "mismatch",
+          error: `Domain mint requires at least $97.30 USDC to the prize pool reserve (verified $${sentUsd} USDC).`,
+        };
+      }
+      if (!feeVerified.ok || feeVerified.amountMicroUsdc < DOMAIN_MINT_FEE_MICRO_USDC) {
+        const feeUsd = feeVerified.ok
+          ? (Number(feeVerified.amountMicroUsdc) / 1_000_000).toFixed(2)
+          : "0.00";
+        return {
+          ok: false,
+          code: "mismatch",
+          error: `Domain mint requires the $2.70 USDC protocol fee leg in the same transaction (verified $${feeUsd} USDC).`,
+        };
+      }
+
+      return {
+        ok: true,
+        chain: "solana",
+        txHash,
+        donorAddress: reserveVerified.donorAddress,
+        totalAmountMicroUsdc:
+          reserveVerified.amountMicroUsdc + feeVerified.amountMicroUsdc,
+        poolSeedMicroUsdc: reserveVerified.amountMicroUsdc,
+        protocolFeeMicroUsdc: feeVerified.amountMicroUsdc,
+      };
+    }
+
+    const verified = await verifySolanaUsdcDeposit({
+      txSignature: txHash,
+      expectedRecipientOwner: solReserve,
+      usdcMint: SOLANA_USDC_MINT,
+    });
+    if (!verified.ok) return mapVerifyFailure(verified.error);
+
+    if (verified.amountMicroUsdc < DOMAIN_MINT_MICRO_USDC) {
+      const sentUsd = (Number(verified.amountMicroUsdc) / 1_000_000).toFixed(2);
+      return {
+        ok: false,
+        code: "mismatch",
+        error: `Domain mint requires at least $100.00 USDC (verified $${sentUsd} USDC).`,
+      };
+    }
+
+    const { poolSeedMicroUsdc, protocolFeeMicroUsdc } = splitDomainMintUsdc(
+      verified.amountMicroUsdc
+    );
+    return {
+      ok: true,
+      chain: "solana",
+      txHash,
+      donorAddress: verified.donorAddress,
+      totalAmountMicroUsdc: verified.amountMicroUsdc,
+      poolSeedMicroUsdc,
+      protocolFeeMicroUsdc,
     };
   }
+
+  const ethTreasury = getEthPrizeTreasuryAddress();
+  if (!ethTreasury) {
+    return {
+      ok: false,
+      code: "misconfigured",
+      error:
+        "Ethereum USDC treasury address is not configured yet. Please use USDC (Solana) or configure the Ethereum treasury.",
+    };
+  }
+
+  const verified = await verifyEthUsdcDeposit({
+    txHash,
+    expectedRecipientAddress: ethTreasury,
+    usdcContract: ETH_USDC_ADDRESS,
+    chainId: ETH_PRIZE_CHAIN_ID,
+  });
+  if (!verified.ok) return mapVerifyFailure(verified.error);
 
   if (verified.amountMicroUsdc < DOMAIN_MINT_MICRO_USDC) {
     const sentUsd = (Number(verified.amountMicroUsdc) / 1_000_000).toFixed(2);
@@ -210,7 +333,7 @@ export async function verifyDomainMintUsdcPayment(params: {
 
   return {
     ok: true,
-    chain: params.chain,
+    chain: "ethereum",
     txHash,
     donorAddress: verified.donorAddress,
     totalAmountMicroUsdc: verified.amountMicroUsdc,
@@ -556,10 +679,18 @@ async function sendSolanaUsdcPayout(
   destinationOwner: string,
   amountMicroUsdc: bigint
 ): Promise<string> {
+  // Prefer Privy Solana Server Wallet (zero raw private keys in env)
+  if (getPrivySolanaServerWallet()) {
+    return sendSolanaUsdcFromPrivyServerWallet({
+      destinationOwner,
+      amountMicroUsdc,
+    });
+  }
+
   const operator = loadSolanaOperatorKeypair();
   if (!operator) {
     throw new Error(
-      "Solana USDC payout operator key is not configured yet (PRIZE_POOL_SOLANA_OPERATOR_KEYPAIR)."
+      "Solana USDC payout wallet is not configured yet (set PRIVY_SOLANA_PRIZE_WALLET_ID or PRIZE_POOL_SOLANA_OPERATOR_KEYPAIR)."
     );
   }
   const connection = new Connection(getSolanaRpcUrl(), "confirmed");
@@ -663,9 +794,15 @@ export async function claimUserRewards(params: {
     let txHash: string;
     if (params.chain === "solana") {
       txHash = await sendSolanaUsdcPayout(addr, locked.total);
+    } else if (getPrivyEthServerWallet()) {
+      txHash = await sendEthUsdcFromPrivyServerWallet({
+        destinationAddress: addr,
+        amountMicroUsdc: locked.total,
+        chainId: ETH_PRIZE_CHAIN_ID,
+      });
     } else {
       throw new Error(
-        "Ethereum USDC auto-relayer key (PRIZE_POOL_ETH_OPERATOR_PRIVATE_KEY) is not configured on the server yet. Your rewards remain safely accrued — you can switch payout rail to Solana USDC or claim on Ethereum once the ETH treasury relayer is funded."
+        "Privy Ethereum Server Wallet (PRIVY_ETH_PRIZE_WALLET_ID) is not configured yet. Your rewards remain safely accrued — you can switch payout rail to Solana USDC or claim on Ethereum once the Privy ETH Server Wallet is active."
       );
     }
 

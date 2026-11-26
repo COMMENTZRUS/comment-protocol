@@ -20,17 +20,57 @@ import type { PayoutChain } from "@/lib/prize-pools/config";
 
 const PENDING_MINT_STORAGE_KEY = "cp_pending_domain_usdc_mint_v1";
 const DOMAIN_MINT_MICRO_USDC = BigInt(100_000_000); // $100.00 USDC
+const DOMAIN_MINT_POOL_SEED_MICRO_USDC = BigInt(97_300_000); // $97.30 USDC (97.3%)
+const DOMAIN_MINT_FEE_MICRO_USDC = BigInt(2_700_000); // $2.70 USDC (2.7%)
 const CANONICAL_SOLANA_USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 const CANONICAL_ETH_USDC_CONTRACT = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
 
 type MintConfig = {
   mintUsdc: number;
   solanaTreasury: string;
+  solanaFeeAddress?: string;
   ethTreasury: string | null;
+  ethFeeAddress?: string;
   solanaUsdcMint: string;
   ethUsdcAddress: string;
   ethChainId: number;
 };
+
+/**
+ * Builds an atomic Solana SPL USDC mint transaction:
+ * - When the Privy Server Wallet prize reserve (`solanaTreasury`) and the 2.7% protocol fee
+ *   wallet (`solanaFeeAddress`) differ, sends $97.30 USDC to the Privy reserve + $2.70 USDC
+ *   to the protocol fee wallet in a single atomic transaction.
+ * - When both addresses are identical, sends a single $100.00 USDC transfer.
+ */
+function buildSolanaDomainMintTx(
+  fromPk: PublicKey,
+  mintPk: PublicKey,
+  cfg: MintConfig
+): Transaction {
+  const fromAta = getAssociatedTokenAddressSync(mintPk, fromPk, false);
+  const reservePk = new PublicKey(cfg.solanaTreasury);
+  const reserveAta = getAssociatedTokenAddressSync(mintPk, reservePk, true);
+  const feeAddr = cfg.solanaFeeAddress?.trim();
+
+  const tx = new Transaction();
+  if (feeAddr && feeAddr !== cfg.solanaTreasury) {
+    const feePk = new PublicKey(feeAddr);
+    const feeAta = getAssociatedTokenAddressSync(mintPk, feePk, true);
+    tx.add(
+      createAssociatedTokenAccountIdempotentInstruction(fromPk, reserveAta, reservePk, mintPk),
+      createTransferInstruction(fromAta, reserveAta, fromPk, DOMAIN_MINT_POOL_SEED_MICRO_USDC),
+      createAssociatedTokenAccountIdempotentInstruction(fromPk, feeAta, feePk, mintPk),
+      createTransferInstruction(fromAta, feeAta, fromPk, DOMAIN_MINT_FEE_MICRO_USDC)
+    );
+  } else {
+    tx.add(
+      createAssociatedTokenAccountIdempotentInstruction(fromPk, reserveAta, reservePk, mintPk),
+      createTransferInstruction(fromAta, reserveAta, fromPk, DOMAIN_MINT_MICRO_USDC)
+    );
+  }
+  return tx;
+}
 
 type PendingMint = {
   hostname: string;
@@ -253,7 +293,6 @@ export function AddDomainForm() {
         }
         const connection = new Connection(getBrowserSolanaRpcUrl(), "confirmed");
         const mintPk = new PublicKey(CANONICAL_SOLANA_USDC_MINT);
-        const destOwnerPk = new PublicKey(cfg.solanaTreasury);
 
         const win = window as Window & {
           phantom?: { solana?: SolanaProvider };
@@ -265,12 +304,7 @@ export function AddDomainForm() {
         if (sendPrivySolanaTransaction && solanaWalletAddress && isExternalSolanaWallet) {
           setStatusMsg("1/3 Approve 100 USDC transfer in your Solana wallet…");
           const fromPk = new PublicKey(solanaWalletAddress);
-          const fromAta = getAssociatedTokenAddressSync(mintPk, fromPk, false);
-          const toAta = getAssociatedTokenAddressSync(mintPk, destOwnerPk, true);
-          const tx = new Transaction().add(
-            createAssociatedTokenAccountIdempotentInstruction(fromPk, toAta, destOwnerPk, mintPk),
-            createTransferInstruction(fromAta, toAta, fromPk, DOMAIN_MINT_MICRO_USDC)
-          );
+          const tx = buildSolanaDomainMintTx(fromPk, mintPk, cfg);
           const { blockhash } = await connection.getLatestBlockhash("confirmed");
           tx.recentBlockhash = blockhash;
           tx.feePayer = fromPk;
@@ -281,12 +315,7 @@ export function AddDomainForm() {
             ? { publicKey: injectedSol.publicKey }
             : await injectedSol.connect();
           const fromPk = connected.publicKey;
-          const fromAta = getAssociatedTokenAddressSync(mintPk, fromPk, false);
-          const toAta = getAssociatedTokenAddressSync(mintPk, destOwnerPk, true);
-          const tx = new Transaction().add(
-            createAssociatedTokenAccountIdempotentInstruction(fromPk, toAta, destOwnerPk, mintPk),
-            createTransferInstruction(fromAta, toAta, fromPk, DOMAIN_MINT_MICRO_USDC)
-          );
+          const tx = buildSolanaDomainMintTx(fromPk, mintPk, cfg);
           const { blockhash } = await connection.getLatestBlockhash("confirmed");
           tx.recentBlockhash = blockhash;
           tx.feePayer = fromPk;
@@ -297,12 +326,7 @@ export function AddDomainForm() {
         } else if (sendPrivySolanaTransaction && solanaWalletAddress) {
           setStatusMsg("1/3 Approve 100 USDC transfer in your Privy Solana wallet…");
           const fromPk = new PublicKey(solanaWalletAddress);
-          const fromAta = getAssociatedTokenAddressSync(mintPk, fromPk, false);
-          const toAta = getAssociatedTokenAddressSync(mintPk, destOwnerPk, true);
-          const tx = new Transaction().add(
-            createAssociatedTokenAccountIdempotentInstruction(fromPk, toAta, destOwnerPk, mintPk),
-            createTransferInstruction(fromAta, toAta, fromPk, DOMAIN_MINT_MICRO_USDC)
-          );
+          const tx = buildSolanaDomainMintTx(fromPk, mintPk, cfg);
           const { blockhash } = await connection.getLatestBlockhash("confirmed");
           tx.recentBlockhash = blockhash;
           tx.feePayer = fromPk;
