@@ -17,13 +17,11 @@ import {
   useCallback,
   useContext,
   useMemo,
+  useSyncExternalStore,
   type ReactNode,
 } from "react";
 
-const solanaRpcUrl =
-  process.env.NEXT_PUBLIC_SOLANA_RPC_URL?.trim() ||
-  "https://api.mainnet-beta.solana.com";
-const solanaWsUrl = solanaRpcUrl.replace(/^https?:\/\//, "wss://");
+const emptySubscribe = () => () => {};
 
 type AppAuthContextValue = Pick<
   PrivyInterface,
@@ -36,9 +34,9 @@ type AppAuthContextValue = Pick<
 > & {
   /** `NEXT_PUBLIC_PRIVY_APP_ID` is set and `PrivyProvider` is mounted. */
   privyClientConfigured: boolean;
-  /** Active Privy Solana wallet address (embedded or external). */
+  /** Active Privy Solana wallet address (external wallet preferred over embedded). */
   solanaWalletAddress: string | null;
-  /** Active Privy Ethereum wallet address (embedded or external). */
+  /** Active Privy Ethereum wallet address (external wallet preferred over embedded). */
   ethWalletAddress: string | null;
   /** Send a Solana Transaction via the active Privy Solana wallet. */
   sendPrivySolanaTransaction:
@@ -56,45 +54,56 @@ type AppAuthContextValue = Pick<
 
 const AppAuthContext = createContext<AppAuthContextValue | null>(null);
 
-const privyClientConfig: PrivyClientConfig = {
-  solana: {
-    rpcs: {
-      "solana:mainnet": {
-        rpc: createSolanaRpc(solanaRpcUrl),
-        rpcSubscriptions: createSolanaRpcSubscriptions(solanaWsUrl),
+function createClientPrivyConfig(): PrivyClientConfig {
+  const configuredRpc = process.env.NEXT_PUBLIC_SOLANA_RPC_URL?.trim();
+  const solanaRpcUrl =
+    configuredRpc ||
+    (typeof window !== "undefined" && window.location?.origin
+      ? `${window.location.origin}/api/solana/rpc`
+      : "https://api.mainnet-beta.solana.com");
+  const solanaWsUrl = (
+    configuredRpc || "https://api.mainnet-beta.solana.com"
+  ).replace(/^https?:\/\//, "wss://");
+
+  return {
+    solana: {
+      rpcs: {
+        "solana:mainnet": {
+          rpc: createSolanaRpc(solanaRpcUrl),
+          rpcSubscriptions: createSolanaRpcSubscriptions(solanaWsUrl),
+        },
       },
     },
-  },
-  appearance: {
-    walletChainType: "ethereum-and-solana",
-    showWalletLoginFirst: true,
-    walletList: [
-      "phantom",
-      "solflare",
-      "backpack",
-      "detected_solana_wallets",
-      "metamask",
-      "coinbase_wallet",
-      "rainbow",
-      "detected_ethereum_wallets",
-    ],
-  },
-  loginMethods: ["wallet", "email", "twitter", "farcaster"],
-  externalWallets: {
-    solana: {
-      connectors: toSolanaWalletConnectors(),
+    appearance: {
+      walletChainType: "ethereum-and-solana",
+      showWalletLoginFirst: true,
+      walletList: [
+        "detected_solana_wallets",
+        "detected_ethereum_wallets",
+        "phantom",
+        "solflare",
+        "backpack",
+        "metamask",
+        "coinbase_wallet",
+        "rainbow",
+      ],
     },
-  },
-  embeddedWallets: {
-    createOnLogin: "users-without-wallets",
-    solana: {
-      createOnLogin: "users-without-wallets",
+    loginMethods: ["wallet", "email", "twitter", "farcaster"],
+    externalWallets: {
+      solana: {
+        connectors: toSolanaWalletConnectors({ shouldAutoConnect: false }),
+      },
     },
-    ethereum: {
-      createOnLogin: "users-without-wallets",
+    embeddedWallets: {
+      solana: {
+        createOnLogin: "users-without-wallets",
+      },
+      ethereum: {
+        createOnLogin: "users-without-wallets",
+      },
     },
-  },
-};
+  };
+}
 
 const stubAuth: AppAuthContextValue = {
   ready: true,
@@ -110,14 +119,27 @@ const stubAuth: AppAuthContextValue = {
   sendPrivyEthTransaction: null,
 };
 
+const hydratingAuth: AppAuthContextValue = {
+  ...stubAuth,
+  ready: false,
+  privyClientConfigured: true,
+};
+
 function PrivyBridge({ children }: { children: ReactNode }) {
   const privy = usePrivy();
   const { wallets: solanaWallets } = useSolanaWallets();
   const { wallets: ethWallets } = useWallets();
   const { sendTransaction: privySendEth } = useSendTransaction();
 
-  const activeSolWallet = solanaWallets[0] ?? null;
-  const activeEthWallet = ethWallets[0] ?? null;
+  // Prefer connected external wallets (e.g. Phantom, Solflare, MetaMask) over Privy embedded wallet
+  const activeSolWallet =
+    solanaWallets.find((w) => w.walletClientType !== "privy") ??
+    solanaWallets[0] ??
+    null;
+  const activeEthWallet =
+    ethWallets.find((w) => w.walletClientType !== "privy") ??
+    ethWallets[0] ??
+    null;
 
   const sendPrivySolanaTransaction = useCallback(
     async (tx: Transaction, connection: Connection): Promise<string> => {
@@ -147,13 +169,20 @@ function PrivyBridge({ children }: { children: ReactNode }) {
       // External Ethereum wallet connected via Privy (MetaMask, Coinbase, Rainbow)
       if (activeEthWallet) {
         if (params.chainId) {
-          try {
-            await activeEthWallet.switchChain(params.chainId);
-          } catch {
-            // Wallet may already be on target chain or prompt user directly
-          }
+          await activeEthWallet.switchChain(params.chainId);
         }
         const provider = await activeEthWallet.getEthereumProvider();
+        if (params.chainId) {
+          const targetHex = `0x${params.chainId.toString(16)}`;
+          const currentHex = String(
+            (await provider.request({ method: "eth_chainId" })) ?? ""
+          ).toLowerCase();
+          if (currentHex !== targetHex) {
+            throw new Error(
+              `Please switch your Ethereum wallet to chain ${targetHex} before sending.`
+            );
+          }
+        }
         const txHash = (await provider.request({
           method: "eth_sendTransaction",
           params: [
@@ -212,8 +241,31 @@ function PrivyBridge({ children }: { children: ReactNode }) {
   );
 }
 
+function ClientPrivyWrapper({
+  appId,
+  children,
+}: {
+  appId: string;
+  children: ReactNode;
+}) {
+  // Initialize toSolanaWalletConnectors() strictly in the browser after mount so
+  // Wallet Standard extensions (Phantom, Solflare, Backpack) are reliably detected.
+  const config = useMemo(() => createClientPrivyConfig(), []);
+  return (
+    <PrivyProvider appId={appId} config={config}>
+      <PrivyBridge>{children}</PrivyBridge>
+    </PrivyProvider>
+  );
+}
+
 export function AppAuthProvider({ children }: { children: ReactNode }) {
   const appId = process.env.NEXT_PUBLIC_PRIVY_APP_ID ?? "";
+  const mounted = useSyncExternalStore(
+    emptySubscribe,
+    () => true,
+    () => false
+  );
+
   if (!appId) {
     return (
       <AppAuthContext.Provider value={stubAuth}>
@@ -221,11 +273,16 @@ export function AppAuthProvider({ children }: { children: ReactNode }) {
       </AppAuthContext.Provider>
     );
   }
-  return (
-    <PrivyProvider appId={appId} config={privyClientConfig}>
-      <PrivyBridge>{children}</PrivyBridge>
-    </PrivyProvider>
-  );
+
+  if (!mounted) {
+    return (
+      <AppAuthContext.Provider value={hydratingAuth}>
+        {children}
+      </AppAuthContext.Provider>
+    );
+  }
+
+  return <ClientPrivyWrapper appId={appId}>{children}</ClientPrivyWrapper>;
 }
 
 export function useAppAuth(): AppAuthContextValue {
