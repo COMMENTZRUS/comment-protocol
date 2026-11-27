@@ -14,7 +14,7 @@ const OPTIONS: Option[] = [
   { value: "/stars", label: "Stars" },
   { value: "/txs", label: "Txs" },
   { value: "/memes", label: "🤣 Memes" },
-  { value: "https://topnews.commentprotocol.com", label: "📺 News" },
+  { value: "https://topnews.network", label: "📺 News" },
 ];
 
 export function HomeSectionSelect() {

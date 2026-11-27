@@ -31,7 +31,7 @@ export function NavPills({
       {tab("domains", "/", "🌐", "WEBSITES")}
       {tab("pools", "/pools", "💰", "PRIZE POOLS")}
       <a
-        href="https://topnews.commentprotocol.com"
+        href="https://topnews.network"
         className="nav-pill"
         target="_blank"
         rel="noopener noreferrer"
