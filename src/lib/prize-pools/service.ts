@@ -884,13 +884,23 @@ export async function claimUserRewards(params: {
       ? MIN_CLAIM_ETH_MICRO_USDC
       : MIN_CLAIM_SOLANA_MICRO_USDC;
 
-  // Atomically lock accrued earnings so concurrent requests cannot double-spend
+  // Atomically lock accrued earnings so concurrent requests cannot double-spend.
+  // Exclude earnings already dripped into an on-chain Solana Multi-Splitter PDA vault
+  // (`distribution.solanaTxSig != null` when the user has a Solana wallet) so they can
+  // only be claimed trustlessly via `withdraw_usdc` on-chain — preventing cross-chain double-claims.
   const locked = await prisma.$transaction(async (tx) => {
     const rows = await tx.prizePoolEarning.findMany({
       where: {
         userId: params.userId,
         status: "accrued",
         ...(params.poolId ? { poolId: params.poolId } : {}),
+        NOT: {
+          AND: [
+            { distribution: { solanaTxSig: { not: null } } },
+            { pool: { solanaSplitterPda: { not: null } } },
+            { user: { walletAddress: { not: null } } },
+          ],
+        },
       },
       select: { id: true, amountMicroUsdc: true },
     });
