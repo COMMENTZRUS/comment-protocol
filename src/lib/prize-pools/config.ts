@@ -219,15 +219,23 @@ export function getCurrentDailyWindow(now = new Date()): {
 /**
  * Returns the just-completed 24-hour PST day window to settle when the
  * 08:00 UTC (3:00 AM EST / Midnight PST) daily cron runs.
+ * Uses a +60s early-fire tolerance and steps back one full 24h day so whether
+ * Vercel Cron fires slightly early (07:59:30 UTC), on time (08:00:19 UTC),
+ * several minutes late (08:05 UTC), or on a manual retry hours later, it always
+ * settles the exact 24-hour window that just closed.
  */
 export function getCompletedDailyWindow(now = new Date()): {
   epochDate: string;
   since: Date;
   until: Date;
 } {
-  // Shift back 1 minute so a cron running right at 08:00:00 UTC settles the day that just closed
-  const probe = new Date(now.getTime() - 60_000);
-  return getCurrentDailyWindow(probe);
+  const current = getCurrentDailyWindow(new Date(now.getTime() + 60_000));
+  const until = current.since;
+  const since = new Date(until.getTime() - DAY_MS);
+  const epochDate = new Date(since.getTime() - PST_OFFSET_MS)
+    .toISOString()
+    .slice(0, 10);
+  return { epochDate, since, until };
 }
 
 export function getUtcEpochDate(now = new Date()): string {

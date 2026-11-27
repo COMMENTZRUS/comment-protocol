@@ -902,6 +902,26 @@ export async function claimUserRewards(params: {
       },
     });
 
+    // Record in UserWalletLedger best-effort AFTER marking claimed so a ledger error can never
+    // trigger a rollback of already-paid earnings.
+    await prisma.userWalletLedger
+      .create({
+        data: {
+          userId: params.userId,
+          wallet: "comment_earnings",
+          kind: "prize_pool_claim",
+          amountMicroUsdc: locked.total,
+          chain: params.chain,
+          txHash,
+          note: `Collected prize pool USDC to ${addr.slice(0, 6)}…${addr.slice(-4)} (${
+            params.chain === "ethereum" ? "ETH" : "SOL"
+          })`,
+        },
+      })
+      .catch((ledgerErr) => {
+        console.error("[prize-pools] wallet ledger write failed after claim:", ledgerErr);
+      });
+
     return {
       claimedMicroUsdc: locked.total,
       earningCount: locked.ids.length,
@@ -915,6 +935,25 @@ export async function claimUserRewards(params: {
       where: { id: { in: locked.ids }, status: "claiming" },
       data: { status: "accrued" },
     });
+
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const lower = rawMsg.toLowerCase();
+    const isLiquidityErr =
+      lower.includes("exceeds balance") ||
+      lower.includes("insufficient funds") ||
+      lower.includes("insufficient lamports") ||
+      lower.includes("custom program error: 0x1") ||
+      lower.includes("attempt to debit an account") ||
+      lower.includes("could not find account");
+
+    if (isLiquidityErr) {
+      const otherChain = params.chain === "ethereum" ? "Solana" : "Ethereum";
+      const curChain = params.chain === "ethereum" ? "Ethereum" : "Solana";
+      throw new Error(
+        `The ${curChain} USDC prize reserve currently does not have enough liquid USDC to cover this claim. Your rewards remain safely accrued — please switch your payout rail to ${otherChain} USDC or try again once the ${curChain} reserve is rebalanced.`
+      );
+    }
+
     throw err;
   }
 }

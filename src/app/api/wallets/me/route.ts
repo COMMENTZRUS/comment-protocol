@@ -17,7 +17,7 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
-  const [user, earnings, ledger, withdrawals] = await Promise.all([
+  const [user, groupedEarnings, ledger, withdrawals] = await Promise.all([
     prisma.user.findUnique({
       where: { id: authed.id },
       select: {
@@ -32,20 +32,10 @@ export async function GET(req: NextRequest) {
         tipDestination: true,
       },
     }),
-    prisma.prizePoolEarning.findMany({
+    prisma.prizePoolEarning.groupBy({
+      by: ["poolId", "status"],
       where: { userId: authed.id },
-      include: {
-        pool: {
-          select: {
-            id: true,
-            topicType: true,
-            topicKey: true,
-            label: true,
-          },
-        },
-      },
-      orderBy: { createdAt: "desc" },
-      take: 250,
+      _sum: { amountMicroUsdc: true },
     }),
     prisma.userWalletLedger.findMany({
       where: { userId: authed.id },
@@ -63,6 +53,21 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: "User not found" }, { status: 404 });
   }
 
+  const poolIds = Array.from(new Set(groupedEarnings.map((g) => g.poolId)));
+  const poolRows =
+    poolIds.length > 0
+      ? await prisma.prizePool.findMany({
+          where: { id: { in: poolIds } },
+          select: {
+            id: true,
+            topicType: true,
+            topicKey: true,
+            label: true,
+          },
+        })
+      : [];
+  const poolMetaById = new Map(poolRows.map((p) => [p.id, p]));
+
   let prizePoolAccrued = BigInt(0);
   let prizePoolClaimed = BigInt(0);
 
@@ -78,25 +83,28 @@ export async function GET(req: NextRequest) {
     }
   >();
 
-  for (const e of earnings) {
-    let bucket = byPool.get(e.poolId);
+  for (const row of groupedEarnings) {
+    const amt = row._sum.amountMicroUsdc ?? BigInt(0);
+    if (amt <= BigInt(0)) continue;
+    const meta = poolMetaById.get(row.poolId);
+    let bucket = byPool.get(row.poolId);
     if (!bucket) {
       bucket = {
-        poolId: e.poolId,
-        topicType: e.pool.topicType,
-        topicKey: e.pool.topicKey,
-        label: e.pool.label || e.pool.topicKey,
+        poolId: row.poolId,
+        topicType: meta?.topicType ?? "domain",
+        topicKey: meta?.topicKey ?? row.poolId,
+        label: meta?.label || meta?.topicKey || row.poolId,
         accruedMicroUsdc: BigInt(0),
         claimedMicroUsdc: BigInt(0),
       };
-      byPool.set(e.poolId, bucket);
+      byPool.set(row.poolId, bucket);
     }
-    if (e.status === "accrued" || e.status === "claiming") {
-      prizePoolAccrued += e.amountMicroUsdc;
-      bucket.accruedMicroUsdc += e.amountMicroUsdc;
-    } else if (e.status === "claimed") {
-      prizePoolClaimed += e.amountMicroUsdc;
-      bucket.claimedMicroUsdc += e.amountMicroUsdc;
+    if (row.status === "accrued" || row.status === "claiming") {
+      prizePoolAccrued += amt;
+      bucket.accruedMicroUsdc += amt;
+    } else if (row.status === "claimed") {
+      prizePoolClaimed += amt;
+      bucket.claimedMicroUsdc += amt;
     }
   }
 

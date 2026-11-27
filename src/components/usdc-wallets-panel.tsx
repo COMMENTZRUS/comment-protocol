@@ -1223,6 +1223,23 @@ export function UsdcWalletsPanel() {
                         {row.wallet.replace("_", " ")}
                       </strong>{" "}
                       · {row.note || row.kind}
+                      {row.txHash ? (
+                        <>
+                          {" "}
+                          <a
+                            href={
+                              row.chain === "ethereum"
+                                ? `https://etherscan.io/tx/${encodeURIComponent(row.txHash)}`
+                                : `https://solscan.io/tx/${encodeURIComponent(row.txHash)}`
+                            }
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="font-mono text-[10px] font-semibold text-blue-700 underline hover:text-blue-900"
+                          >
+                            tx ↗
+                          </a>
+                        </>
+                      ) : null}
                     </span>
                     <span
                       className={`whitespace-nowrap font-mono font-bold ${
