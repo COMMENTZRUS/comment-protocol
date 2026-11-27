@@ -298,12 +298,6 @@ export default function ProfilePage() {
                     Passport
                   </Link>
                 ) : null}
-                <Link
-                  href="/hall-of-fame"
-                  className="border-2 border-zinc-900 bg-white px-3 py-1.5 font-bold text-zinc-900 shadow-[2px_2px_0_#18181b] hover:bg-zinc-100"
-                >
-                  Hall of Fame
-                </Link>
               </div>
             </div>
           </section>
