@@ -72,15 +72,19 @@ export async function ensurePrizePool(
   if (existing) {
     const patch: {
       label?: string;
+      solanaSplitterPda?: string | null;
       solanaReserveAddress?: string | null;
       ethVaultAddress?: string | null;
     } = {};
     if (!existing.label && label) {
       patch.label = label;
     }
-    // Keep pooled reserve addresses synced with the active Privy Server Wallets when no
-    // dedicated per-pool on-chain splitter PDA/contract is deployed yet.
-    if (
+    // Sync deterministic Solana Multi-Splitter PDA & reserve addresses once the program is deployed,
+    // or keep pooled Privy Server Wallet reserve pointers synced before deployment.
+    if (!existing.solanaSplitterPda && derivedSol.splitterPda) {
+      patch.solanaSplitterPda = derivedSol.splitterPda;
+      patch.solanaReserveAddress = derivedSol.reserveAuthorityPda;
+    } else if (
       !existing.solanaSplitterPda &&
       derivedSol.reserveAuthorityPda &&
       existing.solanaReserveAddress !== derivedSol.reserveAuthorityPda
