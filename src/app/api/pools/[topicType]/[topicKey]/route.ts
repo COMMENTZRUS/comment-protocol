@@ -59,7 +59,13 @@ export async function GET(
   const dailyPayout = (totalBalance * BigInt(pool.dailyDistributionBps)) / BigInt(10000);
 
   const todayWindow = getCurrentDailyWindow();
-  const [ranked, recentDonations, recentDistributions] = await Promise.all([
+  const [
+    ranked,
+    recentDonations,
+    recentDistributions,
+    allTimeCollectorGroups,
+    totalClaimedAgg,
+  ] = await Promise.all([
     getTopCommentersForPool(topicType, topicKey, pool.topN, {
       since: todayWindow.since,
       until: todayWindow.until,
@@ -77,7 +83,54 @@ export async function GET(
       orderBy: { createdAt: "desc" },
       take: 10,
     }),
+    prisma.prizePoolEarning.groupBy({
+      by: ["userId"],
+      where: { poolId: pool.id, status: "claimed" },
+      _sum: { amountMicroUsdc: true },
+      _count: { _all: true },
+      _max: { claimedAt: true },
+      orderBy: [{ _sum: { amountMicroUsdc: "desc" } }],
+      take: pool.topN,
+    }),
+    prisma.prizePoolEarning.aggregate({
+      where: { poolId: pool.id, status: "claimed" },
+      _sum: { amountMicroUsdc: true },
+    }),
   ]);
+
+  const collectorUserIds = allTimeCollectorGroups.map((g) => g.userId);
+  const collectorUsers =
+    collectorUserIds.length > 0
+      ? await prisma.user.findMany({
+          where: { id: { in: collectorUserIds } },
+          select: {
+            id: true,
+            username: true,
+            preferredPayoutChain: true,
+            walletAddress: true,
+            ethWalletAddress: true,
+          },
+        })
+      : [];
+  const collectorUserById = new Map(collectorUsers.map((u) => [u.id, u]));
+
+  const allTimeCollectors = allTimeCollectorGroups
+    .filter((g) => (g._sum.amountMicroUsdc ?? BigInt(0)) > BigInt(0))
+    .map((g, idx) => {
+      const u = collectorUserById.get(g.userId);
+      const chain = u?.preferredPayoutChain === "ethereum" ? "ethereum" : "solana";
+      return {
+        rank: idx + 1,
+        userId: g.userId,
+        username: u?.username ?? null,
+        totalCollectedMicroUsdc: (g._sum.amountMicroUsdc ?? BigInt(0)).toString(),
+        payoutCount: g._count._all,
+        lastCollectedAt: g._max.claimedAt?.toISOString() ?? null,
+        preferredPayoutChain: chain,
+      };
+    });
+
+  const totalClaimedMicroUsdc = totalClaimedAgg._sum.amountMicroUsdc ?? BigInt(0);
 
   const projected = computeTopNPoolSplit(ranked, dailyPayout, pool.topN);
   const projectedByUser = new Map(
@@ -163,6 +216,7 @@ export async function GET(
         dailyPayoutMicroUsdc: dailyPayout.toString(),
         totalDonatedMicroUsdc: pool.totalDonatedMicroUsdc.toString(),
         totalDistributedMicroUsdc: pool.totalDistributedMicroUsdc.toString(),
+        totalClaimedMicroUsdc: totalClaimedMicroUsdc.toString(),
         lastDistributedAt: pool.lastDistributedAt?.toISOString() ?? null,
         solanaSplitterPda: pool.solanaSplitterPda,
         solanaDepositOwner,
@@ -185,6 +239,7 @@ export async function GET(
         hasEthWallet: Boolean(r.ethWalletAddress),
         projectedDailyMicroUsdc: projectedByUser.get(r.userId) ?? "0",
       })),
+      allTimeCollectors,
       recentDonations: recentDonations.map((d) => ({
         id: d.id,
         chain: d.chain,

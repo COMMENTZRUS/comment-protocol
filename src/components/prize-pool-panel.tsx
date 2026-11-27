@@ -28,6 +28,7 @@ type PoolSnapshot = {
   dailyPayoutMicroUsdc: string;
   totalDonatedMicroUsdc: string;
   totalDistributedMicroUsdc: string;
+  totalClaimedMicroUsdc?: string;
   lastDistributedAt: string | null;
   solanaSplitterPda: string | null;
   solanaDepositOwner: string;
@@ -74,9 +75,20 @@ type MeRewards = {
   myRank: number | null;
 };
 
+type AllTimeCollectorRow = {
+  rank: number;
+  userId: string;
+  username: string | null;
+  totalCollectedMicroUsdc: string;
+  payoutCount: number;
+  lastCollectedAt: string | null;
+  preferredPayoutChain: PayoutChain;
+};
+
 type PoolApiResponse = {
   pool: PoolSnapshot;
   leaderboard: LeaderboardRow[];
+  allTimeCollectors?: AllTimeCollectorRow[];
   recentDonations: DonationRow[];
   me: MeRewards | null;
 };
@@ -455,6 +467,7 @@ export function PrizePoolPanel({
   }
 
   const { pool, leaderboard, recentDonations } = data;
+  const allTimeCollectors = data.allTimeCollectors ?? [];
   const dailyPct = (pool.dailyDistributionBps / 100).toFixed(
     pool.dailyDistributionBps % 100 === 0 ? 0 : 2
   );
@@ -467,7 +480,7 @@ export function PrizePoolPanel({
           <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-sm">
             <span className="font-bold text-black">{headerBar.title}</span>
             <span className="text-zinc-800">
-              {Math.max(headerBar.memberCount, leaderboard.length).toLocaleString()} members
+              {Math.max(headerBar.memberCount, leaderboard.length, allTimeCollectors.length).toLocaleString()} members
             </span>
             <span className="text-zinc-800">
               {headerBar.commentCount.toLocaleString()} comments
@@ -495,9 +508,10 @@ export function PrizePoolPanel({
               onClick={() =>
                 setActiveTab(activeTab === "leaderboard" ? "none" : "leaderboard")
               }
+              title={`All-time Top ${pool.topN} commenters by USDC collected from this pool`}
               className="cursor-pointer border-2 border-zinc-900 bg-white px-2.5 py-1 text-xs font-bold text-zinc-900 shadow-[2px_2px_0_#18181b] hover:bg-zinc-100"
             >
-              🏆 Top {pool.topN} ({leaderboard.length})
+              🏆 Top {pool.topN} ({allTimeCollectors.length})
             </button>
           </div>
         </div>
@@ -555,9 +569,10 @@ export function PrizePoolPanel({
               onClick={() =>
                 setActiveTab(activeTab === "leaderboard" ? "none" : "leaderboard")
               }
+              title={`All-time Top ${pool.topN} commenters by USDC collected from this pool`}
               className="cursor-pointer border-2 border-zinc-900 bg-white px-3 py-1.5 text-xs font-bold text-zinc-900 shadow-[2px_2px_0_#18181b] hover:bg-zinc-100"
             >
-              🏆 Top {pool.topN} ({leaderboard.length})
+              🏆 Top {pool.topN} ({allTimeCollectors.length})
             </button>
           </div>
         </div>
@@ -718,26 +733,21 @@ export function PrizePoolPanel({
         </div>
       )}
 
-      {/* Top 30 Commenters Leaderboard Drawer */}
+      {/* All-Time Top 30 Leaderboard Drawer */}
       {activeTab === "leaderboard" && (
         <div className="mt-3 rounded border-2 border-zinc-900 bg-white p-3.5 text-xs shadow-[3px_3px_0_#18181b]">
           <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
             <p className="font-bold text-zinc-900">
-              Today&apos;s Top {pool.topN} Commenters — 1/{pool.topN}th of {dailyPct}% Daily Each (
-              {fmtUsdc(BigInt(pool.dailyPayoutMicroUsdc) / BigInt(Math.max(1, pool.topN)))}/day per slot · paid 3:00 AM EST / Midnight PST)
+              All-Time Top {pool.topN} — Most USDC Collected from {pool.label}
             </p>
-            <span className="text-[11px] text-zinc-500">
-              {BigInt(pool.totalBalanceMicroUsdc) < BigInt(1_000_000)
-                ? `Needs $1.00 USDC to activate daily payouts (${fmtUsdc(pool.totalBalanceMicroUsdc)} / $1.00)`
-                : leaderboard.length < pool.topN
-                  ? `${leaderboard.length}/${pool.topN} slots filled — remaining stays in pool`
-                  : `All ${pool.topN}/${pool.topN} slots filled (${fmtUsdc(pool.dailyPayoutMicroUsdc)}/day total)`}
+            <span className="text-[11px] font-semibold text-emerald-700">
+              Total collected all time: {fmtUsdc(pool.totalClaimedMicroUsdc ?? "0")} USDC
             </span>
           </div>
 
-          {leaderboard.length === 0 ? (
+          {allTimeCollectors.length === 0 ? (
             <p className="py-3 text-zinc-500">
-              No commenters ranked yet — post the first comment below to claim #1!
+              No one has collected from this prize pool yet — post a comment, earn a daily Top {pool.topN} payout ({dailyPct}%/day at 3:00 AM EST / Midnight PST), and collect USDC from your Profile to claim #1!
             </p>
           ) : (
             <div className="max-h-72 overflow-y-auto">
@@ -746,14 +756,13 @@ export function PrizePoolPanel({
                   <tr className="border-b-2 border-zinc-900 text-[11px] uppercase text-zinc-500">
                     <th className="py-1 pr-2">#</th>
                     <th className="py-1 pr-2">Commenter</th>
-                    <th className="py-1 pr-2 text-right">Score</th>
-                    <th className="py-1 pr-2 text-right">Share</th>
-                    <th className="py-1 pr-2 text-right">Est. Daily</th>
+                    <th className="py-1 pr-2 text-right">Total Collected</th>
+                    <th className="py-1 pr-2 text-right">Last Collected</th>
                     <th className="py-1 text-right">Payout Rail</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {leaderboard.map((row) => (
+                  {allTimeCollectors.map((row) => (
                     <tr
                       key={row.userId}
                       className="border-b border-zinc-100 hover:bg-zinc-50"
@@ -762,19 +771,31 @@ export function PrizePoolPanel({
                         {row.rank}
                       </td>
                       <td className="py-1.5 pr-2 font-semibold text-zinc-900">
-                        {row.username ? `@${row.username}` : `user_${row.userId.slice(0, 6)}`}
+                        {row.username ? (
+                          <Link
+                            href={`/user/${encodeURIComponent(row.username)}`}
+                            className="hover:underline"
+                          >
+                            @{row.username}
+                          </Link>
+                        ) : (
+                          `user_${row.userId.slice(0, 6)}`
+                        )}
                         <span className="ml-1.5 text-[10px] font-normal text-zinc-500">
-                          ({row.commentCount} {row.commentCount === 1 ? "comment" : "comments"})
+                          ({row.payoutCount} {row.payoutCount === 1 ? "payout" : "payouts"})
                         </span>
                       </td>
-                      <td className="py-1.5 pr-2 text-right font-mono font-bold">
-                        {row.score}
-                      </td>
-                      <td className="py-1.5 pr-2 text-right font-mono text-zinc-700">
-                        {(row.shareBps / 100).toFixed(2)}%
-                      </td>
                       <td className="py-1.5 pr-2 text-right font-mono font-bold text-emerald-700">
-                        {fmtUsdc(row.projectedDailyMicroUsdc)}
+                        {fmtUsdc(row.totalCollectedMicroUsdc)}
+                      </td>
+                      <td className="py-1.5 pr-2 text-right font-mono text-[11px] text-zinc-600">
+                        {row.lastCollectedAt
+                          ? new Date(row.lastCollectedAt).toLocaleDateString("en-US", {
+                              month: "short",
+                              day: "numeric",
+                              year: "numeric",
+                            })
+                          : "—"}
                       </td>
                       <td className="py-1.5 text-right">
                         <span
@@ -795,14 +816,14 @@ export function PrizePoolPanel({
           )}
 
           <p className="mt-2.5 border-t border-zinc-200 pt-2 text-[11px] text-zinc-600">
-            Collect your daily prize pool earnings from your{" "}
+            Daily {dailyPct}% payouts split across Today&apos;s Top {pool.topN} commenters at 3:00 AM EST / Midnight PST. Collect your rewards from your{" "}
             <Link
               href="/profile#collect"
               className="font-bold text-blue-700 underline hover:text-blue-900"
             >
               Profile → Comment Earnings Wallet
-            </Link>
-            .
+            </Link>{" "}
+            to appear on the all-time Top {pool.topN}.
           </p>
         </div>
       )}
