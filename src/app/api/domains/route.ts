@@ -260,9 +260,14 @@ export async function POST(req: NextRequest) {
     throw err;
   }
 
-  // Provision the domain's USDC Prize Pool & Multi-Splitter instance
-  const { pool: prizePool, onChainInitTxSig } =
-    await provisionPrizePoolWithSplitter("domain", domain.hostname, domain.hostname);
+  // Provision the domain's USDC Prize Pool (on Solana mints, bundle initialize_pool + deposit_usdc
+  // into ONE atomic tx inside seedPoolsFromDomainMint right below).
+  const { pool: prizePool, onChainInitTxSig } = await provisionPrizePoolWithSplitter(
+    "domain",
+    domain.hostname,
+    domain.hostname,
+    { deferOnChainInit: verification.chain === "solana" }
+  );
 
   // Auto-seed 96.5% directly into this domain's prize pool and record 3.5% protocol revenue
   const mintSplit = await seedPoolsFromDomainMint({

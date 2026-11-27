@@ -1,0 +1,40 @@
+name: Build Solana USDC Prize Multi-Splitter
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "contracts/multisplitter/solana/**"
+      - ".github/workflows/build-solana-splitter.yml"
+
+jobs:
+  build-sbf:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Agave / Solana CLI (cargo-build-sbf)
+        run: |
+          sh -c "$(curl -sSfL https://release.anza.xyz/v2.1.15/install)"
+          echo "$HOME/.local/share/solana/install/active_release/bin" >> "$GITHUB_PATH"
+
+      - name: Verify Solana CLI and build SBF program (.so)
+        working-directory: contracts/multisplitter/solana
+        run: |
+          solana --version
+          cargo-build-sbf --version
+          cargo-build-sbf --manifest-path programs/usdc-prize-splitter/Cargo.toml --sbf-out-dir target/deploy
+          ls -lh target/deploy/usdc_prize_splitter.so
+          sha256sum target/deploy/usdc_prize_splitter.so
+
+      - name: Upload compiled Solana program artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: usdc-prize-splitter-sbf
+          path: contracts/multisplitter/solana/target/deploy/usdc_prize_splitter.so
+          retention-days: 30

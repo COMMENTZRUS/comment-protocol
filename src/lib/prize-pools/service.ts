@@ -52,6 +52,7 @@ import {
 } from "./verify-usdc";
 import { computeTopNPoolSplit, getTopCommentersForPool } from "./ranking";
 import {
+  depositUsdcToSolanaMultiSplitterPool,
   initializeSolanaMultiSplitterPool,
   syncSolanaMultiSplitterDaily,
 } from "./multisplitter-sync";
@@ -119,10 +120,15 @@ export async function ensurePrizePool(
 export async function provisionPrizePoolWithSplitter(
   topicType: PrizePoolTopicType,
   rawTopicKey: string,
-  label?: string
+  label?: string,
+  options?: { deferOnChainInit?: boolean }
 ) {
   const pool = await ensurePrizePool(topicType, rawTopicKey, label);
   let onChainInitTxSig: string | null = null;
+
+  if (options?.deferOnChainInit) {
+    return { pool, onChainInitTxSig };
+  }
 
   try {
     const deployed = await initializeSolanaMultiSplitterPool({
@@ -457,12 +463,54 @@ export async function seedPoolsFromDomainMint(params: {
     });
   }
 
+  // Forward 96.5% Solana USDC intake directly into this domain's unique trustless Multi-Splitter
+  // `reserve_vault` PDA (atomically initializing the pool PDA + depositing USDC in 1 Solana tx).
+  let vaultForwardTxSig: string | null = null;
+  let vaultSplitterPda: string | null = null;
+  let vaultReserveAta: string | null = null;
+
+  if (
+    !existingDomainSeed &&
+    params.chain === "solana" &&
+    params.poolSeedMicroUsdc > BigInt(0)
+  ) {
+    try {
+      const forwarded = await depositUsdcToSolanaMultiSplitterPool({
+        topicType: "domain",
+        topicKey: params.hostname,
+        dailyBps: DEFAULT_DAILY_DISTRIBUTION_BPS,
+        amountMicroUsdc: params.poolSeedMicroUsdc,
+        operator: loadSolanaOperatorKeypair(),
+      });
+      if (forwarded) {
+        vaultForwardTxSig = forwarded.txSig;
+        vaultSplitterPda = forwarded.splitterPda;
+        vaultReserveAta = forwarded.reserveVaultAta;
+        await prisma.prizePool.updateMany({
+          where: { topicType: "domain", topicKey: params.hostname.toLowerCase() },
+          data: {
+            solanaSplitterPda: forwarded.splitterPda,
+            solanaReserveAddress: forwarded.reserveAuthorityPda,
+          },
+        });
+      }
+    } catch (forwardErr) {
+      console.error(
+        `[prize-pools] on-chain vault forward failed for ${params.hostname}:`,
+        forwardErr
+      );
+    }
+  }
+
   return {
     chain: params.chain,
     poolSeedMicroUsdc: params.poolSeedMicroUsdc.toString(),
     protocolFeeMicroUsdc: params.protocolFeeMicroUsdc.toString(),
     revenueWalletAddress,
     revenueSettledOnChain: existingRev?.settledOnChain ?? settledOnChain,
+    vaultForwardTxSig,
+    vaultSplitterPda,
+    vaultReserveAta,
   };
 }
 

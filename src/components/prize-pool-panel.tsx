@@ -523,6 +523,17 @@ export function PrizePoolPanel({
               <span className="rounded border border-zinc-300 bg-white px-1.5 py-0.5 font-mono">
                 ETH {fmtUsdc(pool.ethBalanceMicroUsdc)}
               </span>
+              {pool.solanaSplitterPda && (
+                <a
+                  href={`https://solscan.io/account/${encodeURIComponent(pool.solanaDepositAta)}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  title={`Trustless Solana Multi-Splitter Reserve Vault (${pool.solanaDepositAta})`}
+                  className="rounded border border-emerald-700 bg-emerald-50 px-1.5 py-0.5 font-sans text-[10px] font-bold text-emerald-800 hover:bg-emerald-100"
+                >
+                  🔒 On-Chain Vault ↗
+                </a>
+              )}
             </span>
           </div>
 
