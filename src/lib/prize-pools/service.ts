@@ -13,9 +13,7 @@ import {
 import { prisma } from "@/lib/prisma";
 import { getSolanaRpcUrl } from "@/lib/solana-json-rpc";
 import {
-  DOMAIN_MINT_FEE_MICRO_USDC,
-  DOMAIN_MINT_MICRO_USDC,
-  DOMAIN_MINT_POOL_SEED_MICRO_USDC,
+  MIN_DOMAIN_MINT_MICRO_USDC,
   splitDomainMintUsdc,
 } from "@/lib/domain-mint-payment";
 import {
@@ -169,10 +167,10 @@ export type VerifiedDomainMintUsdc =
     };
 
 /**
- * Verifies a 100+ USDC domain mint payment on Solana (SPL USDC) or Ethereum (ERC-20 USDC).
+ * Verifies a custom USDC domain mint payment (>= $0.01 USDC) on Solana (SPL USDC) or Ethereum (ERC-20 USDC).
  * On Solana, when the Privy Server Wallet prize reserve and the 2.7% protocol fee wallet are
- * distinct addresses, verifies the atomic 2-leg split ($97.30 USDC to Privy reserve + $2.70 USDC
- * to fee wallet) and also accepts a manual $100+ USDC deposit sent directly to the Privy reserve.
+ * distinct addresses, verifies the atomic 2-leg split (97.3% to Privy reserve + 2.7% to fee wallet)
+ * and also accepts a manual full USDC deposit sent directly to the Privy reserve.
  */
 export async function verifyDomainMintUsdcPayment(params: {
   chain: PayoutChain;
@@ -222,51 +220,54 @@ export async function verifyDomainMintUsdcPayment(params: {
         return mapVerifyFailure(reserveVerified.error);
       }
 
-      // Allow full $100+ USDC manual deposit directly to the Privy prize reserve wallet
-      if (reserveVerified.amountMicroUsdc >= DOMAIN_MINT_MICRO_USDC) {
-        const { poolSeedMicroUsdc, protocolFeeMicroUsdc } = splitDomainMintUsdc(
-          reserveVerified.amountMicroUsdc
-        );
+      // Atomic 2-leg split: 97.3% to Privy Server Wallet reserve + 2.7% to protocol fee wallet
+      if (feeVerified.ok && feeVerified.amountMicroUsdc > BigInt(0)) {
+        const total = reserveVerified.amountMicroUsdc + feeVerified.amountMicroUsdc;
+        if (total < MIN_DOMAIN_MINT_MICRO_USDC) {
+          return {
+            ok: false,
+            code: "mismatch",
+            error: "Domain prize pool deposit must be at least $0.01 USDC.",
+          };
+        }
+        const expected = splitDomainMintUsdc(total);
+        if (feeVerified.amountMicroUsdc + BigInt(1) < expected.protocolFeeMicroUsdc) {
+          return {
+            ok: false,
+            code: "mismatch",
+            error: "Solana protocol fee leg is below the 2.7% protocol fee.",
+          };
+        }
         return {
           ok: true,
           chain: "solana",
           txHash,
           donorAddress: reserveVerified.donorAddress,
-          totalAmountMicroUsdc: reserveVerified.amountMicroUsdc,
-          poolSeedMicroUsdc,
-          protocolFeeMicroUsdc,
+          totalAmountMicroUsdc: total,
+          poolSeedMicroUsdc: reserveVerified.amountMicroUsdc,
+          protocolFeeMicroUsdc: feeVerified.amountMicroUsdc,
         };
       }
 
-      // Atomic 2-leg split: >= $97.30 USDC to Privy Server Wallet reserve AND >= $2.70 USDC to fee wallet
-      if (reserveVerified.amountMicroUsdc < DOMAIN_MINT_POOL_SEED_MICRO_USDC) {
-        const sentUsd = (Number(reserveVerified.amountMicroUsdc) / 1_000_000).toFixed(2);
+      // Manual single-leg deposit sent directly to the Privy prize reserve wallet
+      if (reserveVerified.amountMicroUsdc < MIN_DOMAIN_MINT_MICRO_USDC) {
         return {
           ok: false,
           code: "mismatch",
-          error: `Domain mint requires at least $97.30 USDC to the prize pool reserve (verified $${sentUsd} USDC).`,
+          error: "Domain prize pool deposit must be at least $0.01 USDC.",
         };
       }
-      if (!feeVerified.ok || feeVerified.amountMicroUsdc < DOMAIN_MINT_FEE_MICRO_USDC) {
-        const feeUsd = feeVerified.ok
-          ? (Number(feeVerified.amountMicroUsdc) / 1_000_000).toFixed(2)
-          : "0.00";
-        return {
-          ok: false,
-          code: "mismatch",
-          error: `Domain mint requires the $2.70 USDC protocol fee leg in the same transaction (verified $${feeUsd} USDC).`,
-        };
-      }
-
+      const { poolSeedMicroUsdc, protocolFeeMicroUsdc } = splitDomainMintUsdc(
+        reserveVerified.amountMicroUsdc
+      );
       return {
         ok: true,
         chain: "solana",
         txHash,
         donorAddress: reserveVerified.donorAddress,
-        totalAmountMicroUsdc:
-          reserveVerified.amountMicroUsdc + feeVerified.amountMicroUsdc,
-        poolSeedMicroUsdc: reserveVerified.amountMicroUsdc,
-        protocolFeeMicroUsdc: feeVerified.amountMicroUsdc,
+        totalAmountMicroUsdc: reserveVerified.amountMicroUsdc,
+        poolSeedMicroUsdc,
+        protocolFeeMicroUsdc,
       };
     }
 
@@ -277,12 +278,11 @@ export async function verifyDomainMintUsdcPayment(params: {
     });
     if (!verified.ok) return mapVerifyFailure(verified.error);
 
-    if (verified.amountMicroUsdc < DOMAIN_MINT_MICRO_USDC) {
-      const sentUsd = (Number(verified.amountMicroUsdc) / 1_000_000).toFixed(2);
+    if (verified.amountMicroUsdc < MIN_DOMAIN_MINT_MICRO_USDC) {
       return {
         ok: false,
         code: "mismatch",
-        error: `Domain mint requires at least $100.00 USDC (verified $${sentUsd} USDC).`,
+        error: "Domain prize pool deposit must be at least $0.01 USDC.",
       };
     }
 
@@ -318,12 +318,11 @@ export async function verifyDomainMintUsdcPayment(params: {
   });
   if (!verified.ok) return mapVerifyFailure(verified.error);
 
-  if (verified.amountMicroUsdc < DOMAIN_MINT_MICRO_USDC) {
-    const sentUsd = (Number(verified.amountMicroUsdc) / 1_000_000).toFixed(2);
+  if (verified.amountMicroUsdc < MIN_DOMAIN_MINT_MICRO_USDC) {
     return {
       ok: false,
       code: "mismatch",
-      error: `Domain mint requires at least $100.00 USDC (verified $${sentUsd} USDC).`,
+      error: "Domain prize pool deposit must be at least $0.01 USDC.",
     };
   }
 

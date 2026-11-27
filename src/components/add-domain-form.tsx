@@ -19,9 +19,9 @@ import {
 import type { PayoutChain } from "@/lib/prize-pools/config";
 
 const PENDING_MINT_STORAGE_KEY = "cp_pending_domain_usdc_mint_v1";
-const DOMAIN_MINT_MICRO_USDC = BigInt(100_000_000); // $100.00 USDC
-const DOMAIN_MINT_POOL_SEED_MICRO_USDC = BigInt(97_300_000); // $97.30 USDC (97.3%)
-const DOMAIN_MINT_FEE_MICRO_USDC = BigInt(2_700_000); // $2.70 USDC (2.7%)
+const DEFAULT_MINT_AMOUNT_STR = "100";
+const MIN_MINT_MICRO_USDC = BigInt(10_000); // $0.01 USDC
+const POOL_SEED_BPS = BigInt(9730); // 97.3% -> prize pool reserve, 2.7% -> protocol fee
 const CANONICAL_SOLANA_USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 const CANONICAL_ETH_USDC_CONTRACT = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
 
@@ -36,17 +36,40 @@ type MintConfig = {
   ethChainId: number;
 };
 
+/** Exact string-based USDC -> micro-USDC (6 decimals) parser with zero float drift. */
+function parseUsdcAmountToMicro(raw: string): bigint | null {
+  const cleaned = raw.trim().replace(/[$,\s]/g, "");
+  if (!/^\d+(\.\d{1,6})?$/.test(cleaned)) return null;
+  const [whole, frac = ""] = cleaned.split(".");
+  const padded = frac.padEnd(6, "0");
+  try {
+    const micro = BigInt(whole) * BigInt(1_000_000) + BigInt(padded);
+    return micro >= MIN_MINT_MICRO_USDC ? micro : null;
+  } catch {
+    return null;
+  }
+}
+
+function formatButtonUsdc(raw: string): string {
+  const cleaned = raw.trim().replace(/[$,\s]/g, "");
+  if (!/^\d+(\.\d{1,6})?$/.test(cleaned)) return "0";
+  const num = Number(cleaned);
+  if (!Number.isFinite(num) || num <= 0) return "0";
+  return Number.isInteger(num) ? num.toLocaleString("en-US") : cleaned;
+}
+
 /**
- * Builds an atomic Solana SPL USDC mint transaction:
+ * Builds an atomic Solana SPL USDC mint transaction for any custom USDC amount:
  * - When the Privy Server Wallet prize reserve (`solanaTreasury`) and the 2.7% protocol fee
- *   wallet (`solanaFeeAddress`) differ, sends $97.30 USDC to the Privy reserve + $2.70 USDC
- *   to the protocol fee wallet in a single atomic transaction.
- * - When both addresses are identical, sends a single $100.00 USDC transfer.
+ *   wallet (`solanaFeeAddress`) differ, sends 97.3% to the Privy reserve + 2.7% to the
+ *   protocol fee wallet in a single atomic transaction.
+ * - When both addresses are identical, sends a single transfer for the full amount.
  */
 function buildSolanaDomainMintTx(
   fromPk: PublicKey,
   mintPk: PublicKey,
-  cfg: MintConfig
+  cfg: MintConfig,
+  totalMicroUsdc: bigint
 ): Transaction {
   const fromAta = getAssociatedTokenAddressSync(mintPk, fromPk, false);
   const reservePk = new PublicKey(cfg.solanaTreasury);
@@ -55,18 +78,20 @@ function buildSolanaDomainMintTx(
 
   const tx = new Transaction();
   if (feeAddr && feeAddr !== cfg.solanaTreasury) {
+    const poolSeedMicro = (totalMicroUsdc * POOL_SEED_BPS) / BigInt(10000);
+    const feeMicro = totalMicroUsdc - poolSeedMicro;
     const feePk = new PublicKey(feeAddr);
     const feeAta = getAssociatedTokenAddressSync(mintPk, feePk, true);
     tx.add(
       createAssociatedTokenAccountIdempotentInstruction(fromPk, reserveAta, reservePk, mintPk),
-      createTransferInstruction(fromAta, reserveAta, fromPk, DOMAIN_MINT_POOL_SEED_MICRO_USDC),
+      createTransferInstruction(fromAta, reserveAta, fromPk, poolSeedMicro),
       createAssociatedTokenAccountIdempotentInstruction(fromPk, feeAta, feePk, mintPk),
-      createTransferInstruction(fromAta, feeAta, fromPk, DOMAIN_MINT_FEE_MICRO_USDC)
+      createTransferInstruction(fromAta, feeAta, fromPk, feeMicro)
     );
   } else {
     tx.add(
       createAssociatedTokenAccountIdempotentInstruction(fromPk, reserveAta, reservePk, mintPk),
-      createTransferInstruction(fromAta, reserveAta, fromPk, DOMAIN_MINT_MICRO_USDC)
+      createTransferInstruction(fromAta, reserveAta, fromPk, totalMicroUsdc)
     );
   }
   return tx;
@@ -158,6 +183,7 @@ export function AddDomainForm() {
   const router = useRouter();
 
   const [host, setHost] = useState("");
+  const [amountInput, setAmountInput] = useState(DEFAULT_MINT_AMOUNT_STR);
   const [payChain, setPayChain] = useState<PayoutChain>("solana");
   const [mintConfig, setMintConfig] = useState<MintConfig | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
@@ -212,7 +238,7 @@ export function AddDomainForm() {
     paymentSignature: string,
     paymentChain: PayoutChain
   ): Promise<boolean> {
-    setStatusMsg("3/3 Verifying 100 USDC payment & seeding domain prize pool…");
+    setStatusMsg("3/3 Verifying USDC payment & seeding domain prize pool…");
     const token = await getAccessToken();
     if (!token) {
       setMsg("Could not read session. Sign in and click Retry Registration below.");
@@ -282,7 +308,9 @@ export function AddDomainForm() {
   async function chargeUsdcMint(
     normalizedHost: string,
     chain: PayoutChain,
-    cfg: MintConfig
+    cfg: MintConfig,
+    amountMicroUsdc: bigint,
+    displayAmount: string
   ): Promise<string | null> {
     if (typeof window === "undefined") return null;
 
@@ -302,20 +330,20 @@ export function AddDomainForm() {
 
         let signature: string;
         if (sendPrivySolanaTransaction && solanaWalletAddress && isExternalSolanaWallet) {
-          setStatusMsg("1/3 Approve 100 USDC transfer in your Solana wallet…");
+          setStatusMsg(`1/3 Approve $${displayAmount} USDC transfer in your Solana wallet…`);
           const fromPk = new PublicKey(solanaWalletAddress);
-          const tx = buildSolanaDomainMintTx(fromPk, mintPk, cfg);
+          const tx = buildSolanaDomainMintTx(fromPk, mintPk, cfg, amountMicroUsdc);
           const { blockhash } = await connection.getLatestBlockhash("confirmed");
           tx.recentBlockhash = blockhash;
           tx.feePayer = fromPk;
           signature = await sendPrivySolanaTransaction(tx, connection);
         } else if (injectedSol) {
-          setStatusMsg("1/3 Approve 100 USDC transfer in your Phantom / Solana wallet…");
+          setStatusMsg(`1/3 Approve $${displayAmount} USDC transfer in your Phantom / Solana wallet…`);
           const connected = injectedSol.publicKey
             ? { publicKey: injectedSol.publicKey }
             : await injectedSol.connect();
           const fromPk = connected.publicKey;
-          const tx = buildSolanaDomainMintTx(fromPk, mintPk, cfg);
+          const tx = buildSolanaDomainMintTx(fromPk, mintPk, cfg, amountMicroUsdc);
           const { blockhash } = await connection.getLatestBlockhash("confirmed");
           tx.recentBlockhash = blockhash;
           tx.feePayer = fromPk;
@@ -324,16 +352,16 @@ export function AddDomainForm() {
           });
           signature = typeof sent === "string" ? sent : sent.signature;
         } else if (sendPrivySolanaTransaction && solanaWalletAddress) {
-          setStatusMsg("1/3 Approve 100 USDC transfer in your Privy Solana wallet…");
+          setStatusMsg(`1/3 Approve $${displayAmount} USDC transfer in your Privy Solana wallet…`);
           const fromPk = new PublicKey(solanaWalletAddress);
-          const tx = buildSolanaDomainMintTx(fromPk, mintPk, cfg);
+          const tx = buildSolanaDomainMintTx(fromPk, mintPk, cfg, amountMicroUsdc);
           const { blockhash } = await connection.getLatestBlockhash("confirmed");
           tx.recentBlockhash = blockhash;
           tx.feePayer = fromPk;
           signature = await sendPrivySolanaTransaction(tx, connection);
         } else {
           setMsg(
-            "Connect a Solana wallet (Phantom/Solflare or Privy) to pay 100 USDC on Solana, or switch to USDC (Ethereum)."
+            `Connect a Solana wallet (Phantom/Solflare or Privy) to pay $${displayAmount} USDC on Solana, or switch to USDC (Ethereum).`
           );
           return null;
         }
@@ -347,7 +375,7 @@ export function AddDomainForm() {
         setPendingMint(saved);
         savePendingMint(saved);
 
-        setStatusMsg("2/3 100 USDC sent! Waiting for Solana confirmation…");
+        setStatusMsg(`2/3 $${displayAmount} USDC sent! Waiting for Solana confirmation…`);
         await waitForSolanaTxStatus(connection, signature, "confirmed", 60_000);
         return signature;
       } else {
@@ -362,11 +390,11 @@ export function AddDomainForm() {
           throw new Error("Unexpected Ethereum USDC contract configuration.");
         }
 
-        const callData = encodeErc20Transfer(cfg.ethTreasury, DOMAIN_MINT_MICRO_USDC);
+        const callData = encodeErc20Transfer(cfg.ethTreasury, amountMicroUsdc);
         const targetChainId = cfg.ethChainId || 1;
         const targetChainHex = `0x${targetChainId.toString(16)}`;
 
-        setStatusMsg("1/3 Approve 100 USDC transfer in your Ethereum wallet…");
+        setStatusMsg(`1/3 Approve $${displayAmount} USDC transfer in your Ethereum wallet…`);
         let txHash: string;
         if (sendPrivyEthTransaction && ethWalletAddress) {
           txHash = await sendPrivyEthTransaction({
@@ -384,7 +412,7 @@ export function AddDomainForm() {
           ).ethereum;
           if (!ethProvider) {
             setMsg(
-              "Connect an Ethereum wallet (Phantom ETH, MetaMask, or Privy) to pay 100 USDC on Ethereum."
+              `Connect an Ethereum wallet (Phantom ETH, MetaMask, or Privy) to pay $${displayAmount} USDC on Ethereum.`
             );
             return null;
           }
@@ -405,7 +433,7 @@ export function AddDomainForm() {
               });
             } catch {
               throw new Error(
-                `Please switch your Ethereum wallet to chain ${targetChainHex} before sending 100 USDC.`
+                `Please switch your Ethereum wallet to chain ${targetChainHex} before sending $${displayAmount} USDC.`
               );
             }
             const verifiedChain = String(
@@ -439,7 +467,7 @@ export function AddDomainForm() {
         setPendingMint(saved);
         savePendingMint(saved);
 
-        setStatusMsg("2/3 100 USDC sent! Waiting for Ethereum confirmation (~15s)…");
+        setStatusMsg(`2/3 $${displayAmount} USDC sent! Waiting for Ethereum confirmation (~15s)…`);
         await new Promise((r) => setTimeout(r, 12_000));
         return normalizedHash;
       }
@@ -522,7 +550,20 @@ export function AddDomainForm() {
         return;
       }
 
-      const paymentSignature = await chargeUsdcMint(normalized, payChain, activeCfg);
+      const amountMicroUsdc = parseUsdcAmountToMicro(amountInput);
+      if (!amountMicroUsdc) {
+        setMsg("Enter a valid USDC amount (minimum $0.01).");
+        return;
+      }
+      const displayAmount = formatButtonUsdc(amountInput);
+
+      const paymentSignature = await chargeUsdcMint(
+        normalized,
+        payChain,
+        activeCfg,
+        amountMicroUsdc,
+        displayAmount
+      );
       if (!paymentSignature) {
         return;
       }
@@ -561,8 +602,8 @@ export function AddDomainForm() {
     if (!sig) {
       setMsg(
         payChain === "ethereum"
-          ? "Paste the confirmed Ethereum 0x tx hash for 100 USDC."
-          : "Paste the confirmed Solana tx signature for 100 USDC."
+          ? "Paste the confirmed Ethereum 0x tx hash for your USDC deposit."
+          : "Paste the confirmed Solana tx signature for your USDC deposit."
       );
       return;
     }
@@ -631,9 +672,7 @@ export function AddDomainForm() {
         </div>
 
         <p className="info-text-secondary !mt-2 !text-zinc-600">
-          Start a new domain prize pool for <strong>100 USDC</strong> (Solana or Ethereum) —{" "}
-          <strong>97.3% ($97.30 USDC)</strong>{" "}immediately seeds this domain&apos;s prize pool splitter
-          on day 1 and <strong>2.7% ($2.70 USDC)</strong>{" "}is the Comment Protocol fee.
+          Fund a domain prize pool in USDC (2.7% protocol fee).
         </p>
 
         <form
@@ -649,16 +688,31 @@ export function AddDomainForm() {
               placeholder="example.com"
             />
           </label>
+          <label className="w-full text-xs font-bold uppercase tracking-wide text-zinc-500 sm:w-36">
+            Amount (USDC)
+            <input
+              type="text"
+              inputMode="decimal"
+              value={amountInput}
+              onChange={(e) => setAmountInput(e.target.value)}
+              className="cp-input font-mono"
+              placeholder="100"
+            />
+          </label>
           <button
             type="submit"
-            disabled={pending || !ready || (authenticated && !host.trim())}
+            disabled={
+              pending ||
+              !ready ||
+              (authenticated && (!host.trim() || !parseUsdcAmountToMicro(amountInput)))
+            }
             className="cta cta-inline disabled:cursor-not-allowed disabled:opacity-50"
           >
             {!authenticated
               ? "mint a thread"
               : pending
                 ? "Processing…"
-                : `mint ($100 ${payChain === "ethereum" ? "USDC-ETH" : "USDC-SOL"})`}
+                : `mint ($${formatButtonUsdc(amountInput)} ${payChain === "ethereum" ? "USDC-ETH" : "USDC-SOL"})`}
           </button>
         </form>
 
@@ -667,11 +721,11 @@ export function AddDomainForm() {
         ) : null}
         {msg ? <p className="mt-2 text-sm font-semibold text-red-600">{msg}</p> : null}
 
-        {/* Saved Paid Tx Recovery Panel (prevents double-charging 100 USDC) */}
+        {/* Saved Paid Tx Recovery Panel (prevents double-charging USDC) */}
         {pendingMint && (
           <div className="mt-3 space-y-2 rounded border-2 border-emerald-700 bg-emerald-50 p-3 text-xs text-zinc-900">
             <p className="font-bold text-emerald-900">
-              Saved 100 USDC ({pendingMint.paymentChain === "ethereum" ? "ETH" : "SOL"}) Payment for{" "}
+              Saved USDC ({pendingMint.paymentChain === "ethereum" ? "ETH" : "SOL"}) Payment for{" "}
               <code>{pendingMint.hostname}</code>
             </p>
             <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
@@ -736,7 +790,7 @@ export function AddDomainForm() {
             >
               {showManualSig
                 ? "Hide manual tx verification"
-                : "Already sent 100 USDC? Paste tx hash / signature to finish minting"}
+                : "Already sent USDC? Paste tx hash / signature to finish minting"}
             </button>
             {showManualSig && (
               <div className="mt-2 flex flex-wrap items-center gap-2">
