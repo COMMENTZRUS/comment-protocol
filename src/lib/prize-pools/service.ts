@@ -13,6 +13,7 @@ import {
 import { prisma } from "@/lib/prisma";
 import { getSolanaRpcUrl } from "@/lib/solana-json-rpc";
 import {
+  DOMAIN_MINT_TREASURY_BPS,
   MIN_DOMAIN_MINT_MICRO_USDC,
   splitDomainMintUsdc,
 } from "@/lib/domain-mint-payment";
@@ -29,6 +30,7 @@ import {
   ETH_PRIZE_CHAIN_ID,
   ETH_USDC_ADDRESS,
   getCompletedDailyWindow,
+  getEthFeeAddress,
   getEthPrizeTreasuryAddress,
   getSolanaFeeAddress,
   getSolanaPrizeTreasuryAddress,
@@ -159,6 +161,7 @@ export type VerifiedDomainMintUsdc =
       totalAmountMicroUsdc: bigint;
       poolSeedMicroUsdc: bigint;
       protocolFeeMicroUsdc: bigint;
+      feeSettledOnChain: boolean;
     }
   | {
       ok: false;
@@ -168,8 +171,8 @@ export type VerifiedDomainMintUsdc =
 
 /**
  * Verifies a custom USDC domain mint payment (>= $0.01 USDC) on Solana (SPL USDC) or Ethereum (ERC-20 USDC).
- * On Solana, when the Privy Server Wallet prize reserve and the 2.7% protocol fee wallet are
- * distinct addresses, verifies the atomic 2-leg split (97.3% to Privy reserve + 2.7% to fee wallet)
+ * On Solana, when the Privy Server Wallet prize reserve and the 3.5% protocol revenue wallet are
+ * distinct addresses, verifies the atomic 2-leg split (96.5% to Privy reserve + 3.5% to Revenue Server Wallet)
  * and also accepts a manual full USDC deposit sent directly to the Privy reserve.
  */
 export async function verifyDomainMintUsdcPayment(params: {
@@ -220,7 +223,7 @@ export async function verifyDomainMintUsdcPayment(params: {
         return mapVerifyFailure(reserveVerified.error);
       }
 
-      // Atomic 2-leg split: 97.3% to Privy Server Wallet reserve + 2.7% to protocol fee wallet
+      // Atomic 2-leg split: 96.5% to Privy Server Wallet reserve + 3.5% to Revenue Privy Server Wallet
       if (feeVerified.ok && feeVerified.amountMicroUsdc > BigInt(0)) {
         const total = reserveVerified.amountMicroUsdc + feeVerified.amountMicroUsdc;
         if (total < MIN_DOMAIN_MINT_MICRO_USDC) {
@@ -235,7 +238,7 @@ export async function verifyDomainMintUsdcPayment(params: {
           return {
             ok: false,
             code: "mismatch",
-            error: "Solana protocol fee leg is below the 2.7% protocol fee.",
+            error: "Solana protocol fee leg is below the 3.5% protocol fee.",
           };
         }
         return {
@@ -246,6 +249,7 @@ export async function verifyDomainMintUsdcPayment(params: {
           totalAmountMicroUsdc: total,
           poolSeedMicroUsdc: reserveVerified.amountMicroUsdc,
           protocolFeeMicroUsdc: feeVerified.amountMicroUsdc,
+          feeSettledOnChain: true,
         };
       }
 
@@ -268,6 +272,7 @@ export async function verifyDomainMintUsdcPayment(params: {
         totalAmountMicroUsdc: reserveVerified.amountMicroUsdc,
         poolSeedMicroUsdc,
         protocolFeeMicroUsdc,
+        feeSettledOnChain: false,
       };
     }
 
@@ -297,6 +302,7 @@ export async function verifyDomainMintUsdcPayment(params: {
       totalAmountMicroUsdc: verified.amountMicroUsdc,
       poolSeedMicroUsdc,
       protocolFeeMicroUsdc,
+      feeSettledOnChain: false,
     };
   }
 
@@ -338,13 +344,15 @@ export async function verifyDomainMintUsdcPayment(params: {
     totalAmountMicroUsdc: verified.amountMicroUsdc,
     poolSeedMicroUsdc,
     protocolFeeMicroUsdc,
+    feeSettledOnChain: false,
   };
 }
 
 /**
- * Credits the 97.3% / 2.7% split of a verified 100 USDC domain mint (Solana or Ethereum):
- *  - 97.3% ($97.30 USDC) immediately pre-funds the newly minted domain's PrizePool splitter
- *  - 2.7% ($2.70 USDC) retained as protocol fee
+ * Credits the 96.5% / 3.5% split of a verified USDC domain mint (Solana or Ethereum):
+ *  - 96.5% immediately pre-funds the newly minted domain's PrizePool splitter
+ *  - 3.5% is recorded as Protocol Revenue in `ProtocolRevenueEvent` and routed to the
+ *    dedicated Revenue Privy Server Wallet (atomically on Solana; best-effort swept on Ethereum).
  */
 export async function seedPoolsFromDomainMint(params: {
   hostname: string;
@@ -353,6 +361,7 @@ export async function seedPoolsFromDomainMint(params: {
   donorAddress: string;
   poolSeedMicroUsdc: bigint;
   protocolFeeMicroUsdc: bigint;
+  feeSettledOnChain?: boolean;
   userId?: string | null;
 }) {
   const domainSeedTxKey = `${params.txHash}:domain-seed`;
@@ -373,10 +382,87 @@ export async function seedPoolsFromDomainMint(params: {
     });
   }
 
+  // Record 3.5% protocol fee in the immutable ProtocolRevenueEvent ledger
+  const revenueWalletAddress =
+    params.chain === "solana" ? getSolanaFeeAddress() : getEthFeeAddress();
+  const reserveWalletAddress =
+    params.chain === "solana"
+      ? getSolanaPrizeTreasuryAddress()
+      : getEthPrizeTreasuryAddress();
+
+  let settledOnChain = Boolean(params.feeSettledOnChain);
+  let settlementTxHash: string | null = settledOnChain ? params.txHash : null;
+
+  const existingRev = await prisma.protocolRevenueEvent.findUnique({
+    where: { txHash: params.txHash },
+    select: { id: true, settledOnChain: true, settlementTxHash: true },
+  });
+
+  if (!existingRev && params.protocolFeeMicroUsdc > BigInt(0)) {
+    // If the fee landed in the Prize Reserve Server Wallet (e.g. Ethereum single-leg mint or manual Solana tx)
+    // and exceeds dust gas threshold, best-effort sweep it directly to the Revenue Privy Server Wallet.
+    if (
+      !settledOnChain &&
+      revenueWalletAddress.toLowerCase() !== reserveWalletAddress.toLowerCase()
+    ) {
+      try {
+        if (
+          params.chain === "solana" &&
+          params.protocolFeeMicroUsdc >= BigInt(100_000) &&
+          getPrivySolanaServerWallet()
+        ) {
+          settlementTxHash = await sendSolanaUsdcFromPrivyServerWallet({
+            destinationOwner: revenueWalletAddress,
+            amountMicroUsdc: params.protocolFeeMicroUsdc,
+          });
+          settledOnChain = true;
+        } else if (
+          params.chain === "ethereum" &&
+          params.protocolFeeMicroUsdc >= BigInt(3_000_000) &&
+          getPrivyEthServerWallet()
+        ) {
+          settlementTxHash = await sendEthUsdcFromPrivyServerWallet({
+            destinationAddress: revenueWalletAddress,
+            amountMicroUsdc: params.protocolFeeMicroUsdc,
+            chainId: ETH_PRIZE_CHAIN_ID,
+          });
+          settledOnChain = true;
+        }
+      } catch (sweepErr) {
+        console.error(
+          `[prize-pools] revenue sweep deferred for ${params.hostname} (${params.chain}):`,
+          sweepErr
+        );
+      }
+    }
+
+    await prisma.protocolRevenueEvent.create({
+      data: {
+        source: "domain_mint",
+        chain: params.chain,
+        topicType: "domain",
+        topicKey: params.hostname,
+        txHash: params.txHash,
+        payerAddress: params.donorAddress,
+        userId: params.userId ?? null,
+        revenueWalletAddress,
+        grossAmountMicroUsdc:
+          params.poolSeedMicroUsdc + params.protocolFeeMicroUsdc,
+        feeBps: DOMAIN_MINT_TREASURY_BPS,
+        feeAmountMicroUsdc: params.protocolFeeMicroUsdc,
+        poolSeedMicroUsdc: params.poolSeedMicroUsdc,
+        settledOnChain,
+        settlementTxHash,
+      },
+    });
+  }
+
   return {
     chain: params.chain,
     poolSeedMicroUsdc: params.poolSeedMicroUsdc.toString(),
     protocolFeeMicroUsdc: params.protocolFeeMicroUsdc.toString(),
+    revenueWalletAddress,
+    revenueSettledOnChain: existingRev?.settledOnChain ?? settledOnChain,
   };
 }
 

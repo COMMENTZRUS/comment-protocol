@@ -24,6 +24,7 @@ import {
   DOMAIN_MINT_FEE_MICRO_USDC,
   DOMAIN_MINT_MICRO_USDC,
   DOMAIN_MINT_POOL_SEED_MICRO_USDC,
+  DOMAIN_MINT_TREASURY_BPS,
   DOMAIN_MINT_USDC,
 } from "@/lib/domain-mint-payment";
 
@@ -33,6 +34,7 @@ function buildMintConfig() {
     mintMicroUsdc: DOMAIN_MINT_MICRO_USDC.toString(),
     poolSeedMicroUsdc: DOMAIN_MINT_POOL_SEED_MICRO_USDC.toString(),
     feeMicroUsdc: DOMAIN_MINT_FEE_MICRO_USDC.toString(),
+    feeBps: DOMAIN_MINT_TREASURY_BPS,
     solanaTreasury: getSolanaPrizeTreasuryAddress(),
     solanaFeeAddress: getSolanaFeeAddress(),
     ethTreasury: getEthPrizeTreasuryAddress(),
@@ -262,7 +264,7 @@ export async function POST(req: NextRequest) {
   const { pool: prizePool, onChainInitTxSig } =
     await provisionPrizePoolWithSplitter("domain", domain.hostname, domain.hostname);
 
-  // Auto-seed 97.3% ($97.30 USDC) of the 100 USDC mint directly into this domain's prize pool (2.7% protocol fee)
+  // Auto-seed 96.5% directly into this domain's prize pool and record 3.5% protocol revenue
   const mintSplit = await seedPoolsFromDomainMint({
     hostname: domain.hostname,
     chain: verification.chain,
@@ -270,6 +272,7 @@ export async function POST(req: NextRequest) {
     donorAddress: verification.donorAddress,
     poolSeedMicroUsdc: verification.poolSeedMicroUsdc,
     protocolFeeMicroUsdc: verification.protocolFeeMicroUsdc,
+    feeSettledOnChain: verification.feeSettledOnChain,
     userId: user.id,
   }).catch((err) => {
     console.error("[api/domains] mint pool auto-seed failed:", err);

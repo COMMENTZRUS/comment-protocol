@@ -21,7 +21,7 @@ import type { PayoutChain } from "@/lib/prize-pools/config";
 const PENDING_MINT_STORAGE_KEY = "cp_pending_domain_usdc_mint_v1";
 const DEFAULT_MINT_AMOUNT_STR = "100";
 const MIN_MINT_MICRO_USDC = BigInt(10_000); // $0.01 USDC
-const POOL_SEED_BPS = BigInt(9730); // 97.3% -> prize pool reserve, 2.7% -> protocol fee
+const POOL_SEED_BPS = BigInt(9650); // 96.5% -> prize pool reserve, 3.5% -> protocol revenue
 const CANONICAL_SOLANA_USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 const CANONICAL_ETH_USDC_CONTRACT = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
 
@@ -60,9 +60,9 @@ function formatButtonUsdc(raw: string): string {
 
 /**
  * Builds an atomic Solana SPL USDC mint transaction for any custom USDC amount:
- * - When the Privy Server Wallet prize reserve (`solanaTreasury`) and the 2.7% protocol fee
- *   wallet (`solanaFeeAddress`) differ, sends 97.3% to the Privy reserve + 2.7% to the
- *   protocol fee wallet in a single atomic transaction.
+ * - When the Privy Server Wallet prize reserve (`solanaTreasury`) and the 3.5% protocol revenue
+ *   wallet (`solanaFeeAddress`) differ, sends 96.5% to the Privy reserve + 3.5% to the
+ *   protocol revenue Privy Server Wallet in a single atomic transaction.
  * - When both addresses are identical, sends a single transfer for the full amount.
  */
 function buildSolanaDomainMintTx(
@@ -672,7 +672,7 @@ export function AddDomainForm() {
         </div>
 
         <p className="info-text-secondary !mt-2 !text-zinc-600">
-          Fund a domain prize pool in USDC (2.7% protocol fee).
+          Fund a domain prize pool in USDC (3.5% protocol fee).
         </p>
 
         <form

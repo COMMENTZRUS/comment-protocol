@@ -9,7 +9,9 @@ import { getSolanaRpcUrl } from "@/lib/solana-json-rpc";
 import {
   ETH_PRIZE_CHAIN_ID,
   ETH_USDC_ADDRESS,
+  getEthFeeAddress,
   getEthPrizeTreasuryAddress,
+  getSolanaFeeAddress,
   getSolanaPrizeTreasuryAddress,
   isValidEthAddress,
   isValidSolanaAddress,
@@ -50,6 +52,28 @@ export function getPrivySolanaServerWallet(): PrivyServerWalletRef | null {
 export function getPrivyEthServerWallet(): PrivyServerWalletRef | null {
   const id = process.env.PRIVY_ETH_PRIZE_WALLET_ID?.trim();
   const address = getEthPrizeTreasuryAddress();
+  if (!id || !address || !isValidEthAddress(address)) return null;
+  return { id, address };
+}
+
+/**
+ * Returns the dedicated Privy Solana Server Wallet for Comment Protocol 3.5% revenue.
+ * Set `PRIVY_SOLANA_REVENUE_WALLET_ID` + `NEXT_PUBLIC_SOLANA_FEE_ADDRESS` in Vercel.
+ */
+export function getPrivySolanaRevenueServerWallet(): PrivyServerWalletRef | null {
+  const id = process.env.PRIVY_SOLANA_REVENUE_WALLET_ID?.trim();
+  const address = getSolanaFeeAddress();
+  if (!id || !address || !isValidSolanaAddress(address)) return null;
+  return { id, address };
+}
+
+/**
+ * Returns the dedicated Privy Ethereum Server Wallet for Comment Protocol 3.5% revenue.
+ * Set `PRIVY_ETH_REVENUE_WALLET_ID` + `NEXT_PUBLIC_ETH_FEE_ADDRESS` in Vercel.
+ */
+export function getPrivyEthRevenueServerWallet(): PrivyServerWalletRef | null {
+  const id = process.env.PRIVY_ETH_REVENUE_WALLET_ID?.trim();
+  const address = getEthFeeAddress();
   if (!id || !address || !isValidEthAddress(address)) return null;
   return { id, address };
 }

@@ -45,6 +45,7 @@ model User {
   prizePoolEarnings  PrizePoolEarning[]
   walletLedger       UserWalletLedger[]
   withdrawalRequests UserWithdrawalRequest[]
+  protocolRevenueEvents ProtocolRevenueEvent[]
   worldIdNullifier String? @unique
   /// Separate reputation track for agent identities (Phase 3).
   agentReputationScore Int @default(0)
@@ -635,4 +636,32 @@ model UserWithdrawalRequest {
   updatedAt          DateTime @updatedAt
 
   @@index([userId, createdAt])
+}
+
+/// Immutable protocol revenue ledger (3.5% fee routed to the dedicated Privy Revenue Server Wallets).
+model ProtocolRevenueEvent {
+  id                   String   @id @default(cuid())
+  /// Revenue stream source (e.g. "domain_mint")
+  source               String   @default("domain_mint")
+  /// "solana" | "ethereum"
+  chain                String
+  topicType            String   @default("domain")
+  topicKey             String
+  txHash               String   @unique
+  payerAddress         String
+  userId               String?
+  user                 User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+  revenueWalletAddress String
+  grossAmountMicroUsdc BigInt
+  feeBps               Int      @default(350)
+  feeAmountMicroUsdc   BigInt
+  poolSeedMicroUsdc    BigInt
+  /// True when the fee landed on-chain in the Revenue Server Wallet (atomic on Solana, or swept on Ethereum).
+  settledOnChain       Boolean  @default(false)
+  settlementTxHash     String?
+  createdAt            DateTime @default(now())
+
+  @@index([chain, createdAt])
+  @@index([topicType, topicKey])
+  @@index([userId])
 }

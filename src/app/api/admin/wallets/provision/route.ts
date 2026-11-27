@@ -6,7 +6,9 @@ import {
   verifyCronBearer,
 } from "@/lib/cron-auth";
 import {
+  getPrivyEthRevenueServerWallet,
   getPrivyEthServerWallet,
+  getPrivySolanaRevenueServerWallet,
   getPrivySolanaServerWallet,
   provisionPrivyPrizeServerWallets,
 } from "@/lib/privy-server-wallets";
@@ -14,7 +16,7 @@ import {
 export const dynamic = "force-dynamic";
 
 /**
- * GET: Inspect whether Privy Server Wallets are configured for Solana & Ethereum prize pools.
+ * GET: Inspect whether Privy Server Wallets are configured for Solana & Ethereum prize pools and protocol revenue.
  * POST: Provision a brand-new Solana + Ethereum Privy Server Wallet pair (admin / CRON_SECRET gated).
  */
 export async function GET(req: Request) {
@@ -26,8 +28,14 @@ export async function GET(req: Request) {
 
   return NextResponse.json({
     ok: true,
-    solanaServerWallet: getPrivySolanaServerWallet(),
-    ethereumServerWallet: getPrivyEthServerWallet(),
+    prizeReserveWallets: {
+      solana: getPrivySolanaServerWallet(),
+      ethereum: getPrivyEthServerWallet(),
+    },
+    protocolRevenueWallets: {
+      solana: getPrivySolanaRevenueServerWallet(),
+      ethereum: getPrivyEthRevenueServerWallet(),
+    },
   });
 }
 

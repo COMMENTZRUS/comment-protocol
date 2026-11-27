@@ -47,10 +47,11 @@ export function getSolanaSplitterProgramId(): string | null {
   return isValidSolanaAddress(id) ? id : null;
 }
 
-/** Dedicated protocol fee wallets (2.7% fee — separate from the Privy Server Wallet prize pool reserves). */
-export const DEFAULT_SOLANA_FEE_ADDRESS = DOMAIN_MINT_RECIPIENT;
+/** Dedicated Protocol Revenue Privy Server Wallets (3.5% protocol fee — strictly separate from user Prize Pool reserves). */
+export const DEFAULT_SOLANA_FEE_ADDRESS =
+  "Dm3ywfEchC8CRdrvDhDe84HQC397gNjnQ7kCe8NrywSD";
 export const DEFAULT_ETH_FEE_ADDRESS =
-  "0xeA29541942612907Af7774d285Ac45F774efdaC4";
+  "0x90eA7D9735bD84Efb4F1153C012277ad6D9c95b8";
 
 export function getSolanaPrizeTreasuryAddress(): string {
   const envAddr = process.env.NEXT_PUBLIC_SOLANA_PRIZE_TREASURY_ADDRESS?.trim();
@@ -64,7 +65,8 @@ export function getSolanaFeeAddress(): string {
   return DEFAULT_SOLANA_FEE_ADDRESS;
 }
 
-export const DEFAULT_ETH_PRIZE_TREASURY_ADDRESS = DEFAULT_ETH_FEE_ADDRESS;
+export const DEFAULT_ETH_PRIZE_TREASURY_ADDRESS =
+  "0x9B67fE40E2b4CEC4922c7A9186fd3D621021E219";
 
 export function getEthPrizeTreasuryAddress(): string {
   const envAddr = process.env.NEXT_PUBLIC_ETH_PRIZE_TREASURY_ADDRESS?.trim();
