@@ -26,6 +26,15 @@ import {
 
 const emptySubscribe = () => () => {};
 
+export type LinkedWalletItem = {
+  address: string;
+  chainType: "solana" | "ethereum";
+  walletClientType: string;
+  isEmbedded: boolean;
+  linked: boolean;
+  connectedNow: boolean;
+};
+
 type AppAuthContextValue = Pick<
   PrivyInterface,
   | "ready"
@@ -34,9 +43,14 @@ type AppAuthContextValue = Pick<
   | "logout"
   | "getAccessToken"
   | "user"
+  | "linkWallet"
+  | "connectWallet"
+  | "unlinkWallet"
 > & {
   /** `NEXT_PUBLIC_PRIVY_APP_ID` is set and `PrivyProvider` is mounted. */
   privyClientConfigured: boolean;
+  /** All wallets linked to the user's Privy account and/or connected in the current browser session. */
+  connectedWallets: LinkedWalletItem[];
   /** Active Privy Solana wallet address (external wallet preferred over embedded). */
   solanaWalletAddress: string | null;
   /** True when the active Privy Solana wallet is an external extension (e.g. Phantom/Solflare), not an embedded wallet. */
@@ -117,7 +131,13 @@ const stubAuth: AppAuthContextValue = {
   login: () => {},
   logout: async () => {},
   getAccessToken: async () => null,
+  linkWallet: () => {},
+  connectWallet: () => {},
+  unlinkWallet: async () => {
+    throw new Error("Privy is not configured.");
+  },
   privyClientConfigured: false,
+  connectedWallets: [],
   solanaWalletAddress: null,
   isExternalSolanaWallet: false,
   ethWalletAddress: null,
@@ -237,6 +257,83 @@ function PrivyBridge({ children }: { children: ReactNode }) {
     [activeEthWallet, privySendEth]
   );
 
+  const connectedWallets = useMemo<LinkedWalletItem[]>(() => {
+    const map = new Map<string, LinkedWalletItem>();
+
+    // 1. All permanently linked wallets on the Privy user profile (Solana + Ethereum)
+    for (const acct of privy.user?.linkedAccounts ?? []) {
+      if (acct.type !== "wallet") continue;
+      if (acct.chainType !== "solana" && acct.chainType !== "ethereum") continue;
+      const addr = acct.address?.trim();
+      if (!addr) continue;
+      const norm = acct.chainType === "ethereum" ? addr.toLowerCase() : addr;
+      const clientType = acct.walletClientType ?? "unknown";
+      const isEmbedded =
+        clientType === "privy" ||
+        clientType === "privy-v2" ||
+        acct.connectorType === "embedded";
+      map.set(`${acct.chainType}:${norm}`, {
+        address: addr,
+        chainType: acct.chainType,
+        walletClientType: clientType,
+        isEmbedded,
+        linked: true,
+        connectedNow: false,
+      });
+    }
+
+    // 2. Mark or append active session Solana wallets
+    for (const sw of solanaWallets) {
+      const addr = sw.address?.trim();
+      if (!addr) continue;
+      const key = `solana:${addr}`;
+      const existing = map.get(key);
+      if (existing) {
+        existing.connectedNow = true;
+      } else {
+        const external = isExternalSolana(sw);
+        map.set(key, {
+          address: addr,
+          chainType: "solana",
+          walletClientType: sw.standardWallet?.name ?? (external ? "solana" : "privy"),
+          isEmbedded: !external,
+          linked: false,
+          connectedNow: true,
+        });
+      }
+    }
+
+    // 3. Mark or append active session Ethereum wallets
+    for (const ew of ethWallets) {
+      const addr = ew.address?.trim();
+      if (!addr) continue;
+      const key = `ethereum:${addr.toLowerCase()}`;
+      const existing = map.get(key);
+      if (existing) {
+        existing.connectedNow = true;
+      } else {
+        const isEmbedded = ew.walletClientType === "privy";
+        map.set(key, {
+          address: addr,
+          chainType: "ethereum",
+          walletClientType: ew.walletClientType ?? "ethereum",
+          isEmbedded,
+          linked: false,
+          connectedNow: true,
+        });
+      }
+    }
+
+    return [...map.values()].sort((a, b) => {
+      // External linked wallets first, embedded wallets last
+      if (a.isEmbedded !== b.isEmbedded) return a.isEmbedded ? 1 : -1;
+      if (a.linked !== b.linked) return a.linked ? -1 : 1;
+      if (a.connectedNow !== b.connectedNow) return a.connectedNow ? -1 : 1;
+      if (a.chainType !== b.chainType) return a.chainType === "solana" ? -1 : 1;
+      return a.address.localeCompare(b.address);
+    });
+  }, [privy.user?.linkedAccounts, solanaWallets, ethWallets]);
+
   const value = useMemo<AppAuthContextValue>(
     () => ({
       ready: privy.ready,
@@ -245,7 +342,11 @@ function PrivyBridge({ children }: { children: ReactNode }) {
       login: privy.login,
       logout: privy.logout,
       getAccessToken: privy.getAccessToken,
+      linkWallet: privy.linkWallet,
+      connectWallet: privy.connectWallet,
+      unlinkWallet: privy.unlinkWallet,
       privyClientConfigured: true,
+      connectedWallets,
       solanaWalletAddress: activeSolWallet?.address ?? null,
       isExternalSolanaWallet: activeSolIsExternal,
       ethWalletAddress: activeEthWallet?.address ?? null,
@@ -261,6 +362,10 @@ function PrivyBridge({ children }: { children: ReactNode }) {
       privy.login,
       privy.logout,
       privy.getAccessToken,
+      privy.linkWallet,
+      privy.connectWallet,
+      privy.unlinkWallet,
+      connectedWallets,
       activeSolWallet,
       activeSolIsExternal,
       activeEthWallet,

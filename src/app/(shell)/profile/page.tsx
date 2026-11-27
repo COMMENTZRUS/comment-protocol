@@ -7,6 +7,7 @@ import { SiteHeader } from "@/components/site-header";
 import { NavPills } from "@/components/nav-pills";
 import { useAppAuth } from "@/components/app-auth-context";
 import { UsdcWalletsPanel } from "@/components/usdc-wallets-panel";
+import { ConnectedWalletsPanel } from "@/components/connected-wallets-panel";
 
 type Badge = {
   key: string;
@@ -42,10 +43,10 @@ export default function ProfilePage() {
     ready,
     authenticated,
     login,
+    linkWallet,
     getAccessToken,
     privyClientConfigured,
     solanaWalletAddress,
-    ethWalletAddress,
   } = useAppAuth();
 
   const [me, setMe] = useState<MeResponse | null>(null);
@@ -195,7 +196,6 @@ export default function ProfilePage() {
   }
 
   const displaySolWallet = me?.walletAddress || solanaWalletAddress;
-  const displayEthWallet = me?.ethWalletAddress || ethWalletAddress;
 
   return (
     <AppShell wide>
@@ -276,6 +276,13 @@ export default function ProfilePage() {
               </div>
 
               <div className="flex flex-wrap items-center gap-2 text-xs">
+                <button
+                  type="button"
+                  onClick={() => linkWallet()}
+                  className="cursor-pointer border-2 border-zinc-900 bg-blue-700 px-3 py-1.5 font-black text-white shadow-[2px_2px_0_#18181b] hover:bg-blue-800"
+                >
+                  + Connect Wallet
+                </button>
                 <Link
                   href="/pools"
                   className="border-2 border-zinc-900 bg-emerald-600 px-3 py-1.5 font-black text-white shadow-[2px_2px_0_#18181b] hover:bg-emerald-700"
@@ -305,7 +312,14 @@ export default function ProfilePage() {
           {/* 2. Three USDC Wallets + Collect Button next to Comment Earnings */}
           <UsdcWalletsPanel />
 
-          {/* 3. Account Details (Username, About, Email, Alerts & Connected Wallets) */}
+          {/* 3. Multi-Wallet Connected Wallets Section (OpenSea-style) */}
+          <ConnectedWalletsPanel
+            primarySolanaWallet={me.walletAddress}
+            primaryEthWallet={me.ethWalletAddress}
+            onPrimaryUpdated={loadProfile}
+          />
+
+          {/* 4. Account Details (Username, About, Email & Alerts) */}
           <section className="card space-y-4">
             <h3 className="text-sm font-black uppercase tracking-wider text-zinc-900">
               Account Details
@@ -457,23 +471,6 @@ export default function ProfilePage() {
                   <span className="text-emerald-700">({notifSavedMsg})</span>
                 ) : null}
               </label>
-            </div>
-
-            {/* Linked Wallets */}
-            <div className="space-y-1 border-t border-zinc-200 pt-3 text-xs">
-              <p className="font-bold text-zinc-700">Connected Wallets</p>
-              <p className="font-mono text-[11px] text-zinc-700">
-                Solana:{" "}
-                <span className="text-zinc-900">
-                  {displaySolWallet || "Not connected"}
-                </span>
-              </p>
-              <p className="font-mono text-[11px] text-zinc-700">
-                Ethereum:{" "}
-                <span className="text-zinc-900">
-                  {displayEthWallet || "Not connected"}
-                </span>
-              </p>
             </div>
           </section>
         </div>
