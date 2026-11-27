@@ -20,7 +20,7 @@ jobs:
 
       - name: Install Agave / Solana CLI (cargo-build-sbf)
         run: |
-          sh -c "$(curl -sSfL https://release.anza.xyz/v2.1.15/install)"
+          sh -c "$(curl -sSfL https://release.anza.xyz/stable/install)"
           echo "$HOME/.local/share/solana/install/active_release/bin" >> "$GITHUB_PATH"
 
       - name: Verify Solana CLI and build SBF program (.so)
