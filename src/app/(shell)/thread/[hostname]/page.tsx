@@ -82,7 +82,11 @@ export default async function ThreadPage({
   const tree = buildUnifiedDomainCommentTree(rows, protocolComments);
 
   const parentId =
-    replyId && rows.some((r) => r.id === replyId) ? replyId : null;
+    replyId &&
+    (rows.some((r) => r.id === replyId) ||
+      protocolComments.some((c) => c.id === replyId))
+      ? replyId
+      : null;
 
   return (
     <AppShell>

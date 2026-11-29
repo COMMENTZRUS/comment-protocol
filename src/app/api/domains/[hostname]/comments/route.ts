@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { getAuthedDbUser } from "@/lib/auth-user";
@@ -149,7 +150,73 @@ export async function POST(
       },
     });
     if (!parent) {
-      return NextResponse.json({ error: "Parent comment not found" }, { status: 400 });
+      // Allow replying directly to a ProtocolComment (e.g., posted via browser extension) on this domain
+      const parentProto = await prisma.protocolComment.findFirst({
+        where: { id: parentId, hidden: false },
+      });
+      const apex = domain.hostname.toLowerCase().replace(/^www\./, "");
+      let matchesDomain = false;
+      if (parentProto) {
+        try {
+          const u = new URL(parentProto.targetId);
+          const h = u.hostname.toLowerCase().replace(/^www\./, "");
+          matchesDomain = h === apex || h.endsWith(`.${apex}`);
+        } catch {
+          matchesDomain = parentProto.targetId.toLowerCase().replace(/^www\./, "") === apex;
+        }
+      }
+      if (!parentProto || !matchesDomain) {
+        return NextResponse.json({ error: "Parent comment not found" }, { status: 400 });
+      }
+
+      const nonce = randomUUID();
+      const authorWallet = authedUser.walletAddress?.trim() || `web:${authedUser.id}`;
+      const cidHash = createHash("sha256")
+        .update(`web-reply:${parentProto.id}:${authedUser.id}:${nonce}:${text}`)
+        .digest("hex");
+
+      const protoReply = await prisma.$transaction(async (tx) => {
+        const created = await tx.protocolComment.create({
+          data: {
+            appId: parentProto.appId,
+            targetHash: parentProto.targetHash,
+            targetType: parentProto.targetType,
+            targetId: parentProto.targetId,
+            categoryTag: parentProto.categoryTag,
+            authorWallet,
+            userId: authedUser.id,
+            parentId: parentProto.id,
+            cid: `web_${cidHash.slice(0, 32)}`,
+            cidHash,
+            signature: `web_sig_${nonce}`,
+            nonce,
+            body: text,
+            bodyFormat: "plain_text",
+            client: "comment-protocol-web",
+            commentKind: "human",
+            score: 1,
+            commitmentStatus: "skipped",
+          },
+        });
+        await tx.rewardPool.updateMany({
+          where: { domainId: domain.id },
+          data: { commentCount: { increment: 1 } },
+        });
+        return created;
+      });
+
+      void bumpDomainCommentCount(domain.id);
+
+      return NextResponse.json(
+        {
+          id: protoReply.id,
+          ecosystem: {
+            correlationId: correlationId || null,
+            threadRef: isThreadRef(threadRefRaw) ? threadRefRaw : null,
+          },
+        },
+        { status: 201 }
+      );
     }
   }
 
