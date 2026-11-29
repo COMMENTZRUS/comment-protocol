@@ -44,11 +44,12 @@ async function syncExtensionCommentToDomainPool(
   const host = extractDomainHostFromTarget(targetType, targetId);
   if (!host) return;
 
-  // Match exact host or parent registrable domain (e.g. sub.example.com -> example.com)
+  // Match exact host, www.<host>, or parent registrable domain
   const parts = host.split(".");
-  const candidates = [host];
+  const candidates = [host, `www.${host}`];
   if (parts.length > 2) {
-    candidates.push(parts.slice(-2).join("."));
+    const parent = parts.slice(-2).join(".");
+    candidates.push(parent, `www.${parent}`);
   }
 
   const domain = await prisma.domain.findFirst({
@@ -152,7 +153,7 @@ export async function POST(req: NextRequest) {
       parentProtocolId,
     });
     // Sync browser extension URL/domain comments into any matching domain's prize pool
-    void syncExtensionCommentToDomainPool(signed.target.type, signed.target.id).catch(
+    await syncExtensionCommentToDomainPool(signed.target.type, signed.target.id).catch(
       () => {}
     );
     return withV1Cors(

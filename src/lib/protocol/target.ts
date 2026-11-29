@@ -15,6 +15,10 @@ export function sha256Hex(input: string): string {
   return createHash("sha256").update(input, "utf8").digest("hex");
 }
 
+function compareCodePoints(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 export function normalizeUrlTarget(raw: string): string {
   let url: URL;
   try {
@@ -28,18 +32,20 @@ export function normalizeUrlTarget(raw: string): string {
     url.port = "";
   }
   url.hash = "";
+  if (url.pathname.length > 1 && url.pathname.endsWith("/")) {
+    url.pathname = url.pathname.replace(/\/+$/, "") || "/";
+  }
   const params = [...url.searchParams.entries()]
     .filter(([key]) => !TRACKING_PARAMS.has(key.toLowerCase()))
-    .sort(([a], [b]) => a.localeCompare(b));
+    .sort(([ak, av], [bk, bv]) => {
+      const cmp = compareCodePoints(ak, bk);
+      return cmp !== 0 ? cmp : compareCodePoints(av, bv);
+    });
   url.search = "";
   for (const [key, value] of params) {
     url.searchParams.append(key, value);
   }
-  let normalized = url.toString();
-  if (normalized.endsWith("/") && url.pathname !== "/") {
-    normalized = normalized.slice(0, -1);
-  }
-  return normalized;
+  return url.toString();
 }
 
 export function normalizeTargetId(type: CommentTargetType, id: string): string {

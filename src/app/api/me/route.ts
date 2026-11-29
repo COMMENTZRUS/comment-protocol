@@ -4,8 +4,16 @@ import { prisma } from "@/lib/prisma";
 import { isValidUsername, normalizeUsername } from "@/lib/username";
 import { getEarnedBadges } from "@/lib/badges";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
+import { v1CorsHeaders, withV1Cors } from "@/lib/protocol/cors";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+export async function OPTIONS(req: NextRequest) {
+  return new NextResponse(null, {
+    status: 204,
+    headers: v1CorsHeaders(req.headers.get("origin")),
+  });
+}
 
 async function buildMePayload(userId: string) {
   const [user, commentCount, protocolCommentCount] = await Promise.all([
@@ -49,36 +57,38 @@ async function buildMePayload(userId: string) {
 }
 
 export async function GET(req: NextRequest) {
+  const origin = req.headers.get("origin");
   const user = await getAuthedDbUser(req.headers.get("authorization"));
   if (!user) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    return withV1Cors(NextResponse.json({ error: "Unauthorized" }, { status: 401 }), origin);
   }
   const payload = await buildMePayload(user.id);
   if (!payload) {
-    return NextResponse.json({ error: "User not found" }, { status: 404 });
+    return withV1Cors(NextResponse.json({ error: "User not found" }, { status: 404 }), origin);
   }
-  return NextResponse.json(payload);
+  return withV1Cors(NextResponse.json(payload), origin);
 }
 
 export async function PATCH(req: NextRequest) {
+  const origin = req.headers.get("origin");
   const rl = await checkRateLimit(`me-patch:${getClientIp(req)}`, 20, 60);
   if (!rl.allowed) {
-    return rateLimitResponse(rl.retryAfterSeconds);
+    return rateLimitResponse(rl.retryAfterSeconds, v1CorsHeaders(origin));
   }
 
   const user = await getAuthedDbUser(req.headers.get("authorization"));
   if (!user) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    return withV1Cors(NextResponse.json({ error: "Unauthorized" }, { status: 401 }), origin);
   }
 
   let body: unknown;
   try {
     body = await req.json();
   } catch {
-    return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
+    return withV1Cors(NextResponse.json({ error: "Invalid JSON" }, { status: 400 }), origin);
   }
   if (typeof body !== "object" || body === null) {
-    return NextResponse.json({ error: "Invalid request body" }, { status: 400 });
+    return withV1Cors(NextResponse.json({ error: "Invalid request body" }, { status: 400 }), origin);
   }
 
   const raw = body as {
@@ -97,13 +107,19 @@ export async function PATCH(req: NextRequest) {
 
   if (raw.username !== undefined) {
     if (typeof raw.username !== "string") {
-      return NextResponse.json({ error: "Expected username to be a string" }, { status: 400 });
+      return withV1Cors(
+        NextResponse.json({ error: "Expected username to be a string" }, { status: 400 }),
+        origin
+      );
     }
     const u = normalizeUsername(raw.username);
     if (!isValidUsername(u)) {
-      return NextResponse.json(
-        { error: "Username must be 3–20 chars: letters, numbers, _ or -" },
-        { status: 400 }
+      return withV1Cors(
+        NextResponse.json(
+          { error: "Username must be 3–20 chars: letters, numbers, _ or -" },
+          { status: 400 }
+        ),
+        origin
       );
     }
     data.username = u;
@@ -111,11 +127,17 @@ export async function PATCH(req: NextRequest) {
 
   if (raw.about !== undefined) {
     if (typeof raw.about !== "string") {
-      return NextResponse.json({ error: "Expected about to be a string" }, { status: 400 });
+      return withV1Cors(
+        NextResponse.json({ error: "Expected about to be a string" }, { status: 400 }),
+        origin
+      );
     }
     const trimmed = raw.about.trim();
     if (trimmed.length > 2000) {
-      return NextResponse.json({ error: "About must be 2,000 characters or fewer" }, { status: 400 });
+      return withV1Cors(
+        NextResponse.json({ error: "About must be 2,000 characters or fewer" }, { status: 400 }),
+        origin
+      );
     }
     data.about = trimmed || null;
   }
@@ -126,26 +148,38 @@ export async function PATCH(req: NextRequest) {
     } else if (typeof raw.email === "string") {
       const clean = raw.email.trim().toLowerCase();
       if (clean.length > 254 || !EMAIL_RE.test(clean)) {
-        return NextResponse.json({ error: "Please enter a valid email address." }, { status: 400 });
+        return withV1Cors(
+          NextResponse.json({ error: "Please enter a valid email address." }, { status: 400 }),
+          origin
+        );
       }
       data.email = clean;
     } else {
-      return NextResponse.json({ error: "Expected email to be a string" }, { status: 400 });
+      return withV1Cors(
+        NextResponse.json({ error: "Expected email to be a string" }, { status: 400 }),
+        origin
+      );
     }
   }
 
   if (raw.emailNotifications !== undefined) {
     if (typeof raw.emailNotifications !== "boolean") {
-      return NextResponse.json(
-        { error: "Expected emailNotifications to be a boolean" },
-        { status: 400 }
+      return withV1Cors(
+        NextResponse.json(
+          { error: "Expected emailNotifications to be a boolean" },
+          { status: 400 }
+        ),
+        origin
       );
     }
     data.emailNotifications = raw.emailNotifications;
   }
 
   if (Object.keys(data).length === 0) {
-    return NextResponse.json({ error: "No updatable fields provided" }, { status: 400 });
+    return withV1Cors(
+      NextResponse.json({ error: "No updatable fields provided" }, { status: 400 }),
+      origin
+    );
   }
 
   try {
@@ -154,11 +188,14 @@ export async function PATCH(req: NextRequest) {
       data,
     });
     const payload = await buildMePayload(user.id);
-    return NextResponse.json(payload);
+    return withV1Cors(NextResponse.json(payload), origin);
   } catch (e: unknown) {
     const code = e && typeof e === "object" && "code" in e ? (e as { code: string }).code : "";
     if (code === "P2002") {
-      return NextResponse.json({ error: "Username already taken" }, { status: 409 });
+      return withV1Cors(
+        NextResponse.json({ error: "Username already taken" }, { status: 409 }),
+        origin
+      );
     }
     throw e;
   }

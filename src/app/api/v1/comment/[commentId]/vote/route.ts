@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { prisma } from "@/lib/prisma";
 import { getAuthedDbUser } from "@/lib/auth-user";
 import { withV1Cors, v1CorsHeaders } from "@/lib/protocol/cors";
 import { voteProtocolComment } from "@/lib/protocol/service";
@@ -48,7 +49,14 @@ export async function POST(
 
   try {
     await voteProtocolComment(commentId, authed.id, rawVoteType);
-    return withV1Cors(NextResponse.json({ ok: true }), origin);
+    const updated = await prisma.protocolComment.findUnique({
+      where: { id: commentId },
+      select: { score: true },
+    });
+    return withV1Cors(
+      NextResponse.json({ ok: true, score: updated?.score ?? 0 }),
+      origin,
+    );
   } catch (err) {
     const message =
       err instanceof Error && SAFE_VOTE_ERRORS.has(err.message) ? err.message : "Vote failed";
