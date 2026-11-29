@@ -10,7 +10,7 @@ export const metadata: Metadata = {
 
 /** Store URLs (override via env; Chrome/Brave fall back to the GitHub repo until published). */
 const DEFAULT_FIREFOX_AMO_URL =
-  "https://addons.mozilla.org/en-US/firefox/addon/comment-protocol/";
+  "https://addons.mozilla.org/en-US/firefox/addon/comment-protocol-extenstion/";
 
 function extUrl(kind: "chrome" | "firefox" | "brave"): string {
   const base = "https://github.com/COMMENTZRUS/comment-protocol-extensions";
