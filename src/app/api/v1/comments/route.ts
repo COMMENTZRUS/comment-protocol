@@ -1,9 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
+import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { getAuthedDbUserWithMeta } from "@/lib/auth-user";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 import { withV1Cors, v1CorsHeaders } from "@/lib/protocol/cors";
 import { ensurePrizePool } from "@/lib/prize-pools/service";
+import { normalizeHostnameInput } from "@/lib/hostname";
 import {
   DuplicateCommentError,
   ingestSignedComment,
@@ -17,14 +19,14 @@ function extractDomainHostFromTarget(
 ): string | null {
   if (targetType === "domain") {
     const clean = targetId.trim().toLowerCase().replace(/^www\./, "");
-    return clean.includes(".") ? clean : null;
+    return normalizeHostnameInput(clean);
   }
   if (targetType === "url") {
     try {
       const u = new URL(targetId);
       if (u.protocol !== "http:" && u.protocol !== "https:") return null;
       const clean = u.hostname.toLowerCase().replace(/^www\./, "");
-      return clean.includes(".") ? clean : null;
+      return normalizeHostnameInput(clean);
     } catch {
       return null;
     }
@@ -34,8 +36,9 @@ function extractDomainHostFromTarget(
 
 /**
  * Links browser-extension comments (target.type = "url" | "domain") back to the
- * domain's RewardPool & PrizePool so extension commenters immediately count toward
- * the domain's Top 30 leaderboard and 1%/day USDC Multi-Splitter payouts.
+ * domain's RewardPool & PrizePool. If no Domain row exists yet on the Websites
+ * homepage for this hostname, automatically creates a new $0.00 prize pool domain
+ * thread so the discussion appears on `/` immediately.
  */
 async function syncExtensionCommentToDomainPool(
   targetType: string,
@@ -44,7 +47,7 @@ async function syncExtensionCommentToDomainPool(
   const host = extractDomainHostFromTarget(targetType, targetId);
   if (!host) return;
 
-  // Match exact host, www.<host>, or parent registrable domain
+  // Match exact host, www.<host>, or already-minted parent registrable domain
   const parts = host.split(".");
   const candidates = [host, `www.${host}`];
   if (parts.length > 2) {
@@ -52,16 +55,54 @@ async function syncExtensionCommentToDomainPool(
     candidates.push(parent, `www.${parent}`);
   }
 
-  const domain = await prisma.domain.findFirst({
+  let domain = await prisma.domain.findFirst({
     where: { hostname: { in: candidates } },
     select: { id: true, hostname: true },
   });
-  if (!domain) return;
+
+  if (!domain) {
+    try {
+      domain = await prisma.domain.create({
+        data: {
+          hostname: host,
+          creationTxSignature: null,
+          pool: {
+            create: {
+              memberCount: 0,
+              commentCount: 1,
+              dailyDistributionBps: 100,
+              prizePoolCents: 0,
+            },
+          },
+        },
+        select: { id: true, hostname: true },
+      });
+      await ensurePrizePool("domain", domain.hostname, domain.hostname);
+      return;
+    } catch (err) {
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
+        domain = await prisma.domain.findUnique({
+          where: { hostname: host },
+          select: { id: true, hostname: true },
+        });
+        if (!domain) return;
+      } else {
+        throw err;
+      }
+    }
+  }
 
   await Promise.allSettled([
-    prisma.rewardPool.updateMany({
+    prisma.rewardPool.upsert({
       where: { domainId: domain.id },
-      data: { commentCount: { increment: 1 } },
+      create: {
+        domainId: domain.id,
+        memberCount: 0,
+        commentCount: 1,
+        dailyDistributionBps: 100,
+        prizePoolCents: 0,
+      },
+      update: { commentCount: { increment: 1 } },
     }),
     ensurePrizePool("domain", domain.hostname, domain.hostname),
   ]);

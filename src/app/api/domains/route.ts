@@ -157,8 +157,11 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Missing payment transaction hash" }, { status: 400 });
   }
 
-  const existing = await prisma.domain.findUnique({ where: { hostname: host } });
-  if (existing) {
+  const existing = await prisma.domain.findUnique({
+    where: { hostname: host },
+    include: { pool: true },
+  });
+  if (existing && existing.creationTxSignature) {
     return NextResponse.json({ error: "Domain already exists" }, { status: 409 });
   }
 
@@ -235,21 +238,41 @@ export async function POST(req: NextRequest) {
 
   let domain;
   try {
-    domain = await prisma.domain.create({
-      data: {
-        hostname: host,
-        creationTxSignature: paymentSignature,
-        pool: {
-          create: {
-            memberCount: 0,
-            commentCount: 0,
-            dailyDistributionBps: 100,
-            prizePoolCents: 0,
+    if (existing) {
+      domain = await prisma.domain.update({
+        where: { id: existing.id },
+        data: {
+          creationTxSignature: paymentSignature,
+          pool: existing.pool
+            ? undefined
+            : {
+                create: {
+                  memberCount: 0,
+                  commentCount: 0,
+                  dailyDistributionBps: 100,
+                  prizePoolCents: 0,
+                },
+              },
+        },
+        include: { pool: true },
+      });
+    } else {
+      domain = await prisma.domain.create({
+        data: {
+          hostname: host,
+          creationTxSignature: paymentSignature,
+          pool: {
+            create: {
+              memberCount: 0,
+              commentCount: 0,
+              dailyDistributionBps: 100,
+              prizePoolCents: 0,
+            },
           },
         },
-      },
-      include: { pool: true },
-    });
+        include: { pool: true },
+      });
+    }
   } catch (err) {
     if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
       return NextResponse.json(

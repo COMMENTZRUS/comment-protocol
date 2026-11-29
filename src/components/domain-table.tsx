@@ -2,6 +2,23 @@ import Link from "next/link";
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { formatMicroUsdc } from "@/lib/prize-pools/config";
+import { normalizeHostnameInput } from "@/lib/hostname";
+
+function extractApexHost(targetType: string, targetId: string): string | null {
+  if (targetType === "domain") {
+    return normalizeHostnameInput(targetId.trim().toLowerCase().replace(/^www\./, ""));
+  }
+  if (targetType === "url") {
+    try {
+      const u = new URL(targetId);
+      if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+      return normalizeHostnameInput(u.hostname.toLowerCase().replace(/^www\./, ""));
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
 
 function pctFromBps(bps: number) {
   return (bps / 100).toLocaleString(undefined, {
@@ -46,6 +63,56 @@ export async function DomainTable() {
       orderBy: { hostname: "asc" },
       include: { pool: true },
     });
+
+    // Ensure any domain touched by browser extension comments exists on `/` with a $0.00 pool
+    const extRows = await prisma.protocolComment
+      .findMany({
+        where: {
+          appId: "extension",
+          hidden: false,
+          targetType: { in: ["url", "domain"] },
+        },
+        select: { targetType: true, targetId: true },
+        take: 500,
+      })
+      .catch(() => []);
+
+    if (extRows.length > 0) {
+      const existingApex = new Set(
+        domains.map((d) => d.hostname.toLowerCase().replace(/^www\./, ""))
+      );
+      const missingCounts = new Map<string, number>();
+      for (const r of extRows) {
+        const apex = extractApexHost(r.targetType, r.targetId);
+        if (!apex || existingApex.has(apex)) continue;
+        missingCounts.set(apex, (missingCounts.get(apex) ?? 0) + 1);
+      }
+      if (missingCounts.size > 0) {
+        for (const [host, count] of missingCounts.entries()) {
+          try {
+            const created = await prisma.domain.create({
+              data: {
+                hostname: host,
+                creationTxSignature: null,
+                pool: {
+                  create: {
+                    memberCount: 0,
+                    commentCount: count,
+                    dailyDistributionBps: 100,
+                    prizePoolCents: 0,
+                  },
+                },
+              },
+              include: { pool: true },
+            });
+            domains.push(created);
+          } catch {
+            /* ignore race if created concurrently */
+          }
+        }
+      }
+    }
+
     prizePools = await prisma.prizePool
       .findMany({
         where: { topicType: "domain" },
