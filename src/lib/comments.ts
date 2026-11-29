@@ -13,6 +13,10 @@ export type CommentNode = {
   authorUsername: string | null;
   authorUserId: string;
   score: number;
+  /** Optional public http(s) URL of the specific page commented on. */
+  pageUrl?: string | null;
+  /** Internal vote-endpoint discriminator (never surfaced differently in UI). */
+  source?: "comment" | "protocol";
   humanityTier?: number;
   authorReputation?: number;
   commitmentStatus?: string;
@@ -86,11 +90,100 @@ export function buildCommentTree(rows: Row[], now = new Date()): CommentNode[] {
       authorUsername: row.user.username ?? null,
       authorUserId: row.userId,
       score: row.score,
+      pageUrl: row.pageUrl ?? null,
+      source: "comment",
       humanityTier: row.user.humanityTier ?? 0,
       authorReputation: row.user.protocolReputationScore ?? 0,
       children: [],
     });
   }
+  const roots: CommentNode[] = [];
+  for (const node of map.values()) {
+    if (node.parentId && node.parentId !== node.id && map.has(node.parentId)) {
+      map.get(node.parentId)!.children.push(node);
+    } else {
+      roots.push(node);
+    }
+  }
+  sortChildrenIterative(roots, now);
+  return roots;
+}
+
+export type ProtocolCommentLike = {
+  id: string;
+  body: string;
+  createdAt: Date;
+  parentId: string | null;
+  targetId: string;
+  authorWallet: string;
+  userId: string | null;
+  score: number;
+  commitmentStatus: string;
+  onChainBatchId: bigint | string | null;
+  user: {
+    id: string;
+    username: string | null;
+    humanityTier?: number | null;
+    protocolReputationScore?: number | null;
+  } | null;
+};
+
+/**
+ * Builds a single unified comment tree combining web `Comment` rows and
+ * `ProtocolComment` rows with identical rendering and HN ranking.
+ */
+export function buildUnifiedDomainCommentTree(
+  webRows: Row[],
+  protocolRows: ProtocolCommentLike[],
+  now = new Date()
+): CommentNode[] {
+  const map = new Map<string, CommentNode>();
+
+  for (const row of webRows) {
+    map.set(row.id, {
+      id: row.id,
+      body: row.body,
+      createdAt: row.createdAt.toISOString(),
+      parentId: row.parentId,
+      authorLabel: authorLabel(row.user),
+      authorUsername: row.user.username ?? null,
+      authorUserId: row.userId,
+      score: row.score,
+      pageUrl: row.pageUrl ?? null,
+      source: "comment",
+      humanityTier: row.user.humanityTier ?? 0,
+      authorReputation: row.user.protocolReputationScore ?? 0,
+      children: [],
+    });
+  }
+
+  for (const row of protocolRows) {
+    if (map.has(row.id)) continue;
+    const uname = row.user?.username ?? null;
+    const fallback =
+      row.authorWallet.length > 10
+        ? `${row.authorWallet.slice(0, 4)}…${row.authorWallet.slice(-4)}`
+        : row.authorWallet || "anon";
+    map.set(row.id, {
+      id: row.id,
+      body: row.body,
+      createdAt: row.createdAt.toISOString(),
+      parentId: row.parentId,
+      authorLabel: uname ?? fallback,
+      authorUsername: uname,
+      authorUserId: row.userId ?? "",
+      score: row.score,
+      pageUrl: /^https?:\/\//i.test(row.targetId) ? row.targetId : null,
+      source: "protocol",
+      humanityTier: row.user?.humanityTier ?? 0,
+      authorReputation: row.user?.protocolReputationScore ?? 0,
+      commitmentStatus: row.commitmentStatus,
+      verifiedOnChain: row.commitmentStatus === "committed",
+      onChainBatchId: row.onChainBatchId != null ? row.onChainBatchId.toString() : null,
+      children: [],
+    });
+  }
+
   const roots: CommentNode[] = [];
   for (const node of map.values()) {
     if (node.parentId && node.parentId !== node.id && map.has(node.parentId)) {

@@ -8,6 +8,16 @@ import type { ThreadContext } from "@/lib/comment-navigation";
 import { commentVotesUrl, threadBaseUrl, threadReplyUrl } from "@/lib/comment-navigation";
 import { formatShortRelative } from "@/lib/relative-time";
 
+function isSafeHttpUrl(raw?: string | null): raw is string {
+  if (!raw) return false;
+  try {
+    const u = new URL(raw);
+    return u.protocol === "http:" || u.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
 function CommentAuthorLink({
   node,
   visualStyle,
@@ -16,28 +26,29 @@ function CommentAuthorLink({
   visualStyle: "galaxy" | "hn";
 }) {
   const un = node.authorUsername;
+  const display = un ? `@${un}` : node.authorLabel;
   if (un) {
     const href = `/user/${encodeURIComponent(un)}`;
     if (visualStyle === "hn") {
       return (
         <Link
           href={href}
-          className="font-medium text-zinc-300 underline decoration-zinc-400/60 hover:text-zinc-100"
+          className="font-bold text-zinc-900 hover:underline"
         >
-          {node.authorLabel}
+          {display}
         </Link>
       );
     }
     return (
       <Link href={href} className="font-medium text-violet-200 hover:text-lime-200 hover:underline">
-        {node.authorLabel}
+        {display}
       </Link>
     );
   }
   if (visualStyle === "hn") {
-    return <span className="font-medium text-zinc-300">{node.authorLabel}</span>;
+    return <span className="font-bold text-zinc-900">{display}</span>;
   }
-  return <span className="font-medium text-violet-200">{node.authorLabel}</span>;
+  return <span className="font-medium text-violet-200">{display}</span>;
 }
 
 export function CommentThreadClient({
@@ -96,9 +107,26 @@ export function CommentThreadClient({
     };
   }, [ready, authenticated, getAccessToken, votesUrl, votesKey]);
 
-  async function vote(commentId: string) {
+  async function vote(commentId: string, source?: "comment" | "protocol") {
     const token = await getAccessToken();
     if (!token) return;
+    if (source === "protocol") {
+      const res = await fetch(`/api/v1/comment/${encodeURIComponent(commentId)}/vote`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ voteType: "up" }),
+      });
+      if (!res.ok) return;
+      const j = (await res.json()) as { score?: number };
+      if (typeof j.score === "number") {
+        setScoreOverride((prev) => ({ ...prev, [commentId]: j.score! }));
+      }
+      setVoted((prev) => new Set(prev).add(commentId));
+      return;
+    }
     const res = await fetch(`/api/comments/${commentId}/vote`, {
       method: "POST",
       headers: {
@@ -173,7 +201,7 @@ function CommentBranch({
   viewerId: string | null;
   voted: Set<string>;
   scoreOverride: Record<string, number>;
-  onVote: (id: string) => void;
+  onVote: (id: string, source?: "comment" | "protocol") => void;
   visualStyle: "galaxy" | "hn";
 }) {
   const rel = formatShortRelative(node.createdAt);
@@ -184,68 +212,80 @@ function CommentBranch({
   const base = threadBaseUrl(context);
   const parentHref =
     node.parentId != null ? `${base}#c-${node.parentId}` : null;
+  const clickablePageUrl = isSafeHttpUrl(node.pageUrl) ? node.pageUrl : null;
 
   if (visualStyle === "hn") {
     return (
       <li
         id={`c-${node.id}`}
-        className="rounded-md border border-white/25 bg-black/30 px-2.5 py-2 text-[12px] leading-snug text-zinc-100"
+        className="rounded border border-zinc-300 bg-[#f6f6ef] px-3 py-2 text-xs text-zinc-900"
       >
-        <div className="flex gap-2">
-          <div className="flex w-5 shrink-0 flex-col items-center text-zinc-400">
-            {canVote ? (
-              <button
-                type="button"
-                onClick={() => onVote(node.id)}
-                className="leading-none hover:text-zinc-100"
-                aria-label="Upvote"
+        <div className="mb-1 flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-600">
+          <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
+            <CommentAuthorLink node={node} visualStyle="hn" />
+            <span className="text-zinc-500">{rel}</span>
+            {isOwn ? <span className="text-zinc-500">(you)</span> : null}
+            {hasVoted ? <span className="text-amber-800">· voted</span> : null}
+            {clickablePageUrl ? (
+              <a
+                href={clickablePageUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                title={clickablePageUrl}
+                className="max-w-full truncate font-mono text-[10px] text-zinc-600 underline decoration-zinc-400/70 hover:text-blue-700 hover:decoration-blue-700"
               >
-                ▲
-              </button>
-            ) : (
-              <span className="leading-none opacity-40">▲</span>
-            )}
-            <span className="text-[11px]">{score}</span>
-          </div>
-          <div className="min-w-0 flex-1">
-            <div className="text-[11px] text-zinc-400">
-              <CommentAuthorLink node={node} visualStyle="hn" />
-              <span> {rel}</span>
-              {isOwn ? <span> (you)</span> : null}
-              {hasVoted ? <span> · voted</span> : null}
-            </div>
-            <p className="mt-0.5 whitespace-pre-wrap text-zinc-100">{node.body}</p>
-            <div className="mt-1 flex flex-wrap gap-x-2 text-[11px] text-zinc-400">
-              {parentHref ? (
-                <a href={parentHref} className="underline hover:text-zinc-100">
-                  parent
-                </a>
-              ) : null}
-              <Link
-                href={threadReplyUrl(context, node.id)}
-                className="underline hover:text-zinc-100"
-              >
-                reply
-              </Link>
-            </div>
-            {node.children.length > 0 ? (
-              <ul className="mt-3 ml-2 space-y-2 border-l border-white/20 pl-3">
-                {node.children.map((c) => (
-                  <CommentBranch
-                    key={c.id}
-                    node={c}
-                    context={context}
-                    viewerId={viewerId}
-                    voted={voted}
-                    scoreOverride={scoreOverride}
-                    onVote={onVote}
-                    visualStyle={visualStyle}
-                  />
-                ))}
-              </ul>
+                {clickablePageUrl}
+              </a>
             ) : null}
           </div>
+          {canVote ? (
+            <button
+              type="button"
+              onClick={() => onVote(node.id, node.source)}
+              className="shrink-0 cursor-pointer font-mono font-bold text-amber-800 hover:text-amber-950"
+              aria-label="Upvote"
+              title="Upvote comment"
+            >
+              ▲ {score}
+            </button>
+          ) : (
+            <span className="shrink-0 font-mono font-bold text-amber-800">
+              ▲ {score}
+            </span>
+          )}
         </div>
+        <p className="whitespace-pre-wrap text-sm text-zinc-900">{node.body}</p>
+        <div className="mt-1.5 flex flex-wrap gap-x-3 text-[11px] text-zinc-600">
+          {parentHref ? (
+            <a href={parentHref} className="underline hover:text-zinc-900">
+              parent
+            </a>
+          ) : null}
+          {node.source !== "protocol" ? (
+            <Link
+              href={threadReplyUrl(context, node.id)}
+              className="underline hover:text-zinc-900"
+            >
+              reply
+            </Link>
+          ) : null}
+        </div>
+        {node.children.length > 0 ? (
+          <ul className="mt-2.5 ml-2 space-y-2 border-l-2 border-zinc-300 pl-3">
+            {node.children.map((c) => (
+              <CommentBranch
+                key={c.id}
+                node={c}
+                context={context}
+                viewerId={viewerId}
+                voted={voted}
+                scoreOverride={scoreOverride}
+                onVote={onVote}
+                visualStyle={visualStyle}
+              />
+            ))}
+          </ul>
+        ) : null}
       </li>
     );
   }

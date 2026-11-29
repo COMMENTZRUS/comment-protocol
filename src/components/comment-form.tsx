@@ -162,27 +162,27 @@ export function CommentForm({
 
   const shell =
     visualStyle === "hn"
-      ? "space-y-2 rounded-md border border-white/25 bg-black/30 p-3 text-zinc-100"
+      ? "space-y-2 rounded border border-zinc-300 bg-[#f6f6ef] p-3 text-zinc-900"
       : "space-y-2 rounded border border-white/20 bg-black/40 p-4";
 
   const labelCls =
     visualStyle === "hn"
-      ? "text-[11px] font-medium uppercase tracking-wide text-zinc-400"
+      ? "text-[11px] font-bold uppercase tracking-wide text-zinc-600"
       : "text-xs font-medium uppercase tracking-wide text-white/50";
 
   const inputCls =
     visualStyle === "hn"
-      ? "w-full resize-y rounded-md border border-white/20 bg-black/40 px-2 py-1.5 text-[12px] text-zinc-100 placeholder:text-zinc-400 focus:border-violet-400 focus:outline-none"
+      ? "w-full resize-y rounded border border-zinc-300 bg-white px-2.5 py-2 text-sm text-zinc-900 placeholder:text-zinc-400 focus:border-zinc-900 focus:outline-none"
       : "w-full resize-y rounded border border-white/20 bg-zinc-950/80 px-3 py-2 text-sm text-white placeholder:text-white/30 focus:border-violet-500 focus:outline-none";
 
   const btnCls =
     visualStyle === "hn"
-      ? "rounded border border-[#ff6600] bg-[#ff6600] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-[#e65c00] disabled:cursor-not-allowed disabled:opacity-50"
+      ? "cursor-pointer rounded border-2 border-zinc-900 bg-zinc-900 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-50"
       : "rounded-md bg-violet-600 px-4 py-2 text-sm font-medium text-white hover:bg-violet-500 disabled:cursor-not-allowed disabled:opacity-50";
 
   const guestCls =
     visualStyle === "hn"
-      ? "rounded-md border border-white/25 bg-black/30 px-3 py-2 text-[12px] text-zinc-100"
+      ? "rounded border border-zinc-300 bg-[#f6f6ef] px-3 py-2.5 text-xs text-zinc-800"
       : "rounded border border-white/20 bg-black/40 px-4 py-3 text-sm text-white/80";
 
   if (!ready) {
@@ -190,7 +190,7 @@ export function CommentForm({
       <div
         className={
           visualStyle === "hn"
-            ? "h-24 animate-pulse rounded-md border border-white/20 bg-black/30"
+            ? "h-24 animate-pulse rounded border border-zinc-300 bg-[#f6f6ef]"
             : "h-24 animate-pulse rounded border border-white/10 bg-white/5"
         }
       />
@@ -205,7 +205,7 @@ export function CommentForm({
           onClick={() => login()}
           className={
             visualStyle === "hn"
-              ? "font-medium text-violet-300 underline hover:text-violet-200"
+              ? "cursor-pointer font-bold text-blue-700 underline hover:text-blue-900"
               : "font-medium text-violet-300 underline hover:text-violet-200"
           }
         >
