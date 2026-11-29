@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { getAuthedDbUser } from "@/lib/auth-user";
+import { getAuthedDbUserWithMeta } from "@/lib/auth-user";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 import { withV1Cors, v1CorsHeaders } from "@/lib/protocol/cors";
 import { ensurePrizePool } from "@/lib/prize-pools/service";
@@ -144,12 +144,20 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const authedUser = await getAuthedDbUser(req.headers.get("authorization"));
+  const authHeader = req.headers.get("authorization");
+  const authed = await getAuthedDbUserWithMeta(authHeader);
+  if (authHeader && !authed) {
+    return withV1Cors(
+      NextResponse.json({ error: "Session expired — please sign in again." }, { status: 401 }),
+      origin,
+    );
+  }
 
   try {
     const result = await ingestSignedComment(signed, {
       appId,
-      userId: authedUser?.id ?? null,
+      userId: authed?.user.id ?? null,
+      verifiedExtPubkey: authed?.verifiedExtPubkey ?? null,
       parentProtocolId,
     });
     // Sync browser extension URL/domain comments into any matching domain's prize pool

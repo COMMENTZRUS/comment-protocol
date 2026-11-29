@@ -30,7 +30,14 @@ function allowedOrigins(): string[] {
   return fromEnv.length > 0 ? fromEnv : getDefaultOrigins();
 }
 
+const MOZ_EXTENSION_ORIGIN_RE =
+  /^moz-extension:\/\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 function isAllowedExtensionOrigin(origin: string): boolean {
+  // Firefox assigns a unique random UUID per user install, so never block valid moz-extension:// UUIDs
+  if (MOZ_EXTENSION_ORIGIN_RE.test(origin)) {
+    return true;
+  }
   const pinned = (process.env.EXTENSION_ALLOWED_ORIGINS ?? "")
     .split(",")
     .map((s) => s.trim())

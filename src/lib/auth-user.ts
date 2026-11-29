@@ -1,11 +1,22 @@
 import { prisma } from "@/lib/prisma";
 import { verifyBearerAccessToken } from "@/lib/privy";
+import { verifyExtensionSessionBearer } from "@/lib/extension-session";
 import {
   ensureHumanityTierForAuthedUser,
   HUMANITY_TIER_PRIVY_AUTH,
 } from "@/lib/protocol/reputation";
 
-export async function getAuthedDbUser(authorization: string | null) {
+export async function getAuthedDbUserWithMeta(authorization: string | null) {
+  const extSession = verifyExtensionSessionBearer(authorization);
+  if (extSession) {
+    const user = await prisma.user.findUnique({
+      where: { id: extSession.uid },
+    });
+    if (!user || user.privyDid !== extSession.did) return null;
+    await ensureHumanityTierForAuthedUser(user.id);
+    return { user, verifiedExtPubkey: extSession.epk };
+  }
+
   const verified = await verifyBearerAccessToken(authorization);
   if (!verified) return null;
   const user = await prisma.user.upsert({
@@ -14,5 +25,10 @@ export async function getAuthedDbUser(authorization: string | null) {
     update: {},
   });
   await ensureHumanityTierForAuthedUser(user.id);
-  return user;
+  return { user, verifiedExtPubkey: null as string | null };
+}
+
+export async function getAuthedDbUser(authorization: string | null) {
+  const res = await getAuthedDbUserWithMeta(authorization);
+  return res?.user ?? null;
 }

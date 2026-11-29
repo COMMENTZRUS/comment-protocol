@@ -248,6 +248,7 @@ export async function ingestSignedComment(
   opts: {
     appId: string;
     userId?: string | null;
+    verifiedExtPubkey?: string | null;
     parentProtocolId?: string | null;
     maxClockSkewMs?: number;
   },
@@ -331,13 +332,16 @@ export async function ingestSignedComment(
     if (!u) {
       throw new WalletOwnershipError("Authenticated user not found");
     }
+    const isVerifiedExtKey =
+      Boolean(opts.verifiedExtPubkey) && opts.verifiedExtPubkey === signed.author;
     const ownsWallet =
       u.walletAddress === signed.author ||
-      (!u.walletAddress && (await verifyPrivyUserOwnsSolanaWallet(u.privyDid, signed.author)));
+      isVerifiedExtKey ||
+      (await verifyPrivyUserOwnsSolanaWallet(u.privyDid, signed.author));
     if (!ownsWallet) {
       throw new WalletOwnershipError("Authenticated user does not own author wallet");
     }
-    shouldLinkWallet = !u.walletAddress;
+    shouldLinkWallet = !u.walletAddress && !isVerifiedExtKey;
     humanityTier = u.humanityTier ?? 0;
     reputation = u.protocolReputationScore ?? 0;
   }
