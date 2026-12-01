@@ -98,9 +98,12 @@ export function verifyMerkleProof(
   return timingSafeEqual(computed, expectedRoot);
 }
 
+const MAX_PG_SIGNED_BIGINT = (BigInt(1) << BigInt(63)) - BigInt(1);
+
 export function batchIdFromCommentIds(commentIds: string[]): bigint {
   const digest = createHash("sha256")
     .update([...commentIds].sort().join(","))
     .digest();
-  return digest.readBigUInt64LE(0);
+  // Mask to 63-bit non-negative value so it always fits Postgres signed int8.
+  return digest.readBigUInt64LE(0) & MAX_PG_SIGNED_BIGINT;
 }

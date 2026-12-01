@@ -3,7 +3,7 @@
   "crons": [
     {
       "path": "/api/cron/committer",
-      "schedule": "*/5 * * * *"
+      "schedule": "*/10 * * * *"
     },
     {
       "path": "/api/cron/distribute-pools",

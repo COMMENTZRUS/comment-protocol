@@ -1,15 +1,18 @@
 import { Prisma } from "@prisma/client";
-import { Connection, Keypair, PublicKey, Transaction } from "@solana/web3.js";
+import {
+  Connection,
+  Keypair,
+  PublicKey,
+  Transaction,
+  TransactionInstruction,
+} from "@solana/web3.js";
 import bs58 from "bs58";
 import { prisma } from "@/lib/prisma";
 import {
-  buildCommitBatchInstruction,
-  findAppRegistryPda,
-  findCommentBatchPda,
-  findConfigPda,
-  readAppBatchAuthority,
-} from "@/lib/protocol/anchor-instructions";
-import { cidToBytes32, hexToBytes32 } from "@/lib/protocol/category";
+  getPrivySolanaServerWallet,
+  signAndSendSolanaTxViaPrivy,
+} from "@/lib/privy-server-wallets";
+import { getSolanaRpcUrl } from "@/lib/solana-json-rpc";
 import { pinJsonObject } from "@/lib/protocol/ipfs";
 import {
   batchIdFromCommentIds,
@@ -20,26 +23,11 @@ import {
 } from "@/lib/protocol/merkle";
 import { sha256Hex } from "@/lib/protocol/target";
 
-function defaultRpcUrl(): string {
-  const configured = process.env.SOLANA_RPC_URL?.trim();
-  if (configured) return configured;
-  if (process.env.NODE_ENV === "production") {
-    return "https://api.mainnet-beta.solana.com";
-  }
-  return "https://api.devnet.solana.com";
-}
+/** Canonical SPL Memo Program v2 on Solana Mainnet & Devnet (zero PDA rent). */
+export const SOLANA_MEMO_PROGRAM_ID =
+  "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr";
 
-function getProgramId(): PublicKey | null {
-  const raw = process.env.COMMENT_PROTOCOL_PROGRAM_ID?.trim();
-  if (!raw) return null;
-  try {
-    return new PublicKey(raw);
-  } catch {
-    return null;
-  }
-}
-
-function loadCommitterKeypair(): Keypair | null {
+function loadFallbackCommitterKeypair(): Keypair | null {
   const raw = process.env.COMMITTER_KEYPAIR?.trim();
   if (!raw) return null;
   try {
@@ -50,10 +38,6 @@ function loadCommitterKeypair(): Keypair | null {
   } catch {
     return null;
   }
-}
-
-function treeIdHashForBatch(appId: string, onChainBatchId: bigint): Uint8Array {
-  return hexToBytes32(sha256Hex(`batch:${appId}:${onChainBatchId.toString()}`));
 }
 
 /** Redact query strings (e.g. `?api-key=...`) from RPC error messages before logging. */
@@ -71,34 +55,47 @@ type PendingComment = {
   cid: string;
 };
 
-/** Commits a group of pending comments for one app as a multi-leaf Merkle batch. */
-async function commitAppBatch(rows: PendingComment[]): Promise<number> {
-  if (rows.length === 0) return 0;
+export type CommitBatchResult = {
+  appId: string;
+  leafCount: number;
+  status: "committed" | "indexed" | "failed";
+  onChainBatchId?: string;
+  merkleRoot?: string;
+  manifestCid?: string;
+  commitTxSignature?: string;
+  error?: string;
+};
+
+/**
+ * Anchors a group of pending comments for one app as a single RFC-6962 Merkle
+ * root via the Solana SPL Memo Program (~0.000005 SOL flat fee, zero PDA rent).
+ */
+async function commitAppBatch(rows: PendingComment[]): Promise<CommitBatchResult | null> {
+  if (rows.length === 0) return null;
 
   const candidateIds = rows.map((r) => r.id);
   const claimedRows = await prisma.$queryRaw<Array<{ id: string }>>(
     Prisma.sql`UPDATE "ProtocolComment" SET "commitmentStatus" = 'committing' WHERE "id" IN (${Prisma.join(candidateIds)}) AND "commitmentStatus" = 'pending' RETURNING "id"`,
   );
-  if (claimedRows.length === 0) return 0;
+  if (claimedRows.length === 0) return null;
 
   const claimedIdSet = new Set(claimedRows.map((r) => r.id));
   const claimed = rows.filter((r) => claimedIdSet.has(r.id));
-  if (claimed.length === 0) return 0;
+  if (claimed.length === 0) return null;
 
   const appId = claimed[0].appId;
-  const keypair = loadCommitterKeypair();
-  const programId = getProgramId();
-  const rpc = defaultRpcUrl();
+  const privyWallet = getPrivySolanaServerWallet();
+  const fallbackKeypair = privyWallet ? null : loadFallbackCommitterKeypair();
 
   const sorted = [...claimed].sort((a, b) => a.id.localeCompare(b.id));
   const commentIds = sorted.map((r) => r.id);
 
-  if (!keypair || !programId) {
+  if (!privyWallet && !fallbackKeypair) {
     await prisma.protocolComment.updateMany({
       where: { id: { in: commentIds }, commitmentStatus: "committing" },
       data: { commitmentStatus: "indexed" },
     });
-    return sorted.length;
+    return { appId, leafCount: sorted.length, status: "indexed" };
   }
 
   try {
@@ -129,6 +126,7 @@ async function commitAppBatch(rows: PendingComment[]): Promise<number> {
       "comment-protocol-batch-manifest.v1",
       {
         version: 1,
+        anchor: "solana-memo-v2",
         appId,
         onChainBatchId: onChainBatchId.toString(),
         merkleRoot: merkleRootHex,
@@ -138,98 +136,57 @@ async function commitAppBatch(rows: PendingComment[]): Promise<number> {
       },
     );
 
-    const connection = new Connection(rpc, "confirmed");
-    const configPda = findConfigPda(programId);
-    const appRegistryPda = findAppRegistryPda(programId, configPda, appId);
-    const commentBatchPda = findCommentBatchPda(programId, configPda, appId, onChainBatchId);
+    // Compact UTF-8 Memo payload (~175 bytes, well within Solana's 566-byte Memo limit).
+    const memoPayload = JSON.stringify({
+      p: "comment-protocol",
+      v: 1,
+      app: appId,
+      b: onChainBatchId.toString(),
+      n: sorted.length,
+      r: merkleRootHex,
+      m: manifestCid,
+    });
 
-    const appAccount = await connection.getAccountInfo(appRegistryPda);
-    if (appAccount?.data) {
-      const batchAuthority = readAppBatchAuthority(Buffer.from(appAccount.data));
-      if (!batchAuthority?.equals(keypair.publicKey)) {
-        console.error(
-          "[committer] COMMITTER_KEYPAIR must match app default_batch_authority:",
-          batchAuthority?.toBase58() ?? "missing",
-        );
-        await prisma.protocolComment.updateMany({
-          where: { id: { in: commentIds }, commitmentStatus: "committing" },
-          data: { commitmentStatus: "pending" },
-        });
-        return 0;
-      }
-    }
+    const signerPubkey = privyWallet
+      ? new PublicKey(privyWallet.address)
+      : fallbackKeypair!.publicKey;
 
-    const existing = await connection.getAccountInfo(commentBatchPda);
-    if (existing) {
-      const existingData = Buffer.from(existing.data);
-      if (!existingData.includes(root)) {
-        throw new Error(
-          `Existing on-chain CommentBatch PDA ${commentBatchPda.toBase58()} does not match expected merkleRoot`,
-        );
-      }
+    const memoIx = new TransactionInstruction({
+      programId: new PublicKey(SOLANA_MEMO_PROGRAM_ID),
+      keys: [{ pubkey: signerPubkey, isSigner: true, isWritable: false }],
+      data: Buffer.from(memoPayload, "utf8"),
+    });
 
-      const batchRow = await prisma.protocolBatch.upsert({
-        where: { appId_onChainBatchId: { appId, onChainBatchId } },
-        create: {
-          appId,
-          onChainBatchId,
-          merkleRoot: merkleRootHex,
-          treeIdHash: treeIdHashHex,
-          manifestCid,
-          manifestCidHash,
-          leafCount: sorted.length,
-          solanaBatchPubkey: commentBatchPda.toBase58(),
-        },
-        update: {},
+    const connection = new Connection(getSolanaRpcUrl(), "confirmed");
+    let sig: string;
+
+    if (privyWallet) {
+      const tx = new Transaction().add(memoIx);
+      sig = await signAndSendSolanaTxViaPrivy(tx, connection);
+    } else {
+      const { blockhash, lastValidBlockHeight } =
+        await connection.getLatestBlockhash("confirmed");
+      const tx = new Transaction({
+        feePayer: fallbackKeypair!.publicKey,
+        blockhash,
+        lastValidBlockHeight,
+      }).add(memoIx);
+      tx.sign(fallbackKeypair!);
+      sig = await connection.sendRawTransaction(tx.serialize(), {
+        skipPreflight: false,
+        preflightCommitment: "confirmed",
       });
-
-      for (let i = 0; i < sorted.length; i++) {
-        await prisma.protocolComment.update({
-          where: { id: sorted[i].id },
-          data: {
-            commitmentStatus: "committed",
-            solanaRecordPubkey: commentBatchPda.toBase58(),
-            protocolBatchId: batchRow.id,
-            onChainBatchId,
-            leafIndex: i,
-            leafHash: leafBuffers[i].toString("hex"),
-            merkleRoot: merkleRootHex,
-            merkleProof: merkleProofForLeaf(layers, i),
-          },
-        });
-      }
-      return sorted.length;
+      await connection.confirmTransaction(
+        { signature: sig, blockhash, lastValidBlockHeight },
+        "confirmed",
+      );
     }
 
-    const ix = buildCommitBatchInstruction({
-      programId,
-      configPda,
-      appRegistryPda,
-      batchAuthority: keypair.publicKey,
-      commentBatchPda,
-      batchId: onChainBatchId,
-      treeIdHash: treeIdHashForBatch(appId, onChainBatchId),
-      merkleRoot: new Uint8Array(root),
-      manifestCidHash: cidToBytes32(manifestCidHash),
-      leafCount: sorted.length,
-    });
-
-    const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash();
-    const tx = new Transaction({
-      feePayer: keypair.publicKey,
-      blockhash,
-      lastValidBlockHeight,
-    }).add(ix);
-    tx.sign(keypair);
-
-    const sig = await connection.sendRawTransaction(tx.serialize(), {
-      skipPreflight: false,
-    });
-    await connection.confirmTransaction({ signature: sig, blockhash, lastValidBlockHeight }, "confirmed");
     const slot = await connection.getSlot("confirmed");
 
-    const batchRow = await prisma.protocolBatch.create({
-      data: {
+    const batchRow = await prisma.protocolBatch.upsert({
+      where: { appId_onChainBatchId: { appId, onChainBatchId } },
+      create: {
         appId,
         onChainBatchId,
         merkleRoot: merkleRootHex,
@@ -238,7 +195,12 @@ async function commitAppBatch(rows: PendingComment[]): Promise<number> {
         manifestCidHash,
         leafCount: sorted.length,
         commitTxSignature: sig,
-        solanaBatchPubkey: commentBatchPda.toBase58(),
+        solanaBatchPubkey: SOLANA_MEMO_PROGRAM_ID,
+        onChainSlot: BigInt(slot),
+      },
+      update: {
+        commitTxSignature: sig,
+        solanaBatchPubkey: SOLANA_MEMO_PROGRAM_ID,
         onChainSlot: BigInt(slot),
       },
     });
@@ -248,7 +210,7 @@ async function commitAppBatch(rows: PendingComment[]): Promise<number> {
         where: { id: sorted[i].id },
         data: {
           commitmentStatus: "committed",
-          solanaRecordPubkey: commentBatchPda.toBase58(),
+          solanaRecordPubkey: SOLANA_MEMO_PROGRAM_ID,
           commitTxSignature: sig,
           onChainSlot: BigInt(slot),
           protocolBatchId: batchRow.id,
@@ -261,26 +223,56 @@ async function commitAppBatch(rows: PendingComment[]): Promise<number> {
       });
     }
 
-    return sorted.length;
+    return {
+      appId,
+      leafCount: sorted.length,
+      status: "committed",
+      onChainBatchId: onChainBatchId.toString(),
+      merkleRoot: merkleRootHex,
+      manifestCid,
+      commitTxSignature: sig,
+    };
   } catch (err) {
-    console.error("[committer] multi-leaf commit_batch failed for app", appId, redactRpcError(err));
+    const cleanErr = redactRpcError(err);
+    console.error("[committer] memo batch anchor failed for app", appId, cleanErr);
     await prisma.protocolComment.updateMany({
       where: { id: { in: commentIds }, commitmentStatus: "committing" },
       data: { commitmentStatus: "pending" },
     });
-    return 0;
+    return {
+      appId,
+      leafCount: sorted.length,
+      status: "failed",
+      error: cleanErr,
+    };
   }
 }
 
 /**
- * @deprecated Per-comment commits replaced by multi-leaf batching in processPendingCommits.
+ * @deprecated Per-comment commits replaced by daily multi-leaf Memo batching in processPendingCommits.
  */
 export async function enqueueCommentCommit(_commentId: string): Promise<void> {
-  /* no-op — cron batches pending comments */
+  /* no-op — daily cron batches pending comments */
 }
 
-/** Collect pending comments, group by app, commit multi-leaf Merkle batches. */
-export async function processPendingCommits(limit = 100): Promise<number> {
+/**
+ * Collect pending comments, group by app, and anchor each app's Merkle root
+ * via a single Solana Memo Program transaction.
+ */
+export async function processPendingCommitsWithDetails(limit = 1000): Promise<{
+  processed: number;
+  batches: CommitBatchResult[];
+}> {
+  // Recover any rows stranded in "committing" from an interrupted prior run.
+  const staleBefore = new Date(Date.now() - 15 * 60 * 1000);
+  await prisma.protocolComment.updateMany({
+    where: {
+      commitmentStatus: "committing",
+      createdAt: { lt: staleBefore },
+    },
+    data: { commitmentStatus: "pending" },
+  });
+
   const pending = await prisma.protocolComment.findMany({
     where: { commitmentStatus: "pending" },
     orderBy: { createdAt: "asc" },
@@ -295,7 +287,7 @@ export async function processPendingCommits(limit = 100): Promise<number> {
     },
   });
 
-  if (pending.length === 0) return 0;
+  if (pending.length === 0) return { processed: 0, batches: [] };
 
   const byApp = new Map<string, PendingComment[]>();
   for (const row of pending) {
@@ -304,9 +296,22 @@ export async function processPendingCommits(limit = 100): Promise<number> {
     byApp.set(row.appId, group);
   }
 
-  let committed = 0;
+  const batches: CommitBatchResult[] = [];
+  let processed = 0;
   for (const group of byApp.values()) {
-    committed += await commitAppBatch(group);
+    const res = await commitAppBatch(group);
+    if (res) {
+      batches.push(res);
+      if (res.status !== "failed") {
+        processed += res.leafCount;
+      }
+    }
   }
-  return committed;
+  return { processed, batches };
+}
+
+/** Backwards-compatible wrapper returning total committed comment count. */
+export async function processPendingCommits(limit = 1000): Promise<number> {
+  const { processed } = await processPendingCommitsWithDetails(limit);
+  return processed;
 }

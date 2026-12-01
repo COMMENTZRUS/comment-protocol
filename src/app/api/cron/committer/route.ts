@@ -5,7 +5,9 @@ import {
   getCronSecrets,
   verifyCronBearer,
 } from "@/lib/cron-auth";
-import { processPendingCommits } from "@/lib/protocol/committer";
+import { processPendingCommitsWithDetails } from "@/lib/protocol/committer";
+
+export const dynamic = "force-dynamic";
 
 export async function GET(req: Request) {
   const secrets = getCronSecrets();
@@ -17,6 +19,6 @@ export async function GET(req: Request) {
     return cronAuthFailureResponse();
   }
 
-  const processed = await processPendingCommits(100);
-  return NextResponse.json({ processed });
+  const result = await processPendingCommitsWithDetails(1000);
+  return NextResponse.json(result);
 }
