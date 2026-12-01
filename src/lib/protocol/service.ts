@@ -71,6 +71,8 @@ export type ProtocolCommentTreeNode = {
 
   onChainBatchId: string | null;
 
+  commitTxSignature: string | null;
+
   commentKind: string;
 
   agentDid: string | null;
@@ -123,6 +125,8 @@ type CommentRow = {
 
   onChainBatchId: bigint | null;
 
+  commitTxSignature: string | null;
+
   commentKind: string;
 
   agentDid: string | null;
@@ -174,6 +178,8 @@ async function rowToNode(row: CommentRow, stakedIds?: Set<string>): Promise<Prot
     verifiedOnChain: row.commitmentStatus === "committed",
 
     onChainBatchId: row.onChainBatchId?.toString() ?? null,
+
+    commitTxSignature: row.commitTxSignature ?? null,
 
     commentKind: row.commentKind ?? "human",
 
@@ -825,6 +831,8 @@ export async function getRecentComments(input: {
       authorReputation: row.user?.protocolReputationScore ?? 0,
 
       onChainBatchId: row.onChainBatchId?.toString() ?? null,
+
+      commitTxSignature: row.commitTxSignature ?? null,
 
     })),
 

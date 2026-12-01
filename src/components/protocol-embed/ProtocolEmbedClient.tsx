@@ -13,6 +13,7 @@ type ProtocolCommentNode = {
   authorHumanityTier?: number;
   verifiedOnChain?: boolean;
   onChainBatchId?: string | null;
+  commitTxSignature?: string | null;
   createdAt: string;
   replies: ProtocolCommentNode[];
 };
@@ -36,6 +37,8 @@ function CommentRow({ node, depth = 0 }: { node: ProtocolCommentNode; depth?: nu
           verifiedOnChain={node.verifiedOnChain}
           humanityTier={node.authorHumanityTier}
           onChainBatchId={node.onChainBatchId}
+          commitTxSignature={node.commitTxSignature}
+          commentId={node.id}
         />
       </div>
       <div style={{ fontSize: 13, color: "#222", lineHeight: 1.45 }}>{node.body}</div>
