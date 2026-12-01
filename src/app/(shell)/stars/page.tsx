@@ -10,7 +10,7 @@ import { PrizePoolPanel } from "@/components/prize-pool-panel";
 import { prisma } from "@/lib/prisma";
 import { buildCommentTree } from "@/lib/comments";
 import { ensureStarObjectByOid } from "@/lib/star-object";
-import { buildSkyViewDssUrl, buildSkyViewProxyUrl } from "@/lib/skyview-url";
+import { buildAladinHipsUrl, buildSkyViewProxyUrl } from "@/lib/skyview-url";
 
 export const dynamic = "force-dynamic";
 
@@ -56,10 +56,23 @@ export default async function StarsPage({
       replyId && rows.some((r) => r.id === replyId) ? replyId : null;
   }
 
+  const isConstellation =
+    star != null &&
+    (star.otype === "Constellation" || star.simbadOid.startsWith("const:"));
+  const cutoutSizeDeg = isConstellation ? 12 : 0.5;
+
   const skyUrl =
-    star != null ? buildSkyViewProxyUrl(star.raDeg, star.decDeg) : null;
+    star != null
+      ? buildSkyViewProxyUrl(star.raDeg, star.decDeg, {
+          sizeDeg: cutoutSizeDeg,
+        })
+      : null;
   const directSkyUrl =
-    star != null ? buildSkyViewDssUrl(star.raDeg, star.decDeg) : null;
+    star != null
+      ? buildAladinHipsUrl(star.raDeg, star.decDeg, {
+          sizeDeg: cutoutSizeDeg,
+        })
+      : null;
 
   const threadContext =
     star != null
@@ -124,7 +137,7 @@ export default async function StarsPage({
             <div className="grid gap-0 border-t-2 border-zinc-900 lg:grid-cols-2">
               <div className="border-b-2 border-zinc-900 bg-zinc-950 p-4 lg:border-b-0 lg:border-r-2">
                 <h3 className="mb-3 text-xs font-bold uppercase tracking-wider text-zinc-400">
-                  SkyView (DSS2)
+                  DSS2 Color Sky Cutout ({cutoutSizeDeg}° FOV)
                 </h3>
                 <StarsSkyViewCutout
                   skyUrl={skyUrl}
@@ -134,12 +147,12 @@ export default async function StarsPage({
                 <p className="mt-3 text-xs text-zinc-500">
                   Image credit:{" "}
                   <a
-                    href="https://skyview.gsfc.nasa.gov/current/cgi/query.pl"
+                    href="https://aladin.cds.unistra.fr/"
                     className="text-lime-300 underline"
                     target="_blank"
                     rel="noreferrer"
                   >
-                    NASA SkyView
+                    CDS Aladin (DSS2 Color)
                   </a>
                   . Cutout centered on ICRS coordinates above.
                 </p>

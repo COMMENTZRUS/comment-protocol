@@ -88,7 +88,7 @@ export async function GET(req: NextRequest) {
       raDeg: c.raDeg,
       decDeg: c.decDeg,
       otype: "Constellation",
-      skyViewUrl: buildSkyViewProxyUrl(c.raDeg, c.decDeg),
+      skyViewUrl: buildSkyViewProxyUrl(c.raDeg, c.decDeg, { sizeDeg: 12 }),
     })
   );
 

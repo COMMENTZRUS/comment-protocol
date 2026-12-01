@@ -29,8 +29,8 @@ export function StarsSkyViewCutout({
     return (
       <div className="flex aspect-square w-full max-w-xl flex-col items-center justify-center gap-3 border-2 border-dashed border-zinc-600 bg-zinc-900/80 p-6 text-center">
         <p className="text-sm text-zinc-400">
-          DSS2 preview did not load (SkyView timeout, block, or network). Open the
-          cutout directly from NASA.
+          DSS2 sky preview did not load (upstream timeout or network). Open the
+          cutout directly from CDS Aladin.
         </p>
         <a
           href={fallbackHref}
@@ -38,7 +38,7 @@ export function StarsSkyViewCutout({
           rel="noreferrer"
           className="text-sm font-semibold text-lime-400 underline"
         >
-          Open SkyView image →
+          Open sky cutout image →
         </a>
       </div>
     );

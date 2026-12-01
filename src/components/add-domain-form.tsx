@@ -677,9 +677,9 @@ export function AddDomainForm() {
 
         <form
           onSubmit={onSubmit}
-          className="mt-4 flex flex-col gap-2 sm:flex-row sm:items-end"
+          className="mt-4 flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-end lg:flex-nowrap"
         >
-          <label className="flex-1 text-xs font-bold uppercase tracking-wide text-zinc-500">
+          <label className="min-w-0 flex-1 text-xs font-bold uppercase tracking-wide text-zinc-500 sm:min-w-[14rem]">
             Domain / hostname
             <input
               value={host}
@@ -688,7 +688,7 @@ export function AddDomainForm() {
               placeholder="example.com"
             />
           </label>
-          <label className="w-full text-xs font-bold uppercase tracking-wide text-zinc-500 sm:w-36">
+          <label className="w-full shrink-0 text-xs font-bold uppercase tracking-wide text-zinc-500 sm:w-32">
             Amount (USDC)
             <input
               type="text"
@@ -706,7 +706,7 @@ export function AddDomainForm() {
               !ready ||
               (authenticated && (!host.trim() || !parseUsdcAmountToMicro(amountInput)))
             }
-            className="cta cta-inline disabled:cursor-not-allowed disabled:opacity-50"
+            className="cta cta-inline whitespace-nowrap disabled:cursor-not-allowed disabled:opacity-50"
           >
             {!authenticated
               ? "mint a thread"
