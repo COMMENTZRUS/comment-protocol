@@ -38,17 +38,34 @@ abstract contract AutoPullSplitter is AbstractSplitter {
         + super.totalReceived(tokenAddress);
     }
 
-    function saveRPS() public virtual override {
-        if(address(upstreamSplitter) != address(0)) {
+    function _saveRPS() internal virtual override {
+        if (address(upstreamSplitter) != address(0)) {
             for (uint256 i = 0; i < supportedTokens.length; i++) {
                 upstreamSplitter.withdrawAll(address(this), supportedTokens[i]);
             }
         }
-        super.saveRPS();
+        super._saveRPS();
+    }
+
+    function _withdraw(
+        address shareholder,
+        address tokenAddress,
+        address to,
+        uint256 amount
+    ) internal virtual override {
+        if (amount > 0 && address(upstreamSplitter) != address(0)) {
+            uint256 localBal = tokenAddress == address(0)
+                ? address(this).balance
+                : IERC20(tokenAddress).balanceOf(address(this));
+            if (localBal < amount) {
+                upstreamSplitter.withdrawAll(address(this), tokenAddress);
+            }
+        }
+        super._withdraw(shareholder, tokenAddress, to, amount);
     }
 
     function _setUpstreamSplitter(ISplitter newUpstream) internal {
-        saveRPS();
+        _saveRPS();
         upstreamSplitter = newUpstream;
         emit NewUpstreamSplitter(address(newUpstream));
     }
@@ -59,11 +76,15 @@ abstract contract AutoPullSplitter is AbstractSplitter {
      the availableAllotment wont see upstream balance,
      so it wont be withdrawn
     */
-    function withdrawAllIgnoreUpstream(address shareholder, address tokenAddress) public  {
+    function withdrawAllIgnoreUpstream(
+        address shareholder,
+        address tokenAddress
+    ) public nonReentrant returns (uint256) {
         address upstream = address(upstreamSplitter);
         // temporarily disconnect upstream
-        upstreamSplitter = ISplitter(address(0));        
-        withdrawAll(shareholder, tokenAddress);
-        upstreamSplitter = ISplitter(upstream);        
+        upstreamSplitter = ISplitter(address(0));
+        uint256 amount = _withdrawAll(shareholder, tokenAddress);
+        upstreamSplitter = ISplitter(upstream);
+        return amount;
     }
 }

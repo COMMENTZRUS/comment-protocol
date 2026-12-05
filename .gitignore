@@ -17,6 +17,10 @@
 /.next/
 /out/
 
+# foundry
+contracts/multisplitter/eth/out/
+contracts/multisplitter/eth/cache/
+
 # production
 /build
 

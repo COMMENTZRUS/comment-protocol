@@ -13,3 +13,4 @@ error TransferFailed(address token, address recipient, uint amount);
 error WithdrawProhibited();
 error InsufficientFunds(uint requested, uint available);
 error TokenAlreadySupported(address token);
+error NoActiveShareholders();

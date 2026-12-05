@@ -1,0 +1,416 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.27;
+
+import "@openzeppelin/contracts/token/ERC20/ERC20.sol";
+import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import "../contracts/splitter/AdminControlledSplitter.sol";
+import "../contracts/PrizePoolVault.sol";
+import "../contracts/PrizePoolFactory.sol";
+
+interface Vm {
+    function warp(uint256 newTimestamp) external;
+    function prank(address msgSender) external;
+    function deal(address account, uint256 newBalance) external;
+}
+
+contract MockUSDC is ERC20 {
+    constructor() ERC20("USD Coin", "USDC") {}
+
+    function decimals() public pure override returns (uint8) {
+        return 6;
+    }
+
+    function mint(address to, uint256 amount) external {
+        _mint(to, amount);
+    }
+}
+
+/// @dev USDT-style non-standard ERC20 that does NOT return a bool on transfer().
+contract NonStandardERC20 {
+    mapping(address => uint256) public balanceOf;
+
+    function mint(address to, uint256 amount) external {
+        balanceOf[to] += amount;
+    }
+
+    function transfer(address to, uint256 amount) external {
+        require(balanceOf[msg.sender] >= amount, "bal");
+        balanceOf[msg.sender] -= amount;
+        balanceOf[to] += amount;
+    }
+}
+
+/// @dev Smart-wallet mock whose receive() performs SSTORE (>2,300 gas stipend).
+contract SmartWalletReceiver {
+    uint256 public receivedCount;
+    uint256 public lastValue;
+
+    receive() external payable {
+        receivedCount += 1;
+        lastValue = msg.value;
+    }
+}
+
+/// @dev Malicious receiver that tries to re-enter splitter functions during ETH withdraw.
+contract ReentrantAttacker {
+    AdminControlledSplitter public immutable target;
+    uint8 public attackMode;
+    bool public attempted;
+    bool public reentrantRevertedWithGuard;
+
+    constructor(AdminControlledSplitter target_) {
+        target = target_;
+    }
+
+    function setAttackMode(uint8 mode_) external {
+        attackMode = mode_;
+        attempted = false;
+        reentrantRevertedWithGuard = false;
+    }
+
+    function triggerWithdraw(uint256 amount) external {
+        target.withdraw(address(this), address(0), amount);
+    }
+
+    function triggerWithdrawAll() external {
+        target.withdrawAll(address(this), address(0));
+    }
+
+    function triggerWithdrawAllIgnoreUpstream() external {
+        target.withdrawAllIgnoreUpstream(address(this), address(0));
+    }
+
+    receive() external payable {
+        if (attempted) return;
+        attempted = true;
+
+        bytes memory callData;
+        if (attackMode == 0) {
+            callData = abi.encodeWithSelector(
+                AbstractSplitter.withdraw.selector,
+                address(this),
+                address(0),
+                1 wei
+            );
+        } else if (attackMode == 1) {
+            callData = abi.encodeWithSelector(
+                AbstractSplitter.withdrawAll.selector,
+                address(this),
+                address(0)
+            );
+        } else if (attackMode == 2) {
+            callData = abi.encodeWithSelector(
+                AutoPullSplitter.withdrawAllIgnoreUpstream.selector,
+                address(this),
+                address(0)
+            );
+        } else {
+            callData = abi.encodeWithSelector(AbstractSplitter.saveRPS.selector);
+        }
+
+        (bool ok, bytes memory ret) = address(target).call(callData);
+        require(!ok, "reentrant call unexpectedly succeeded");
+        if (
+            ret.length >= 4 &&
+            bytes4(ret) == ReentrancyGuard.ReentrancyGuardReentrantCall.selector
+        ) {
+            reentrantRevertedWithGuard = true;
+        }
+    }
+}
+
+contract AuditFixesTest {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    address constant ALICE = address(0xA11CE);
+    address constant BOB = address(0xB0B);
+
+    function _assertEq(uint256 a, uint256 b, string memory err) internal pure {
+        require(a == b, err);
+    }
+
+    function _makeTokens1(address t0) internal pure returns (address[] memory arr) {
+        arr = new address[](1);
+        arr[0] = t0;
+    }
+
+    // -------------------------------------------------------------------------
+    // CP-M1: Pre-existing balance is parked in unallocated[token] and never
+    //        captured 100% by the first shareholder added.
+    // -------------------------------------------------------------------------
+
+    function test_CPM1_PreFundedSplitter_SetSharesMulti_FairSplit() public {
+        MockUSDC usdc = new MockUSDC();
+        AdminControlledSplitter splitter = new AdminControlledSplitter(address(this));
+        splitter.init(address(this), _makeTokens1(address(usdc)), address(0), 0);
+
+        // Pre-fund 100 USDC before any shares exist
+        usdc.mint(address(splitter), 100e6);
+
+        HolderAndShares[] memory hs = new HolderAndShares[](2);
+        hs[0] = HolderAndShares({shareholder: ALICE, shares: 50});
+        hs[1] = HolderAndShares({shareholder: BOB, shares: 50});
+        splitter.setSharesMulti(hs);
+
+        // Pre-existing funds are parked, NOT captured by ALICE
+        _assertEq(splitter.unallocated(address(usdc)), 100e6, "unallocated parked");
+        _assertEq(splitter.availableAllotment(ALICE, address(usdc)), 0, "alice not pre-paid");
+        _assertEq(splitter.availableAllotment(BOB, address(usdc)), 0, "bob not pre-paid");
+
+        // Owner releases parked funds pro-rata across active shareholders
+        uint256 released = splitter.releaseUnallocated(address(usdc));
+        _assertEq(released, 100e6, "released full 100 USDC");
+        _assertEq(splitter.unallocated(address(usdc)), 0, "unallocated cleared");
+
+        splitter.withdrawAll(ALICE, address(usdc));
+        splitter.withdrawAll(BOB, address(usdc));
+
+        _assertEq(usdc.balanceOf(ALICE), 50e6, "alice gets 50 USDC");
+        _assertEq(usdc.balanceOf(BOB), 50e6, "bob gets 50 USDC");
+    }
+
+    function test_CPM1_PreFundedSplitter_SequentialSetShares_FairSplit() public {
+        MockUSDC usdc = new MockUSDC();
+        AdminControlledSplitter splitter = new AdminControlledSplitter(address(this));
+        splitter.init(address(this), _makeTokens1(address(usdc)), address(0), 0);
+
+        usdc.mint(address(splitter), 100e6);
+
+        splitter.setShares(ALICE, 50);
+        splitter.setShares(BOB, 50);
+
+        _assertEq(splitter.unallocated(address(usdc)), 100e6, "unallocated stays parked");
+        _assertEq(splitter.availableAllotment(ALICE, address(usdc)), 0, "alice zero before release");
+        _assertEq(splitter.availableAllotment(BOB, address(usdc)), 0, "bob zero before release");
+
+        splitter.releaseUnallocated(address(usdc));
+        splitter.withdrawAll(ALICE, address(usdc));
+        splitter.withdrawAll(BOB, address(usdc));
+
+        _assertEq(usdc.balanceOf(ALICE), 50e6, "alice 50 USDC");
+        _assertEq(usdc.balanceOf(BOB), 50e6, "bob 50 USDC");
+    }
+
+    // -------------------------------------------------------------------------
+    // CP-L1: Native ETH uses low-level .call (supports multisigs/smart wallets
+    //        doing SSTORE in receive()) and ERC-20 uses SafeERC20.
+    // -------------------------------------------------------------------------
+
+    function test_CPL1_NativeEthWithdrawToSmartWalletWithSstore() public {
+        AdminControlledSplitter splitter = new AdminControlledSplitter(address(this));
+        splitter.init(address(this), _makeTokens1(address(0)), address(0), 0);
+
+        SmartWalletReceiver safeWallet = new SmartWalletReceiver();
+        splitter.setShares(address(safeWallet), 100);
+
+        vm.deal(address(this), 5 ether);
+        (bool sent, ) = payable(address(splitter)).call{value: 2 ether}("");
+        require(sent, "fund splitter");
+
+        uint256 paid = splitter.withdrawAll(address(safeWallet), address(0));
+        _assertEq(paid, 2 ether, "paid 2 ether");
+        _assertEq(address(safeWallet).balance, 2 ether, "smart wallet received 2 ether");
+        _assertEq(safeWallet.receivedCount(), 1, "receive() SSTORE executed");
+        _assertEq(safeWallet.lastValue(), 2 ether, "lastValue stored");
+    }
+
+    function test_CPL1_RecoverFrozenEthAndNonStandardERC20() public {
+        MockUSDC usdc = new MockUSDC();
+        NonStandardERC20 usdt = new NonStandardERC20();
+        SmartWalletReceiver safeWallet = new SmartWalletReceiver();
+
+        AdminControlledSplitter splitter = new AdminControlledSplitter(address(this));
+        splitter.init(address(this), _makeTokens1(address(usdc)), address(0), 0);
+
+        // Non-standard ERC20 (no bool return) sent to splitter
+        usdt.mint(address(splitter), 500e6);
+        splitter.recoverFrozenTokens(address(usdt), ALICE, 500e6);
+        _assertEq(usdt.balanceOf(ALICE), 500e6, "non-standard ERC20 recovered via SafeERC20");
+
+        // Native ETH forcefully dealt to splitter (unsupported token) recovered to smart wallet
+        vm.deal(address(splitter), 1 ether);
+        splitter.recoverFrozenTokens(address(0), address(safeWallet), 1 ether);
+        _assertEq(address(safeWallet).balance, 1 ether, "frozen ETH recovered to smart wallet");
+        _assertEq(safeWallet.receivedCount(), 1, "smart wallet SSTORE succeeded");
+    }
+
+    // -------------------------------------------------------------------------
+    // CP-L2: ReentrancyGuard blocks re-entering withdraw, withdrawAll,
+    //        withdrawAllIgnoreUpstream, and saveRPS during ETH callback.
+    // -------------------------------------------------------------------------
+
+    function test_CPL2_ReentrancyBlockedAcrossEntrypoints() public {
+        AdminControlledSplitter splitter = new AdminControlledSplitter(address(this));
+        splitter.init(address(this), _makeTokens1(address(0)), address(0), 0);
+
+        ReentrantAttacker attacker = new ReentrantAttacker(splitter);
+        HolderAndShares[] memory hs = new HolderAndShares[](2);
+        hs[0] = HolderAndShares({shareholder: address(attacker), shares: 50});
+        hs[1] = HolderAndShares({shareholder: BOB, shares: 50});
+        splitter.setSharesMulti(hs);
+
+        vm.deal(address(this), 8 ether);
+        (bool sent, ) = payable(address(splitter)).call{value: 8 ether}("");
+        require(sent, "fund splitter");
+
+        // Mode 0: withdraw -> re-enter withdraw
+        attacker.setAttackMode(0);
+        attacker.triggerWithdraw(1 ether);
+        require(attacker.attempted() && attacker.reentrantRevertedWithGuard(), "mode 0 guarded");
+
+        // Mode 1: withdraw -> re-enter withdrawAll
+        attacker.setAttackMode(1);
+        attacker.triggerWithdraw(1 ether);
+        require(attacker.attempted() && attacker.reentrantRevertedWithGuard(), "mode 1 guarded");
+
+        // Mode 2: withdrawAllIgnoreUpstream -> re-enter withdrawAllIgnoreUpstream
+        attacker.setAttackMode(2);
+        attacker.triggerWithdraw(1 ether);
+        require(attacker.attempted() && attacker.reentrantRevertedWithGuard(), "mode 2 guarded");
+
+        // Mode 3: withdrawAll -> re-enter saveRPS
+        attacker.setAttackMode(3);
+        attacker.triggerWithdrawAll();
+        require(attacker.attempted() && attacker.reentrantRevertedWithGuard(), "mode 3 guarded");
+
+        // Attacker received exact 4 ether share; BOB's 4 ether share is untouched
+        _assertEq(address(attacker).balance, 4 ether, "attacker exact share");
+        _assertEq(splitter.availableAllotment(BOB, address(0)), 4 ether, "bob share safe");
+    }
+
+    // -------------------------------------------------------------------------
+    // CP-L3: AutoPullSplitter._withdraw automatically pulls owed funds from
+    //        upstreamSplitter when local balance is insufficient.
+    // -------------------------------------------------------------------------
+
+    function test_CPL3_AutoPullSplitter_WithdrawPullsFromUpstream() public {
+        MockUSDC usdc = new MockUSDC();
+
+        AdminControlledSplitter upstream = new AdminControlledSplitter(address(this));
+        upstream.init(address(this), _makeTokens1(address(usdc)), address(0), 0);
+
+        AdminControlledSplitter downstream = new AdminControlledSplitter(address(this));
+        downstream.init(address(this), _makeTokens1(address(usdc)), address(upstream), 0);
+
+        upstream.setShares(address(downstream), 100);
+
+        HolderAndShares[] memory hs = new HolderAndShares[](2);
+        hs[0] = HolderAndShares({shareholder: ALICE, shares: 50});
+        hs[1] = HolderAndShares({shareholder: BOB, shares: 50});
+        downstream.setSharesMulti(hs);
+
+        // Funds sit strictly in upstream; downstream holds 0 locally
+        usdc.mint(address(upstream), 200e6);
+        _assertEq(usdc.balanceOf(address(downstream)), 0, "downstream local bal is 0");
+        _assertEq(downstream.availableAllotment(ALICE, address(usdc)), 100e6, "alice sees 100");
+
+        // Alice withdraws directly from downstream without manual pull
+        uint256 paidAlice = downstream.withdrawAll(ALICE, address(usdc));
+        _assertEq(paidAlice, 100e6, "alice paid 100");
+        _assertEq(usdc.balanceOf(ALICE), 100e6, "alice received 100 USDC");
+
+        uint256 paidBob = downstream.withdrawAll(BOB, address(usdc));
+        _assertEq(paidBob, 100e6, "bob paid 100");
+        _assertEq(usdc.balanceOf(BOB), 100e6, "bob received 100 USDC");
+    }
+
+    // -------------------------------------------------------------------------
+    // CP-L4 + CP-M1 + EIP-1167 Clone: PrizePoolVault uses splitter.activeShareholders()
+    //        so partial share diffs / empty updates drip full 30/30, fixes
+    //        multiply-before-divide precision, and skips lastDripAt when drip == 0.
+    // -------------------------------------------------------------------------
+
+    function test_CPL4_PrizePoolVault_PartialDiffAndEmptySyncDripsFull30Of30() public {
+        vm.warp(1_700_000_000);
+
+        MockUSDC usdc = new MockUSDC();
+        AdminControlledSplitter template = new AdminControlledSplitter(address(this));
+        PrizePoolFactory factory = new PrizePoolFactory(
+            address(this),
+            address(usdc),
+            address(template)
+        );
+
+        (address vaultAddr, address splitterAddr) = factory.createPool("coindesk.com", address(this));
+        PrizePoolVault vault = PrizePoolVault(vaultAddr);
+        AdminControlledSplitter splitter = AdminControlledSplitter(payable(splitterAddr));
+
+        // Pre-fund cloned splitter with 30 USDC before shares exist (tests CP-M1 via vault)
+        usdc.mint(splitterAddr, 30e6);
+
+        // Fund vault with 30,000 USDC (1% full daily = 300 USDC)
+        usdc.mint(address(this), 30_000e6);
+        usdc.approve(vaultAddr, 30_000e6);
+        vault.deposit(30_000e6);
+
+        // Empty sync before any shareholders exist drips 0 and does NOT advance lastDripAt
+        HolderAndShares[] memory empty = new HolderAndShares[](0);
+        vault.syncSharesAndDrip(empty);
+        _assertEq(vault.lastDripAt(), 0, "drip==0 must not advance lastDripAt");
+
+        // Day 1: 30 active commenters (10 shares each)
+        HolderAndShares[] memory day1 = new HolderAndShares[](30);
+        for (uint256 i = 0; i < 30; i++) {
+            day1[i] = HolderAndShares({
+                shareholder: address(uint160(0x1000 + i)),
+                shares: 10
+            });
+        }
+        vault.syncSharesAndDrip(day1);
+
+        _assertEq(splitter.activeShareholders(), 30, "30 active shareholders");
+        _assertEq(splitter.unallocated(address(usdc)), 0, "pre-funded unallocated released");
+        _assertEq(vault.totalDistributed(), 300e6, "day 1 dripped full 300 USDC");
+        // Each commenter gets 1 USDC (from 30 pre-funded) + 10 USDC (from 300 drip) = 11 USDC
+        _assertEq(
+            splitter.availableAllotment(address(uint160(0x1000)), address(usdc)),
+            11e6,
+            "commenter 0 has 11 USDC"
+        );
+
+        // Day 2 (+24h): pass ONLY 2 updated commenters (partial diff!)
+        vm.warp(block.timestamp + 24 hours);
+        HolderAndShares[] memory partialDiff = new HolderAndShares[](2);
+        partialDiff[0] = HolderAndShares({shareholder: address(uint160(0x1000)), shares: 15});
+        partialDiff[1] = HolderAndShares({shareholder: address(uint160(0x1001)), shares: 5});
+        vault.syncSharesAndDrip(partialDiff);
+
+        // Remaining reserve was 29,700 USDC -> 1% = 297 USDC (full 30/30, NOT 2/30!)
+        _assertEq(splitter.activeShareholders(), 30, "still 30 active shareholders");
+        _assertEq(vault.totalDistributed(), 597e6, "day 2 dripped full 297 USDC");
+
+        // Day 3 (+24h): pass empty array (no rank changes) -> still drips full 30/30!
+        vm.warp(block.timestamp + 24 hours);
+        vault.syncSharesAndDrip(empty);
+        uint256 expectedDay3 = (29_403e6 * 100) / 10_000; // 294.03 USDC
+        _assertEq(
+            vault.totalDistributed(),
+            597e6 + expectedDay3,
+            "day 3 empty diff dripped full 30/30"
+        );
+
+        // Verify cloned splitter withdrawal works cleanly under ReentrancyGuard
+        address c0 = address(uint160(0x1000));
+        uint256 c0Claimed = splitter.withdrawAll(c0, address(usdc));
+        require(c0Claimed > 11e6, "commenter 0 claimed accrued rewards from clone");
+        _assertEq(usdc.balanceOf(c0), c0Claimed, "commenter 0 USDC balance matches");
+    }
+
+    function test_CPL4_MultiplyBeforeDividePrecision() public {
+        MockUSDC usdc = new MockUSDC();
+        AdminControlledSplitter splitter = new AdminControlledSplitter(address(this));
+        splitter.init(address(this), _makeTokens1(address(usdc)), address(0), 0);
+        PrizePoolVault vault = new PrizePoolVault(
+            address(this),
+            address(usdc),
+            payable(address(splitter)),
+            "precision.test",
+            100
+        );
+
+        // Balance = 2900 base units -> fullDaily = 29.
+        // Old (29 / 30) * 15 = 0; fixed (29 * 15) / 30 = 14!
+        usdc.mint(address(vault), 2900);
+        _assertEq(vault.nextDripAmount(15), 14, "multiply-before-divide preserves precision");
+    }
+}

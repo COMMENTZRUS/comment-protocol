@@ -15,6 +15,8 @@ struct HolderAndShares {
 }
 
 contract AdminControlledSplitter is AutoPullSplitter, InitializableSplitter {
+    using SafeERC20 for IERC20;
+
     event NewOwner(address indexed newOwner);
     event SetShares(address indexed shareholder, uint oldshares, uint newshares);
     bytes32 constant _SETSHARES_TYPEHASH = keccak256(
@@ -33,6 +35,7 @@ contract AdminControlledSplitter is AutoPullSplitter, InitializableSplitter {
     address public owner;
     mapping(address => uint256) _shares;
     uint256 _totalShares;
+    uint256 public activeShareholders;
 
     constructor(address owner_) {
         _setOwner(owner_);
@@ -60,14 +63,18 @@ contract AdminControlledSplitter is AutoPullSplitter, InitializableSplitter {
         }
     }
 
-    function setSharesMulti(HolderAndShares[] calldata hs) public onlyOwner() {
+    function setSharesMulti(HolderAndShares[] calldata hs) public onlyOwner() nonReentrant {
         _setSharesMulti(hs);
     }
 
     function _setSharesMulti(HolderAndShares[] calldata hs) internal {
-        for (uint i = 0; i < hs.length; i++) {
-            // Fix Bug #3: call internal _setShares so setSharesMultiMeta works via relayer
-            _setShares(hs[i].shareholder, hs[i].shares);
+        if (hs.length == 0) return;
+        _saveRPS();
+        for (uint256 i = 0; i < hs.length; i++) {
+            saveAccrual(hs[i].shareholder);
+        }
+        for (uint256 i = 0; i < hs.length; i++) {
+            _applyShareChange(hs[i].shareholder, hs[i].shares);
         }
     }
 
@@ -95,7 +102,7 @@ contract AdminControlledSplitter is AutoPullSplitter, InitializableSplitter {
         uint8 v,
         bytes32 r,
         bytes32 s
-    ) public {
+    ) public nonReentrant {
         require(block.timestamp < deadline, "expired");
         // Fix Bug #4: encode (updates, nonce, deadline) matching _SETSHARES_TYPEHASH field order
         bytes32 structHash = keccak256(
@@ -112,22 +119,46 @@ contract AdminControlledSplitter is AutoPullSplitter, InitializableSplitter {
     }
 
 
-    function setShares(address shareholder, uint newShares) public onlyOwner() {
+    function setShares(address shareholder, uint newShares) public onlyOwner() nonReentrant {
         _setShares(shareholder, newShares);
     }
 
     function _setShares(address shareholder, uint newShares) internal {
-        saveRPS();
+        _saveRPS();
         saveAccrual(shareholder);
-        if (newShares == _shares[shareholder]) return;
-        // unsigned
-        if (newShares > _shares[shareholder]) {        
-            _totalShares += newShares - _shares[shareholder];
-        } else {
-            _totalShares -= _shares[shareholder] - newShares;
+        _applyShareChange(shareholder, newShares);
+    }
+
+    function _applyShareChange(address shareholder, uint256 newShares) internal {
+        uint256 oldShares = _shares[shareholder];
+        if (newShares == oldShares) return;
+        if (oldShares == 0 && newShares > 0) {
+            activeShareholders += 1;
+        } else if (oldShares > 0 && newShares == 0) {
+            activeShareholders -= 1;
         }
-        emit SetShares(shareholder, _shares[shareholder], newShares);
+        // unsigned
+        if (newShares > oldShares) {
+            _totalShares += newShares - oldShares;
+        } else {
+            _totalShares -= oldShares - newShares;
+        }
+        emit SetShares(shareholder, oldShares, newShares);
         _shares[shareholder] = newShares;
+    }
+
+    function releaseUnallocated(
+        address tokenAddress
+    ) external onlyOwner nonReentrant returns (uint256) {
+        return _releaseUnallocated(tokenAddress);
+    }
+
+    function releaseUnallocatedAll() external onlyOwner nonReentrant {
+        for (uint256 i = 0; i < supportedTokens.length; i++) {
+            if (unallocated[supportedTokens[i]] > 0) {
+                _releaseUnallocated(supportedTokens[i]);
+            }
+        }
     }
 
     function increaseShares(address shareholder, uint amount) public onlyOwner() {
@@ -158,16 +189,14 @@ contract AdminControlledSplitter is AutoPullSplitter, InitializableSplitter {
         address token,
         address recipient,
         uint amount
-    ) public {
+    ) public nonReentrant {
         require(msg.sender == owner, NotOwner());
         require(!tokenSupported(token), SupportedTokenNotAvailableForRecover(token));
         if (token == address(0)) {
-            payable(recipient).transfer(amount);
+            (bool ok, ) = payable(recipient).call{value: amount}("");
+            if (!ok) revert TransferFailed(token, recipient, amount);
         } else {
-            require(
-                IERC20(token).transfer(recipient, amount),
-                TransferFailed(token, recipient, amount)
-            );
+            IERC20(token).safeTransfer(recipient, amount);
         }
     }
 }

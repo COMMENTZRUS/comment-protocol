@@ -9,6 +9,8 @@ import "./AutoPullSplitter.sol";
 // shares controlled by an ERC20
 
 contract ERC20SharesSplitter is AutoPullSplitter, InitializableSplitter {
+    using SafeERC20 for IERC20;
+
     address public sharesToken;
     address public initializer;
 
@@ -42,16 +44,14 @@ contract ERC20SharesSplitter is AutoPullSplitter, InitializableSplitter {
         address token,
         address recipient,
         uint amount
-    ) public {
+    ) public nonReentrant {
         require(msg.sender == initializer, NotOwner());
         require(!tokenSupported(token), SupportedTokenNotAvailableForRecover(token));
         if (token == address(0)) {
-            payable(recipient).transfer(amount);
+            (bool ok, ) = payable(recipient).call{value: amount}("");
+            if (!ok) revert TransferFailed(token, recipient, amount);
         } else {
-            require(
-                IERC20(token).transfer(recipient, amount),
-                TransferFailed(token, recipient, amount)
-            );
+            IERC20(token).safeTransfer(recipient, amount);
         }
     }
 }

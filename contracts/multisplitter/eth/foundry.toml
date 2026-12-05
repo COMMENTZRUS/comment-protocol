@@ -1,0 +1,9 @@
+[profile.default]
+src = "contracts"
+test = "test"
+out = "out"
+cache_path = "cache"
+solc_version = "0.8.27"
+remappings = [
+  "@openzeppelin/=node_modules/@openzeppelin/"
+]

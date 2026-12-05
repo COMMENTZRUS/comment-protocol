@@ -1,7 +1,9 @@
 // Copyright 2022, Dingbat Soy LLC. All rights reserved.
 pragma solidity ^0.8.27;
 import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import "@openzeppelin/contracts/utils/Address.sol";
+import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import "../IShared.sol";
 import "../Beneficiary.sol";
 import "./ISplitter.sol";
@@ -10,11 +12,15 @@ import "./Errors.sol";
 //bitset of config options
 
 uint256 constant CONFIG_REQUIRE_SELF_WITHDRAW = 1;
-/// High-precision fixed-point scale (1e27) for receiptsPerShare accounting.
+// High-precision fixed-point scale (1e27) for receiptsPerShare accounting.
 uint256 constant RPS_SCALE = 10 ** 27;
 
-abstract contract AbstractSplitter is IShared, Beneficiary, ISplitter {
+abstract contract AbstractSplitter is IShared, Beneficiary, ISplitter, ReentrancyGuard {
+    using SafeERC20 for IERC20;
+
     event NewAmountAccounted(address indexed token, uint256 amount);
+    event UnallocatedParked(address indexed token, uint256 amount);
+    event UnallocatedReleased(address indexed token, uint256 amount);
     event Withdrawal(
         address indexed shareholder,
         address indexed token,
@@ -41,6 +47,9 @@ abstract contract AbstractSplitter is IShared, Beneficiary, ISplitter {
 
     // the amount of each token received that has been accounted for in lastRecordedRPS
     mapping(address => uint256) lastRecordedTotalReceipts;
+
+    // tokens received while totalShares() == 0, parked so the first shareholder cannot capture 100%
+    mapping(address => uint256) public unallocated;
 
     /*
     NOTE: lastRecordedRPS, lastRecordedTotalReceipts are only updated when saveRPS() is called,
@@ -194,13 +203,10 @@ abstract contract AbstractSplitter is IShared, Beneficiary, ISplitter {
         totalWithdrawn[tokenAddress] += amount;
         emit Withdrawal(shareholder, tokenAddress, to, amount);
         if (tokenAddress == address(0)) {
-            payable(to).transfer(amount);
+            (bool ok, ) = payable(to).call{value: amount}("");
+            if (!ok) revert TransferFailed(tokenAddress, to, amount);
         } else {
-            IERC20 token = IERC20(tokenAddress);
-            require(
-                token.transfer(to, amount),
-                TransferFailed(tokenAddress, to, amount)
-            );
+            IERC20(tokenAddress).safeTransfer(to, amount);
         }
     }
 
@@ -221,11 +227,24 @@ abstract contract AbstractSplitter is IShared, Beneficiary, ISplitter {
      but it can be called safely anytime
      it should never change total RPS
     */
-    function saveRPS() public virtual override {
-        // if no shares exist, ignore tokens that have arrived since totalShares was zeroed
-        // tokens will be noticed when next shares are issued
+    function saveRPS() public virtual override nonReentrant {
+        _saveRPS();
+    }
+
+    function _saveRPS() internal virtual {
         uint256 ts = totalShares();
-        if (ts == 0) return;
+        if (ts == 0) {
+            // Park pre-existing / zero-share inflows so the first shareholder added cannot capture 100%.
+            for (uint256 i = 0; i < supportedTokens.length; i++) {
+                address token = supportedTokens[i];
+                uint256 unaccountedTokens = _unaccountedTokens(token);
+                if (unaccountedTokens == 0) continue;
+                unallocated[token] += unaccountedTokens;
+                lastRecordedTotalReceipts[token] += unaccountedTokens;
+                emit UnallocatedParked(token, unaccountedTokens);
+            }
+            return;
+        }
         for (uint256 i = 0; i < supportedTokens.length; i++) {
             address token = supportedTokens[i];
             uint256 unaccountedTokens = _unaccountedTokens(token);
@@ -241,6 +260,26 @@ abstract contract AbstractSplitter is IShared, Beneficiary, ISplitter {
             emit NewAmountAccounted(token, accountedTokens);
             lastRecordedRPS[token] += deltaRPS;
         }
+    }
+
+    /**
+     * Distributes parked `unallocated[token]` pro-rata across current shareholders
+     * once `totalShares() > 0`.
+     */
+    function _releaseUnallocated(address token) internal returns (uint256 released) {
+        require(tokenSupported(token), TokenNotSupportedBySplitter(token));
+        uint256 ts = totalShares();
+        require(ts > 0, NoActiveShareholders());
+        _saveRPS();
+        uint256 parked = unallocated[token];
+        if (parked == 0) return 0;
+        uint256 deltaRPS = (RPS_SCALE * parked) / ts;
+        if (deltaRPS == 0) return 0;
+        // Exact ceiling of tokens represented by deltaRPS; mathematically <= parked.
+        released = (deltaRPS * ts + RPS_SCALE - 1) / RPS_SCALE;
+        unallocated[token] -= released;
+        lastRecordedRPS[token] += deltaRPS;
+        emit UnallocatedReleased(token, released);
     }
     /*
      saveAccrual MUST be called BEFORE shareholders shares change,
@@ -260,23 +299,41 @@ abstract contract AbstractSplitter is IShared, Beneficiary, ISplitter {
         }
     }
 
+    function _executeWithdraw(
+        address shareholder,
+        address tokenAddress,
+        uint256 amount
+    ) internal {
+        require(
+            configOptions & CONFIG_REQUIRE_SELF_WITHDRAW == 0 ||
+                msg.sender == shareholder,
+            WithdrawProhibited()
+        );
+        address to = beneficiary(shareholder);
+        _withdraw(shareholder, tokenAddress, to, amount);
+    }
+
+    function _withdrawAll(
+        address shareholder,
+        address tokenAddress
+    ) internal returns (uint256 amount) {
+        amount = availableAllotment(shareholder, tokenAddress);
+        _executeWithdraw(shareholder, tokenAddress, amount);
+    }
+
     function withdraw(
         address shareholder,
         address tokenAddress,
         uint amount
-    ) public virtual {
-        require(configOptions & CONFIG_REQUIRE_SELF_WITHDRAW == 0 || msg.sender == shareholder, WithdrawProhibited());
-        address to = beneficiary(shareholder);
-        _withdraw(shareholder, tokenAddress, to, amount);
+    ) public virtual nonReentrant {
+        _executeWithdraw(shareholder, tokenAddress, amount);
     }
 
     function withdrawAll(
         address shareholder,
         address tokenAddress
-    ) public virtual returns (uint) {
-        uint amount = availableAllotment(shareholder, tokenAddress);
-        withdraw(shareholder, tokenAddress, amount);
-        return amount;
+    ) public virtual nonReentrant returns (uint) {
+        return _withdrawAll(shareholder, tokenAddress);
     }
 
 }
