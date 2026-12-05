@@ -5,20 +5,30 @@ use anchor_spl::token::{self, Mint, Token, TokenAccount, Transfer};
 
 declare_id!("DtrDjzhjvxR3kRj5b9ss8xZ5YGSJxvzUBuQ7ffQBRJhB");
 
+/// TN-L1: Compile-time authorized deployer/factory wallet allowed to invoke `initialize_config`
+/// on fresh deployments, preventing front-running of the singleton `ProtocolConfig` PDA.
+pub const CONFIG_FACTORY: Pubkey = pubkey!("4gABtW8PD8chWvGgW32KxHMPF3L4rv2qqSRUFY96XSet");
+
 /// Fixed-point precision for reward-per-share accounting (1e18) — avoids f64 rounding drift.
 pub const RPS_SCALE: u128 = 1_000_000_000_000_000_000;
 pub const BPS_DENOMINATOR: u64 = 10_000;
 pub const MAX_DAILY_BPS: u16 = 2_000;
 pub const MAX_TOP_SLOTS: u64 = 30;
 pub const MIN_DRIP_INTERVAL_SECS: i64 = 23 * 60 * 60; // 23h guard for daily cron jitter
+/// TN-L2: 48-hour timelock required for any increase to `pool.daily_bps` (decreases remain instant).
+pub const DAILY_BPS_TIMELOCK_SECS: i64 = 48 * 60 * 60;
+/// TN-L3: 72-hour timelock required for `ProtocolConfig.admin` emergency pool owner recovery.
+pub const OWNER_RECOVERY_TIMELOCK_SECS: i64 = 72 * 60 * 60;
 
 #[program]
 pub mod usdc_prize_splitter {
     use super::*;
 
-    /// SC-01: One-time global protocol configuration storing the authorized pool-creation admin
-    /// and canonical USDC mint. Must be initialized immediately after program deployment.
+    /// SC-01 / TN-L1: One-time global protocol configuration storing the authorized pool-creation
+    /// admin and canonical USDC mint. Restricted to `CONFIG_FACTORY` to prevent fresh-deploy
+    /// front-running.
     pub fn initialize_config(ctx: Context<InitializeConfig>) -> Result<()> {
+        validate_config_factory(&ctx.accounts.admin.key())?;
         let config = &mut ctx.accounts.config;
         config.admin = ctx.accounts.admin.key();
         config.pending_admin = Pubkey::default();
@@ -341,85 +351,26 @@ pub mod usdc_prize_splitter {
     /// SC-11: Reloads `splitter_vault` after CPI transfer before calling `save_rps`.
     /// SC-16: Multiplies before dividing for pro-rata active slot scaling.
     pub fn drip_daily(ctx: Context<DripDaily>) -> Result<()> {
-        let clock = Clock::get()?;
-        let pool = &mut ctx.accounts.pool;
-        if pool.last_drip_ts != 0 {
-            require!(
-                clock.unix_timestamp >= pool.last_drip_ts + MIN_DRIP_INTERVAL_SECS,
-                PrizeSplitterError::TooSoonToDrip
-            );
-        }
-        require!(
-            pool.total_shares > 0 && pool.total_users > 0,
-            PrizeSplitterError::NoActiveShareholders
-        );
+        execute_drip_daily(
+            &mut ctx.accounts.pool,
+            &ctx.accounts.reserve_authority,
+            &ctx.accounts.reserve_vault,
+            &mut ctx.accounts.splitter_vault,
+            &ctx.accounts.token_program,
+        )
+    }
 
-        let reserve_bal = ctx.accounts.reserve_vault.amount;
-        let full_daily = ((reserve_bal as u128)
-            .checked_mul(pool.daily_bps as u128)
-            .ok_or(PrizeSplitterError::MathOverflow)?
-            / (BPS_DENOMINATOR as u128)) as u64;
-        // If fewer than 30 commenters are active, scale pro-rata (multiply before divide — SC-16)
-        // and leave unused slots in the reserve vault.
-        let active_slots = pool.total_users.min(MAX_TOP_SLOTS);
-        let drip_amount = if active_slots >= MAX_TOP_SLOTS {
-            full_daily
-        } else {
-            ((full_daily as u128)
-                .checked_mul(active_slots as u128)
-                .ok_or(PrizeSplitterError::MathOverflow)?
-                / (MAX_TOP_SLOTS as u128)) as u64
-        };
-
-        // SC-03: If funds were parked while total_shares == 0, release them across all active holders.
-        if drip_amount == 0 {
-            let cur_splitter_bal = ctx.accounts.splitter_vault.amount;
-            release_unallocated_internal(pool, cur_splitter_bal)?;
-            // SC-06: Do NOT advance `last_drip_ts` when nothing was dripped from reserve.
-            return Ok(());
-        }
-
-        let topic_hash = pool.topic_hash;
-        let reserve_bump = pool.reserve_bump;
-        let signer_seeds: &[&[u8]] = &[b"reserve", topic_hash.as_ref(), &[reserve_bump]];
-        let pre_splitter_bal = ctx.accounts.splitter_vault.amount;
-
-        token::transfer(
-            CpiContext::new_with_signer(
-                ctx.accounts.token_program.to_account_info(),
-                Transfer {
-                    from: ctx.accounts.reserve_vault.to_account_info(),
-                    to: ctx.accounts.splitter_vault.to_account_info(),
-                    authority: ctx.accounts.reserve_authority.to_account_info(),
-                },
-                &[signer_seeds],
-            ),
-            drip_amount,
-        )?;
-
-        // SC-11: Reload splitter_vault after CPI to read the actual post-transfer balance.
-        ctx.accounts.splitter_vault.reload()?;
-        let post_splitter_bal = ctx.accounts.splitter_vault.amount;
-        let actual_received = post_splitter_bal
-            .checked_sub(pre_splitter_bal)
-            .ok_or(PrizeSplitterError::MathOverflow)?;
-
-        pool.last_drip_ts = clock.unix_timestamp;
-        pool.total_distributed = pool
-            .total_distributed
-            .checked_add(actual_received as u128)
-            .ok_or(PrizeSplitterError::MathOverflow)?;
-
-        // Release any unallocated zero-share balance alongside the new drip so all current
-        // shareholders receive it proportionally.
-        if pool.unallocated_usdc > 0 {
-            pool.last_recorded_total_received = pool
-                .last_recorded_total_received
-                .saturating_sub(pool.unallocated_usdc);
-            pool.unallocated_usdc = 0;
-        }
-        save_rps(pool, post_splitter_bal)?;
-        Ok(())
+    /// TN-L2: Lower-privilege keeper entrypoint limited strictly to triggering `drip_daily`.
+    /// A keeper CANNOT modify shares, adjust `daily_bps`, or transfer pool ownership.
+    pub fn drip_daily_as_keeper(ctx: Context<DripDailyAsKeeper>) -> Result<()> {
+        validate_keeper_signer(&ctx.accounts.governance, &ctx.accounts.keeper.key())?;
+        execute_drip_daily(
+            &mut ctx.accounts.pool,
+            &ctx.accounts.reserve_authority,
+            &ctx.accounts.reserve_vault,
+            &mut ctx.accounts.splitter_vault,
+            &ctx.accounts.token_program,
+        )
     }
 
     /// Commenter withdraws accrued USDC from the splitter vault (`amount == 0` withdraws all).
@@ -482,14 +433,86 @@ pub mod usdc_prize_splitter {
         Ok(())
     }
 
-    /// SC-14: Owner-only adjustment of `daily_bps` (bounded 1..=2000 bps for EVM parity).
+    /// SC-14 / TN-L2: Owner-only instant decrease (or no-op) of `daily_bps`.
+    /// Increasing `daily_bps` is blocked here and MUST go through the 48-hour timelock
+    /// (`propose_daily_bps_increase` -> `execute_daily_bps_increase`).
     pub fn set_daily_bps(ctx: Context<SetDailyBps>, new_daily_bps: u16) -> Result<()> {
-        require!(
-            new_daily_bps > 0 && new_daily_bps <= MAX_DAILY_BPS,
-            PrizeSplitterError::InvalidBps
-        );
-        ctx.accounts.pool.daily_bps = new_daily_bps;
+        apply_immediate_daily_bps(&mut ctx.accounts.pool, new_daily_bps)
+    }
+
+    /// TN-L2: Step 1 of 48-hour timelocked `daily_bps` increase (owner-only).
+    pub fn propose_daily_bps_increase(
+        ctx: Context<ProposeDailyBpsIncrease>,
+        new_daily_bps: u16,
+    ) -> Result<()> {
+        let clock = Clock::get()?;
+        let pool_key = ctx.accounts.pool.key();
+        let gov = &mut ctx.accounts.governance;
+        init_pool_governance_if_needed(gov, pool_key, ctx.bumps.governance)?;
+        schedule_daily_bps_increase(&ctx.accounts.pool, gov, new_daily_bps, clock.unix_timestamp)
+    }
+
+    /// TN-L2: Step 2 of 48-hour timelocked `daily_bps` increase (owner-only, after ETA).
+    pub fn execute_daily_bps_increase(ctx: Context<ExecuteDailyBpsIncrease>) -> Result<()> {
+        let clock = Clock::get()?;
+        finalize_daily_bps_increase(
+            &mut ctx.accounts.pool,
+            &mut ctx.accounts.governance,
+            clock.unix_timestamp,
+        )
+    }
+
+    /// TN-L2: Cancel a pending timelocked `daily_bps` increase (owner-only).
+    pub fn cancel_daily_bps_increase(ctx: Context<CancelDailyBpsIncrease>) -> Result<()> {
+        abort_daily_bps_increase(&mut ctx.accounts.governance)
+    }
+
+    /// TN-L2: Owner-only setter for the lower-privilege automation `keeper` key
+    /// (pass `Pubkey::default()` to revoke the keeper).
+    pub fn set_pool_keeper(ctx: Context<SetPoolKeeper>, new_keeper: Pubkey) -> Result<()> {
+        let pool_key = ctx.accounts.pool.key();
+        let gov = &mut ctx.accounts.governance;
+        init_pool_governance_if_needed(gov, pool_key, ctx.bumps.governance)?;
+        gov.keeper = new_keeper;
         Ok(())
+    }
+
+    /// TN-L3: Step 1 of 72-hour timelocked emergency pool owner recovery, callable ONLY by
+    /// `ProtocolConfig.admin` (intended to be held by a governance multisig) if a pool owner key
+    /// is lost. An active `pool.owner` may cancel via `cancel_admin_owner_recovery`.
+    pub fn admin_propose_pool_owner(
+        ctx: Context<AdminProposePoolOwner>,
+        new_owner: Pubkey,
+    ) -> Result<()> {
+        let clock = Clock::get()?;
+        let pool_key = ctx.accounts.pool.key();
+        let gov = &mut ctx.accounts.governance;
+        init_pool_governance_if_needed(gov, pool_key, ctx.bumps.governance)?;
+        schedule_owner_recovery(&ctx.accounts.pool, gov, new_owner, clock.unix_timestamp)
+    }
+
+    /// TN-L3: Cancel a pending emergency owner recovery proposal. Callable by EITHER the active
+    /// `pool.owner` (veto protection) OR `ProtocolConfig.admin`.
+    pub fn cancel_admin_owner_recovery(ctx: Context<CancelAdminOwnerRecovery>) -> Result<()> {
+        validate_recovery_canceller(
+            &ctx.accounts.pool,
+            &ctx.accounts.config,
+            &ctx.accounts.authority.key(),
+        )?;
+        abort_owner_recovery(&mut ctx.accounts.governance)
+    }
+
+    /// TN-L3: Step 2 of 72-hour timelocked emergency pool owner recovery. Requires the proposed
+    /// `new_owner` to sign (proving key custody) after the 72-hour delay has elapsed, and wipes
+    /// any stale pending owner, keeper, or pending `daily_bps` increase.
+    pub fn execute_admin_owner_recovery(ctx: Context<ExecuteAdminOwnerRecovery>) -> Result<()> {
+        let clock = Clock::get()?;
+        finalize_owner_recovery(
+            &mut ctx.accounts.pool,
+            &mut ctx.accounts.governance,
+            &ctx.accounts.new_owner.key(),
+            clock.unix_timestamp,
+        )
     }
 
     /// SC-13: Step 1 of two-step pool ownership transfer (rejects default/zero pubkey).
@@ -510,6 +533,259 @@ pub mod usdc_prize_splitter {
         pool.pending_owner = Pubkey::default();
         Ok(())
     }
+}
+
+fn execute_drip_daily<'info>(
+    pool: &mut Account<'info, PrizePoolState>,
+    reserve_authority: &UncheckedAccount<'info>,
+    reserve_vault: &Account<'info, TokenAccount>,
+    splitter_vault: &mut Account<'info, TokenAccount>,
+    token_program: &Program<'info, Token>,
+) -> Result<()> {
+    let clock = Clock::get()?;
+    if pool.last_drip_ts != 0 {
+        require!(
+            clock.unix_timestamp >= pool.last_drip_ts + MIN_DRIP_INTERVAL_SECS,
+            PrizeSplitterError::TooSoonToDrip
+        );
+    }
+    require!(
+        pool.total_shares > 0 && pool.total_users > 0,
+        PrizeSplitterError::NoActiveShareholders
+    );
+
+    let reserve_bal = reserve_vault.amount;
+    let full_daily = ((reserve_bal as u128)
+        .checked_mul(pool.daily_bps as u128)
+        .ok_or(PrizeSplitterError::MathOverflow)?
+        / (BPS_DENOMINATOR as u128)) as u64;
+    // If fewer than 30 commenters are active, scale pro-rata (multiply before divide — SC-16)
+    // and leave unused slots in the reserve vault.
+    let active_slots = pool.total_users.min(MAX_TOP_SLOTS);
+    let drip_amount = if active_slots >= MAX_TOP_SLOTS {
+        full_daily
+    } else {
+        ((full_daily as u128)
+            .checked_mul(active_slots as u128)
+            .ok_or(PrizeSplitterError::MathOverflow)?
+            / (MAX_TOP_SLOTS as u128)) as u64
+    };
+
+    // SC-03: If funds were parked while total_shares == 0, release them across all active holders.
+    if drip_amount == 0 {
+        let cur_splitter_bal = splitter_vault.amount;
+        release_unallocated_internal(pool, cur_splitter_bal)?;
+        // SC-06: Do NOT advance `last_drip_ts` when nothing was dripped from reserve.
+        return Ok(());
+    }
+
+    let topic_hash = pool.topic_hash;
+    let reserve_bump = pool.reserve_bump;
+    let signer_seeds: &[&[u8]] = &[b"reserve", topic_hash.as_ref(), &[reserve_bump]];
+    let pre_splitter_bal = splitter_vault.amount;
+
+    token::transfer(
+        CpiContext::new_with_signer(
+            token_program.to_account_info(),
+            Transfer {
+                from: reserve_vault.to_account_info(),
+                to: splitter_vault.to_account_info(),
+                authority: reserve_authority.to_account_info(),
+            },
+            &[signer_seeds],
+        ),
+        drip_amount,
+    )?;
+
+    // SC-11: Reload splitter_vault after CPI to read the actual post-transfer balance.
+    splitter_vault.reload()?;
+    let post_splitter_bal = splitter_vault.amount;
+    let actual_received = post_splitter_bal
+        .checked_sub(pre_splitter_bal)
+        .ok_or(PrizeSplitterError::MathOverflow)?;
+
+    pool.last_drip_ts = clock.unix_timestamp;
+    pool.total_distributed = pool
+        .total_distributed
+        .checked_add(actual_received as u128)
+        .ok_or(PrizeSplitterError::MathOverflow)?;
+
+    // Release any unallocated zero-share balance alongside the new drip so all current
+    // shareholders receive it proportionally.
+    if pool.unallocated_usdc > 0 {
+        pool.last_recorded_total_received = pool
+            .last_recorded_total_received
+            .saturating_sub(pool.unallocated_usdc);
+        pool.unallocated_usdc = 0;
+    }
+    save_rps(pool, post_splitter_bal)?;
+    Ok(())
+}
+
+pub(crate) fn validate_config_factory(signer: &Pubkey) -> Result<()> {
+    require_keys_eq!(*signer, CONFIG_FACTORY, PrizeSplitterError::Unauthorized);
+    Ok(())
+}
+
+pub(crate) fn init_pool_governance_if_needed(
+    gov: &mut PoolGovernance,
+    pool_key: Pubkey,
+    bump: u8,
+) -> Result<()> {
+    if gov.pool == Pubkey::default() {
+        gov.pool = pool_key;
+        gov.keeper = Pubkey::default();
+        gov.pending_daily_bps = 0;
+        gov.daily_bps_eta = 0;
+        gov.recovery_proposed_owner = Pubkey::default();
+        gov.recovery_eta = 0;
+        gov.bump = bump;
+    } else {
+        require_keys_eq!(gov.pool, pool_key, PrizeSplitterError::Unauthorized);
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_keeper_signer(gov: &PoolGovernance, signer: &Pubkey) -> Result<()> {
+    require!(
+        gov.keeper != Pubkey::default(),
+        PrizeSplitterError::Unauthorized
+    );
+    require_keys_eq!(*signer, gov.keeper, PrizeSplitterError::Unauthorized);
+    Ok(())
+}
+
+pub(crate) fn apply_immediate_daily_bps(
+    pool: &mut PrizePoolState,
+    new_daily_bps: u16,
+) -> Result<()> {
+    require!(
+        new_daily_bps > 0 && new_daily_bps <= MAX_DAILY_BPS,
+        PrizeSplitterError::InvalidBps
+    );
+    require!(
+        new_daily_bps <= pool.daily_bps,
+        PrizeSplitterError::BpsIncreaseRequiresTimelock
+    );
+    pool.daily_bps = new_daily_bps;
+    Ok(())
+}
+
+pub(crate) fn schedule_daily_bps_increase(
+    pool: &PrizePoolState,
+    gov: &mut PoolGovernance,
+    new_daily_bps: u16,
+    now_ts: i64,
+) -> Result<()> {
+    require!(
+        new_daily_bps > 0 && new_daily_bps <= MAX_DAILY_BPS,
+        PrizeSplitterError::InvalidBps
+    );
+    require!(
+        new_daily_bps > pool.daily_bps,
+        PrizeSplitterError::InvalidBps
+    );
+    gov.pending_daily_bps = new_daily_bps;
+    gov.daily_bps_eta = now_ts
+        .checked_add(DAILY_BPS_TIMELOCK_SECS)
+        .ok_or(PrizeSplitterError::MathOverflow)?;
+    Ok(())
+}
+
+pub(crate) fn finalize_daily_bps_increase(
+    pool: &mut PrizePoolState,
+    gov: &mut PoolGovernance,
+    now_ts: i64,
+) -> Result<()> {
+    require!(
+        gov.pending_daily_bps > 0 && gov.pending_daily_bps <= MAX_DAILY_BPS,
+        PrizeSplitterError::NoPendingBpsIncrease
+    );
+    require!(
+        now_ts >= gov.daily_bps_eta,
+        PrizeSplitterError::TimelockNotElapsed
+    );
+    pool.daily_bps = gov.pending_daily_bps;
+    gov.pending_daily_bps = 0;
+    gov.daily_bps_eta = 0;
+    Ok(())
+}
+
+pub(crate) fn abort_daily_bps_increase(gov: &mut PoolGovernance) -> Result<()> {
+    require!(
+        gov.pending_daily_bps > 0,
+        PrizeSplitterError::NoPendingBpsIncrease
+    );
+    gov.pending_daily_bps = 0;
+    gov.daily_bps_eta = 0;
+    Ok(())
+}
+
+pub(crate) fn schedule_owner_recovery(
+    pool: &PrizePoolState,
+    gov: &mut PoolGovernance,
+    new_owner: Pubkey,
+    now_ts: i64,
+) -> Result<()> {
+    require!(new_owner != Pubkey::default(), PrizeSplitterError::InvalidOwner);
+    require!(new_owner != pool.owner, PrizeSplitterError::InvalidOwner);
+    gov.recovery_proposed_owner = new_owner;
+    gov.recovery_eta = now_ts
+        .checked_add(OWNER_RECOVERY_TIMELOCK_SECS)
+        .ok_or(PrizeSplitterError::MathOverflow)?;
+    Ok(())
+}
+
+pub(crate) fn validate_recovery_canceller(
+    pool: &PrizePoolState,
+    config: &ProtocolConfig,
+    authority: &Pubkey,
+) -> Result<()> {
+    require!(
+        *authority == pool.owner || *authority == config.admin,
+        PrizeSplitterError::Unauthorized
+    );
+    Ok(())
+}
+
+pub(crate) fn abort_owner_recovery(gov: &mut PoolGovernance) -> Result<()> {
+    require!(
+        gov.recovery_proposed_owner != Pubkey::default(),
+        PrizeSplitterError::NoPendingRecovery
+    );
+    gov.recovery_proposed_owner = Pubkey::default();
+    gov.recovery_eta = 0;
+    Ok(())
+}
+
+pub(crate) fn finalize_owner_recovery(
+    pool: &mut PrizePoolState,
+    gov: &mut PoolGovernance,
+    signer: &Pubkey,
+    now_ts: i64,
+) -> Result<()> {
+    require!(
+        gov.recovery_proposed_owner != Pubkey::default(),
+        PrizeSplitterError::NoPendingRecovery
+    );
+    require_keys_eq!(
+        *signer,
+        gov.recovery_proposed_owner,
+        PrizeSplitterError::Unauthorized
+    );
+    require!(
+        now_ts >= gov.recovery_eta,
+        PrizeSplitterError::TimelockNotElapsed
+    );
+    pool.owner = *signer;
+    pool.pending_owner = Pubkey::default();
+    // Wipe any stale keeper or pending rate increase upon emergency recovery.
+    gov.keeper = Pubkey::default();
+    gov.pending_daily_bps = 0;
+    gov.daily_bps_eta = 0;
+    gov.recovery_proposed_owner = Pubkey::default();
+    gov.recovery_eta = 0;
+    Ok(())
 }
 
 fn apply_share_delta(
@@ -712,9 +988,31 @@ impl UserShareState {
     pub const LEN: usize = 8 + 1 + 32 + 32 + 8 + 16 + 16 + 16 + 1;
 }
 
+/// Companion governance PDA (`seeds = [b"pool_governance", pool.key().as_ref()]`) preserving
+/// exact byte layout of existing mainnet `ProtocolConfig`, `PrizePoolState`, and `UserShareState`
+/// accounts while adding TN-L2 (keeper separation + 48h `daily_bps` increase timelock) and
+/// TN-L3 (72h `ProtocolConfig.admin` emergency pool owner recovery).
+#[account]
+pub struct PoolGovernance {
+    pub pool: Pubkey,
+    pub keeper: Pubkey,
+    pub pending_daily_bps: u16,
+    pub daily_bps_eta: i64,
+    pub recovery_proposed_owner: Pubkey,
+    pub recovery_eta: i64,
+    pub bump: u8,
+}
+
+impl PoolGovernance {
+    pub const LEN: usize = 8 + 32 + 32 + 2 + 8 + 32 + 8 + 1;
+}
+
 #[derive(Accounts)]
 pub struct InitializeConfig<'info> {
-    #[account(mut)]
+    #[account(
+        mut,
+        address = CONFIG_FACTORY @ PrizeSplitterError::Unauthorized
+    )]
     pub admin: Signer<'info>,
     pub usdc_mint: Account<'info, Mint>,
     #[account(
@@ -893,6 +1191,41 @@ pub struct DripDaily<'info> {
 }
 
 #[derive(Accounts)]
+pub struct DripDailyAsKeeper<'info> {
+    pub keeper: Signer<'info>,
+    #[account(
+        mut,
+        seeds = [b"splitter", pool.topic_hash.as_ref()],
+        bump = pool.bump
+    )]
+    pub pool: Account<'info, PrizePoolState>,
+    #[account(
+        seeds = [b"pool_governance", pool.key().as_ref()],
+        bump = governance.bump,
+        has_one = pool @ PrizeSplitterError::Unauthorized,
+        constraint = governance.keeper != Pubkey::default() @ PrizeSplitterError::Unauthorized,
+        constraint = governance.keeper == keeper.key() @ PrizeSplitterError::Unauthorized
+    )]
+    pub governance: Account<'info, PoolGovernance>,
+    /// CHECK: PDA authority for reserve vault
+    #[account(seeds = [b"reserve", pool.topic_hash.as_ref()], bump = pool.reserve_bump)]
+    pub reserve_authority: UncheckedAccount<'info>,
+    #[account(
+        mut,
+        associated_token::mint = pool.usdc_mint,
+        associated_token::authority = reserve_authority
+    )]
+    pub reserve_vault: Account<'info, TokenAccount>,
+    #[account(
+        mut,
+        associated_token::mint = pool.usdc_mint,
+        associated_token::authority = pool
+    )]
+    pub splitter_vault: Account<'info, TokenAccount>,
+    pub token_program: Program<'info, Token>,
+}
+
+#[derive(Accounts)]
 pub struct WithdrawUsdc<'info> {
     #[account(mut)]
     pub user: Signer<'info>,
@@ -930,6 +1263,136 @@ pub struct SetDailyBps<'info> {
     pub owner: Signer<'info>,
     #[account(mut, has_one = owner @ PrizeSplitterError::Unauthorized)]
     pub pool: Account<'info, PrizePoolState>,
+}
+
+#[derive(Accounts)]
+pub struct ProposeDailyBpsIncrease<'info> {
+    #[account(mut)]
+    pub owner: Signer<'info>,
+    #[account(has_one = owner @ PrizeSplitterError::Unauthorized)]
+    pub pool: Account<'info, PrizePoolState>,
+    #[account(
+        init_if_needed,
+        payer = owner,
+        seeds = [b"pool_governance", pool.key().as_ref()],
+        bump,
+        space = PoolGovernance::LEN
+    )]
+    pub governance: Account<'info, PoolGovernance>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct ExecuteDailyBpsIncrease<'info> {
+    pub owner: Signer<'info>,
+    #[account(mut, has_one = owner @ PrizeSplitterError::Unauthorized)]
+    pub pool: Account<'info, PrizePoolState>,
+    #[account(
+        mut,
+        seeds = [b"pool_governance", pool.key().as_ref()],
+        bump = governance.bump,
+        has_one = pool @ PrizeSplitterError::Unauthorized
+    )]
+    pub governance: Account<'info, PoolGovernance>,
+}
+
+#[derive(Accounts)]
+pub struct CancelDailyBpsIncrease<'info> {
+    pub owner: Signer<'info>,
+    #[account(has_one = owner @ PrizeSplitterError::Unauthorized)]
+    pub pool: Account<'info, PrizePoolState>,
+    #[account(
+        mut,
+        seeds = [b"pool_governance", pool.key().as_ref()],
+        bump = governance.bump,
+        has_one = pool @ PrizeSplitterError::Unauthorized
+    )]
+    pub governance: Account<'info, PoolGovernance>,
+}
+
+#[derive(Accounts)]
+pub struct SetPoolKeeper<'info> {
+    #[account(mut)]
+    pub owner: Signer<'info>,
+    #[account(has_one = owner @ PrizeSplitterError::Unauthorized)]
+    pub pool: Account<'info, PrizePoolState>,
+    #[account(
+        init_if_needed,
+        payer = owner,
+        seeds = [b"pool_governance", pool.key().as_ref()],
+        bump,
+        space = PoolGovernance::LEN
+    )]
+    pub governance: Account<'info, PoolGovernance>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct AdminProposePoolOwner<'info> {
+    #[account(mut)]
+    pub admin: Signer<'info>,
+    #[account(
+        seeds = [b"protocol_config"],
+        bump = config.bump,
+        has_one = admin @ PrizeSplitterError::Unauthorized
+    )]
+    pub config: Account<'info, ProtocolConfig>,
+    #[account(
+        seeds = [b"splitter", pool.topic_hash.as_ref()],
+        bump = pool.bump
+    )]
+    pub pool: Account<'info, PrizePoolState>,
+    #[account(
+        init_if_needed,
+        payer = admin,
+        seeds = [b"pool_governance", pool.key().as_ref()],
+        bump,
+        space = PoolGovernance::LEN
+    )]
+    pub governance: Account<'info, PoolGovernance>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct CancelAdminOwnerRecovery<'info> {
+    pub authority: Signer<'info>,
+    #[account(
+        seeds = [b"protocol_config"],
+        bump = config.bump
+    )]
+    pub config: Account<'info, ProtocolConfig>,
+    #[account(
+        seeds = [b"splitter", pool.topic_hash.as_ref()],
+        bump = pool.bump
+    )]
+    pub pool: Account<'info, PrizePoolState>,
+    #[account(
+        mut,
+        seeds = [b"pool_governance", pool.key().as_ref()],
+        bump = governance.bump,
+        has_one = pool @ PrizeSplitterError::Unauthorized
+    )]
+    pub governance: Account<'info, PoolGovernance>,
+}
+
+#[derive(Accounts)]
+pub struct ExecuteAdminOwnerRecovery<'info> {
+    pub new_owner: Signer<'info>,
+    #[account(
+        mut,
+        seeds = [b"splitter", pool.topic_hash.as_ref()],
+        bump = pool.bump
+    )]
+    pub pool: Account<'info, PrizePoolState>,
+    #[account(
+        mut,
+        seeds = [b"pool_governance", pool.key().as_ref()],
+        bump = governance.bump,
+        has_one = pool @ PrizeSplitterError::Unauthorized,
+        constraint = governance.recovery_proposed_owner != Pubkey::default() @ PrizeSplitterError::NoPendingRecovery,
+        constraint = governance.recovery_proposed_owner == new_owner.key() @ PrizeSplitterError::Unauthorized
+    )]
+    pub governance: Account<'info, PoolGovernance>,
 }
 
 #[derive(Accounts)]
@@ -983,4 +1446,310 @@ pub enum PrizeSplitterError {
     AccountNotWritable,
     #[msg("Token transfer debited an unexpected amount")]
     TransferMismatch,
+    #[msg("Increasing daily_bps requires the 48-hour timelock (use propose_daily_bps_increase)")]
+    BpsIncreaseRequiresTimelock,
+    #[msg("Timelock delay has not elapsed yet")]
+    TimelockNotElapsed,
+    #[msg("No pending daily_bps increase is scheduled")]
+    NoPendingBpsIncrease,
+    #[msg("No pending emergency owner recovery is scheduled")]
+    NoPendingRecovery,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_pool(owner: Pubkey, daily_bps: u16) -> PrizePoolState {
+        PrizePoolState {
+            owner,
+            pending_owner: Pubkey::default(),
+            usdc_mint: pubkey!("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"),
+            topic_hash: [7u8; 32],
+            daily_bps,
+            total_users: 0,
+            total_shares: 0,
+            total_donated: 0,
+            total_distributed: 0,
+            total_withdrawn: 0,
+            last_recorded_total_received: 0,
+            unallocated_usdc: 0,
+            last_recorded_rps: 0,
+            last_drip_ts: 0,
+            bump: 255,
+            reserve_bump: 254,
+        }
+    }
+
+    fn sample_governance(pool_key: Pubkey) -> PoolGovernance {
+        PoolGovernance {
+            pool: pool_key,
+            keeper: Pubkey::default(),
+            pending_daily_bps: 0,
+            daily_bps_eta: 0,
+            recovery_proposed_owner: Pubkey::default(),
+            recovery_eta: 0,
+            bump: 253,
+        }
+    }
+
+    #[test]
+    fn account_layouts_remain_mainnet_backwards_compatible() {
+        // Deployed mainnet account sizes MUST remain bit-for-bit identical.
+        assert_eq!(ProtocolConfig::LEN, 105);
+        assert_eq!(PrizePoolState::LEN, 260);
+        assert_eq!(UserShareState::LEN, 130);
+        // Companion governance PDA layout size.
+        assert_eq!(PoolGovernance::LEN, 123);
+    }
+
+    #[test]
+    fn tn_l1_non_factory_cannot_initialize_config() {
+        let attacker = Pubkey::new_unique();
+        assert_ne!(attacker, CONFIG_FACTORY);
+        let err = validate_config_factory(&attacker).unwrap_err();
+        assert_eq!(err, error!(PrizeSplitterError::Unauthorized));
+        assert!(validate_config_factory(&CONFIG_FACTORY).is_ok());
+    }
+
+    #[test]
+    fn tn_l2_instant_daily_bps_increase_fails_and_48h_timelock_enforced() {
+        let owner = Pubkey::new_unique();
+        let pool_key = Pubkey::new_unique();
+        let mut pool = sample_pool(owner, 100);
+        let mut gov = sample_governance(pool_key);
+
+        // Decreasing or keeping daily_bps is allowed immediately.
+        assert!(apply_immediate_daily_bps(&mut pool, 100).is_ok());
+        assert!(apply_immediate_daily_bps(&mut pool, 50).is_ok());
+        assert_eq!(pool.daily_bps, 50);
+
+        // Increasing daily_bps immediately MUST fail.
+        let err = apply_immediate_daily_bps(&mut pool, 500).unwrap_err();
+        assert_eq!(err, error!(PrizeSplitterError::BpsIncreaseRequiresTimelock));
+        assert_eq!(pool.daily_bps, 50);
+
+        // Proposing > MAX_DAILY_BPS or <= current daily_bps MUST fail.
+        let now = 1_800_000_000_i64;
+        assert_eq!(
+            schedule_daily_bps_increase(&pool, &mut gov, MAX_DAILY_BPS + 1, now).unwrap_err(),
+            error!(PrizeSplitterError::InvalidBps)
+        );
+        assert_eq!(
+            schedule_daily_bps_increase(&pool, &mut gov, 50, now).unwrap_err(),
+            error!(PrizeSplitterError::InvalidBps)
+        );
+
+        // Propose increase to 500 bps -> sets 48h ETA.
+        assert!(schedule_daily_bps_increase(&pool, &mut gov, 500, now).is_ok());
+        assert_eq!(gov.pending_daily_bps, 500);
+        assert_eq!(gov.daily_bps_eta, now + DAILY_BPS_TIMELOCK_SECS);
+
+        // Premature execution 1 second before ETA MUST fail.
+        assert_eq!(
+            finalize_daily_bps_increase(&mut pool, &mut gov, now + DAILY_BPS_TIMELOCK_SECS - 1)
+                .unwrap_err(),
+            error!(PrizeSplitterError::TimelockNotElapsed)
+        );
+        assert_eq!(pool.daily_bps, 50);
+
+        // Execution at or after ETA succeeds and clears pending state.
+        assert!(
+            finalize_daily_bps_increase(&mut pool, &mut gov, now + DAILY_BPS_TIMELOCK_SECS).is_ok()
+        );
+        assert_eq!(pool.daily_bps, 500);
+        assert_eq!(gov.pending_daily_bps, 0);
+        assert_eq!(gov.daily_bps_eta, 0);
+
+        // Re-executing or cancelling when nothing is pending MUST fail.
+        assert_eq!(
+            finalize_daily_bps_increase(&mut pool, &mut gov, now + DAILY_BPS_TIMELOCK_SECS + 10)
+                .unwrap_err(),
+            error!(PrizeSplitterError::NoPendingBpsIncrease)
+        );
+        assert_eq!(
+            abort_daily_bps_increase(&mut gov).unwrap_err(),
+            error!(PrizeSplitterError::NoPendingBpsIncrease)
+        );
+
+        // Propose and cancel cleanly.
+        assert!(schedule_daily_bps_increase(&pool, &mut gov, 1000, now).is_ok());
+        assert!(abort_daily_bps_increase(&mut gov).is_ok());
+        assert_eq!(gov.pending_daily_bps, 0);
+        assert_eq!(gov.daily_bps_eta, 0);
+    }
+
+    #[test]
+    fn tn_l2_keeper_authorization_and_revocation() {
+        let pool_key = Pubkey::new_unique();
+        let keeper = Pubkey::new_unique();
+        let attacker = Pubkey::new_unique();
+        let mut gov = sample_governance(pool_key);
+
+        // Unconfigured (default) keeper rejects all signers, including Pubkey::default().
+        assert_eq!(
+            validate_keeper_signer(&gov, &Pubkey::default()).unwrap_err(),
+            error!(PrizeSplitterError::Unauthorized)
+        );
+        assert_eq!(
+            validate_keeper_signer(&gov, &attacker).unwrap_err(),
+            error!(PrizeSplitterError::Unauthorized)
+        );
+
+        // Configure keeper -> keeper passes, attacker fails.
+        gov.keeper = keeper;
+        assert!(validate_keeper_signer(&gov, &keeper).is_ok());
+        assert_eq!(
+            validate_keeper_signer(&gov, &attacker).unwrap_err(),
+            error!(PrizeSplitterError::Unauthorized)
+        );
+
+        // Revoke keeper by setting Pubkey::default() -> former keeper fails.
+        gov.keeper = Pubkey::default();
+        assert_eq!(
+            validate_keeper_signer(&gov, &keeper).unwrap_err(),
+            error!(PrizeSplitterError::Unauthorized)
+        );
+    }
+
+    #[test]
+    fn tn_l3_admin_owner_recovery_timelock_and_owner_cancellation() {
+        let admin = Pubkey::new_unique();
+        let old_owner = Pubkey::new_unique();
+        let new_owner = Pubkey::new_unique();
+        let keeper = Pubkey::new_unique();
+        let stranger = Pubkey::new_unique();
+        let pool_key = Pubkey::new_unique();
+        let config = ProtocolConfig {
+            admin,
+            pending_admin: Pubkey::default(),
+            usdc_mint: pubkey!("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"),
+            bump: 255,
+        };
+
+        let mut pool = sample_pool(old_owner, 100);
+        pool.pending_owner = stranger;
+        let mut gov = sample_governance(pool_key);
+        gov.keeper = keeper;
+        let now = 1_800_000_000_i64;
+        assert!(schedule_daily_bps_increase(&pool, &mut gov, 300, now).is_ok());
+
+        // Reject default or same-as-current owner.
+        assert_eq!(
+            schedule_owner_recovery(&pool, &mut gov, Pubkey::default(), now).unwrap_err(),
+            error!(PrizeSplitterError::InvalidOwner)
+        );
+        assert_eq!(
+            schedule_owner_recovery(&pool, &mut gov, old_owner, now).unwrap_err(),
+            error!(PrizeSplitterError::InvalidOwner)
+        );
+
+        // Admin proposes recovery to new_owner -> 72h ETA.
+        assert!(schedule_owner_recovery(&pool, &mut gov, new_owner, now).is_ok());
+        assert_eq!(gov.recovery_proposed_owner, new_owner);
+        assert_eq!(gov.recovery_eta, now + OWNER_RECOVERY_TIMELOCK_SECS);
+
+        // Active owner OR admin may cancel; stranger may NOT.
+        assert_eq!(
+            validate_recovery_canceller(&pool, &config, &stranger).unwrap_err(),
+            error!(PrizeSplitterError::Unauthorized)
+        );
+        assert!(validate_recovery_canceller(&pool, &config, &old_owner).is_ok());
+        assert!(validate_recovery_canceller(&pool, &config, &admin).is_ok());
+
+        // Owner cancellation aborts recovery cleanly.
+        assert!(abort_owner_recovery(&mut gov).is_ok());
+        assert_eq!(gov.recovery_proposed_owner, Pubkey::default());
+        assert_eq!(gov.recovery_eta, 0);
+        assert_eq!(
+            finalize_owner_recovery(&mut pool, &mut gov, &new_owner, now + OWNER_RECOVERY_TIMELOCK_SECS)
+                .unwrap_err(),
+            error!(PrizeSplitterError::NoPendingRecovery)
+        );
+
+        // Re-propose recovery and test premature execution + wrong signer rejection.
+        assert!(schedule_owner_recovery(&pool, &mut gov, new_owner, now).is_ok());
+        assert_eq!(
+            finalize_owner_recovery(
+                &mut pool,
+                &mut gov,
+                &stranger,
+                now + OWNER_RECOVERY_TIMELOCK_SECS
+            )
+            .unwrap_err(),
+            error!(PrizeSplitterError::Unauthorized)
+        );
+        assert_eq!(
+            finalize_owner_recovery(
+                &mut pool,
+                &mut gov,
+                &new_owner,
+                now + OWNER_RECOVERY_TIMELOCK_SECS - 1
+            )
+            .unwrap_err(),
+            error!(PrizeSplitterError::TimelockNotElapsed)
+        );
+
+        // After 72h, new_owner executes recovery -> takes ownership & wipes stale pending/keeper state.
+        assert!(
+            finalize_owner_recovery(
+                &mut pool,
+                &mut gov,
+                &new_owner,
+                now + OWNER_RECOVERY_TIMELOCK_SECS
+            )
+            .is_ok()
+        );
+        assert_eq!(pool.owner, new_owner);
+        assert_eq!(pool.pending_owner, Pubkey::default());
+        assert_eq!(gov.keeper, Pubkey::default());
+        assert_eq!(gov.pending_daily_bps, 0);
+        assert_eq!(gov.daily_bps_eta, 0);
+        assert_eq!(gov.recovery_proposed_owner, Pubkey::default());
+        assert_eq!(gov.recovery_eta, 0);
+    }
+
+    #[test]
+    fn sc03_unallocated_parking_and_pro_rata_rps_invariants() {
+        let owner = Pubkey::new_unique();
+        let pool_key = Pubkey::new_unique();
+        let mut pool = sample_pool(owner, 100);
+
+        // Funds arriving while total_shares == 0 are parked in unallocated_usdc.
+        assert!(save_rps(&mut pool, 1_000_000).is_ok());
+        assert_eq!(pool.unallocated_usdc, 1_000_000);
+        assert_eq!(pool.last_recorded_rps, 0);
+
+        // Adding first user does NOT let them capture parked funds until released across all holders.
+        let mut u1 = UserShareState {
+            initialized: true,
+            pool: pool_key,
+            user: Pubkey::new_unique(),
+            shares: 0,
+            accrual: 0,
+            withdrawn: 0,
+            rps_at_last_change: pool.last_recorded_rps,
+            bump: 255,
+        };
+        let mut u2 = UserShareState {
+            initialized: true,
+            pool: pool_key,
+            user: Pubkey::new_unique(),
+            shares: 0,
+            accrual: 0,
+            withdrawn: 0,
+            rps_at_last_change: pool.last_recorded_rps,
+            bump: 254,
+        };
+        assert!(apply_share_delta(&mut pool, &mut u1, 100).is_ok());
+        assert!(apply_share_delta(&mut pool, &mut u2, 300).is_ok());
+        assert_eq!(pool.total_users, 2);
+        assert_eq!(pool.total_shares, 400);
+
+        // Release unallocated across 100 vs 300 shares -> 250k vs 750k micro-USDC.
+        assert!(release_unallocated_internal(&mut pool, 1_000_000).is_ok());
+        assert_eq!(pool.unallocated_usdc, 0);
+        assert_eq!(available_allotment(&pool, 1_000_000, &u1).unwrap(), 250_000);
+        assert_eq!(available_allotment(&pool, 1_000_000, &u2).unwrap(), 750_000);
+    }
 }
