@@ -89,11 +89,11 @@ export default async function ThreadPage({
       : null;
 
   return (
-    <AppShell>
+    <AppShell wide>
       <SiteHeader />
       <NavPills active="domains" />
       <HowItWorks />
-      <div className="card !bg-white !p-0 overflow-hidden">
+      <div className="card w-full min-w-0 !bg-white !p-0 overflow-hidden">
         <PrizePoolPanel
           topicType="domain"
           topicKey={domain.hostname}
@@ -108,7 +108,7 @@ export default async function ThreadPage({
             ),
           }}
         />
-        <div className="border-b-2 border-zinc-900 bg-white px-4 py-4">
+        <div className="min-w-0 border-b-2 border-zinc-900 bg-white px-3 py-3 sm:px-4 sm:py-4">
           <h2 className="mb-3 text-xs font-bold uppercase tracking-wider text-zinc-600">
             Discussion
           </h2>
@@ -118,7 +118,7 @@ export default async function ThreadPage({
             visualStyle="hn"
           />
         </div>
-        <div className="bg-white px-4 py-4">
+        <div className="min-w-0 bg-white px-3 py-3 sm:px-4 sm:py-4">
           <CommentForm
             context={{ mode: "domain", hostname: domain.hostname, ...(pageUrl ? { pageUrl } : {}) }}
             parentId={parentId}

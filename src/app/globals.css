@@ -36,6 +36,8 @@
 
 html {
   min-height: 100vh;
+  max-width: 100%;
+  overflow-x: clip;
   background: var(--background);
   color: var(--foreground);
 }
@@ -43,6 +45,8 @@ html {
 body {
   margin: 0;
   min-height: 100vh;
+  max-width: 100%;
+  overflow-x: clip;
   background: var(--background);
   color: var(--foreground);
   font-family: var(--font-comic-stack);
@@ -52,10 +56,12 @@ body {
 .page {
   display: flex;
   position: relative;
+  width: 100%;
   min-height: 100vh;
   align-items: flex-start;
   justify-content: flex-start;
-  padding: clamp(1rem, 4vw, 2.5rem);
+  overflow-x: clip;
+  padding: clamp(0.75rem, 4vw, 2.5rem);
 }
 
 .bg {
@@ -78,10 +84,11 @@ body {
   z-index: 1;
   display: flex;
   width: 100%;
+  min-width: 0;
   max-width: 42rem;
   flex-direction: column;
   gap: 1rem;
-  margin-top: clamp(1rem, 5vw, 3rem);
+  margin-top: clamp(0.5rem, 3vw, 2rem);
 }
 
 .content--wide {
@@ -96,8 +103,9 @@ body {
 
 @media (max-width: 640px) {
   .content {
-    align-items: center;
-    margin-top: 0.5rem;
+    align-items: stretch;
+    margin-top: 0.25rem;
+    margin-left: 0;
   }
 }
 
@@ -107,14 +115,37 @@ body {
   border-radius: 0.375rem;
   box-shadow: var(--shadow);
   padding: 1.25rem 1.5rem;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .card--lift {
   box-shadow: 0 4px 20px rgba(0, 0, 0, 0.35);
 }
 
+.header-top-bar {
+  display: flex;
+  flex-direction: column-reverse;
+  align-items: stretch;
+  gap: 0.75rem;
+  width: 100%;
+  min-width: 0;
+}
+
+@media (min-width: 960px) {
+  .header-top-bar {
+    flex-direction: row;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 1rem;
+  }
+}
+
 .card--header {
-  align-self: flex-start;
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 46rem;
+  align-self: stretch;
 }
 
 .header-title-row {
@@ -259,7 +290,12 @@ body {
   }
 
   .card {
-    padding: 1rem 1.25rem;
+    padding: 0.9rem 1rem;
+  }
+
+  .nav-pill {
+    padding: 0.38rem 0.68rem;
+    font-size: 0.75rem;
   }
 }
 
@@ -559,18 +595,24 @@ body {
   min-height: 2.5rem;
 }
 
-/* Privy mock login / wallet rects — fixed top-right over starfield (mock layout) */
+/* Privy login / download buttons — in-flow top-right dock (never overlaps title) */
 .header-auth-dock {
-  position: fixed;
-  top: clamp(1rem, 4vw, 2.5rem);
-  right: clamp(1rem, 4vw, 2.5rem);
+  position: static;
   z-index: 5;
   display: flex;
-  max-width: calc(100vw - 2 * clamp(1rem, 4vw, 2.5rem));
+  flex-shrink: 0;
+  max-width: 100%;
   flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
+  align-self: flex-end;
   gap: 0.5rem;
+}
+
+@media (min-width: 960px) {
+  .header-auth-dock {
+    align-self: flex-start;
+  }
 }
 
 .btn-mock-auth {

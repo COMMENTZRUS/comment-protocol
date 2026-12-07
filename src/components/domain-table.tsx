@@ -183,10 +183,10 @@ export async function DomainTable() {
   return (
     <ul className="domain-table-mock">
       {enriched.map(({ domain: d, memberCount, commentCount, dailyBps, displayMicroUsdc, configured }) => (
-        <li key={d.id} className="flex items-stretch gap-2">
+        <li key={d.id} className="flex min-w-0 items-stretch gap-2">
           <Link
             href={`/thread/${encodeURIComponent(d.hostname)}`}
-            className="domain-row-mock flex-1"
+            className="domain-row-mock min-w-0 flex-1"
           >
             <span className="domain-row-host">{d.hostname}</span>
             {configured ? (

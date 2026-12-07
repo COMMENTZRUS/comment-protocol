@@ -166,8 +166,8 @@ export function CommentThreadClient({
 
   const ulClass =
     visualStyle === "hn"
-      ? "space-y-3"
-      : "space-y-4";
+      ? "w-full min-w-0 space-y-3"
+      : "w-full min-w-0 space-y-4";
 
   return (
     <ul className={ulClass}>
@@ -218,9 +218,9 @@ function CommentBranch({
     return (
       <li
         id={`c-${node.id}`}
-        className="rounded border border-zinc-300 bg-[#f6f6ef] px-3 py-2 text-xs text-zinc-900"
+        className="min-w-0 max-w-full overflow-hidden rounded border border-zinc-300 bg-[#f6f6ef] px-2.5 py-2 text-xs text-zinc-900 sm:px-3"
       >
-        <div className="mb-1 flex items-start justify-between gap-3 text-[11px] text-zinc-600">
+        <div className="mb-1 flex items-start justify-between gap-2 text-[11px] text-zinc-600 sm:gap-3">
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
               <CommentAuthorLink node={node} visualStyle="hn" />
@@ -256,7 +256,9 @@ function CommentBranch({
             </span>
           )}
         </div>
-        <p className="whitespace-pre-wrap text-sm text-zinc-900">{node.body}</p>
+        <p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-sm text-zinc-900">
+          {node.body}
+        </p>
         <div className="mt-1.5 flex flex-wrap gap-x-3 text-[11px] text-zinc-600">
           {parentHref ? (
             <a href={parentHref} className="underline hover:text-zinc-900">
@@ -271,7 +273,7 @@ function CommentBranch({
           </Link>
         </div>
         {node.children.length > 0 ? (
-          <ul className="mt-2.5 ml-2 space-y-2 border-l-2 border-zinc-300 pl-3">
+          <ul className="mt-2.5 ml-1 min-w-0 space-y-2 border-l-2 border-zinc-300 pl-2 sm:ml-2 sm:pl-3">
             {node.children.map((c) => (
               <CommentBranch
                 key={c.id}
@@ -296,7 +298,7 @@ function CommentBranch({
   });
 
   return (
-    <li id={`c-${node.id}`} className="border-l-2 border-white/15 pl-4 text-sm">
+    <li id={`c-${node.id}`} className="min-w-0 max-w-full border-l-2 border-white/15 pl-3 text-sm sm:pl-4">
       <div className="flex flex-wrap items-baseline gap-2 text-white/90">
         <CommentAuthorLink node={node} visualStyle="galaxy" />
         <span className="text-white/40">· {time}</span>
@@ -319,7 +321,9 @@ function CommentBranch({
           <span className="text-xs text-lime-300/80">voted</span>
         ) : null}
       </div>
-      <p className="mt-1 whitespace-pre-wrap text-white/85">{node.body}</p>
+      <p className="mt-1 whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-white/85">
+        {node.body}
+      </p>
       <div className="mt-1 flex flex-wrap gap-3 text-xs text-violet-300/90">
         {parentHref ? (
           <a href={parentHref} className="hover:underline">

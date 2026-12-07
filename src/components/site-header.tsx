@@ -9,18 +9,17 @@ export function SiteHeader({
   bottomPrivacy?: boolean;
 }) {
   return (
-    <header className="flex w-full flex-col gap-4">
-      <AuthButtons />
+    <header className="flex w-full min-w-0 flex-col gap-3">
       <ServerPrivyBanner />
-      <div className="card card--header">
-        <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
-          <Link href="/" className="block min-w-0 flex-1">
-            <h1 className="title">
+      <div className="header-top-bar">
+        <div className="card card--header">
+          <Link href="/" className="block min-w-0">
+            <h1 className="title break-words">
               Comment Protocol: A Universal Comment Layer for the Universe
             </h1>
           </Link>
-          <span className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1" />
         </div>
+        <AuthButtons />
       </div>
       {bottomPrivacy ? (
         <div className="text-center">

@@ -476,9 +476,11 @@ export function PrizePoolPanel({
     <div className={wrapperClass}>
       {/* Top Summary Strip */}
       {headerBar ? (
-        <div className="flex flex-wrap items-center justify-between gap-x-5 gap-y-2">
-          <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-sm">
-            <span className="font-bold text-black">{headerBar.title}</span>
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-4 gap-y-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 text-sm">
+            <span className="break-all font-bold text-black sm:break-words">
+              {headerBar.title}
+            </span>
             <span className="text-zinc-800">
               {Math.max(headerBar.memberCount, leaderboard.length, allTimeCollectors.length).toLocaleString()} members
             </span>
@@ -530,7 +532,7 @@ export function PrizePoolPanel({
               {fmtUsdc(pool.dailyPayoutMicroUsdc)}/day) →{" "}
               <strong className="text-zinc-900">Top {pool.topN}</strong> commenters
             </span>
-            <span className="inline-flex items-center gap-1.5 text-[11px] text-zinc-600">
+            <span className="inline-flex flex-wrap items-center gap-1.5 text-[11px] text-zinc-600">
               <span className="rounded border border-zinc-300 bg-white px-1.5 py-0.5 font-mono">
                 SOL {fmtUsdc(pool.solanaBalanceMicroUsdc)}
               </span>
