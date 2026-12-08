@@ -1,61 +1,149 @@
+/* Comment Protocol Embeddable Comments Loader v1 */
 (function () {
   var script = document.currentScript;
+  if (!script) {
+    var scripts = document.getElementsByTagName("script");
+    for (var i = scripts.length - 1; i >= 0; i--) {
+      if ((scripts[i].getAttribute("src") || "").indexOf("/embed.js") !== -1) {
+        script = scripts[i];
+        break;
+      }
+    }
+  }
   if (!script) return;
 
-  var DEFAULT_BASE = "https://www.commentprotocol.com";
+  var DEFAULT_ORIGIN = "https://www.commentprotocol.com";
   var ALLOWED_ORIGINS = [
     "https://www.commentprotocol.com",
     "https://commentprotocol.com",
   ];
 
-  function resolveBase(raw) {
-    if (!raw) return DEFAULT_BASE;
+  function resolveOrigin(raw) {
+    if (!raw) return null;
     try {
       var parsed = new URL(raw);
       var isLocalHttp =
         parsed.protocol === "http:" &&
         (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1");
-      if (isLocalHttp) {
-        return parsed.origin;
-      }
+      if (isLocalHttp) return parsed.origin;
       if (
         parsed.protocol === "https:" &&
         ALLOWED_ORIGINS.indexOf(parsed.origin) !== -1
       ) {
         return parsed.origin;
       }
-    } catch {
-      /* invalid URL; fall back to default origin */
-    }
-    return DEFAULT_BASE;
+    } catch (_) {}
+    return null;
   }
 
-  var target = script.getAttribute("data-target");
-  var appId = script.getAttribute("data-app-id") || "topnews";
-  var base = resolveBase(script.getAttribute("data-base"));
-  if (!target) {
-    console.warn("[Comment Protocol] embed.js: missing data-target");
-    return;
+  var origin =
+    resolveOrigin(script.getAttribute("data-base")) ||
+    resolveOrigin(script.src) ||
+    DEFAULT_ORIGIN;
+
+  // Backwards-compatibility: legacy embeds passed data-target="https://..." + data-app-id="..."
+  var rawTargetAttr = (script.getAttribute("data-target") || "").trim();
+  var isLegacyTargetUrl = /^https?:\/\//i.test(rawTargetAttr);
+
+  var mode = (
+    script.getAttribute("data-mode") ||
+    (isLegacyTargetUrl ? "protocol" : "domain")
+  ).toLowerCase();
+  var theme =
+    (script.getAttribute("data-theme") || "light").toLowerCase() === "dark"
+      ? "dark"
+      : "light";
+  var rawHeight = parseInt(script.getAttribute("data-height") || "560", 10);
+  var height =
+    isFinite(rawHeight) && rawHeight >= 260 && rawHeight <= 3000
+      ? rawHeight
+      : 560;
+  var autoResize =
+    (script.getAttribute("data-auto-resize") || "true").toLowerCase() !==
+    "false";
+  var mountSelector = isLegacyTargetUrl ? "" : rawTargetAttr;
+  var embedId = "cp_" + Math.random().toString(36).slice(2, 10);
+
+  var iframeSrc = "";
+  if (mode === "protocol") {
+    var pageUrl = (
+      script.getAttribute("data-url") ||
+      (isLegacyTargetUrl ? rawTargetAttr : "") ||
+      window.location.href ||
+      ""
+    ).trim();
+    var appId = (
+      script.getAttribute("data-app") ||
+      script.getAttribute("data-app-id") ||
+      "topnews"
+    ).trim();
+    var qs = new URLSearchParams({
+      url: pageUrl,
+      appId: appId,
+      theme: theme,
+      embedId: embedId,
+    });
+    iframeSrc = origin + "/embed/protocol?" + qs.toString();
+  } else {
+    var domain = (
+      script.getAttribute("data-domain") ||
+      window.location.hostname ||
+      ""
+    )
+      .trim()
+      .toLowerCase()
+      .replace(/^https?:\/\//, "")
+      .split("/")[0]
+      .split(":")[0]
+      .replace(/^www\./, "");
+    if (!domain) return;
+    var domainQs = new URLSearchParams({
+      theme: theme,
+      embedId: embedId,
+    });
+    var filterUrl = (script.getAttribute("data-url") || "").trim();
+    if (filterUrl === "auto" && window.location && window.location.href) {
+      domainQs.set("url", window.location.href);
+    } else if (filterUrl && /^https?:\/\//i.test(filterUrl)) {
+      domainQs.set("url", filterUrl);
+    }
+    iframeSrc =
+      origin +
+      "/embed/" +
+      encodeURIComponent(domain) +
+      "?" +
+      domainQs.toString();
   }
 
   var iframe = document.createElement("iframe");
-  iframe.title = "Comment Protocol discussion";
+  iframe.src = iframeSrc;
+  iframe.title = "Comment Protocol Discussion";
   iframe.loading = "lazy";
-  iframe.src =
-    base +
-    "/embed/protocol?appId=" +
-    encodeURIComponent(appId) +
-    "&targetUrl=" +
-    encodeURIComponent(target);
-  iframe.style.cssText =
-    "width:100%;min-height:420px;border:0;border-radius:4px;background:#f6f6ef;";
-  iframe.setAttribute(
-    "sandbox",
-    "allow-scripts allow-same-origin allow-forms allow-popups"
-  );
+  iframe.style.width = "100%";
+  iframe.style.minHeight = height + "px";
+  iframe.style.height = height + "px";
+  iframe.style.border = "0";
+  iframe.style.display = "block";
+  iframe.style.background = "transparent";
+  iframe.setAttribute("allow", "clipboard-write");
 
-  var mount = script.parentNode;
+  var mount = mountSelector ? document.querySelector(mountSelector) : null;
   if (mount) {
-    mount.insertBefore(iframe, script.nextSibling);
+    mount.appendChild(iframe);
+  } else if (script.parentNode) {
+    script.parentNode.insertBefore(iframe, script.nextSibling);
+  }
+
+  if (autoResize) {
+    window.addEventListener("message", function (event) {
+      if (event.origin !== origin) return;
+      var data = event.data;
+      if (!data || data.type !== "commentprotocol:resize") return;
+      if (data.embedId && data.embedId !== embedId) return;
+      var nextH = parseInt(data.height, 10);
+      if (isFinite(nextH) && nextH >= 260 && nextH <= 4000) {
+        iframe.style.height = nextH + "px";
+      }
+    });
   }
 })();
