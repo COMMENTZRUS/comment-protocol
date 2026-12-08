@@ -12,7 +12,9 @@ export function NavPills({
     | "markets"
     | "txs"
     | "memes"
-    | "hall";
+    | "hall"
+    | "sponsors"
+    | "developers";
 }) {
   const tab = (key: typeof active, href: string, icon: string, label: string) => {
     const on = active === key;
@@ -30,6 +32,8 @@ export function NavPills({
     <nav className="nav-pills" aria-label="Sections">
       {tab("domains", "/", "🌐", "WEBSITES")}
       {tab("pools", "/pools", "💰", "PRIZE POOLS")}
+      {tab("sponsors", "/sponsors", "🏷️", "SPONSORS")}
+      {tab("developers", "/developers", "🛠️", "DEVELOPERS")}
       <a
         href="https://topnews.network"
         className="nav-pill"

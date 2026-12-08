@@ -1,9 +1,11 @@
+import Link from "next/link";
 import { notFound } from "next/navigation";
 import { SiteHeader } from "@/components/site-header";
 import { NavPills } from "@/components/nav-pills";
 import { HowItWorks } from "@/components/how-it-works";
 import { AppShell } from "@/components/app-shell";
 import { PrizePoolPanel } from "@/components/prize-pool-panel";
+import { DomainSponsorBanner } from "@/components/domain-sponsor-banner";
 import { CommentThreadClient } from "@/components/comment-thread-client";
 import { CommentForm } from "@/components/comment-form";
 import { prisma } from "@/lib/prisma";
@@ -42,7 +44,7 @@ export default async function ThreadPage({
   if (!domain) notFound();
 
   const apex = hostname.replace(/^www\./, "");
-  const [rows, rawProtocolComments] = await Promise.all([
+  const [rows, rawProtocolComments, sponsor] = await Promise.all([
     prisma.comment.findMany({
       where: {
         domainId: domain.id,
@@ -73,6 +75,12 @@ export default async function ThreadPage({
       },
       orderBy: { createdAt: "asc" },
       take: 100,
+    }),
+    prisma.domainSponsor.findFirst({
+      where: {
+        verified: true,
+        OR: [{ domainId: domain.id }, { hostname: apex }],
+      },
     }),
   ]);
 
@@ -108,10 +116,41 @@ export default async function ThreadPage({
             ),
           }}
         />
+        {sponsor && (
+          <DomainSponsorBanner
+            sponsor={{
+              hostname: sponsor.hostname,
+              brandName: sponsor.brandName,
+              description: sponsor.description,
+              ctaLabel: sponsor.ctaLabel,
+              ctaUrl: sponsor.ctaUrl,
+              pinnedNote: sponsor.pinnedNote,
+              verifiedAt: sponsor.verifiedAt?.toISOString() ?? null,
+            }}
+          />
+        )}
         <div className="min-w-0 border-b-2 border-zinc-900 bg-white px-3 py-3 sm:px-4 sm:py-4">
-          <h2 className="mb-3 text-xs font-bold uppercase tracking-wider text-zinc-600">
-            Discussion
-          </h2>
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-xs font-bold uppercase tracking-wider text-zinc-600">
+              Discussion
+            </h2>
+            <div className="flex flex-wrap items-center gap-3 text-[11px] font-semibold">
+              {!sponsor && (
+                <Link
+                  href={`/sponsors?domain=${encodeURIComponent(apex)}`}
+                  className="text-emerald-800 underline hover:text-emerald-950"
+                >
+                  Own {apex}? Claim &amp; Sponsor →
+                </Link>
+              )}
+              <Link
+                href={`/developers?domain=${encodeURIComponent(domain.hostname)}`}
+                className="text-zinc-600 underline hover:text-zinc-900"
+              >
+                &lt;/&gt; Embed this thread
+              </Link>
+            </div>
+          </div>
           <CommentThreadClient
             nodes={tree}
             context={{ mode: "domain", hostname: domain.hostname, ...(pageUrl ? { pageUrl } : {}) }}

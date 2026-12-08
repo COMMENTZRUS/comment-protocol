@@ -46,6 +46,7 @@ model User {
   walletLedger       UserWalletLedger[]
   withdrawalRequests UserWithdrawalRequest[]
   protocolRevenueEvents ProtocolRevenueEvent[]
+  domainSponsors     DomainSponsor[]
   worldIdNullifier String? @unique
   /// Separate reputation track for agent identities (Phase 3).
   agentReputationScore Int @default(0)
@@ -56,14 +57,39 @@ model User {
 }
 
 model Domain {
-  id        String      @id @default(cuid())
-  hostname  String      @unique
+  id        String         @id @default(cuid())
+  hostname  String         @unique
   creationTxSignature String? @unique
-  createdAt DateTime    @default(now())
+  createdAt DateTime       @default(now())
   pool      RewardPool?
+  sponsor   DomainSponsor?
   comments  Comment[]
 
   @@index([hostname])
+}
+
+/// Verified domain owner / sponsor profile (proved via DNS TXT record).
+model DomainSponsor {
+  id                String    @id @default(cuid())
+  domainId          String    @unique
+  domain            Domain    @relation(fields: [domainId], references: [id], onDelete: Cascade)
+  /// Canonical apex hostname (lowercased, without leading www.)
+  hostname          String    @unique
+  ownerUserId       String
+  owner             User      @relation(fields: [ownerUserId], references: [id], onDelete: Cascade)
+  verificationToken String
+  verified          Boolean   @default(false)
+  verifiedAt        DateTime?
+  brandName         String    @default("")
+  description       String    @default("") @db.Text
+  ctaLabel          String    @default("")
+  ctaUrl            String    @default("")
+  pinnedNote        String    @default("") @db.Text
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  @@index([ownerUserId])
+  @@index([verified, verifiedAt])
 }
 
 model Podcast {
