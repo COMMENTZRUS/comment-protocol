@@ -36,6 +36,11 @@ async function main() {
     create: { id: "ratemyvideo", name: "RateMyVideo" },
     update: { name: "RateMyVideo" },
   });
+  await prisma.protocolApp.upsert({
+    where: { id: "streamy" },
+    create: { id: "streamy", name: "Streamy" },
+    update: { name: "Streamy" },
+  });
 
   for (const hostname of SEED_DOMAINS) {
     const existing = await prisma.domain.findUnique({

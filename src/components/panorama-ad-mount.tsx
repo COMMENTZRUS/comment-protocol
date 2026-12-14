@@ -197,6 +197,8 @@ export function PanoramaAdFilmStrip({
             "radial-gradient(circle at 5px 5px, rgba(0,0,0,0.8) 3px, transparent 3.8px) 0 0 / 24px 24px repeat-x, radial-gradient(circle at 5px calc(100% - 5px), rgba(0,0,0,0.8) 3px, transparent 3.8px) 0 100% / 24px 24px repeat-x, linear-gradient(180deg, rgba(18, 11, 52, 0.98), rgba(7, 5, 26, 0.98))",
         }}
       >
+        {/* TODO(panorama-dynamic-ads): Replace static LUMEN & CIRCLE topnews.network
+            fallback cards with dynamic Panorama ad delivery slots so L1 stays app-neutral. */}
         <div className="grid min-w-[1140px] grid-cols-[minmax(330px,1fr)_minmax(450px,1.15fr)_minmax(330px,1fr)] items-stretch gap-[9px]">
           <a
             href="https://topnews.network/crypto"

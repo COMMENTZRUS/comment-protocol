@@ -5,6 +5,13 @@ const PROD_ORIGINS = [
   "https://www.topnews.network",
   "https://commentprotocol.com",
   "https://www.commentprotocol.com",
+  "https://streamytv.xyz",
+  "https://www.streamytv.xyz",
+  "https://streamy.rocks",
+  "https://www.streamy.rocks",
+  "https://streamy-rocks-react.vercel.app",
+  "https://ratemy.video",
+  "https://www.ratemy.video",
   "https://ratemyvideo.xyz",
   "https://www.ratemyvideo.xyz",
 ];

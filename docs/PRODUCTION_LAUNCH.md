@@ -75,16 +75,6 @@ bash scripts/deploy-mainnet.sh devnet   # then mainnet
 node scripts/verify-production.mjs
 ```
 
-## Sync Josh/Jon shared workspace
-
-After pushing `COMMENTZRUS/*`:
-
-```powershell
-.\scripts\sync-shared-workspace.ps1
-```
-
-Repos live under `C:\Users\pm\dev-testing` on branch `testing`.
-
 ## Smoke test
 
 1. Open `/degen/item/:id` on TopNews — post comment (Privy Solana sign)

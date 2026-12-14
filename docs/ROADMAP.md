@@ -2,7 +2,6 @@
 
 **Version:** 1.0  
 **Date:** June 2026  
-**Source:** [ROADNAP COMMENT.pdf](file:///C:/Users/pm/Downloads/ROADNAP%20COMMENT.pdf) (internal strategy)  
 **Related:** [CURRENT_STATE_WHITEPAPER.md](./CURRENT_STATE_WHITEPAPER.md) · [PRODUCT_STRATEGY.md](./PRODUCT_STRATEGY.md)
 
 ---

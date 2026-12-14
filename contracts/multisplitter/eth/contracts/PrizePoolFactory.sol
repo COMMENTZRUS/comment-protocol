@@ -3,6 +3,8 @@ pragma solidity ^0.8.27;
 
 import "@openzeppelin/contracts/access/Ownable.sol";
 import "@openzeppelin/contracts/proxy/Clones.sol";
+// TODO(Phase 2): Rewire this import to clean-room MIT `@ftdp/eth-splitter` v2
+// after P0-3 removal of third-party splitter contracts.
 import "./splitter/AdminControlledSplitter.sol";
 import "./PrizePoolVault.sol";
 

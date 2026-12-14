@@ -12,7 +12,7 @@ if (!defined('ABSPATH')) {
 }
 
 define('CP_EMBED_BASE', 'https://commentprotocol.com');
-define('CP_DEFAULT_APP_ID', 'topnews');
+define('CP_DEFAULT_APP_ID', 'commentprotocol');
 
 function cp_sanitize_base_url($raw) {
     $url = rtrim(trim((string) $raw), '/');

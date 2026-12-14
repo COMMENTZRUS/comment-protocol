@@ -75,7 +75,7 @@
     var appId = (
       script.getAttribute("data-app") ||
       script.getAttribute("data-app-id") ||
-      "topnews"
+      "commentprotocol"
     ).trim();
     var qs = new URLSearchParams({
       url: pageUrl,

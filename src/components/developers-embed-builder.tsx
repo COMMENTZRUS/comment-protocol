@@ -35,7 +35,7 @@ export function DevelopersEmbedBuilder({
   const [customPageUrl, setCustomPageUrl] = useState(
     `https://${defaultDomain}/`
   );
-  const [appId, setAppId] = useState("topnews");
+  const [appId, setAppId] = useState("commentprotocol");
   const [theme, setTheme] = useState<EmbedTheme>("light");
   const [height, setHeight] = useState(560);
   const [autoResize, setAutoResize] = useState(true);
@@ -51,7 +51,7 @@ export function DevelopersEmbedBuilder({
     if (mode === "protocol") {
       const qs = new URLSearchParams({
         url: customPageUrl.trim() || `https://${normalizedDomain}/`,
-        appId: appId.trim() || "topnews",
+        appId: appId.trim() || "commentprotocol",
         theme,
       });
       return `/embed/protocol?${qs.toString()}`;
@@ -72,7 +72,7 @@ export function DevelopersEmbedBuilder({
       if (customPageUrl.trim()) {
         attrs.push(`data-url="${escapeAttr(customPageUrl.trim())}"`);
       }
-      if (appId.trim() && appId.trim() !== "topnews") {
+      if (appId.trim() && appId.trim() !== "commentprotocol") {
         attrs.push(`data-app="${escapeAttr(appId.trim())}"`);
       }
     } else {
@@ -334,7 +334,7 @@ export function DevelopersEmbedBuilder({
                     type="text"
                     value={appId}
                     onChange={(e) => setAppId(e.target.value)}
-                    placeholder="topnews"
+                    placeholder="commentprotocol"
                     className="mt-1 w-full rounded border-2 border-zinc-900 bg-white px-3 py-1.5 font-mono text-xs text-zinc-900"
                   />
                 </div>

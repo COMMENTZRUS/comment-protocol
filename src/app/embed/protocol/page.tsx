@@ -15,7 +15,7 @@ export default async function ProtocolEmbedPage({
   }>;
 }) {
   const sp = await searchParams;
-  const appId = sp.appId?.trim() || "topnews";
+  const appId = sp.appId?.trim() || "commentprotocol";
   const targetUrl = sp.targetUrl?.trim() || sp.url?.trim();
   const theme = sp.theme === "dark" ? "dark" : "light";
   const embedId = sp.embedId?.trim() || "";
