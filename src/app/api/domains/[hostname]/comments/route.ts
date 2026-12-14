@@ -1,32 +1,38 @@
 import { createHash, randomUUID } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { getAuthedDbUser } from "@/lib/auth-user";
+import {
+  commentScopeData,
+  loadDomainThreadData,
+  parseCommentPostRequest,
+  verifyParentInScope,
+} from "@/lib/api-helpers";
+import {
+  apexHostCandidates,
+  decodeHostnameParam,
+  hostMatchesDomain,
+  stripWww,
+  targetUrlMatchesHost,
+} from "@/lib/hostname";
 import { bumpDomainCommentCount } from "@/lib/redis";
-import { buildCommentTree } from "@/lib/comments";
 import { normalizePageUrl } from "@/lib/page-url";
+import { normalizeUrlTarget, targetHash } from "@/lib/protocol/target";
 import { isThreadRef, normalizeCorrelationId } from "@/lib/ecosystem-contracts";
-
-function normalizeHostname(raw: string): string | null {
-  try {
-    return decodeURIComponent(raw).toLowerCase();
-  } catch {
-    return null;
-  }
-}
 
 export async function GET(
   req: NextRequest,
   context: { params: Promise<{ hostname: string }> }
 ) {
   const { hostname: raw } = await context.params;
-  const hostname = normalizeHostname(raw);
+  const hostname = decodeHostnameParam(raw);
   if (!hostname) {
     return NextResponse.json({ error: "Invalid hostname encoding" }, { status: 400 });
   }
-  const domain = await prisma.domain.findUnique({
-    where: { hostname },
+  const candidates = apexHostCandidates(hostname);
+  const domain = await prisma.domain.findFirst({
+    where: { hostname: { in: candidates } },
     include: { pool: true },
+    orderBy: { createdAt: "asc" },
   });
   if (!domain) {
     return NextResponse.json({ error: "Domain not found" }, { status: 404 });
@@ -42,18 +48,9 @@ export async function GET(
       threadRef = null;
     }
   }
-  const rows = await prisma.comment.findMany({
-    where: {
-      domainId: domain.id,
-      ...(pageUrl ? { pageUrl } : {}),
-      mapPlaceId: null,
-      starObjectId: null,
-      kalshiMarketId: null,
-      chainTransactionId: null,
-    },
-    include: { user: { select: { id: true, username: true, karma: true } } },
-    orderBy: { createdAt: "asc" },
-    take: 500,
+  const { tree } = await loadDomainThreadData(domain.id, domain.hostname, {
+    pageUrl,
+    replyId: null,
   });
   return NextResponse.json({
     domain: {
@@ -61,7 +58,7 @@ export async function GET(
       hostname: domain.hostname,
       pool: domain.pool,
     },
-    comments: buildCommentTree(rows),
+    comments: tree,
     pageUrl,
     ecosystem: {
       correlationId: correlationId || null,
@@ -70,38 +67,36 @@ export async function GET(
   });
 }
 
-const MAX_BODY = 8000;
-
 export async function POST(
   req: NextRequest,
   context: { params: Promise<{ hostname: string }> }
 ) {
   const { hostname: raw } = await context.params;
-  const hostname = normalizeHostname(raw);
+  const hostname = decodeHostnameParam(raw);
   if (!hostname) {
     return NextResponse.json({ error: "Invalid hostname encoding" }, { status: 400 });
   }
-  const authedUser = await getAuthedDbUser(req.headers.get("authorization"));
-  if (!authedUser) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+
+  const parsedReq = await parseCommentPostRequest(req, {
+    rateLimitPrefix: "domains:comments:post",
+    limit: 30,
+    windowSec: 60,
+  });
+  if (!parsedReq.ok) {
+    return parsedReq.response;
+  }
+  const { user: authedUser, payload, body: text, parentId } = parsedReq;
+
+  const candidates = apexHostCandidates(hostname);
+  const domain = await prisma.domain.findFirst({
+    where: { hostname: { in: candidates } },
+    orderBy: { createdAt: "asc" },
+  });
+  if (!domain) {
+    return NextResponse.json({ error: "Domain not found" }, { status: 404 });
   }
 
-  let body: unknown;
-  try {
-    body = await req.json();
-  } catch {
-    return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
-  }
-  if (
-    typeof body !== "object" ||
-    body === null ||
-    typeof (body as { body?: unknown }).body !== "string"
-  ) {
-    return NextResponse.json({ error: "Expected { body: string }" }, { status: 400 });
-  }
-  const text = (body as { body: string; parentId?: unknown }).body.trim();
-  const parentIdRaw = (body as { parentId?: unknown }).parentId;
-  const rawPageUrl = (body as { pageUrl?: unknown }).pageUrl;
+  const rawPageUrl = payload.pageUrl;
   const pageUrl = normalizePageUrl(rawPageUrl);
   if (rawPageUrl !== undefined && rawPageUrl !== null && rawPageUrl !== "") {
     if (!pageUrl) {
@@ -113,59 +108,46 @@ export async function POST(
     } catch {
       return NextResponse.json({ error: "Invalid pageUrl" }, { status: 400 });
     }
-    if (parsedHost !== hostname && !parsedHost.endsWith(`.${hostname}`)) {
+    if (!hostMatchesDomain(parsedHost, domain.hostname)) {
       return NextResponse.json(
         { error: "pageUrl hostname must match domain" },
         { status: 400 }
       );
     }
   }
-  const threadRefRaw = (body as { threadRef?: unknown }).threadRef;
+  const threadRefRaw = payload.threadRef;
   const correlationId = normalizeCorrelationId(req.headers.get("x-ecosystem-correlation-id"));
-  const parentId =
-    typeof parentIdRaw === "string" && parentIdRaw.length > 0 ? parentIdRaw : null;
-
-  if (text.length === 0 || text.length > MAX_BODY) {
-    return NextResponse.json(
-      { error: `Body must be 1–${MAX_BODY} characters` },
-      { status: 400 }
-    );
-  }
-
-  const domain = await prisma.domain.findUnique({ where: { hostname } });
-  if (!domain) {
-    return NextResponse.json({ error: "Domain not found" }, { status: 404 });
-  }
 
   if (parentId) {
-    const parent = await prisma.comment.findFirst({
-      where: {
-        id: parentId,
-        domainId: domain.id,
-        ...(pageUrl ? { pageUrl } : {}),
-        mapPlaceId: null,
-        starObjectId: null,
-        kalshiMarketId: null,
-        chainTransactionId: null,
-      },
-    });
-    if (!parent) {
+    const validParent = await verifyParentInScope(
+      "domainId",
+      domain.id,
+      parentId,
+      pageUrl ? { pageUrl } : undefined
+    );
+    if (!validParent) {
       // Allow replying directly to a ProtocolComment (e.g., posted via browser extension) on this domain
       const parentProto = await prisma.protocolComment.findFirst({
         where: { id: parentId, hidden: false },
       });
-      const apex = domain.hostname.toLowerCase().replace(/^www\./, "");
-      let matchesDomain = false;
-      if (parentProto) {
-        try {
-          const u = new URL(parentProto.targetId);
-          const h = u.hostname.toLowerCase().replace(/^www\./, "");
-          matchesDomain = h === apex || h.endsWith(`.${apex}`);
-        } catch {
-          matchesDomain = parentProto.targetId.toLowerCase().replace(/^www\./, "") === apex;
-        }
+      const apex = stripWww(domain.hostname);
+      const matchesDomain = parentProto
+        ? parentProto.targetType === "url"
+          ? targetUrlMatchesHost(parentProto.targetId, apex)
+          : hostMatchesDomain(parentProto.targetId, apex)
+        : false;
+
+      let matchesPage = true;
+      if (pageUrl && parentProto) {
+        const normalizedPageTarget = normalizeUrlTarget(pageUrl);
+        const pageTargetHash = targetHash("url", pageUrl);
+        matchesPage =
+          parentProto.targetHash === pageTargetHash ||
+          parentProto.targetId === pageUrl ||
+          normalizeUrlTarget(parentProto.targetId) === normalizedPageTarget;
       }
-      if (!parentProto || !matchesDomain) {
+
+      if (!parentProto || !matchesDomain || !matchesPage) {
         return NextResponse.json({ error: "Parent comment not found" }, { status: 400 });
       }
 
@@ -223,11 +205,7 @@ export async function POST(
   const comment = await prisma.$transaction(async (tx) => {
     const created = await tx.comment.create({
       data: {
-        domainId: domain.id,
-        mapPlaceId: null,
-        starObjectId: null,
-        kalshiMarketId: null,
-        chainTransactionId: null,
+        ...commentScopeData("domainId", domain.id),
         pageUrl,
         userId: authedUser.id,
         parentId,

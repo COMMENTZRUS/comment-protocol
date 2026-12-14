@@ -1,18 +1,16 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthedDbUser } from "@/lib/auth-user";
 import { prisma } from "@/lib/prisma";
-import { withV1Cors, v1CorsHeaders } from "@/lib/protocol/cors";
+import { v1CorsHeaders, v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
 import {
   createStakedClaim,
   getStakesForComment,
   StakeError,
 } from "@/lib/protocol/staked-claims";
+import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 
 export async function OPTIONS(req: NextRequest) {
-  return new NextResponse(null, {
-    status: 204,
-    headers: v1CorsHeaders(req.headers.get("origin")),
-  });
+  return v1CorsPreflight(req);
 }
 
 /** LATENT — list reputation-backed stakes on a comment. */
@@ -56,6 +54,11 @@ export async function POST(
   context: { params: Promise<{ commentId: string }> },
 ) {
   const origin = req.headers.get("origin");
+  const rl = await checkRateLimit(`v1:comment:stake:${getClientIp(req)}`, 20, 60);
+  if (!rl.allowed) {
+    return rateLimitResponse(rl.retryAfterSeconds, v1CorsHeaders(origin));
+  }
+
   const { commentId } = await context.params;
   const user = await getAuthedDbUser(req.headers.get("authorization"));
   if (!user) {

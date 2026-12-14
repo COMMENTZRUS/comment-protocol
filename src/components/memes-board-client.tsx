@@ -1,11 +1,12 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { useAppAuth } from "@/components/app-auth-context";
 import { PrizePoolPanel } from "@/components/prize-pool-panel";
-import { useSendTransaction } from "@privy-io/react-auth";
+import type { CommentNode } from "@/lib/comments";
+import { isValidEthAddress } from "@/lib/format";
 
 type MemeItem = {
   id: string;
@@ -18,16 +19,6 @@ type MemeItem = {
   score: number;
 };
 
-type CommentNode = {
-  id: string;
-  body: string;
-  createdAt: string;
-  authorLabel: string;
-  authorUsername: string | null;
-  children: CommentNode[];
-};
-
-const EVM_ADDRESS_RE = /^0x[a-fA-F0-9]{40}$/;
 const ETH_DECIMAL_RE = /^(?:\d+(?:\.\d{1,18})?|\.\d{1,18})$/;
 const WEI_PER_ETH = BigInt("1000000000000000000");
 
@@ -45,9 +36,11 @@ function parseEthToWei(raw: string): bigint | null {
 
 export function MemesBoardClient() {
   const searchParams = useSearchParams();
-  const { ready, authenticated, login, logout, getAccessToken } = useAppAuth();
-  const { sendTransaction } = useSendTransaction();
+  const { ready, authenticated, login, getAccessToken, sendPrivyEthTransaction } =
+    useAppAuth();
   const [memes, setMemes] = useState<MemeItem[]>([]);
+  const [loadingMemes, setLoadingMemes] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [commentsByMeme, setCommentsByMeme] = useState<Record<string, CommentNode[]>>({});
   const [draftByMeme, setDraftByMeme] = useState<Record<string, string>>({});
   const [postingFor, setPostingFor] = useState<string | null>(null);
@@ -62,18 +55,29 @@ export function MemesBoardClient() {
   const [votedMemeIds, setVotedMemeIds] = useState<Set<string>>(() => new Set());
   const [scoreOverride, setScoreOverride] = useState<Record<string, number>>({});
 
-  useEffect(() => {
-    let active = true;
-    void (async () => {
+  const loadMemes = useCallback(async () => {
+    setLoadingMemes(true);
+    setLoadError(null);
+    try {
       const res = await fetch("/api/memes", { cache: "no-store" });
-      if (!res.ok || !active) return;
-      const data = (await res.json()) as { memes: MemeItem[] };
-      setMemes(data.memes);
-    })();
-    return () => {
-      active = false;
-    };
+      const data = (await res.json().catch(() => null)) as
+        | { memes?: MemeItem[]; error?: string }
+        | null;
+      if (!res.ok) {
+        setLoadError(data?.error ?? `Could not load memes (${res.status})`);
+        return;
+      }
+      setMemes(data?.memes ?? []);
+    } catch {
+      setLoadError("Network error while loading memes.");
+    } finally {
+      setLoadingMemes(false);
+    }
   }, []);
+
+  useEffect(() => {
+    void loadMemes();
+  }, [loadMemes]);
 
   useEffect(() => {
     if (!authenticated) {
@@ -82,14 +86,21 @@ export function MemesBoardClient() {
     }
     let active = true;
     void (async () => {
-      const token = await getAccessToken();
-      if (!token || !active) return;
-      const res = await fetch("/api/me/meme-votes", {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (!res.ok || !active) return;
-      const data = (await res.json()) as { memeIds: string[] };
-      setVotedMemeIds(new Set(data.memeIds ?? []));
+      try {
+        const token = await getAccessToken();
+        if (!token || !active) return;
+        const res = await fetch("/api/me/meme-votes", {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok || !active) return;
+        const data = (await res.json().catch(() => null)) as
+          | { memeIds?: string[] }
+          | null;
+        if (!active) return;
+        setVotedMemeIds(new Set(data?.memeIds ?? []));
+      } catch {
+        // Non-fatal vote status prefetch
+      }
     })();
     return () => {
       active = false;
@@ -122,12 +133,20 @@ export function MemesBoardClient() {
   }
 
   async function loadCommentsForMeme(memeId: string) {
-    const res = await fetch(`/api/memes/${encodeURIComponent(memeId)}/comments`, {
-      cache: "no-store",
-    });
-    if (!res.ok) return;
-    const data = (await res.json()) as { comments: CommentNode[] };
-    setCommentsByMeme((prev) => ({ ...prev, [memeId]: data.comments }));
+    try {
+      const res = await fetch(`/api/memes/${encodeURIComponent(memeId)}/comments`, {
+        cache: "no-store",
+      });
+      if (!res.ok) return;
+      const data = (await res.json().catch(() => null)) as
+        | { comments?: CommentNode[] }
+        | null;
+      if (data?.comments) {
+        setCommentsByMeme((prev) => ({ ...prev, [memeId]: data.comments ?? [] }));
+      }
+    } catch {
+      // Non-fatal comment count prefetch
+    }
   }
 
   async function onOpenComments(memeId: string) {
@@ -200,7 +219,7 @@ export function MemesBoardClient() {
       setTipError("No wallet linked for this meme yet.");
       return;
     }
-    if (!EVM_ADDRESS_RE.test(recipient)) {
+    if (!isValidEthAddress(recipient)) {
       setTipError("Creator wallet is not a valid EVM (0x) address.");
       return;
     }
@@ -209,16 +228,20 @@ export function MemesBoardClient() {
       setTipError("Enter a valid positive ETH amount (up to 18 decimals).");
       return;
     }
+    if (!sendPrivyEthTransaction) {
+      setTipError("Connect an Ethereum wallet in your account to send ETH tips.");
+      return;
+    }
 
     setTipPending(true);
     setTipError(null);
     setTipSuccess(null);
     try {
-      const tx = await sendTransaction({
+      const hash = await sendPrivyEthTransaction({
         to: recipient as `0x${string}`,
         value: wei,
       });
-      setTipSuccess(`Sent: ${tx.hash}`);
+      setTipSuccess(`Sent: ${hash}`);
       setTipAmount("");
     } catch (e) {
       setTipError(e instanceof Error ? e.message : "Tip failed.");
@@ -229,25 +252,27 @@ export function MemesBoardClient() {
 
   return (
     <section className="memes-board">
-      <div className="memes-topbar">
-        <button
-          type="button"
-          className="btn-mock-auth btn-mock-auth--purple"
-          onClick={() => {
-            window.location.href = "/download";
-          }}
-        >
-          download
-        </button>
-        <button
-          type="button"
-          className="btn-mock-auth btn-mock-auth--green"
-          onClick={() => (authenticated ? void logout() : login())}
-        >
-          {authenticated ? "sign out" : "login / sign up"}
-        </button>
-      </div>
       {error ? <p className="meme-board-error">{error}</p> : null}
+      {loadingMemes ? (
+        <div className="card text-center">
+          <p className="info-text">Loading memes…</p>
+        </div>
+      ) : loadError ? (
+        <div className="card space-y-2 text-center">
+          <p className="text-sm font-semibold text-red-700">{loadError}</p>
+          <button
+            type="button"
+            onClick={() => void loadMemes()}
+            className="cursor-pointer border-2 border-zinc-900 bg-white px-3 py-1 text-xs font-bold text-zinc-900 hover:bg-zinc-100"
+          >
+            Retry
+          </button>
+        </div>
+      ) : memes.length === 0 ? (
+        <div className="card text-center">
+          <p className="info-text">No memes posted yet.</p>
+        </div>
+      ) : null}
       <div className="memes-grid">
         {memes.map((meme, idx) => (
           <article key={meme.id} id={`meme-${meme.id}`} className="meme-row">

@@ -8,6 +8,8 @@ import {
 import { getUtcEpochDate } from "@/lib/prize-pools/config";
 import { distributeAllEligiblePools } from "@/lib/prize-pools/service";
 
+export const dynamic = "force-dynamic";
+
 export async function GET(req: Request) {
   const secrets = getCronSecrets();
   if (secrets.length === 0) {

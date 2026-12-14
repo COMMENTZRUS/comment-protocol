@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { useAppAuth } from "@/components/app-auth-context";
 import { PrizePoolPanel } from "@/components/prize-pool-panel";
+import { formatMicroUsdc, topicHref } from "@/lib/format";
 import type { PrizePoolTopicType } from "@/lib/prize-pools/config";
 
 type PoolRow = {
@@ -43,46 +44,6 @@ type PoolsApiResponse = {
   } | null;
 };
 
-function fmtUsdc(microStr: string | bigint): string {
-  const raw = typeof microStr === "bigint" ? microStr : BigInt(microStr || "0");
-  const whole = raw / BigInt(1000000);
-  const frac = raw % BigInt(1000000);
-  const cents = frac / BigInt(10000);
-  if (whole === BigInt(0) && cents === BigInt(0) && frac > BigInt(0)) {
-    return `$0.${frac.toString().padStart(6, "0").replace(/0+$/, "")}`;
-  }
-  return `$${whole.toLocaleString("en-US")}.${cents.toString().padStart(2, "0")}`;
-}
-
-function topicHref(pool: PoolRow): string {
-  switch (pool.topicType) {
-    case "domain":
-      return `/thread/${encodeURIComponent(pool.topicKey)}`;
-    case "meme":
-      return `/memes?meme=${encodeURIComponent(pool.topicKey)}`;
-    case "market":
-      return `/markets?ticker=${encodeURIComponent(pool.topicKey)}`;
-    case "podcast":
-      return `/podcasts?id=${encodeURIComponent(pool.topicKey)}`;
-    case "star":
-      return `/stars?oid=${encodeURIComponent(pool.topicKey)}`;
-    case "place": {
-      const [lat, lng] = pool.topicKey.split(",");
-      return lat && lng
-        ? `/locations?lat=${encodeURIComponent(lat)}&lng=${encodeURIComponent(lng)}`
-        : "/locations";
-    }
-    case "tx": {
-      const [chainId, hash] = pool.topicKey.split(":");
-      return chainId && hash
-        ? `/txs?chain=${encodeURIComponent(chainId)}&hash=${encodeURIComponent(hash)}`
-        : "/txs";
-    }
-    default:
-      return "/";
-  }
-}
-
 const TOPIC_FILTERS: Array<{ key: "" | PrizePoolTopicType; label: string }> = [
   { key: "", label: "All Pools" },
   { key: "domain", label: "🌐 Domains" },
@@ -100,6 +61,7 @@ export function PoolsExplorerClient() {
   const [filterType, setFilterType] = useState<"" | PrizePoolTopicType>("");
   const [data, setData] = useState<PoolsApiResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   // Quick-launch any domain or topic pool
   const [launchType, setLaunchType] = useState<PrizePoolTopicType>("domain");
@@ -112,6 +74,7 @@ export function PoolsExplorerClient() {
 
   const loadPools = useCallback(async () => {
     setLoading(true);
+    setLoadError(null);
     try {
       const headers: HeadersInit = {};
       if (authenticated) {
@@ -120,9 +83,16 @@ export function PoolsExplorerClient() {
       }
       const qs = filterType ? `?topicType=${encodeURIComponent(filterType)}` : "";
       const res = await fetch(`/api/pools${qs}`, { headers, cache: "no-store" });
-      if (!res.ok) return;
-      const json = (await res.json()) as PoolsApiResponse;
+      const json = (await res.json().catch(() => null)) as
+        | (PoolsApiResponse & { error?: string })
+        | null;
+      if (!res.ok || !json) {
+        setLoadError(json?.error || `Could not load prize pools (${res.status}).`);
+        return;
+      }
       setData(json);
+    } catch {
+      setLoadError("Network error while loading prize pools.");
     } finally {
       setLoading(false);
     }
@@ -157,25 +127,25 @@ export function PoolsExplorerClient() {
               <div className="rounded border-2 border-zinc-900 bg-emerald-50 px-3 py-2">
                 <p className="text-[10px] font-bold uppercase text-zinc-500">Total USDC Pools</p>
                 <p className="text-base font-black text-emerald-700">
-                  {fmtUsdc(data.summary.totalTvlMicroUsdc)}
+                  {formatMicroUsdc(data.summary.totalTvlMicroUsdc)}
                 </p>
               </div>
               <div className="rounded border-2 border-zinc-900 bg-white px-3 py-2">
                 <p className="text-[10px] font-bold uppercase text-zinc-500">USDC (Solana)</p>
                 <p className="text-base font-black text-zinc-900">
-                  {fmtUsdc(data.summary.totalSolanaMicroUsdc)}
+                  {formatMicroUsdc(data.summary.totalSolanaMicroUsdc)}
                 </p>
               </div>
               <div className="rounded border-2 border-zinc-900 bg-white px-3 py-2">
                 <p className="text-[10px] font-bold uppercase text-zinc-500">USDC (Ethereum)</p>
                 <p className="text-base font-black text-zinc-900">
-                  {fmtUsdc(data.summary.totalEthMicroUsdc)}
+                  {formatMicroUsdc(data.summary.totalEthMicroUsdc)}
                 </p>
               </div>
               <div className="rounded border-2 border-zinc-900 bg-amber-50 px-3 py-2">
                 <p className="text-[10px] font-bold uppercase text-zinc-500">Total Paid Out</p>
                 <p className="text-base font-black text-amber-800">
-                  {fmtUsdc(data.summary.totalDistributedMicroUsdc)}
+                  {formatMicroUsdc(data.summary.totalDistributedMicroUsdc)}
                 </p>
               </div>
             </div>
@@ -192,7 +162,7 @@ export function PoolsExplorerClient() {
             </p>
             <p className="mt-0.5 text-lg font-black text-emerald-700">
               {authenticated
-                ? `${fmtUsdc(accruedAll)} USDC claimable`
+                ? `${formatMicroUsdc(accruedAll)} USDC claimable`
                 : "Sign in to view & collect rewards"}
             </p>
           </div>
@@ -295,6 +265,17 @@ export function PoolsExplorerClient() {
 
         {loading ? (
           <p className="py-6 text-center text-xs text-zinc-500">Loading pools…</p>
+        ) : loadError ? (
+          <div className="py-6 text-center space-y-2">
+            <p className="text-xs font-semibold text-red-700">{loadError}</p>
+            <button
+              type="button"
+              onClick={() => void loadPools()}
+              className="cursor-pointer rounded border-2 border-zinc-900 bg-white px-3 py-1 text-xs font-bold text-zinc-900 hover:bg-zinc-100"
+            >
+              Retry
+            </button>
+          </div>
         ) : !data || data.pools.length === 0 ? (
           <p className="py-6 text-center text-xs text-zinc-500">
             No funded pools in this category yet — open any domain or topic above to start the first USDC prize pool!
@@ -317,7 +298,7 @@ export function PoolsExplorerClient() {
                 {data.pools.map((p) => (
                   <tr key={p.id} className="border-b border-zinc-200 hover:bg-zinc-50">
                     <td className="py-2 pr-3 font-bold text-zinc-900">
-                      <Link href={topicHref(p)} className="underline hover:text-blue-700">
+                      <Link href={topicHref(p.topicType, p.topicKey)} className="underline hover:text-blue-700">
                         {p.label}
                       </Link>
                     </td>
@@ -325,16 +306,16 @@ export function PoolsExplorerClient() {
                       {p.topicType}
                     </td>
                     <td className="py-2 pr-3 text-right font-mono font-black text-emerald-700">
-                      {fmtUsdc(p.totalBalanceMicroUsdc)}
+                      {formatMicroUsdc(p.totalBalanceMicroUsdc)}
                     </td>
                     <td className="py-2 pr-3 text-right font-mono text-[11px] text-zinc-600">
-                      {fmtUsdc(p.solanaBalanceMicroUsdc)} / {fmtUsdc(p.ethBalanceMicroUsdc)}
+                      {formatMicroUsdc(p.solanaBalanceMicroUsdc)} / {formatMicroUsdc(p.ethBalanceMicroUsdc)}
                     </td>
                     <td className="py-2 pr-3 text-right font-mono font-bold text-zinc-900">
-                      {fmtUsdc(p.dailyPayoutMicroUsdc)}/day
+                      {formatMicroUsdc(p.dailyPayoutMicroUsdc)}/day
                     </td>
                     <td className="py-2 pr-3 text-right font-mono text-zinc-600">
-                      {fmtUsdc(p.totalDistributedMicroUsdc)}
+                      {formatMicroUsdc(p.totalDistributedMicroUsdc)}
                     </td>
                     <td className="py-2 text-right">
                       <button

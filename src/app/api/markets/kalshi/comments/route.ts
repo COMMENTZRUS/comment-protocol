@@ -1,14 +1,15 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { getAuthedDbUser } from "@/lib/auth-user";
-import { buildCommentTree } from "@/lib/comments";
+import {
+  commentScopeData,
+  fetchScopedComments,
+  parseCommentPostRequest,
+  verifyParentInScope,
+} from "@/lib/api-helpers";
 import { ensureKalshiMarket, isValidKalshiTicker } from "@/lib/kalshi-market";
 import { kalshiGetMarkets } from "@/lib/kalshi-public";
-import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 
 export const dynamic = "force-dynamic";
-
-const MAX_BODY = 8000;
 
 export async function GET(req: NextRequest) {
   const ticker = (req.nextUrl.searchParams.get("ticker") ?? "").trim();
@@ -26,18 +27,7 @@ export async function GET(req: NextRequest) {
     });
   }
 
-  const rows = await prisma.comment.findMany({
-    where: {
-      kalshiMarketId: row.id,
-      domainId: null,
-      mapPlaceId: null,
-      starObjectId: null,
-      chainTransactionId: null,
-    },
-    include: { user: { select: { id: true, username: true, karma: true } } },
-    orderBy: { createdAt: "asc" },
-    take: 500,
-  });
+  const { tree } = await fetchScopedComments("kalshiMarketId", row.id);
 
   return NextResponse.json({
     market: {
@@ -46,52 +36,24 @@ export async function GET(req: NextRequest) {
       title: row.title,
       eventTicker: row.eventTicker,
     },
-    comments: buildCommentTree(rows),
+    comments: tree,
   });
 }
 
 export async function POST(req: NextRequest) {
-  const rl = await checkRateLimit(`kalshi:comments:post:${getClientIp(req)}`, 30, 60);
-  if (!rl.allowed) {
-    return rateLimitResponse(rl.retryAfterSeconds);
+  const parsedReq = await parseCommentPostRequest(req, {
+    rateLimitPrefix: "kalshi:comments:post",
+    limit: 30,
+    windowSec: 60,
+  });
+  if (!parsedReq.ok) {
+    return parsedReq.response;
   }
+  const { user: authedUser, payload, body: text, parentId } = parsedReq;
 
-  const authedUser = await getAuthedDbUser(req.headers.get("authorization"));
-  if (!authedUser) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  }
-
-  let body: unknown;
-  try {
-    body = await req.json();
-  } catch {
-    return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
-  }
-  if (typeof body !== "object" || body === null) {
-    return NextResponse.json({ error: "Invalid body" }, { status: 400 });
-  }
-  const b = body as {
-    ticker?: unknown;
-    body?: unknown;
-    parentId?: unknown;
-  };
-  const ticker = typeof b.ticker === "string" ? b.ticker.trim() : "";
+  const ticker = typeof payload.ticker === "string" ? payload.ticker.trim() : "";
   if (!isValidKalshiTicker(ticker)) {
     return NextResponse.json({ error: "Invalid ticker" }, { status: 400 });
-  }
-  if (typeof b.body !== "string") {
-    return NextResponse.json({ error: "Expected body string" }, { status: 400 });
-  }
-  const text = b.body.trim();
-  const parentIdRaw = b.parentId;
-  const parentId =
-    typeof parentIdRaw === "string" && parentIdRaw.length > 0 ? parentIdRaw : null;
-
-  if (text.length === 0 || text.length > MAX_BODY) {
-    return NextResponse.json(
-      { error: `Body must be 1–${MAX_BODY} characters` },
-      { status: 400 }
-    );
   }
 
   let marketRow = await prisma.kalshiMarket.findUnique({ where: { ticker } });
@@ -117,28 +79,15 @@ export async function POST(req: NextRequest) {
   }
 
   if (parentId) {
-    const parent = await prisma.comment.findFirst({
-      where: {
-        id: parentId,
-        kalshiMarketId: marketRow.id,
-        domainId: null,
-        mapPlaceId: null,
-        starObjectId: null,
-        chainTransactionId: null,
-      },
-    });
-    if (!parent) {
+    const validParent = await verifyParentInScope("kalshiMarketId", marketRow.id, parentId);
+    if (!validParent) {
       return NextResponse.json({ error: "Parent comment not found" }, { status: 400 });
     }
   }
 
   const comment = await prisma.comment.create({
     data: {
-      kalshiMarketId: marketRow.id,
-      domainId: null,
-      mapPlaceId: null,
-      starObjectId: null,
-      chainTransactionId: null,
+      ...commentScopeData("kalshiMarketId", marketRow.id),
       userId: authedUser.id,
       parentId,
       body: text,

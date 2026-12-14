@@ -2,7 +2,9 @@ import { NextRequest, NextResponse } from "next/server";
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { getAuthedDbUser } from "@/lib/auth-user";
+import { parseJsonObject } from "@/lib/api-helpers";
 import { normalizePodcastUrl, podcastEmbedUrl } from "@/lib/podcast-link";
+import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 
 const MAX_TITLE = 140;
 
@@ -25,20 +27,19 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
+  const rl = await checkRateLimit(`podcasts:post:${getClientIp(req)}`, 20, 60);
+  if (!rl.allowed) {
+    return rateLimitResponse(rl.retryAfterSeconds);
+  }
+
   const user = await getAuthedDbUser(req.headers.get("authorization"));
   if (!user) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
-  let body: unknown;
-  try {
-    body = await req.json();
-  } catch {
+  const payload = await parseJsonObject(req);
+  if (!payload) {
     return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
   }
-  if (typeof body !== "object" || body === null) {
-    return NextResponse.json({ error: "Invalid body" }, { status: 400 });
-  }
-  const payload = body as { url?: unknown; title?: unknown };
   if (typeof payload.url !== "string") {
     return NextResponse.json({ error: "Expected { url: string }" }, { status: 400 });
   }

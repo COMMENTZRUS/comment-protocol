@@ -1,11 +1,11 @@
 import { Prisma } from "@prisma/client";
 import { NextRequest, NextResponse } from "next/server";
-import { withV1Cors, v1CorsHeaders } from "@/lib/protocol/cors";
+import { v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
 import { requireProtocolAdmin } from "@/lib/protocol/admin-auth";
 import { slashStakedClaim } from "@/lib/protocol/staked-claims";
 
 export async function OPTIONS(req: NextRequest) {
-  return new NextResponse(null, { status: 204, headers: v1CorsHeaders(req.headers.get("origin")) });
+  return v1CorsPreflight(req);
 }
 
 /** LATENT — admin slash a reputation-backed stake (no mod UI). */

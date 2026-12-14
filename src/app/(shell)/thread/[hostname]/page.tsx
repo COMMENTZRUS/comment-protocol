@@ -9,20 +9,11 @@ import { DomainSponsorBanner } from "@/components/domain-sponsor-banner";
 import { CommentThreadClient } from "@/components/comment-thread-client";
 import { CommentForm } from "@/components/comment-form";
 import { prisma } from "@/lib/prisma";
-import { buildUnifiedDomainCommentTree } from "@/lib/comments";
+import { loadDomainThreadData } from "@/lib/api-helpers";
+import { apexHostCandidates, decodeHostnameParam, stripWww } from "@/lib/hostname";
 import { normalizePageUrl } from "@/lib/page-url";
 
 export const dynamic = "force-dynamic";
-
-function targetUrlMatchesHost(targetId: string, apex: string): boolean {
-  try {
-    const u = new URL(targetId);
-    const h = u.hostname.toLowerCase().replace(/^www\./, "");
-    return h === apex || h.endsWith(`.${apex}`);
-  } catch {
-    return false;
-  }
-}
 
 export default async function ThreadPage({
   params,
@@ -33,68 +24,25 @@ export default async function ThreadPage({
 }) {
   const { hostname: raw } = await params;
   const sp = await searchParams;
-  const hostname = decodeURIComponent(raw).toLowerCase();
+  const hostname = decodeHostnameParam(raw);
+  if (!hostname) notFound();
   const replyId = typeof sp.reply === "string" && sp.reply.length > 0 ? sp.reply : null;
   const pageUrl = normalizePageUrl(sp.url);
 
-  const domain = await prisma.domain.findUnique({
-    where: { hostname },
+  const candidates = apexHostCandidates(hostname);
+  const domain = await prisma.domain.findFirst({
+    where: { hostname: { in: candidates } },
     include: { pool: true },
+    orderBy: { createdAt: "asc" },
   });
   if (!domain) notFound();
 
-  const apex = hostname.replace(/^www\./, "");
-  const [rows, rawProtocolComments, sponsor] = await Promise.all([
-    prisma.comment.findMany({
-      where: {
-        domainId: domain.id,
-        ...(pageUrl ? { pageUrl } : {}),
-        mapPlaceId: null,
-        starObjectId: null,
-        kalshiMarketId: null,
-        chainTransactionId: null,
-      },
-      include: { user: true },
-      orderBy: { createdAt: "asc" },
-    }),
-    prisma.protocolComment.findMany({
-      where: {
-        hidden: false,
-        targetType: "url",
-        targetId: { contains: apex, mode: "insensitive" },
-      },
-      include: {
-        user: {
-          select: {
-            id: true,
-            username: true,
-            humanityTier: true,
-            protocolReputationScore: true,
-          },
-        },
-      },
-      orderBy: { createdAt: "asc" },
-      take: 100,
-    }),
-    prisma.domainSponsor.findFirst({
-      where: {
-        verified: true,
-        OR: [{ domainId: domain.id }, { hostname: apex }],
-      },
-    }),
-  ]);
-
-  const protocolComments = rawProtocolComments.filter((c) =>
-    targetUrlMatchesHost(c.targetId, apex)
-  );
-  const tree = buildUnifiedDomainCommentTree(rows, protocolComments);
-
-  const parentId =
-    replyId &&
-    (rows.some((r) => r.id === replyId) ||
-      protocolComments.some((c) => c.id === replyId))
-      ? replyId
-      : null;
+  const apex = stripWww(domain.hostname);
+  const { rows, protocolComments, sponsor, tree, parentId } =
+    await loadDomainThreadData(domain.id, domain.hostname, {
+      pageUrl,
+      replyId,
+    });
 
   return (
     <AppShell wide>

@@ -1,6 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { getAuthedDbUser } from "@/lib/auth-user";
+import { parseJsonObject } from "@/lib/api-helpers";
+import { decodeHostnameParam } from "@/lib/hostname";
+import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 import {
   normalizeSponsorApex,
   sanitizeSponsorProfileInput,
@@ -13,7 +16,8 @@ export async function GET(
   context: { params: Promise<{ hostname: string }> }
 ) {
   const { hostname: raw } = await context.params;
-  const apex = normalizeSponsorApex(decodeURIComponent(raw));
+  const decoded = decodeHostnameParam(raw);
+  const apex = decoded ? normalizeSponsorApex(decoded) : null;
   if (!apex) {
     return NextResponse.json({ error: "Invalid hostname." }, { status: 400 });
   }
@@ -50,13 +54,19 @@ export async function PATCH(
   req: NextRequest,
   context: { params: Promise<{ hostname: string }> }
 ) {
+  const rl = await checkRateLimit(`sponsors:patch:${getClientIp(req)}`, 20, 60);
+  if (!rl.allowed) {
+    return rateLimitResponse(rl.retryAfterSeconds);
+  }
+
   const user = await getAuthedDbUser(req.headers.get("authorization"));
   if (!user) {
     return NextResponse.json({ error: "Sign in required." }, { status: 401 });
   }
 
   const { hostname: raw } = await context.params;
-  const apex = normalizeSponsorApex(decodeURIComponent(raw));
+  const decoded = decodeHostnameParam(raw);
+  const apex = decoded ? normalizeSponsorApex(decoded) : null;
   if (!apex) {
     return NextResponse.json({ error: "Invalid hostname." }, { status: 400 });
   }
@@ -79,14 +89,12 @@ export async function PATCH(
     );
   }
 
-  let body: Record<string, unknown> = {};
-  try {
-    body = (await req.json()) as Record<string, unknown>;
-  } catch {
+  const body = await parseJsonObject(req);
+  if (!body) {
     return NextResponse.json({ error: "Invalid JSON body." }, { status: 400 });
   }
 
-  const clean = sanitizeSponsorProfileInput(body);
+  const clean = sanitizeSponsorProfileInput(body, existing);
   if (!clean.ok) {
     return NextResponse.json({ error: clean.error }, { status: 400 });
   }

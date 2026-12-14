@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { getAuthedDbUser } from "@/lib/auth-user";
 import { formatTxtRecordValue, getTxtRecordHosts } from "@/lib/domain-sponsor";
+import { stripWww } from "@/lib/hostname";
 
 export const dynamic = "force-dynamic";
 
@@ -70,7 +71,7 @@ export async function GET(req: NextRequest) {
     { balanceMicroUsdc: bigint; dailyPayoutMicroUsdc: bigint }
   >();
   for (const p of pools) {
-    const apex = p.topicKey.toLowerCase().replace(/^www\./, "");
+    const apex = stripWww(p.topicKey);
     const bal = p.solanaBalanceMicroUsdc + p.ethBalanceMicroUsdc;
     const daily = (bal * BigInt(p.dailyDistributionBps)) / BigInt(10000);
     const prev = poolByApex.get(apex);

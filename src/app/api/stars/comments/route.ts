@@ -1,13 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { getAuthedDbUser } from "@/lib/auth-user";
-import { buildCommentTree } from "@/lib/comments";
+import {
+  commentScopeData,
+  fetchScopedComments,
+  parseCommentPostRequest,
+  verifyParentInScope,
+} from "@/lib/api-helpers";
 import { ensureStarObjectByOid } from "@/lib/star-object";
-import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 
 export const dynamic = "force-dynamic";
-
-const MAX_BODY = 8000;
 
 export async function GET(req: NextRequest) {
   const oid = (req.nextUrl.searchParams.get("oid") ?? "").trim();
@@ -18,18 +19,7 @@ export async function GET(req: NextRequest) {
   if (!star) {
     return NextResponse.json({ star: null, comments: [] });
   }
-  const rows = await prisma.comment.findMany({
-    where: {
-      starObjectId: star.id,
-      domainId: null,
-      mapPlaceId: null,
-      kalshiMarketId: null,
-      chainTransactionId: null,
-    },
-    include: { user: { select: { id: true, username: true, karma: true } } },
-    orderBy: { createdAt: "asc" },
-    take: 500,
-  });
+  const { tree } = await fetchScopedComments("starObjectId", star.id);
   return NextResponse.json({
     star: {
       id: star.id,
@@ -39,82 +29,49 @@ export async function GET(req: NextRequest) {
       decDeg: star.decDeg,
       otype: star.otype,
     },
-    comments: buildCommentTree(rows),
+    comments: tree,
   });
 }
 
 export async function POST(req: NextRequest) {
-  const rl = await checkRateLimit(`stars:comments:post:${getClientIp(req)}`, 30, 60);
-  if (!rl.allowed) {
-    return rateLimitResponse(rl.retryAfterSeconds);
+  const parsedReq = await parseCommentPostRequest(req, {
+    rateLimitPrefix: "stars:comments:post",
+    limit: 30,
+    windowSec: 60,
+  });
+  if (!parsedReq.ok) {
+    return parsedReq.response;
   }
+  const { user: authedUser, payload, body: text, parentId } = parsedReq;
 
-  const authedUser = await getAuthedDbUser(req.headers.get("authorization"));
-  if (!authedUser) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  }
-
-  let body: unknown;
-  try {
-    body = await req.json();
-  } catch {
-    return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
-  }
-  if (typeof body !== "object" || body === null) {
-    return NextResponse.json({ error: "Invalid body" }, { status: 400 });
-  }
-  const b = body as {
-    oid?: unknown;
-    body?: unknown;
-    parentId?: unknown;
-  };
-  const oid = typeof b.oid === "string" ? b.oid.trim() : "";
-  if (!oid) {
+  const oid = typeof payload.oid === "string" ? payload.oid.trim() : "";
+  if (!oid || oid.length > 128) {
     return NextResponse.json({ error: "oid required" }, { status: 400 });
   }
-  if (typeof b.body !== "string") {
-    return NextResponse.json({ error: "Expected body string" }, { status: 400 });
-  }
-  const text = b.body.trim();
-  const parentIdRaw = b.parentId;
-  const parentId =
-    typeof parentIdRaw === "string" && parentIdRaw.length > 0 ? parentIdRaw : null;
 
-  if (text.length === 0 || text.length > MAX_BODY) {
+  let star;
+  try {
+    star = await ensureStarObjectByOid(oid);
+  } catch {
     return NextResponse.json(
-      { error: `Body must be 1–${MAX_BODY} characters` },
-      { status: 400 }
+      { error: "SIMBAD astronomical catalog temporarily unavailable" },
+      { status: 502 }
     );
   }
-
-  const star = await ensureStarObjectByOid(oid);
   if (!star) {
     return NextResponse.json({ error: "Object not found" }, { status: 404 });
   }
 
   if (parentId) {
-    const parent = await prisma.comment.findFirst({
-      where: {
-        id: parentId,
-        starObjectId: star.id,
-        domainId: null,
-        mapPlaceId: null,
-        kalshiMarketId: null,
-        chainTransactionId: null,
-      },
-    });
-    if (!parent) {
+    const validParent = await verifyParentInScope("starObjectId", star.id, parentId);
+    if (!validParent) {
       return NextResponse.json({ error: "Parent comment not found" }, { status: 400 });
     }
   }
 
   const comment = await prisma.comment.create({
     data: {
-      starObjectId: star.id,
-      domainId: null,
-      mapPlaceId: null,
-      kalshiMarketId: null,
-      chainTransactionId: null,
+      ...commentScopeData("starObjectId", star.id),
       userId: authedUser.id,
       parentId,
       body: text,

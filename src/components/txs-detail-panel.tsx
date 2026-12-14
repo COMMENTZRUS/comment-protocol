@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { SOLANA_MAINNET_CHAIN_ID } from "@/lib/evm-chains";
+import { shortAddr } from "@/lib/format";
 
 type TxDetail = {
   chainId: number;
@@ -16,11 +17,6 @@ type TxDetail = {
   explorerUrl: string | null;
   vm?: "evm" | "solana";
 };
-
-function shortAddr(a: string): string {
-  if (!a || a.length < 12) return a;
-  return `${a.slice(0, 8)}…${a.slice(-6)}`;
-}
 
 export function TxsDetailPanel({
   chainId,
@@ -94,7 +90,7 @@ export function TxsDetailPanel({
   const dest = data.isContractCreation
     ? "Contract creation"
     : data.to
-      ? shortAddr(data.to)
+      ? shortAddr(data.to, 8, 6, 11)
       : "—";
 
   return (

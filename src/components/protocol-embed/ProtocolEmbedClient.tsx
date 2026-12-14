@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { CommentTrustBadge } from "@/components/protocol-embed/CommentTrustBadge";
 import { EmbedHeightReporter } from "@/components/embed-height-reporter";
+import { formatCompactRelative } from "@/lib/relative-time";
 
 type ProtocolCommentNode = {
   id: string;
@@ -18,14 +19,6 @@ type ProtocolCommentNode = {
   createdAt: string;
   replies: ProtocolCommentNode[];
 };
-
-function timeSince(iso: string): string {
-  const seconds = Math.floor((Date.now() - new Date(iso).getTime()) / 1000);
-  if (seconds < 60) return `${seconds}s`;
-  if (seconds < 3600) return `${Math.floor(seconds / 60)}m`;
-  if (seconds < 86400) return `${Math.floor(seconds / 3600)}h`;
-  return `${Math.floor(seconds / 86400)}d`;
-}
 
 function CommentRow({
   node,
@@ -47,7 +40,7 @@ function CommentRow({
         }}
       >
         <strong style={{ color: dark ? "#fafafa" : "#000" }}>{author}</strong> ·{" "}
-        {timeSince(node.createdAt)} · {node.score} pts
+        {formatCompactRelative(node.createdAt)} · {node.score} pts
         <CommentTrustBadge
           commitmentStatus={node.commitmentStatus}
           verifiedOnChain={node.verifiedOnChain}

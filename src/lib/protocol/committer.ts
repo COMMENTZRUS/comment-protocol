@@ -176,10 +176,15 @@ async function commitAppBatch(rows: PendingComment[]): Promise<CommitBatchResult
         skipPreflight: false,
         preflightCommitment: "confirmed",
       });
-      await connection.confirmTransaction(
+      const conf = await connection.confirmTransaction(
         { signature: sig, blockhash, lastValidBlockHeight },
         "confirmed",
       );
+      if (conf.value.err) {
+        throw new Error(
+          `Solana memo commit failed on-chain (${sig}): ${JSON.stringify(conf.value.err)}`,
+        );
+      }
     }
 
     const slot = await connection.getSlot("confirmed");

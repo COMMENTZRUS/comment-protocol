@@ -13,6 +13,22 @@ import { PrivyConfigPlaceholder } from "@/components/privy-config-placeholder";
 import { getPrivyStatus, PRIVY_SERVER_SECRET_MISSING } from "@/lib/privy-status-client";
 import { normalizeHostnameInput } from "@/lib/hostname";
 import {
+  CANONICAL_ETH_USDC_CONTRACT,
+  CANONICAL_SOLANA_USDC_MINT,
+  parseUsdcToMicro,
+} from "@/lib/format";
+import {
+  MIN_DOMAIN_MINT_MICRO_USDC,
+  splitDomainMintUsdc,
+} from "@/lib/domain-mint-payment";
+import {
+  encodeErc20Transfer,
+  ensureEvmChainAndSend,
+  getInjectedEvmProvider,
+  getInjectedSolanaProvider,
+} from "@/lib/wallet-usdc";
+import { useCopyFeedback } from "@/lib/clipboard";
+import {
   getBrowserSolanaRpcUrl,
   waitForSolanaTxStatus,
 } from "@/lib/solana-client-rpc";
@@ -20,10 +36,6 @@ import type { PayoutChain } from "@/lib/prize-pools/config";
 
 const PENDING_MINT_STORAGE_KEY = "cp_pending_domain_usdc_mint_v1";
 const DEFAULT_MINT_AMOUNT_STR = "100";
-const MIN_MINT_MICRO_USDC = BigInt(10_000); // $0.01 USDC
-const POOL_SEED_BPS = BigInt(9650); // 96.5% -> prize pool reserve, 3.5% -> protocol revenue
-const CANONICAL_SOLANA_USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
-const CANONICAL_ETH_USDC_CONTRACT = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
 
 type MintConfig = {
   mintUsdc: number;
@@ -36,18 +48,8 @@ type MintConfig = {
   ethChainId: number;
 };
 
-/** Exact string-based USDC -> micro-USDC (6 decimals) parser with zero float drift. */
-function parseUsdcAmountToMicro(raw: string): bigint | null {
-  const cleaned = raw.trim().replace(/[$,\s]/g, "");
-  if (!/^\d+(\.\d{1,6})?$/.test(cleaned)) return null;
-  const [whole, frac = ""] = cleaned.split(".");
-  const padded = frac.padEnd(6, "0");
-  try {
-    const micro = BigInt(whole) * BigInt(1_000_000) + BigInt(padded);
-    return micro >= MIN_MINT_MICRO_USDC ? micro : null;
-  } catch {
-    return null;
-  }
+function parseMintAmountMicro(raw: string): bigint | null {
+  return parseUsdcToMicro(raw, { minMicro: MIN_DOMAIN_MINT_MICRO_USDC });
 }
 
 function formatButtonUsdc(raw: string): string {
@@ -78,15 +80,15 @@ function buildSolanaDomainMintTx(
 
   const tx = new Transaction();
   if (feeAddr && feeAddr !== cfg.solanaTreasury) {
-    const poolSeedMicro = (totalMicroUsdc * POOL_SEED_BPS) / BigInt(10000);
-    const feeMicro = totalMicroUsdc - poolSeedMicro;
+    const { poolSeedMicroUsdc, protocolFeeMicroUsdc } =
+      splitDomainMintUsdc(totalMicroUsdc);
     const feePk = new PublicKey(feeAddr);
     const feeAta = getAssociatedTokenAddressSync(mintPk, feePk, true);
     tx.add(
       createAssociatedTokenAccountIdempotentInstruction(fromPk, reserveAta, reservePk, mintPk),
-      createTransferInstruction(fromAta, reserveAta, fromPk, poolSeedMicro),
+      createTransferInstruction(fromAta, reserveAta, fromPk, poolSeedMicroUsdc),
       createAssociatedTokenAccountIdempotentInstruction(fromPk, feeAta, feePk, mintPk),
-      createTransferInstruction(fromAta, feeAta, fromPk, feeMicro)
+      createTransferInstruction(fromAta, feeAta, fromPk, protocolFeeMicroUsdc)
     );
   } else {
     tx.add(
@@ -103,26 +105,6 @@ type PendingMint = {
   paymentChain: PayoutChain;
   createdAt: number;
 };
-
-type SolanaProvider = {
-  publicKey?: PublicKey;
-  isConnected?: boolean;
-  connect: (opts?: { onlyIfTrusted?: boolean }) => Promise<{ publicKey: PublicKey }>;
-  signAndSendTransaction: (
-    tx: Transaction,
-    options?: { skipPreflight?: boolean }
-  ) => Promise<{ signature: string } | string>;
-};
-
-function encodeErc20Transfer(toAddress: string, amountMicro: bigint): `0x${string}` {
-  const cleanAddr = toAddress.trim().toLowerCase();
-  if (!/^0x[0-9a-f]{40}$/.test(cleanAddr)) {
-    throw new Error("Invalid Ethereum treasury address.");
-  }
-  const toPadded = cleanAddr.slice(2).padStart(64, "0");
-  const amtHex = amountMicro.toString(16).padStart(64, "0");
-  return `0xa9059cbb${toPadded}${amtHex}` as `0x${string}`;
-}
 
 function loadPendingMint(): PendingMint | null {
   if (typeof window === "undefined") return null;
@@ -192,7 +174,7 @@ export function AddDomainForm() {
 
   // Saved in-progress / paid tx for safe zero-cost retry
   const [pendingMint, setPendingMint] = useState<PendingMint | null>(null);
-  const [copiedSig, setCopiedSig] = useState(false);
+  const { copiedKey, copyText } = useCopyFeedback(1800);
 
   // Optional manual tx hash verification drawer
   const [showManualSig, setShowManualSig] = useState(false);
@@ -322,11 +304,7 @@ export function AddDomainForm() {
         const connection = new Connection(getBrowserSolanaRpcUrl(), "confirmed");
         const mintPk = new PublicKey(CANONICAL_SOLANA_USDC_MINT);
 
-        const win = window as Window & {
-          phantom?: { solana?: SolanaProvider };
-          solana?: SolanaProvider;
-        };
-        const injectedSol = win.phantom?.solana ?? win.solana ?? null;
+        const injectedSol = getInjectedSolanaProvider();
 
         let signature: string;
         if (sendPrivySolanaTransaction && solanaWalletAddress && isExternalSolanaWallet) {
@@ -342,14 +320,15 @@ export function AddDomainForm() {
           const connected = injectedSol.publicKey
             ? { publicKey: injectedSol.publicKey }
             : await injectedSol.connect();
-          const fromPk = connected.publicKey;
+          const pkStr =
+            connected.publicKey?.toBase58() ?? injectedSol.publicKey?.toBase58();
+          if (!pkStr) throw new Error("Could not read Solana wallet address.");
+          const fromPk = new PublicKey(pkStr);
           const tx = buildSolanaDomainMintTx(fromPk, mintPk, cfg, amountMicroUsdc);
           const { blockhash } = await connection.getLatestBlockhash("confirmed");
           tx.recentBlockhash = blockhash;
           tx.feePayer = fromPk;
-          const sent = await injectedSol.signAndSendTransaction(tx, {
-            skipPreflight: false,
-          });
+          const sent = await injectedSol.signAndSendTransaction(tx);
           signature = typeof sent === "string" ? sent : sent.signature;
         } else if (sendPrivySolanaTransaction && solanaWalletAddress) {
           setStatusMsg(`1/3 Approve $${displayAmount} USDC transfer in your Privy Solana wallet…`);
@@ -392,7 +371,6 @@ export function AddDomainForm() {
 
         const callData = encodeErc20Transfer(cfg.ethTreasury, amountMicroUsdc);
         const targetChainId = cfg.ethChainId || 1;
-        const targetChainHex = `0x${targetChainId.toString(16)}`;
 
         setStatusMsg(`1/3 Approve $${displayAmount} USDC transfer in your Ethereum wallet…`);
         let txHash: string;
@@ -403,13 +381,7 @@ export function AddDomainForm() {
             chainId: targetChainId,
           });
         } else {
-          const ethProvider = (
-            window as unknown as {
-              ethereum?: {
-                request: (args: { method: string; params?: unknown[] }) => Promise<unknown>;
-              };
-            }
-          ).ethereum;
+          const ethProvider = getInjectedEvmProvider();
           if (!ethProvider) {
             setMsg(
               `Connect an Ethereum wallet (Phantom ETH, MetaMask, or Privy) to pay $${displayAmount} USDC on Ethereum.`
@@ -422,39 +394,12 @@ export function AddDomainForm() {
           const from = accounts?.[0];
           if (!from) throw new Error("No Ethereum account connected.");
 
-          const currentChain = String(
-            (await ethProvider.request({ method: "eth_chainId" })) ?? ""
-          ).toLowerCase();
-          if (currentChain !== targetChainHex) {
-            try {
-              await ethProvider.request({
-                method: "wallet_switchEthereumChain",
-                params: [{ chainId: targetChainHex }],
-              });
-            } catch {
-              throw new Error(
-                `Please switch your Ethereum wallet to chain ${targetChainHex} before sending $${displayAmount} USDC.`
-              );
-            }
-            const verifiedChain = String(
-              (await ethProvider.request({ method: "eth_chainId" })) ?? ""
-            ).toLowerCase();
-            if (verifiedChain !== targetChainHex) {
-              throw new Error(`Wallet must be on Ethereum chain ${targetChainHex}.`);
-            }
-          }
-
-          txHash = (await ethProvider.request({
-            method: "eth_sendTransaction",
-            params: [
-              {
-                from,
-                to: CANONICAL_ETH_USDC_CONTRACT,
-                data: callData,
-                value: "0x0",
-              },
-            ],
-          })) as string;
+          txHash = await ensureEvmChainAndSend(ethProvider, {
+            targetChainId,
+            from,
+            to: CANONICAL_ETH_USDC_CONTRACT,
+            data: callData,
+          });
         }
 
         const normalizedHash = txHash.trim().toLowerCase();
@@ -550,7 +495,7 @@ export function AddDomainForm() {
         return;
       }
 
-      const amountMicroUsdc = parseUsdcAmountToMicro(amountInput);
+      const amountMicroUsdc = parseMintAmountMicro(amountInput);
       if (!amountMicroUsdc) {
         setMsg("Enter a valid USDC amount (minimum $0.01).");
         return;
@@ -704,7 +649,7 @@ export function AddDomainForm() {
             disabled={
               pending ||
               !ready ||
-              (authenticated && (!host.trim() || !parseUsdcAmountToMicro(amountInput)))
+              (authenticated && (!host.trim() || !parseMintAmountMicro(amountInput)))
             }
             className="cta cta-inline whitespace-nowrap disabled:cursor-not-allowed disabled:opacity-50"
           >
@@ -734,14 +679,10 @@ export function AddDomainForm() {
               </span>
               <button
                 type="button"
-                onClick={() => {
-                  void navigator.clipboard?.writeText(pendingMint.paymentSignature);
-                  setCopiedSig(true);
-                  setTimeout(() => setCopiedSig(false), 1800);
-                }}
+                onClick={() => void copyText("pendingSig", pendingMint.paymentSignature)}
                 className="cursor-pointer rounded border border-zinc-400 bg-white px-2 py-0.5 text-[10px] font-bold hover:bg-zinc-100"
               >
-                {copiedSig ? "Copied" : "Copy"}
+                {copiedKey === "pendingSig" ? "Copied" : "Copy"}
               </button>
               {explorerUrl && (
                 <a

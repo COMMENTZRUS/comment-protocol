@@ -5,16 +5,13 @@ import {
   signExtensionSessionToken,
 } from "@/lib/extension-session";
 import { isValidSolanaPubkey } from "@/lib/protocol/signature";
-import { v1CorsHeaders, withV1Cors } from "@/lib/protocol/cors";
+import { v1CorsHeaders, v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 
 export const dynamic = "force-dynamic";
 
 export async function OPTIONS(req: NextRequest) {
-  return new NextResponse(null, {
-    status: 204,
-    headers: v1CorsHeaders(req.headers.get("origin")),
-  });
+  return v1CorsPreflight(req);
 }
 
 export async function POST(req: NextRequest) {

@@ -7,6 +7,7 @@ import { NavPills } from "@/components/nav-pills";
 import { getUserPublicProfile } from "@/lib/user-comment-history";
 import { isValidUsername, normalizeUsername } from "@/lib/username";
 import { formatShortRelative } from "@/lib/relative-time";
+import { formatMicroUsdc } from "@/lib/format";
 
 export const dynamic = "force-dynamic";
 
@@ -46,18 +47,7 @@ export default async function UserProfilePage({ params }: PageProps) {
             <p className="text-2xl font-extrabold text-zinc-900">{profile.username}</p>
             {BigInt(profile.reputationMicroUsdc || "0") > BigInt(0) ? (
               <span className="rounded-full border border-blue-700 bg-blue-50 px-2 py-0.5 font-mono text-xs font-bold text-blue-800">
-                $
-                {(
-                  BigInt(profile.reputationMicroUsdc) / BigInt(1000000)
-                ).toLocaleString("en-US")}
-                .
-                {(
-                  (BigInt(profile.reputationMicroUsdc) % BigInt(1000000)) /
-                  BigInt(10000)
-                )
-                  .toString()
-                  .padStart(2, "0")}{" "}
-                Rep
+                {formatMicroUsdc(profile.reputationMicroUsdc)} Rep
               </span>
             ) : null}
           </div>

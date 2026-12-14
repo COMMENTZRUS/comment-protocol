@@ -2,6 +2,7 @@
 
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
+import { dollarsToCentsLabel } from "@/lib/kalshi-public";
 
 type MarketHit = {
   ticker: string;
@@ -13,13 +14,6 @@ type MarketHit = {
   yes_ask_dollars?: string;
   last_price_dollars?: string;
 };
-
-function centsish(d: string | undefined): string {
-  if (d == null || d === "") return "—";
-  const n = Number.parseFloat(d);
-  if (!Number.isFinite(n)) return d;
-  return `${Math.round(n * 100)}¢`;
-}
 
 export function MarketsSearch() {
   const router = useRouter();
@@ -95,8 +89,8 @@ export function MarketsSearch() {
                   {h.ticker}
                 </div>
                 <div className="mt-1 text-[11px] text-zinc-600">
-                  Yes bid/ask {centsish(h.yes_bid_dollars)} /{" "}
-                  {centsish(h.yes_ask_dollars)} · last {centsish(h.last_price_dollars)}
+                  Yes bid/ask {dollarsToCentsLabel(h.yes_bid_dollars)} /{" "}
+                  {dollarsToCentsLabel(h.yes_ask_dollars)} · last {dollarsToCentsLabel(h.last_price_dollars)}
                 </div>
               </button>
             </li>

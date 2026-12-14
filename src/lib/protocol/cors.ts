@@ -1,3 +1,5 @@
+import { NextResponse } from "next/server";
+
 const PROD_ORIGINS = [
   "https://topnews.network",
   "https://www.topnews.network",
@@ -71,4 +73,11 @@ export function withV1Cors<T extends Response>(res: T, requestOrigin: string | n
     res.headers.set(key, value);
   }
   return res;
+}
+
+export function v1CorsPreflight(req: Request): NextResponse {
+  return new NextResponse(null, {
+    status: 204,
+    headers: v1CorsHeaders(req.headers.get("origin")),
+  });
 }

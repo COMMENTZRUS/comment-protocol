@@ -1,7 +1,8 @@
 import { PublicKey } from "@solana/web3.js";
 import { getAssociatedTokenAddressSync } from "@solana/spl-token";
-import { getSolanaRpcUrl } from "@/lib/solana-json-rpc";
+import { jsonRpcPost, solanaRpc } from "@/lib/solana-json-rpc";
 import { getEvmRpcUrl } from "@/lib/evm-chains";
+import { isValidSolanaSignature } from "@/lib/protocol/tips";
 import {
   ETH_PRIZE_CHAIN_ID,
   ETH_USDC_ADDRESS,
@@ -10,8 +11,6 @@ import {
 
 const ERC20_TRANSFER_TOPIC =
   "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
-
-type JsonRpcResponse<T> = { result?: T; error?: { message?: string } };
 
 type TokenBalanceEntry = {
   accountIndex: number;
@@ -45,20 +44,6 @@ export type VerifiedDeposit =
       error: string;
     };
 
-async function jsonRpc<T>(url: string, method: string, params: unknown[]): Promise<T> {
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-    cache: "no-store",
-    signal: AbortSignal.timeout(12_000),
-  });
-  if (!res.ok) throw new Error(`RPC HTTP ${res.status}`);
-  const body = (await res.json()) as JsonRpcResponse<T>;
-  if (body.error) throw new Error(body.error.message ?? "RPC error");
-  return body.result as T;
-}
-
 function getAccountKey(keys: Array<string | { pubkey?: string }> | undefined, idx: number): string | null {
   if (!keys || idx < 0 || idx >= keys.length) return null;
   const entry = keys[idx];
@@ -77,7 +62,7 @@ export async function verifySolanaUsdcDeposit(params: {
   usdcMint?: string;
 }): Promise<VerifiedDeposit> {
   const sig = params.txSignature.trim();
-  if (!/^[1-9A-HJ-NP-Za-km-z]{64,100}$/.test(sig)) {
+  if (!isValidSolanaSignature(sig)) {
     return { ok: false, error: "Invalid Solana transaction signature format." };
   }
 
@@ -97,14 +82,18 @@ export async function verifySolanaUsdcDeposit(params: {
 
   let tx: SolanaTxResult | null;
   try {
-    tx = await jsonRpc<SolanaTxResult | null>(getSolanaRpcUrl(), "getTransaction", [
-      sig,
-      {
-        encoding: "jsonParsed",
-        commitment: "confirmed",
-        maxSupportedTransactionVersion: 0,
-      },
-    ]);
+    tx = await solanaRpc<SolanaTxResult | null>(
+      "getTransaction",
+      [
+        sig,
+        {
+          encoding: "jsonParsed",
+          commitment: "confirmed",
+          maxSupportedTransactionVersion: 0,
+        },
+      ],
+      12_000,
+    );
   } catch (err) {
     return {
       ok: false,
@@ -202,10 +191,11 @@ export async function verifyEthUsdcDeposit(params: {
 
   let receipt: EthReceipt | null;
   try {
-    receipt = await jsonRpc<EthReceipt | null>(
+    receipt = await jsonRpcPost<EthReceipt | null>(
       getEvmRpcUrl(chainId),
       "eth_getTransactionReceipt",
-      [hash]
+      [hash],
+      12_000,
     );
   } catch (err) {
     return {

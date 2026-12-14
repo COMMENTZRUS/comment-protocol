@@ -2,11 +2,17 @@ import { NextRequest, NextResponse } from "next/server";
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { getAuthedDbUser } from "@/lib/auth-user";
+import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 
 export async function POST(
   req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
+  const rl = await checkRateLimit(`memes:vote:${getClientIp(req)}`, 60, 60);
+  if (!rl.allowed) {
+    return rateLimitResponse(rl.retryAfterSeconds);
+  }
+
   const authedUser = await getAuthedDbUser(req.headers.get("authorization"));
   if (!authedUser) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
@@ -44,15 +50,20 @@ export async function POST(
     });
     return NextResponse.json({ score: result.score }, { status: 200 });
   } catch (err) {
-    if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
-      const current = await prisma.meme.findUnique({
-        where: { id },
-        select: { score: true },
-      });
-      return NextResponse.json(
-        { error: "Already voted", score: current?.score ?? 1 },
-        { status: 409 }
-      );
+    if (err instanceof Prisma.PrismaClientKnownRequestError) {
+      if (err.code === "P2002") {
+        const current = await prisma.meme.findUnique({
+          where: { id },
+          select: { score: true },
+        });
+        return NextResponse.json(
+          { error: "Already voted", score: current?.score ?? 1 },
+          { status: 409 }
+        );
+      }
+      if (err.code === "P2003" || err.code === "P2025") {
+        return NextResponse.json({ error: "Meme not found" }, { status: 404 });
+      }
     }
     return NextResponse.json({ error: "Vote failed" }, { status: 500 });
   }

@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { getAuthedDbUser } from "@/lib/auth-user";
 import { prisma } from "@/lib/prisma";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
-import { withV1Cors, v1CorsHeaders } from "@/lib/protocol/cors";
+import { v1CorsHeaders, v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
 import {
   BridgeMappingConflictError,
   bridgeTargetId,
@@ -28,10 +28,7 @@ function isValidBlueskyPostUri(raw: string): boolean {
 }
 
 export async function OPTIONS(req: NextRequest) {
-  return new NextResponse(null, {
-    status: 204,
-    headers: v1CorsHeaders(req.headers.get("origin")),
-  });
+  return v1CorsPreflight(req);
 }
 
 /** Map Bluesky post → protocol target; persists mapping for integrators. */

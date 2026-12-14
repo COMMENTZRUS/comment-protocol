@@ -1,4 +1,9 @@
 import { prisma } from "@/lib/prisma";
+import {
+  apexHostCandidates,
+  stripWww,
+  targetUrlMatchesHost,
+} from "@/lib/hostname";
 import type { PayoutChain, PrizePoolTopicType } from "./config";
 
 export type RankedCommenter = {
@@ -124,28 +129,11 @@ export async function getTopCommentersForPool(
     }
   }
 
-function extractNormalizedHostFromUrl(raw: string): string | null {
-  try {
-    const u = new URL(raw);
-    if (u.protocol !== "http:" && u.protocol !== "https:") return null;
-    return u.hostname.toLowerCase().replace(/^www\./, "");
-  } catch {
-    return null;
-  }
-}
-
-function hostMatchesDomain(candidateHost: string, domainHost: string): boolean {
-  const normCandidate = candidateHost.toLowerCase().replace(/^www\./, "");
-  const normDomain = domainHost.toLowerCase().replace(/^www\./, "");
-  return (
-    normCandidate === normDomain || normCandidate.endsWith(`.${normDomain}`)
-  );
-}
-
   // Also include ProtocolComment entries (including Chrome/Brave/Firefox browser
   // extension comments posted with targetType="url" on any page of this domain!)
   if (topicType === "topic" || topicType === "domain") {
-    const normDomain = topicKey.toLowerCase().replace(/^www\./, "");
+    const normDomain = stripWww(topicKey);
+    const domainCandidates = apexHostCandidates(normDomain);
     const protoComments = await prisma.protocolComment.findMany({
       where:
         topicType === "topic"
@@ -158,8 +146,7 @@ function hostMatchesDomain(candidateHost: string, domainHost: string): boolean {
               hidden: false,
               ...(createdAtFilter ? { createdAt: createdAtFilter } : {}),
               OR: [
-                { targetType: "domain", targetId: normDomain },
-                { targetType: "domain", targetId: `www.${normDomain}` },
+                { targetType: "domain", targetId: { in: domainCandidates } },
                 {
                   targetType: "url",
                   targetId: { contains: normDomain, mode: "insensitive" },
@@ -220,11 +207,12 @@ function hostMatchesDomain(candidateHost: string, domainHost: string): boolean {
 
     for (const pc of protoComments) {
       if (pc.score <= 0) continue;
-      if (topicType === "domain" && pc.targetType === "url") {
-        const parsedHost = extractNormalizedHostFromUrl(pc.targetId);
-        if (!parsedHost || !hostMatchesDomain(parsedHost, normDomain)) {
-          continue;
-        }
+      if (
+        topicType === "domain" &&
+        pc.targetType === "url" &&
+        !targetUrlMatchesHost(pc.targetId, normDomain)
+      ) {
+        continue;
       }
       const resolvedUser = pc.user ?? walletUserMap.get(pc.authorWallet) ?? null;
       if (!resolvedUser) continue;

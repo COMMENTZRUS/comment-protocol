@@ -1,16 +1,16 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { getAuthedDbUser } from "@/lib/auth-user";
+import { parseJsonObject } from "@/lib/api-helpers";
+import { isValidEthAddress } from "@/lib/format";
+import { hnFrontpageRank } from "@/lib/hn-rank";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 
 export const dynamic = "force-dynamic";
 
 const MAX_TITLE = 140;
 const MAX_IMAGE_URL = 2048;
-const ETH_ADDRESS_RE = /^0x[a-fA-F0-9]{40}$/;
 const ADMIN_PRIVY_DID = "system:memes-admin";
-const HN_GRAVITY = 1.8;
-const HN_TIME_OFFSET_HOURS = 2;
 
 const SEEDED_MEMES: Array<{ title: string; imageUrl: string }> = [
   { title: "Comment Protocol Chaos", imageUrl: "/memes/meme-1.jpg" },
@@ -73,24 +73,19 @@ async function ensureSeedMemesOnce(): Promise<string> {
   return seedCheckPromise;
 }
 
-function hnRank(score: number, createdAt: Date, nowMs: number): number {
-  const ageHours = Math.max(0, (nowMs - createdAt.getTime()) / 3_600_000);
-  const points = Math.max(1, score);
-  return (points - 1) / Math.pow(ageHours + HN_TIME_OFFSET_HOURS, HN_GRAVITY);
-}
-
 export async function GET() {
-  const adminId = await ensureSeedMemesOnce();
+  await ensureSeedMemesOnce();
 
-  const seededTitles = SEEDED_MEMES.map((entry) => entry.title);
   const memes = await prisma.meme.findMany({
-    where: { userId: adminId, title: { in: seededTitles } },
     include: { user: { select: { id: true, username: true } } },
-    take: 50,
+    orderBy: [{ score: "desc" }, { createdAt: "desc" }],
+    take: 100,
   });
-  const nowMs = Date.now();
+  const now = new Date();
   const rankedMemes = [...memes].sort(
-    (a, b) => hnRank(b.score, b.createdAt, nowMs) - hnRank(a.score, a.createdAt, nowMs)
+    (a, b) =>
+      hnFrontpageRank(b.score, b.createdAt, now) -
+      hnFrontpageRank(a.score, a.createdAt, now)
   );
 
   return NextResponse.json({
@@ -118,21 +113,10 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
-  let body: unknown;
-  try {
-    body = await req.json();
-  } catch {
+  const payload = await parseJsonObject(req);
+  if (!payload) {
     return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
   }
-  if (typeof body !== "object" || body === null) {
-    return NextResponse.json({ error: "Invalid body" }, { status: 400 });
-  }
-
-  const payload = body as {
-    title?: unknown;
-    imageUrl?: unknown;
-    authorWalletAddress?: unknown;
-  };
   if (typeof payload.title !== "string" || typeof payload.imageUrl !== "string") {
     return NextResponse.json(
       { error: "Expected { title: string, imageUrl: string }" },
@@ -178,7 +162,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "imageUrl must be http(s)" }, { status: 400 });
   }
 
-  if (authorWalletAddressRaw && !ETH_ADDRESS_RE.test(authorWalletAddressRaw)) {
+  if (authorWalletAddressRaw && !isValidEthAddress(authorWalletAddressRaw)) {
     return NextResponse.json(
       { error: "authorWalletAddress must be a valid EVM address" },
       { status: 400 }
@@ -186,21 +170,22 @@ export async function POST(req: NextRequest) {
   }
 
   let authorWalletAddress: string | null = null;
-  if (authedUser.walletAddress) {
+  if (authorWalletAddressRaw) {
     if (
-      authorWalletAddressRaw &&
-      authorWalletAddressRaw.toLowerCase() !== authedUser.walletAddress.toLowerCase()
+      !authedUser.ethWalletAddress ||
+      authorWalletAddressRaw.toLowerCase() !== authedUser.ethWalletAddress.toLowerCase()
     ) {
       return NextResponse.json(
-        { error: "authorWalletAddress does not match your linked wallet" },
+        { error: "authorWalletAddress does not match your linked Ethereum wallet" },
         { status: 403 }
       );
     }
-    authorWalletAddress = ETH_ADDRESS_RE.test(authedUser.walletAddress)
-      ? authedUser.walletAddress
-      : null;
-  } else {
-    authorWalletAddress = authorWalletAddressRaw || null;
+    authorWalletAddress = authedUser.ethWalletAddress;
+  } else if (
+    authedUser.ethWalletAddress &&
+    isValidEthAddress(authedUser.ethWalletAddress)
+  ) {
+    authorWalletAddress = authedUser.ethWalletAddress;
   }
 
   const meme = await prisma.meme.create({

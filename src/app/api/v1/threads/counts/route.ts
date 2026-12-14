@@ -1,14 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
-import { withV1Cors, v1CorsHeaders } from "@/lib/protocol/cors";
+import { v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
 import { getCommentCountsBatch } from "@/lib/protocol/service";
 
 const MAX_TARGET_HASHES = 100;
 
 export async function OPTIONS(req: NextRequest) {
-  return new NextResponse(null, {
-    status: 204,
-    headers: v1CorsHeaders(req.headers.get("origin")),
-  });
+  return v1CorsPreflight(req);
 }
 
 export async function POST(req: NextRequest) {

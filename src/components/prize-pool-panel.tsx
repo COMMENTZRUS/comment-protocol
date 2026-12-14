@@ -11,6 +11,17 @@ import {
 import { useAppAuth } from "@/components/app-auth-context";
 import type { PayoutChain, PrizePoolTopicType } from "@/lib/prize-pools/config";
 import {
+  formatMicroUsdc,
+  parseUsdcToMicro,
+  pctFromBps,
+} from "@/lib/format";
+import {
+  encodeErc20Transfer,
+  ensureEvmChainAndSend,
+  getInjectedEvmProvider,
+  getInjectedSolanaProvider,
+} from "@/lib/wallet-usdc";
+import {
   getBrowserSolanaRpcUrl,
   waitForSolanaTxStatus,
 } from "@/lib/solana-client-rpc";
@@ -92,65 +103,6 @@ type PoolApiResponse = {
   recentDonations: DonationRow[];
   me: MeRewards | null;
 };
-
-function fmtUsdc(microStr: string | bigint): string {
-  const raw = typeof microStr === "bigint" ? microStr : BigInt(microStr || "0");
-  const whole = raw / BigInt(1000000);
-  const frac = raw % BigInt(1000000);
-  const cents = frac / BigInt(10000);
-  if (whole === BigInt(0) && cents === BigInt(0) && frac > BigInt(0)) {
-    return `$0.${frac.toString().padStart(6, "0").replace(/0+$/, "")}`;
-  }
-  return `$${whole.toLocaleString("en-US")}.${cents.toString().padStart(2, "0")}`;
-}
-
-function parseUsdcMicro(input: string): bigint | null {
-  const clean = input.trim().replace(/[$,\s]/g, "");
-  if (!/^\d+(\.\d{1,6})?$/.test(clean)) return null;
-  const [whole, frac = ""] = clean.split(".");
-  try {
-    const v = BigInt(whole) * BigInt(1000000) + BigInt(frac.padEnd(6, "0"));
-    return v > BigInt(0) ? v : null;
-  } catch {
-    return null;
-  }
-}
-
-function encodeErc20Transfer(toAddress: string, amountMicroUsdc: bigint): string {
-  const selector = "a9059cbb";
-  const addrHex = toAddress.toLowerCase().replace(/^0x/, "").padStart(64, "0");
-  const amtHex = amountMicroUsdc.toString(16).padStart(64, "0");
-  return `0x${selector}${addrHex}${amtHex}`;
-}
-
-type InjectedSolanaProvider = {
-  isPhantom?: boolean;
-  publicKey?: { toBase58(): string; toBytes(): Uint8Array };
-  connect: () => Promise<{ publicKey?: { toBase58(): string } }>;
-  signAndSendTransaction: (
-    tx: Transaction
-  ) => Promise<{ signature: string } | string>;
-};
-
-type InjectedEthProvider = {
-  request: (args: { method: string; params?: unknown[] }) => Promise<unknown>;
-};
-
-function getInjectedSolana(): InjectedSolanaProvider | null {
-  if (typeof window === "undefined") return null;
-  const w = window as unknown as {
-    phantom?: { solana?: InjectedSolanaProvider };
-    solana?: InjectedSolanaProvider;
-    solflare?: InjectedSolanaProvider;
-  };
-  return w.phantom?.solana ?? w.solana ?? w.solflare ?? null;
-}
-
-function getInjectedEth(): InjectedEthProvider | null {
-  if (typeof window === "undefined") return null;
-  const w = window as unknown as { ethereum?: InjectedEthProvider };
-  return w.ethereum ?? null;
-}
 
 export function PrizePoolPanel({
   topicType,
@@ -259,7 +211,7 @@ export function PrizePoolPanel({
       throw new Error(j.error || `Verification failed (${res.status})`);
     }
     const credited = j.donation?.amountMicroUsdc
-      ? fmtUsdc(j.donation.amountMicroUsdc)
+      ? formatMicroUsdc(j.donation.amountMicroUsdc)
       : "USDC";
     setDonateMsg(`Verified on-chain! Added ${credited} (${chain === "solana" ? "USDC-SOL" : "USDC-ETH"}) to this prize pool.`);
     setManualTxHash("");
@@ -270,7 +222,7 @@ export function PrizePoolPanel({
     if (!data) return;
     setDonateErr(null);
     setDonateMsg(null);
-    const micro = parseUsdcMicro(donateAmount);
+    const micro = parseUsdcToMicro(donateAmount);
     if (!micro) {
       setDonateErr("Enter a valid USDC amount (up to 6 decimals).");
       return;
@@ -308,7 +260,7 @@ export function PrizePoolPanel({
           sig = await sendPrivySolanaTransaction(tx, connection);
         } else {
           // Fallback: direct injected Solana browser wallet
-          const provider = getInjectedSolana();
+          const provider = getInjectedSolanaProvider();
           if (!provider) {
             throw new Error(
               "Sign in with Privy (embedded Solana wallet) or connect Phantom/Solflare/Backpack. You can also send USDC-SOL to the address below and verify the tx signature."
@@ -350,7 +302,7 @@ export function PrizePoolPanel({
             "Ethereum USDC vault address is not configured yet (set NEXT_PUBLIC_ETH_PRIZE_TREASURY_ADDRESS)."
           );
         }
-        const calldata = encodeErc20Transfer(ethRecipient, micro) as `0x${string}`;
+        const calldata = encodeErc20Transfer(ethRecipient, micro);
         let txHash: string;
 
         if (sendPrivyEthTransaction && privyEthAddress) {
@@ -362,7 +314,7 @@ export function PrizePoolPanel({
           });
         } else {
           // Fallback: direct injected EVM wallet (MetaMask / Coinbase / Rainbow)
-          const eth = getInjectedEth();
+          const eth = getInjectedEvmProvider();
           if (!eth) {
             throw new Error(
               "Sign in with Privy (embedded Ethereum wallet) or connect MetaMask/Coinbase/Rainbow. You can also send USDC-ETH directly to the vault address below and verify the tx hash."
@@ -374,34 +326,37 @@ export function PrizePoolPanel({
           const from = accounts?.[0];
           if (!from) throw new Error("Could not connect Ethereum wallet.");
 
-          const targetChainHex = `0x${data.pool.ethChainId.toString(16)}`;
-          try {
-            await eth.request({
-              method: "wallet_switchEthereumChain",
-              params: [{ chainId: targetChainHex }],
-            });
-          } catch {
-            // User may already be on target chain or handle switch manually
-          }
-
-          txHash = (await eth.request({
-            method: "eth_sendTransaction",
-            params: [
-              {
-                from,
-                to: data.pool.ethUsdcAddress,
-                data: calldata,
-                value: "0x0",
-              },
-            ],
-          })) as string;
+          txHash = await ensureEvmChainAndSend(eth, {
+            targetChainId: data.pool.ethChainId,
+            from,
+            to: data.pool.ethUsdcAddress,
+            data: calldata,
+          });
         }
 
+        setManualTxHash(txHash);
         setDonateMsg(
           `Submitted Ethereum tx ${txHash.slice(0, 14)}… verifying on-chain receipt…`
         );
-        await new Promise((r) => setTimeout(r, 4000));
-        await verifyAndCreditTx("ethereum", txHash);
+        let lastVerifyErr: unknown = null;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          await new Promise((r) => setTimeout(r, attempt === 0 ? 4_000 : 5_000));
+          try {
+            await verifyAndCreditTx("ethereum", txHash);
+            lastVerifyErr = null;
+            break;
+          } catch (verifyErr) {
+            lastVerifyErr = verifyErr;
+            if (attempt < 2) {
+              setDonateMsg(
+                `Waiting for Ethereum confirmation (${attempt + 2}/3)… tx ${txHash.slice(0, 14)}…`
+              );
+            }
+          }
+        }
+        if (lastVerifyErr) {
+          throw lastVerifyErr;
+        }
       }
     } catch (err) {
       setDonateErr(err instanceof Error ? err.message : "Donation failed.");
@@ -468,9 +423,7 @@ export function PrizePoolPanel({
 
   const { pool, leaderboard, recentDonations } = data;
   const allTimeCollectors = data.allTimeCollectors ?? [];
-  const dailyPct = (pool.dailyDistributionBps / 100).toFixed(
-    pool.dailyDistributionBps % 100 === 0 ? 0 : 2
-  );
+  const dailyPct = pctFromBps(pool.dailyDistributionBps);
 
   return (
     <div className={wrapperClass}>
@@ -489,7 +442,7 @@ export function PrizePoolPanel({
             </span>
             <span className="font-semibold text-zinc-900">{dailyPct}% daily</span>
             <span className="font-extrabold uppercase tracking-wide text-green-600">
-              {fmtUsdc(pool.totalBalanceMicroUsdc)} PRIZE POOL
+              {formatMicroUsdc(pool.totalBalanceMicroUsdc)} PRIZE POOL
             </span>
           </div>
 
@@ -524,20 +477,20 @@ export function PrizePoolPanel({
               💰 USDC Prize Pool
             </span>
             <span className="text-lg font-black text-emerald-700">
-              {fmtUsdc(pool.totalBalanceMicroUsdc)}{" "}
+              {formatMicroUsdc(pool.totalBalanceMicroUsdc)}{" "}
               <span className="text-xs font-bold text-zinc-600">USDC</span>
             </span>
             <span className="text-xs font-semibold text-zinc-700">
               <strong className="text-zinc-900">{dailyPct}%/day</strong> (
-              {fmtUsdc(pool.dailyPayoutMicroUsdc)}/day) →{" "}
+              {formatMicroUsdc(pool.dailyPayoutMicroUsdc)}/day) →{" "}
               <strong className="text-zinc-900">Top {pool.topN}</strong> commenters
             </span>
             <span className="inline-flex flex-wrap items-center gap-1.5 text-[11px] text-zinc-600">
               <span className="rounded border border-zinc-300 bg-white px-1.5 py-0.5 font-mono">
-                SOL {fmtUsdc(pool.solanaBalanceMicroUsdc)}
+                SOL {formatMicroUsdc(pool.solanaBalanceMicroUsdc)}
               </span>
               <span className="rounded border border-zinc-300 bg-white px-1.5 py-0.5 font-mono">
-                ETH {fmtUsdc(pool.ethBalanceMicroUsdc)}
+                ETH {formatMicroUsdc(pool.ethBalanceMicroUsdc)}
               </span>
               {pool.solanaSplitterPda && (
                 <a
@@ -725,7 +678,7 @@ export function PrizePoolPanel({
                     key={d.id}
                     className="rounded border border-zinc-200 bg-zinc-50 px-2 py-0.5 font-mono text-[11px] text-zinc-700"
                   >
-                    +{fmtUsdc(d.amountMicroUsdc)} ({d.chain === "solana" ? "SOL" : "ETH"})
+                    +{formatMicroUsdc(d.amountMicroUsdc)} ({d.chain === "solana" ? "SOL" : "ETH"})
                     {d.donorUsername ? ` by @${d.donorUsername}` : ""}
                   </span>
                 ))}
@@ -743,7 +696,7 @@ export function PrizePoolPanel({
               All-Time Top {pool.topN} — Most USDC Collected from {pool.label}
             </p>
             <span className="text-[11px] font-semibold text-emerald-700">
-              Total collected all time: {fmtUsdc(pool.totalClaimedMicroUsdc ?? "0")} USDC
+              Total collected all time: {formatMicroUsdc(pool.totalClaimedMicroUsdc ?? "0")} USDC
             </span>
           </div>
 
@@ -788,7 +741,7 @@ export function PrizePoolPanel({
                         </span>
                       </td>
                       <td className="py-1.5 pr-2 text-right font-mono font-bold text-emerald-700">
-                        {fmtUsdc(row.totalCollectedMicroUsdc)}
+                        {formatMicroUsdc(row.totalCollectedMicroUsdc)}
                       </td>
                       <td className="py-1.5 pr-2 text-right font-mono text-[11px] text-zinc-600">
                         {row.lastCollectedAt

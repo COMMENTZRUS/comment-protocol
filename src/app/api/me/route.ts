@@ -4,15 +4,13 @@ import { prisma } from "@/lib/prisma";
 import { isValidUsername, normalizeUsername } from "@/lib/username";
 import { getEarnedBadges } from "@/lib/badges";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
-import { v1CorsHeaders, withV1Cors } from "@/lib/protocol/cors";
+import { v1CorsHeaders, v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
+import { parseJsonObject } from "@/lib/api-helpers";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export async function OPTIONS(req: NextRequest) {
-  return new NextResponse(null, {
-    status: 204,
-    headers: v1CorsHeaders(req.headers.get("origin")),
-  });
+  return v1CorsPreflight(req);
 }
 
 async function buildMePayload(userId: string) {
@@ -81,22 +79,10 @@ export async function PATCH(req: NextRequest) {
     return withV1Cors(NextResponse.json({ error: "Unauthorized" }, { status: 401 }), origin);
   }
 
-  let body: unknown;
-  try {
-    body = await req.json();
-  } catch {
+  const raw = await parseJsonObject(req);
+  if (!raw) {
     return withV1Cors(NextResponse.json({ error: "Invalid JSON" }, { status: 400 }), origin);
   }
-  if (typeof body !== "object" || body === null) {
-    return withV1Cors(NextResponse.json({ error: "Invalid request body" }, { status: 400 }), origin);
-  }
-
-  const raw = body as {
-    username?: unknown;
-    about?: unknown;
-    email?: unknown;
-    emailNotifications?: unknown;
-  };
 
   const data: {
     username?: string;

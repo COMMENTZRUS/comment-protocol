@@ -1,0 +1,337 @@
+import { NextRequest, NextResponse } from "next/server";
+import type { Prisma } from "@prisma/client";
+import { prisma } from "@/lib/prisma";
+import { getAuthedDbUser } from "@/lib/auth-user";
+import {
+  buildCommentTree,
+  buildUnifiedDomainCommentTree,
+} from "@/lib/comments";
+import {
+  apexHostCandidates,
+  stripWww,
+  targetUrlMatchesHost,
+} from "@/lib/hostname";
+import { normalizeUrlTarget, targetHash } from "@/lib/protocol/target";
+import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
+
+export const COMMENT_MAX_BODY = 8000;
+
+export const COMMENT_USER_SELECT = {
+  id: true,
+  username: true,
+  karma: true,
+  humanityTier: true,
+  protocolReputationScore: true,
+  walletAddress: true,
+  privyDid: true,
+} as const;
+
+export const COMMENT_SCOPE_FIELDS = [
+  "domainId",
+  "mapPlaceId",
+  "starObjectId",
+  "kalshiMarketId",
+  "chainTransactionId",
+  "memeId",
+  "podcastId",
+] as const;
+
+export type CommentScopeField = (typeof COMMENT_SCOPE_FIELDS)[number];
+
+export type CommentScopeRecord = Record<CommentScopeField, string | null>;
+
+export function commentScopeFilter(
+  field: CommentScopeField,
+  id: string
+): CommentScopeRecord {
+  return {
+    domainId: field === "domainId" ? id : null,
+    mapPlaceId: field === "mapPlaceId" ? id : null,
+    starObjectId: field === "starObjectId" ? id : null,
+    kalshiMarketId: field === "kalshiMarketId" ? id : null,
+    chainTransactionId: field === "chainTransactionId" ? id : null,
+    memeId: field === "memeId" ? id : null,
+    podcastId: field === "podcastId" ? id : null,
+  };
+}
+
+export function commentScopeData(
+  field: CommentScopeField,
+  id: string
+): CommentScopeRecord {
+  return commentScopeFilter(field, id);
+}
+
+/**
+ * Safely parses a JSON request body as a plain object, returning `null` on
+ * invalid JSON, `null`, arrays, or primitive values.
+ */
+export async function parseJsonObject(
+  req: Request
+): Promise<Record<string, unknown> | null> {
+  let raw: unknown;
+  try {
+    raw = await req.json();
+  } catch {
+    return null;
+  }
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return null;
+  }
+  return raw as Record<string, unknown>;
+}
+
+export type AuthedDbUser = NonNullable<
+  Awaited<ReturnType<typeof getAuthedDbUser>>
+>;
+
+export type ParsedCommentPostResult =
+  | {
+      ok: true;
+      user: AuthedDbUser;
+      payload: Record<string, unknown>;
+      body: string;
+      parentId: string | null;
+    }
+  | {
+      ok: false;
+      response: NextResponse;
+    };
+
+export async function parseCommentPostRequest(
+  req: NextRequest,
+  opts?: {
+    rateLimitPrefix?: string;
+    limit?: number;
+    windowSec?: number;
+  }
+): Promise<ParsedCommentPostResult> {
+  if (opts?.rateLimitPrefix) {
+    const rl = await checkRateLimit(
+      `${opts.rateLimitPrefix}:${getClientIp(req)}`,
+      opts.limit ?? 30,
+      opts.windowSec ?? 60
+    );
+    if (!rl.allowed) {
+      return { ok: false, response: rateLimitResponse(rl.retryAfterSeconds) };
+    }
+  }
+
+  const user = await getAuthedDbUser(req.headers.get("authorization"));
+  if (!user) {
+    return {
+      ok: false,
+      response: NextResponse.json({ error: "Unauthorized" }, { status: 401 }),
+    };
+  }
+
+  const payload = await parseJsonObject(req);
+  if (!payload) {
+    return {
+      ok: false,
+      response: NextResponse.json({ error: "Invalid JSON" }, { status: 400 }),
+    };
+  }
+
+  if (typeof payload.body !== "string") {
+    return {
+      ok: false,
+      response: NextResponse.json(
+        { error: "Expected { body: string }" },
+        { status: 400 }
+      ),
+    };
+  }
+
+  const text = payload.body.trim();
+  if (text.length === 0 || text.length > COMMENT_MAX_BODY) {
+    return {
+      ok: false,
+      response: NextResponse.json(
+        { error: `Body must be 1–${COMMENT_MAX_BODY} characters` },
+        { status: 400 }
+      ),
+    };
+  }
+
+  const parentIdRaw = payload.parentId;
+  const parentId =
+    typeof parentIdRaw === "string" && parentIdRaw.trim().length > 0
+      ? parentIdRaw.trim()
+      : null;
+
+  return {
+    ok: true,
+    user,
+    payload,
+    body: text,
+    parentId,
+  };
+}
+
+export async function fetchScopedComments(
+  field: CommentScopeField,
+  id: string,
+  opts?: { pageUrl?: string | null; take?: number }
+) {
+  const rows = await prisma.comment.findMany({
+    where: {
+      ...commentScopeFilter(field, id),
+      ...(opts?.pageUrl ? { pageUrl: opts.pageUrl } : {}),
+    },
+    include: { user: { select: COMMENT_USER_SELECT } },
+    orderBy: { createdAt: "asc" },
+    take: opts?.take ?? 500,
+  });
+
+  return {
+    rows,
+    tree: buildCommentTree(rows),
+  };
+}
+
+export async function verifyParentInScope(
+  field: CommentScopeField,
+  id: string,
+  parentId: string,
+  extraWhere?: Prisma.CommentWhereInput
+): Promise<boolean> {
+  const parent = await prisma.comment.findFirst({
+    where: {
+      ...extraWhere,
+      id: parentId,
+      ...commentScopeFilter(field, id),
+    },
+    select: { id: true },
+  });
+  return parent !== null;
+}
+
+/**
+ * Read-only lookup of a domain (with its `RewardPool`) and its highest-balance
+ * `PrizePool` across `apexHostCandidates(apex)`.
+ */
+export async function findDomainAndPoolByApex(apex: string) {
+  const candidates = apexHostCandidates(apex);
+  if (candidates.length === 0) {
+    return { domain: null, prizePool: null };
+  }
+
+  const [domain, prizePool] = await Promise.all([
+    prisma.domain.findFirst({
+      where: { hostname: { in: candidates } },
+      include: { pool: true },
+      orderBy: { createdAt: "asc" },
+    }),
+    prisma.prizePool.findFirst({
+      where: {
+        topicType: "domain",
+        topicKey: { in: candidates },
+      },
+      orderBy: [
+        { solanaBalanceMicroUsdc: "desc" },
+        { ethBalanceMicroUsdc: "desc" },
+      ],
+    }),
+  ]);
+
+  return { domain, prizePool };
+}
+
+/**
+ * Loads unified thread data for a domain page or embed:
+ * - Scoped web `Comment` rows
+ * - Matching `ProtocolComment` rows (strictly filtered to `pageUrl` when set,
+ *   preventing cross-page protocol comment leaks)
+ * - Verified `DomainSponsor` (if any)
+ * - Unified HN-ranked `tree` and validated `parentId`
+ */
+export async function loadDomainThreadData(
+  domainId: string,
+  hostname: string,
+  opts: { pageUrl: string | null; replyId: string | null }
+) {
+  const apex = stripWww(hostname);
+  const { pageUrl, replyId } = opts;
+
+  const normalizedPageTarget = pageUrl ? normalizeUrlTarget(pageUrl) : null;
+  const pageTargetHash = pageUrl ? targetHash("url", pageUrl) : null;
+
+  const protocolWhere: Prisma.ProtocolCommentWhereInput = pageUrl && normalizedPageTarget && pageTargetHash
+    ? {
+        hidden: false,
+        targetType: "url",
+        OR: [
+          { targetHash: pageTargetHash },
+          { targetId: normalizedPageTarget },
+          ...(pageUrl !== normalizedPageTarget ? [{ targetId: pageUrl }] : []),
+        ],
+      }
+    : {
+        hidden: false,
+        targetType: "url",
+        targetId: { contains: apex, mode: "insensitive" },
+      };
+
+  const [rows, rawProtocolComments, sponsor] = await Promise.all([
+    prisma.comment.findMany({
+      where: {
+        ...commentScopeFilter("domainId", domainId),
+        ...(pageUrl ? { pageUrl } : {}),
+      },
+      include: { user: { select: COMMENT_USER_SELECT } },
+      orderBy: { createdAt: "asc" },
+      take: 500,
+    }),
+    prisma.protocolComment.findMany({
+      where: protocolWhere,
+      include: {
+        user: {
+          select: {
+            id: true,
+            username: true,
+            humanityTier: true,
+            protocolReputationScore: true,
+          },
+        },
+      },
+      orderBy: { createdAt: "asc" },
+      take: 100,
+    }),
+    prisma.domainSponsor.findFirst({
+      where: {
+        verified: true,
+        OR: [{ domainId }, { hostname: apex }],
+      },
+    }),
+  ]);
+
+  const protocolComments = rawProtocolComments.filter((c) => {
+    if (!targetUrlMatchesHost(c.targetId, apex)) return false;
+    if (pageUrl && normalizedPageTarget && pageTargetHash) {
+      return (
+        c.targetHash === pageTargetHash ||
+        c.targetId === pageUrl ||
+        normalizeUrlTarget(c.targetId) === normalizedPageTarget
+      );
+    }
+    return true;
+  });
+
+  const tree = buildUnifiedDomainCommentTree(rows, protocolComments);
+
+  const parentId =
+    replyId &&
+    (rows.some((r) => r.id === replyId) ||
+      protocolComments.some((c) => c.id === replyId))
+      ? replyId
+      : null;
+
+  return {
+    rows,
+    protocolComments,
+    sponsor,
+    tree,
+    parentId,
+  };
+}

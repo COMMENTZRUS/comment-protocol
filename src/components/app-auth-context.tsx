@@ -15,6 +15,7 @@ import {
 } from "@privy-io/react-auth/solana";
 import { createSolanaRpc, createSolanaRpcSubscriptions } from "@solana/kit";
 import type { Connection, Transaction } from "@solana/web3.js";
+import { getBrowserSolanaRpcUrl } from "@/lib/solana-client-rpc";
 import {
   createContext,
   useCallback,
@@ -61,11 +62,12 @@ type AppAuthContextValue = Pick<
   sendPrivySolanaTransaction:
     | ((tx: Transaction, connection: Connection) => Promise<string>)
     | null;
-  /** Send an Ethereum transaction (e.g. ERC-20 USDC transfer or Multi-Splitter withdraw) via Privy. */
+  /** Send an Ethereum transaction (e.g. ETH tip, ERC-20 USDC transfer, or Multi-Splitter withdraw) via Privy. */
   sendPrivyEthTransaction:
     | ((params: {
         to: `0x${string}`;
-        data: `0x${string}`;
+        data?: `0x${string}`;
+        value?: bigint;
         chainId?: number;
       }) => Promise<string>)
     | null;
@@ -75,11 +77,7 @@ const AppAuthContext = createContext<AppAuthContextValue | null>(null);
 
 function createClientPrivyConfig(): PrivyClientConfig {
   const configuredRpc = process.env.NEXT_PUBLIC_SOLANA_RPC_URL?.trim();
-  const solanaRpcUrl =
-    configuredRpc ||
-    (typeof window !== "undefined" && window.location?.origin
-      ? `${window.location.origin}/api/solana/rpc`
-      : "https://api.mainnet-beta.solana.com");
+  const solanaRpcUrl = getBrowserSolanaRpcUrl();
   const solanaWsUrl = (
     configuredRpc || "https://api.mainnet-beta.solana.com"
   ).replace(/^https?:\/\//, "wss://");
@@ -204,14 +202,16 @@ function PrivyBridge({ children }: { children: ReactNode }) {
   const sendPrivyEthTransaction = useCallback(
     async (params: {
       to: `0x${string}`;
-      data: `0x${string}`;
+      data?: `0x${string}`;
+      value?: bigint;
       chainId?: number;
     }): Promise<string> => {
       // Embedded Privy Ethereum wallet: use Privy native sendTransaction modal
       if (activeEthWallet && activeEthWallet.walletClientType === "privy") {
         const res = await privySendEth({
           to: params.to,
-          data: params.data,
+          ...(params.data ? { data: params.data } : {}),
+          ...(params.value !== undefined ? { value: params.value } : {}),
           ...(params.chainId ? { chainId: params.chainId } : {}),
         });
         return res.hash;
@@ -233,14 +233,18 @@ function PrivyBridge({ children }: { children: ReactNode }) {
             );
           }
         }
+        const valueHex =
+          params.value !== undefined && params.value > BigInt(0)
+            ? `0x${params.value.toString(16)}`
+            : "0x0";
         const txHash = (await provider.request({
           method: "eth_sendTransaction",
           params: [
             {
               from: activeEthWallet.address,
               to: params.to,
-              data: params.data,
-              value: "0x0",
+              ...(params.data ? { data: params.data } : {}),
+              value: valueHex,
             },
           ],
         })) as string;
@@ -249,7 +253,8 @@ function PrivyBridge({ children }: { children: ReactNode }) {
       // Fallback: Privy sendTransaction directly if embedded wallet is ready
       const res = await privySendEth({
         to: params.to,
-        data: params.data,
+        ...(params.data ? { data: params.data } : {}),
+        ...(params.value !== undefined ? { value: params.value } : {}),
         ...(params.chainId ? { chainId: params.chainId } : {}),
       });
       return res.hash;

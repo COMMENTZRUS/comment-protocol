@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { getAuthedDbUser } from "@/lib/auth-user";
-import { withV1Cors, v1CorsHeaders } from "@/lib/protocol/cors";
+import { v1CorsHeaders, v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
 import { voteProtocolComment } from "@/lib/protocol/service";
+import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 
 const SAFE_VOTE_ERRORS = new Set([
   "Comment not found",
@@ -10,10 +11,7 @@ const SAFE_VOTE_ERRORS = new Set([
 ]);
 
 export async function OPTIONS(req: NextRequest) {
-  return new NextResponse(null, {
-    status: 204,
-    headers: v1CorsHeaders(req.headers.get("origin")),
-  });
+  return v1CorsPreflight(req);
 }
 
 export async function POST(
@@ -21,6 +19,11 @@ export async function POST(
   context: { params: Promise<{ commentId: string }> },
 ) {
   const origin = req.headers.get("origin");
+  const rl = await checkRateLimit(`v1:comment:vote:${getClientIp(req)}`, 60, 60);
+  if (!rl.allowed) {
+    return rateLimitResponse(rl.retryAfterSeconds, v1CorsHeaders(origin));
+  }
+
   const { commentId } = await context.params;
 
   const authed = await getAuthedDbUser(req.headers.get("authorization"));

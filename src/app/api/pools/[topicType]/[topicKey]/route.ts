@@ -1,7 +1,7 @@
-import { NextResponse } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { getAuthedDbUser } from "@/lib/auth-user";
-import { v1CorsHeaders, withV1Cors } from "@/lib/protocol/cors";
+import { v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
 import {
   deriveSolanaPoolAddresses,
   ETH_PRIZE_CHAIN_ID,
@@ -21,11 +21,8 @@ import { ensurePrizePool } from "@/lib/prize-pools/service";
 
 export const dynamic = "force-dynamic";
 
-export async function OPTIONS(req: Request) {
-  return new NextResponse(null, {
-    status: 204,
-    headers: v1CorsHeaders(req.headers.get("origin")),
-  });
+export async function OPTIONS(req: NextRequest) {
+  return v1CorsPreflight(req);
 }
 
 export async function GET(

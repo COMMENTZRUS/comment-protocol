@@ -6,6 +6,11 @@ export type ThreadContext =
   | { mode: "kalshi"; ticker: string }
   | { mode: "chainTx"; chainId: number; txHash: string };
 
+export type EmbedNavigationOptions = {
+  embedMode?: boolean;
+  embedTheme?: "light" | "dark";
+};
+
 export function commentVotesUrl(ctx: ThreadContext): string {
   if (ctx.mode === "domain") {
     const q = new URLSearchParams({ hostname: ctx.hostname });
@@ -29,12 +34,18 @@ export function commentVotesUrl(ctx: ThreadContext): string {
 
 export function threadReplyUrl(
   ctx: ThreadContext,
-  replyToCommentId: string
+  replyToCommentId: string,
+  embedOptions?: EmbedNavigationOptions
 ): string {
   if (ctx.mode === "domain") {
-    const q = new URLSearchParams({ reply: replyToCommentId });
+    const q = new URLSearchParams();
+    if (embedOptions?.embedMode && embedOptions.embedTheme === "dark") {
+      q.set("theme", "dark");
+    }
     if (ctx.pageUrl) q.set("url", ctx.pageUrl);
-    return `/thread/${encodeURIComponent(ctx.hostname)}?${q.toString()}`;
+    q.set("reply", replyToCommentId);
+    const prefix = embedOptions?.embedMode ? "/embed" : "/thread";
+    return `${prefix}/${encodeURIComponent(ctx.hostname)}?${q.toString()}`;
   }
   if (ctx.mode === "place") {
     const q = new URLSearchParams({
@@ -74,11 +85,21 @@ export function threadReplyUrl(
   return `/txs?${q.toString()}`;
 }
 
-export function threadBaseUrl(ctx: ThreadContext): string {
+export function threadBaseUrl(
+  ctx: ThreadContext,
+  embedOptions?: EmbedNavigationOptions
+): string {
   if (ctx.mode === "domain") {
-    if (!ctx.pageUrl) return `/thread/${encodeURIComponent(ctx.hostname)}`;
-    const q = new URLSearchParams({ url: ctx.pageUrl });
-    return `/thread/${encodeURIComponent(ctx.hostname)}?${q.toString()}`;
+    const q = new URLSearchParams();
+    if (embedOptions?.embedMode && embedOptions.embedTheme === "dark") {
+      q.set("theme", "dark");
+    }
+    if (ctx.pageUrl) q.set("url", ctx.pageUrl);
+    const prefix = embedOptions?.embedMode ? "/embed" : "/thread";
+    const qs = q.toString();
+    return qs
+      ? `${prefix}/${encodeURIComponent(ctx.hostname)}?${qs}`
+      : `${prefix}/${encodeURIComponent(ctx.hostname)}`;
   }
   if (ctx.mode === "place") {
     const q = new URLSearchParams({

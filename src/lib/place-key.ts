@@ -20,8 +20,11 @@ export function parseLatLngQuery(
   lngStr: string | undefined
 ): { lat: number; lng: number } | null {
   if (latStr === undefined || lngStr === undefined) return null;
-  const lat = Number(latStr);
-  const lng = Number(lngStr);
+  const latTrim = latStr.trim();
+  const lngTrim = lngStr.trim();
+  if (!latTrim || !lngTrim) return null;
+  const lat = Number(latTrim);
+  const lng = Number(lngTrim);
   if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
   if (lat < -90 || lat > 90 || lng < -180 || lng > 180) return null;
   return { lat, lng };

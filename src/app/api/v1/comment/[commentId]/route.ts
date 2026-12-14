@@ -1,15 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
 
-import { withV1Cors, v1CorsHeaders } from "@/lib/protocol/cors";
+import { v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
 
 import { getCommentById } from "@/lib/protocol/service";
 
 
 
 export async function OPTIONS(req: NextRequest) {
-
-  return new NextResponse(null, { status: 204, headers: v1CorsHeaders(req.headers.get("origin")) });
-
+  return v1CorsPreflight(req);
 }
 
 

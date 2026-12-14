@@ -69,3 +69,27 @@ export function explorerTxUrl(chainId: number, txHash: string): string | null {
 export function isSupportedChainId(id: number): boolean {
   return EVM_CHAIN_OPTIONS.some((c) => c.chainId === id);
 }
+
+/**
+ * Strictly parses a chainId string/number (rejecting trailing junk like `"1abc"`)
+ * and validates it against supported transaction chains (`TX_CHAIN_OPTIONS`,
+ * including EVM chains and Solana mainnet).
+ */
+export function parseSupportedChainId(
+  raw: string | number | null | undefined
+): number | null {
+  if (raw == null) return null;
+  let n: number;
+  if (typeof raw === "number") {
+    if (!Number.isInteger(raw)) return null;
+    n = raw;
+  } else {
+    const trimmed = raw.trim();
+    if (trimmed.length === 0 || trimmed.length > 20 || !/^\d+$/.test(trimmed)) {
+      return null;
+    }
+    n = Number(trimmed);
+  }
+  if (!Number.isSafeInteger(n) || !isSupportedTxChainId(n)) return null;
+  return n;
+}

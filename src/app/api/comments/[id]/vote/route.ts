@@ -2,11 +2,17 @@ import { NextRequest, NextResponse } from "next/server";
 import { Prisma } from "@prisma/client";
 import { getAuthedDbUser } from "@/lib/auth-user";
 import { prisma } from "@/lib/prisma";
+import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 
 export async function POST(
   req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
+  const rl = await checkRateLimit(`comments:vote:${getClientIp(req)}`, 60, 60);
+  if (!rl.allowed) {
+    return rateLimitResponse(rl.retryAfterSeconds);
+  }
+
   const { id: commentId } = await context.params;
   const voter = await getAuthedDbUser(req.headers.get("authorization"));
   if (!voter) {
@@ -39,8 +45,13 @@ export async function POST(
       }),
     ]);
   } catch (err) {
-    if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
-      return NextResponse.json({ error: "Already voted" }, { status: 409 });
+    if (err instanceof Prisma.PrismaClientKnownRequestError) {
+      if (err.code === "P2002") {
+        return NextResponse.json({ error: "Already voted" }, { status: 409 });
+      }
+      if (err.code === "P2003" || err.code === "P2025") {
+        return NextResponse.json({ error: "Comment not found" }, { status: 404 });
+      }
     }
     throw err;
   }

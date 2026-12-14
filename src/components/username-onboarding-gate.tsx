@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { usePathname } from "next/navigation";
 import { useAppAuth } from "@/components/app-auth-context";
 import { suggestUsernameFromPrivyUser } from "@/lib/suggest-username-from-privy";
 import {
@@ -11,6 +12,8 @@ import {
 import { normalizeUsername } from "@/lib/username";
 
 export function UsernameOnboardingGate() {
+  const pathname = usePathname();
+  const isEmbedRoute = Boolean(pathname?.startsWith("/embed"));
   const {
     ready,
     authenticated,
@@ -49,7 +52,7 @@ export function UsernameOnboardingGate() {
   }, [authenticated, ready]);
 
   useEffect(() => {
-    if (!hydrated || !privyClientConfigured || !ready || !authenticated) {
+    if (isEmbedRoute || !hydrated || !privyClientConfigured || !ready || !authenticated) {
       return;
     }
     let active = true;
@@ -71,7 +74,7 @@ export function UsernameOnboardingGate() {
     return () => {
       active = false;
     };
-  }, [hydrated, privyClientConfigured, ready, authenticated, getAccessToken]);
+  }, [isEmbedRoute, hydrated, privyClientConfigured, ready, authenticated, getAccessToken]);
 
   useEffect(() => {
     function onUsernameUpdated() {
@@ -91,6 +94,7 @@ export function UsernameOnboardingGate() {
   }, [getAccessToken]);
 
   const showModal =
+    !isEmbedRoute &&
     hydrated &&
     privyClientConfigured &&
     ready &&
@@ -109,7 +113,7 @@ export function UsernameOnboardingGate() {
     setMsg(null);
   }, [showModal, user]);
 
-  if (!showModal) return null;
+  if (isEmbedRoute || !showModal) return null;
 
   async function onSubmit(e: React.FormEvent) {
     e.preventDefault();

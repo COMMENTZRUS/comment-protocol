@@ -52,6 +52,19 @@ body {
   font-family: var(--font-comic-stack);
 }
 
+/* Keep third-party embed iframes free of the dark navy full-page frame */
+html:has(.cp-embed-root),
+body:has(.cp-embed-root) {
+  background: transparent;
+  color: inherit;
+  min-height: 0;
+}
+
+.cp-embed-root {
+  background: transparent;
+  min-height: 100%;
+}
+
 /* commentprotocol.org shell */
 .page {
   display: flex;
@@ -233,33 +246,6 @@ body {
   align-items: start;
 }
 
-.home-section-select-wrap {
-  width: 100%;
-  max-width: 24rem;
-  padding-left: 0.05rem;
-}
-
-.home-section-select-label {
-  display: block;
-  margin: 0 0 0.16rem;
-  font-size: 0.66rem;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: #d1d5db;
-}
-
-.home-section-select {
-  width: 100%;
-  border: 2px solid var(--card-border);
-  background: #fff;
-  color: #111827;
-  padding: 0.55rem 0.65rem;
-  font-size: 0.88rem;
-  font-weight: 700;
-  font-family: var(--font-comic-stack);
-}
-
 .add-domain-card-compact {
   padding: 0.95rem 1.25rem 0.95rem;
   min-height: 210px;
@@ -312,10 +298,6 @@ body {
     margin-top: 0;
     max-width: none;
     min-height: 0;
-  }
-
-  .home-section-select-wrap {
-    max-width: none;
   }
 
   .add-domain-card-compact {

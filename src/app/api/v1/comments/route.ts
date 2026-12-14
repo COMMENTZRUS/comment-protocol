@@ -3,36 +3,15 @@ import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { getAuthedDbUserWithMeta } from "@/lib/auth-user";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
-import { withV1Cors, v1CorsHeaders } from "@/lib/protocol/cors";
+import { v1CorsHeaders, v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
 import { ensurePrizePool } from "@/lib/prize-pools/service";
-import { normalizeHostnameInput } from "@/lib/hostname";
+import { apexHostCandidates, extractApexHostFromTarget } from "@/lib/hostname";
 import {
   DuplicateCommentError,
   ingestSignedComment,
   parseCanonicalComment,
   WalletOwnershipError,
 } from "@/lib/protocol/service";
-
-function extractDomainHostFromTarget(
-  targetType: string,
-  targetId: string
-): string | null {
-  if (targetType === "domain") {
-    const clean = targetId.trim().toLowerCase().replace(/^www\./, "");
-    return normalizeHostnameInput(clean);
-  }
-  if (targetType === "url") {
-    try {
-      const u = new URL(targetId);
-      if (u.protocol !== "http:" && u.protocol !== "https:") return null;
-      const clean = u.hostname.toLowerCase().replace(/^www\./, "");
-      return normalizeHostnameInput(clean);
-    } catch {
-      return null;
-    }
-  }
-  return null;
-}
 
 /**
  * Links browser-extension comments (target.type = "url" | "domain") back to the
@@ -44,15 +23,17 @@ async function syncExtensionCommentToDomainPool(
   targetType: string,
   targetId: string
 ): Promise<void> {
-  const host = extractDomainHostFromTarget(targetType, targetId);
+  const host = extractApexHostFromTarget(targetType, targetId);
   if (!host) return;
 
   // Match exact host, www.<host>, or already-minted parent registrable domain
   const parts = host.split(".");
-  const candidates = [host, `www.${host}`];
+  const candidates = apexHostCandidates(host);
   if (parts.length > 2) {
     const parent = parts.slice(-2).join(".");
-    candidates.push(parent, `www.${parent}`);
+    for (const c of apexHostCandidates(parent)) {
+      if (!candidates.includes(c)) candidates.push(c);
+    }
   }
 
   let domain = await prisma.domain.findFirst({
@@ -132,10 +113,7 @@ function isSafeClientErrorMessage(msg: string): boolean {
 }
 
 export async function OPTIONS(req: NextRequest) {
-  return new NextResponse(null, {
-    status: 204,
-    headers: v1CorsHeaders(req.headers.get("origin")),
-  });
+  return v1CorsPreflight(req);
 }
 
 export async function POST(req: NextRequest) {

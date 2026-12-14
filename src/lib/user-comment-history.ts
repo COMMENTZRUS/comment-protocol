@@ -5,8 +5,8 @@ import type {
   KalshiMarket,
   MapPlace,
   Meme,
+  Podcast,
   StarObject,
-  User,
 } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { isValidUsername, normalizeUsername } from "@/lib/username";
@@ -24,6 +24,7 @@ export type UserCommentHistoryItem = {
 type CommentWithThreads = Comment & {
   domain: Domain | null;
   meme: Meme | null;
+  podcast: Podcast | null;
   mapPlace: MapPlace | null;
   starObject: StarObject | null;
   kalshiMarket: KalshiMarket | null;
@@ -47,6 +48,14 @@ function threadMeta(row: CommentWithThreads): { threadTitle: string; threadUrl: 
     return {
       threadTitle: `On meme: ${row.meme.title}`,
       threadUrl: `/memes?meme=${encodeURIComponent(row.meme.id)}#c-${id}`,
+    };
+  }
+  if (row.podcastId && row.podcast) {
+    const p = row.podcast;
+    const title = p.title?.trim() || p.sourceUrl;
+    return {
+      threadTitle: `On podcast: ${title}`,
+      threadUrl: `/podcasts?id=${encodeURIComponent(p.id)}#c-${id}`,
     };
   }
   if (row.mapPlaceId && row.mapPlace) {
@@ -130,6 +139,7 @@ export async function getUserPublicProfile(
     include: {
       domain: true,
       meme: true,
+      podcast: true,
       mapPlace: true,
       starObject: true,
       kalshiMarket: true,

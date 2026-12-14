@@ -114,11 +114,47 @@ export async function signAndSendSolanaTxViaPrivy(
     skipPreflight: false,
     preflightCommitment: "confirmed",
   });
-  await conn.confirmTransaction(
+  const conf = await conn.confirmTransaction(
     { signature: sig, blockhash, lastValidBlockHeight },
     "confirmed"
   );
+  if (conf.value.err) {
+    throw new Error(
+      `Solana transaction failed on-chain (${sig}): ${JSON.stringify(conf.value.err)}`
+    );
+  }
   return sig;
+}
+
+/**
+ * Verifies whether a Privy user has a linked Ethereum wallet matching `ethAddress` (case-insensitive).
+ */
+export async function verifyPrivyUserOwnsEthWallet(
+  privyDid: string,
+  ethAddress: string
+): Promise<boolean> {
+  const did = privyDid.trim();
+  const target = ethAddress.trim().toLowerCase();
+  if (!did || !target || !isValidEthAddress(target)) return false;
+  try {
+    const privy = getPrivyServerClient();
+    const user = await privy.users()._get(did);
+    const linked = user?.linked_accounts;
+    if (!Array.isArray(linked)) return false;
+    for (const acc of linked) {
+      if (
+        acc.type === "wallet" &&
+        acc.chain_type === "ethereum" &&
+        typeof acc.address === "string" &&
+        acc.address.trim().toLowerCase() === target
+      ) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 /**

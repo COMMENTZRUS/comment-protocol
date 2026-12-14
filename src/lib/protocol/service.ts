@@ -21,7 +21,11 @@ import {
   getLensRules,
 } from "./moderation-latent";
 import { getAppPolicy } from "./app-policy";
-import { resolveAuthorDisplay, linkWalletToUser } from "./identity";
+import {
+  authorDisplayKey,
+  linkWalletToUser,
+  resolveAuthorDisplaysBatch,
+} from "./identity";
 
 import { pinCommentObject, verifyCidHash } from "./ipfs";
 
@@ -137,94 +141,62 @@ type CommentRow = {
 
 
 
-async function rowToNode(row: CommentRow, stakedIds?: Set<string>): Promise<ProtocolCommentTreeNode> {
-
+function rowToNodeSync(
+  row: CommentRow,
+  authorMap: Map<string, string>,
+  stakedIds?: Set<string>,
+): ProtocolCommentTreeNode {
+  const authorUsername =
+    authorMap.get(authorDisplayKey(row.authorWallet, row.userId)) ??
+    row.authorWallet.slice(0, 8);
   return {
-
     id: row.id,
-
     appId: row.appId,
-
     targetHash: row.targetHash,
-
     targetId: row.targetId,
-
     authorWallet: row.authorWallet,
-
-    authorUsername: await resolveAuthorDisplay(row.authorWallet, row.userId),
-
+    authorUsername,
     parentId: row.parentId,
-
     body: row.body,
-
     bodyFormat: row.bodyFormat,
-
     cid: row.cid,
-
     score: row.score,
-
     upvotes: row.upvotes,
-
     downvotes: row.downvotes,
-
     commitmentStatus: row.commitmentStatus,
-
     categoryTag: row.categoryTag,
-
     authorHumanityTier: row.user?.humanityTier ?? 0,
-
     authorReputation: row.user?.protocolReputationScore ?? 0,
-
     verifiedOnChain: row.commitmentStatus === "committed",
-
     onChainBatchId: row.onChainBatchId?.toString() ?? null,
-
     commitTxSignature: row.commitTxSignature ?? null,
-
     commentKind: row.commentKind ?? "human",
-
     agentDid: row.agentDid ?? null,
-
     hasActiveStake: stakedIds?.has(row.id) ?? false,
-
     createdAt: row.createdAt.toISOString(),
-
     replies: [],
-
   };
-
 }
 
-
-
 async function buildTree(rows: CommentRow[], stakedIds?: Set<string>): Promise<ProtocolCommentTreeNode[]> {
-
+  const authorMap = await resolveAuthorDisplaysBatch(rows);
   const map = new Map<string, ProtocolCommentTreeNode>();
 
   for (const row of rows) {
-
-    map.set(row.id, await rowToNode(row, stakedIds));
-
+    map.set(row.id, rowToNodeSync(row, authorMap, stakedIds));
   }
 
   const roots: ProtocolCommentTreeNode[] = [];
 
   for (const node of map.values()) {
-
     if (node.parentId && map.has(node.parentId)) {
-
       map.get(node.parentId)!.replies.push(node);
-
     } else {
-
       roots.push(node);
-
     }
-
   }
 
   return roots;
-
 }
 
 
@@ -550,33 +522,25 @@ export async function getThreadByTargetHash(
 
 
 export async function getCommentById(commentId: string): Promise<ProtocolCommentTreeNode | null> {
-
   const row = await prisma.protocolComment.findUnique({
-
     where: { id: commentId },
-
     include: { user: { select: { humanityTier: true, protocolReputationScore: true } } },
-
   });
 
   if (!row || row.hidden) return null;
 
-  const node = await rowToNode(row as CommentRow);
-
   const children = await prisma.protocolComment.findMany({
-
     where: { parentId: commentId, hidden: false },
-
     orderBy: { createdAt: "asc" },
-
     include: { user: { select: { humanityTier: true, protocolReputationScore: true } } },
-
   });
 
-  node.replies = await Promise.all(children.map((c) => rowToNode(c as CommentRow)));
+  const allRows = [row as CommentRow, ...(children as CommentRow[])];
+  const authorMap = await resolveAuthorDisplaysBatch(allRows);
+  const node = rowToNodeSync(row as CommentRow, authorMap);
+  node.replies = (children as CommentRow[]).map((c) => rowToNodeSync(c, authorMap));
 
   return node;
-
 }
 
 
@@ -792,51 +756,43 @@ export async function getRecentComments(input: {
 
 
 
-  const mapped = await Promise.all(
-
-    rows.map(async (row) => ({
-
-      _id: row.id,
-
-      author: await resolveAuthorDisplay(row.authorWallet, row.userId),
-
-      comment: row.body,
-
-      createdAt: row.createdAt.toISOString(),
-
-      points: row.score,
-
-      replies: (
-
-        await prisma.protocolComment.findMany({
-
-          where: { parentId: row.id, hidden: false },
-
-          select: { id: true },
-
+  const rowIds = rows.map((r) => r.id);
+  const [authorMap, replyRows] = await Promise.all([
+    resolveAuthorDisplaysBatch(rows),
+    rowIds.length > 0
+      ? prisma.protocolComment.findMany({
+          where: { parentId: { in: rowIds }, hidden: false },
+          select: { id: true, parentId: true },
         })
+      : Promise.resolve([]),
+  ]);
 
-      ).map((r) => r.id),
+  const repliesByParent = new Map<string, string[]>();
+  for (const r of replyRows) {
+    if (!r.parentId) continue;
+    const list = repliesByParent.get(r.parentId) ?? [];
+    list.push(r.id);
+    repliesByParent.set(r.parentId, list);
+  }
 
-      item: extractItemId(row.targetId),
-
-      category: row.categoryTag ?? "Crypto",
-
-      commitmentStatus: row.commitmentStatus,
-
-      verifiedOnChain: row.commitmentStatus === "committed",
-
-      humanityTier: row.user?.humanityTier ?? 0,
-
-      authorReputation: row.user?.protocolReputationScore ?? 0,
-
-      onChainBatchId: row.onChainBatchId?.toString() ?? null,
-
-      commitTxSignature: row.commitTxSignature ?? null,
-
-    })),
-
-  );
+  const mapped = rows.map((row) => ({
+    _id: row.id,
+    author:
+      authorMap.get(authorDisplayKey(row.authorWallet, row.userId)) ??
+      row.authorWallet.slice(0, 8),
+    comment: row.body,
+    createdAt: row.createdAt.toISOString(),
+    points: row.score,
+    replies: repliesByParent.get(row.id) ?? [],
+    item: extractItemId(row.targetId),
+    category: row.categoryTag ?? "Crypto",
+    commitmentStatus: row.commitmentStatus,
+    verifiedOnChain: row.commitmentStatus === "committed",
+    humanityTier: row.user?.humanityTier ?? 0,
+    authorReputation: row.user?.protocolReputationScore ?? 0,
+    onChainBatchId: row.onChainBatchId?.toString() ?? null,
+    commitTxSignature: row.commitTxSignature ?? null,
+  }));
 
 
 
@@ -874,45 +830,27 @@ function safeThreadUrl(targetId: string): string {
 }
 
 export async function getCommentsByUserId(userId: string) {
-
   const rows = await prisma.protocolComment.findMany({
-
     where: { userId, hidden: false },
-
     orderBy: { createdAt: "desc" },
-
     take: 200,
-
   });
 
+  const authorMap = await resolveAuthorDisplaysBatch(rows);
 
-
-  return Promise.all(
-
-    rows.map(async (row) => ({
-
-      source: "commentprotocol" as const,
-
-      id: row.id,
-
-      body: row.body,
-
-      createdAt: row.createdAt.toISOString(),
-
-      score: row.score,
-
-      category: row.categoryTag,
-
-      threadTitle: row.targetId,
-
-      threadUrl: safeThreadUrl(row.targetId),
-
-      author: await resolveAuthorDisplay(row.authorWallet, row.userId),
-
-    })),
-
-  );
-
+  return rows.map((row) => ({
+    source: "commentprotocol" as const,
+    id: row.id,
+    body: row.body,
+    createdAt: row.createdAt.toISOString(),
+    score: row.score,
+    category: row.categoryTag,
+    threadTitle: row.targetId,
+    threadUrl: safeThreadUrl(row.targetId),
+    author:
+      authorMap.get(authorDisplayKey(row.authorWallet, row.userId)) ??
+      row.authorWallet.slice(0, 8),
+  }));
 }
 
 

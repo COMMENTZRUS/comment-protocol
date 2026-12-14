@@ -5,6 +5,8 @@ import {
   useAppAuth,
   type LinkedWalletItem,
 } from "@/components/app-auth-context";
+import { shortAddr } from "@/lib/format";
+import { useCopyFeedback } from "@/lib/clipboard";
 
 type Props = {
   primarySolanaWallet: string | null;
@@ -31,11 +33,6 @@ function formatWalletClient(clientType: string, isEmbedded: boolean): string {
     .replace(/\b\w/g, (c) => c.toUpperCase());
 }
 
-function shortAddr(addr: string): string {
-  if (addr.length <= 16) return addr;
-  return `${addr.slice(0, 6)}…${addr.slice(-6)}`;
-}
-
 function explorerUrlFor(chain: "solana" | "ethereum", address: string): string {
   return chain === "ethereum"
     ? `https://etherscan.io/address/${encodeURIComponent(address)}`
@@ -56,7 +53,7 @@ export function ConnectedWalletsPanel({
   } = useAppAuth();
 
   const [busyKey, setBusyKey] = useState<string | null>(null);
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const { copiedKey, copyText } = useCopyFeedback(1500);
   const [feedback, setFeedback] = useState<{ kind: "ok" | "err"; text: string } | null>(
     null
   );
@@ -190,7 +187,7 @@ export function ConnectedWalletsPanel({
       await onPrimaryUpdated();
       setFeedback({
         kind: "ok",
-        text: `Primary ${w.chainType === "ethereum" ? "Ethereum" : "Solana"} wallet updated to ${shortAddr(w.address)}.`,
+        text: `Primary ${w.chainType === "ethereum" ? "Ethereum" : "Solana"} wallet updated to ${shortAddr(w.address, 6, 6, 16)}.`,
       });
     } catch (err) {
       setFeedback({
@@ -210,7 +207,7 @@ export function ConnectedWalletsPanel({
       await unlinkWallet(w.address);
       setFeedback({
         kind: "ok",
-        text: `Unlinked ${shortAddr(w.address)} from your profile.`,
+        text: `Unlinked ${shortAddr(w.address, 6, 6, 16)} from your profile.`,
       });
     } catch (err) {
       setFeedback({
@@ -226,11 +223,7 @@ export function ConnectedWalletsPanel({
   }
 
   function handleCopy(address: string, key: string) {
-    void navigator.clipboard?.writeText(address);
-    setCopiedKey(key);
-    setTimeout(() => {
-      setCopiedKey((cur) => (cur === key ? null : cur));
-    }, 1500);
+    void copyText(key, address);
   }
 
   const solCount = wallets.filter((w) => w.chainType === "solana").length;
@@ -353,7 +346,7 @@ export function ConnectedWalletsPanel({
 
                   <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-zinc-700">
                     <span title={w.address} className="break-all text-zinc-900 sm:hidden">
-                      {shortAddr(w.address)}
+                      {shortAddr(w.address, 6, 6, 16)}
                     </span>
                     <span title={w.address} className="hidden break-all text-zinc-900 sm:inline">
                       {w.address}

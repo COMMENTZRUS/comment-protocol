@@ -2,6 +2,19 @@ import crypto from "node:crypto";
 import { PublicKey } from "@solana/web3.js";
 import { getAssociatedTokenAddressSync } from "@solana/spl-token";
 import { DOMAIN_MINT_RECIPIENT } from "@/lib/domain-mint-payment";
+import {
+  formatMicroUsdc,
+  isValidEthAddress,
+  MICRO_USDC_PER_USDC,
+  parseUsdcToMicro,
+} from "@/lib/format";
+
+export {
+  formatMicroUsdc,
+  isValidEthAddress,
+  MICRO_USDC_PER_USDC,
+  parseUsdcToMicro,
+};
 
 export const VALID_TOPIC_TYPES = [
   "domain",
@@ -19,7 +32,6 @@ export type PayoutChain = "solana" | "ethereum";
 
 export const DEFAULT_DAILY_DISTRIBUTION_BPS = 100; // 1.00% per day
 export const DEFAULT_TOP_N = 30;
-export const MICRO_USDC_PER_USDC = BigInt(1000000);
 
 /** Minimum pool balance ($1.00 USDC) required before daily 1% payouts activate. */
 export const MIN_POOL_DISTRIBUTION_MICRO_USDC = BigInt(1_000_000);
@@ -103,10 +115,6 @@ export function isValidSolanaAddress(addr: string): boolean {
   }
 }
 
-export function isValidEthAddress(addr: string): boolean {
-  return /^0x[0-9a-fA-F]{40}$/.test(addr.trim());
-}
-
 export function normalizeTopicKey(topicType: PrizePoolTopicType, rawKey: string): string {
   const trimmed = rawKey.trim();
   if (topicType === "domain") return trimmed.toLowerCase();
@@ -157,37 +165,6 @@ export function deriveSolanaPoolAddresses(topicType: string, topicKey: string): 
   };
 }
 
-/** Exact string-based USDC -> micro-USDC (6 decimals) parser with zero float drift. */
-export function parseUsdcToMicro(input: string | number): bigint | null {
-  const str = String(input).trim().replace(/[$,\s]/g, "");
-  if (!/^\d+(\.\d{1,6})?$/.test(str)) return null;
-  const [whole, frac = ""] = str.split(".");
-  const paddedFrac = frac.padEnd(6, "0");
-  try {
-    const value = BigInt(whole) * MICRO_USDC_PER_USDC + BigInt(paddedFrac);
-    return value > BigInt(0) ? value : null;
-  } catch {
-    return null;
-  }
-}
-
-export function formatMicroUsdc(micro: bigint | string | number): string {
-  const raw = typeof micro === "bigint" ? micro : BigInt(micro);
-  const neg = raw < BigInt(0);
-  const abs = neg ? -raw : raw;
-  const whole = abs / MICRO_USDC_PER_USDC;
-  const frac = abs % MICRO_USDC_PER_USDC;
-  const cents = frac / BigInt(10000);
-  const subCents = frac % BigInt(10000);
-
-  const wholeFormatted = whole.toLocaleString("en-US");
-  if (whole === BigInt(0) && cents === BigInt(0) && subCents > BigInt(0)) {
-    const dec = frac.toString().padStart(6, "0").replace(/0+$/, "");
-    return `${neg ? "-" : ""}$0.${dec}`;
-  }
-  return `${neg ? "-" : ""}$${wholeFormatted}.${cents.toString().padStart(2, "0")}`;
-}
-
 export function microUsdcToCents(micro: bigint): number {
   const cents = micro / BigInt(10000);
   if (cents > BigInt(Number.MAX_SAFE_INTEGER)) return Number.MAX_SAFE_INTEGER;
@@ -236,6 +213,36 @@ export function getCompletedDailyWindow(now = new Date()): {
     .toISOString()
     .slice(0, 10);
   return { epochDate, since, until };
+}
+
+/**
+ * Returns the exact 24-hour PST day window `[since, until)` for an explicit
+ * `YYYY-MM-DD` epochDate (08:00 UTC on `epochDate` to 08:00 UTC next day).
+ * Returns `null` if `epochDate` is not a valid `YYYY-MM-DD` calendar date.
+ */
+export function getDailyWindowForEpochDate(epochDate: string): {
+  epochDate: string;
+  since: Date;
+  until: Date;
+} | null {
+  const trimmed = epochDate.trim();
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const startOfDayMs = Date.UTC(year, month - 1, day);
+  const check = new Date(startOfDayMs);
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== month - 1 ||
+    check.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  const since = new Date(startOfDayMs + PST_OFFSET_MS);
+  const until = new Date(startOfDayMs + DAY_MS + PST_OFFSET_MS);
+  return { epochDate: trimmed, since, until };
 }
 
 export function getUtcEpochDate(now = new Date()): string {

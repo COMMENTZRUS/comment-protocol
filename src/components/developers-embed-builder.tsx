@@ -1,23 +1,15 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
+import { cleanDomainInput } from "@/lib/hostname";
+import { useCopyFeedback } from "@/lib/clipboard";
 
 type EmbedMode = "domain" | "protocol";
 type EmbedTheme = "light" | "dark";
 type CodeTab = "script" | "iframe" | "react";
 
 const PROD_ORIGIN = "https://www.commentprotocol.com";
-
-function cleanDomain(raw: string): string {
-  return raw
-    .trim()
-    .toLowerCase()
-    .replace(/^https?:\/\//, "")
-    .split("/")[0]
-    .split(":")[0]
-    .replace(/^www\./, "");
-}
 
 function escapeAttr(val: string): string {
   return val
@@ -35,7 +27,7 @@ export function DevelopersEmbedBuilder({
   suggestedDomains: string[];
 }) {
   const defaultDomain =
-    cleanDomain(initialDomain) || suggestedDomains[0] || "commentprotocol.com";
+    cleanDomainInput(initialDomain) || suggestedDomains[0] || "commentprotocol.com";
 
   const [mode, setMode] = useState<EmbedMode>("domain");
   const [domain, setDomain] = useState(defaultDomain);
@@ -48,22 +40,12 @@ export function DevelopersEmbedBuilder({
   const [height, setHeight] = useState(560);
   const [autoResize, setAutoResize] = useState(true);
   const [codeTab, setCodeTab] = useState<CodeTab>("script");
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const { copiedKey, copyText } = useCopyFeedback(1800);
 
   const normalizedDomain = useMemo(
-    () => cleanDomain(domain) || "example.com",
+    () => cleanDomainInput(domain) || "example.com",
     [domain]
   );
-
-  const copyText = useCallback(async (key: string, text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopiedKey(key);
-      setTimeout(() => setCopiedKey((c) => (c === key ? null : c)), 1800);
-    } catch {
-      // Clipboard unavailable
-    }
-  }, []);
 
   const previewRelativeSrc = useMemo(() => {
     if (mode === "protocol") {
@@ -281,7 +263,7 @@ export function DevelopersEmbedBuilder({
                           type="button"
                           onClick={() => setDomain(d)}
                           className={`rounded border px-2 py-0.5 font-mono text-[11px] cursor-pointer ${
-                            normalizedDomain === cleanDomain(d)
+                            normalizedDomain === cleanDomainInput(d)
                               ? "border-zinc-900 bg-zinc-900 text-white font-bold"
                               : "border-zinc-300 bg-zinc-50 text-zinc-700 hover:border-zinc-900"
                           }`}

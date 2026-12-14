@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { getAuthedDbUser } from "@/lib/auth-user";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
@@ -18,8 +19,11 @@ import {
   verifySolanaUsdcDeposit,
 } from "@/lib/prize-pools/verify-usdc";
 import {
+  DuplicateDepositTxError,
   ensurePrizePool,
+  isDepositTxAlreadyUsed,
   recordVerifiedDonation,
+  verifyUserOwnsDepositWallet,
 } from "@/lib/prize-pools/service";
 
 export async function POST(req: NextRequest) {
@@ -63,17 +67,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Missing or invalid txHash." }, { status: 400 });
   }
 
-  const [existingTx, existingWalletTx] = await Promise.all([
-    prisma.prizePoolDonation.findUnique({
-      where: { txHash },
-      select: { id: true },
-    }),
-    prisma.userWalletLedger.findUnique({
-      where: { txHash },
-      select: { id: true },
-    }),
-  ]);
-  if (existingTx || existingWalletTx) {
+  if (await isDepositTxAlreadyUsed(prisma, txHash)) {
     return NextResponse.json(
       { error: "This transaction has already been credited." },
       { status: 409 }
@@ -126,6 +120,22 @@ export async function POST(req: NextRequest) {
   const user = await getAuthedDbUser(req.headers.get("authorization")).catch(
     () => null
   );
+  if (user) {
+    const ownsDonorWallet = await verifyUserOwnsDepositWallet(
+      user,
+      rawChain,
+      verified.donorAddress
+    );
+    if (!ownsDonorWallet) {
+      return NextResponse.json(
+        {
+          error:
+            "This transaction was sent from a wallet that is not linked to your account.",
+        },
+        { status: 403 }
+      );
+    }
+  }
 
   try {
     const { donation, pool: updatedPool } = await recordVerifiedDonation({
@@ -160,6 +170,15 @@ export async function POST(req: NextRequest) {
       },
     });
   } catch (err) {
+    if (
+      err instanceof DuplicateDepositTxError ||
+      (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002")
+    ) {
+      return NextResponse.json(
+        { error: "This transaction has already been credited." },
+        { status: 409 }
+      );
+    }
     console.error("[api/pools/donate] error:", err);
     return NextResponse.json(
       { error: "Failed to record verified donation." },

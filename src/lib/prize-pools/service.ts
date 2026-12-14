@@ -1,3 +1,4 @@
+import { Prisma } from "@prisma/client";
 import {
   Connection,
   Keypair,
@@ -11,6 +12,7 @@ import {
   getAssociatedTokenAddressSync,
 } from "@solana/spl-token";
 import { prisma } from "@/lib/prisma";
+import { verifyPrivyUserOwnsSolanaWallet } from "@/lib/privy";
 import { getSolanaRpcUrl } from "@/lib/solana-json-rpc";
 import {
   DOMAIN_MINT_TREASURY_BPS,
@@ -22,6 +24,7 @@ import {
   getPrivySolanaServerWallet,
   sendEthUsdcFromPrivyServerWallet,
   sendSolanaUsdcFromPrivyServerWallet,
+  verifyPrivyUserOwnsEthWallet,
 } from "@/lib/privy-server-wallets";
 import {
   DEFAULT_DAILY_DISTRIBUTION_BPS,
@@ -30,6 +33,7 @@ import {
   ETH_PRIZE_CHAIN_ID,
   ETH_USDC_ADDRESS,
   getCompletedDailyWindow,
+  getDailyWindowForEpochDate,
   getEthFeeAddress,
   getEthPrizeTreasuryAddress,
   getSolanaFeeAddress,
@@ -56,6 +60,97 @@ import {
   initializeSolanaMultiSplitterPool,
   syncSolanaMultiSplitterDaily,
 } from "./multisplitter-sync";
+
+export class DuplicateDepositTxError extends Error {
+  constructor(message = "This transaction has already been credited.") {
+    super(message);
+    this.name = "DuplicateDepositTxError";
+  }
+}
+
+function normalizeBaseDepositTxHash(txHash: string): string {
+  const trimmed = txHash.trim();
+  return trimmed.endsWith(":domain-seed")
+    ? trimmed.slice(0, -":domain-seed".length)
+    : trimmed;
+}
+
+/**
+ * Acquires a PostgreSQL transaction-scoped advisory lock keyed by the normalized
+ * deposit txHash to close cross-table TOCTOU replay races across endpoints.
+ */
+export async function lockDepositTxHash(
+  tx: Prisma.TransactionClient,
+  txHash: string
+): Promise<void> {
+  const baseTxHash = normalizeBaseDepositTxHash(txHash);
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${baseTxHash}))`;
+}
+
+/**
+ * Checks ALL 4 deposit/mint tables so a transaction hash (including domain mint
+ * `:domain-seed` entries) can never be replayed across endpoints.
+ */
+export async function isDepositTxAlreadyUsed(
+  client: Pick<
+    typeof prisma,
+    "prizePoolDonation" | "userWalletLedger" | "protocolRevenueEvent" | "domain"
+  >,
+  txHash: string
+): Promise<boolean> {
+  const baseTxHash = normalizeBaseDepositTxHash(txHash);
+  const seedTxHash = `${baseTxHash}:domain-seed`;
+
+  const [existingDonation, existingLedger, existingRevenue, existingDomain] =
+    await Promise.all([
+      client.prizePoolDonation.findFirst({
+        where: { txHash: { in: [baseTxHash, seedTxHash] } },
+        select: { id: true },
+      }),
+      client.userWalletLedger.findUnique({
+        where: { txHash: baseTxHash },
+        select: { id: true },
+      }),
+      client.protocolRevenueEvent.findUnique({
+        where: { txHash: baseTxHash },
+        select: { id: true },
+      }),
+      client.domain.findUnique({
+        where: { creationTxSignature: baseTxHash },
+        select: { id: true },
+      }),
+    ]);
+
+  return Boolean(
+    existingDonation || existingLedger || existingRevenue || existingDomain
+  );
+}
+
+/**
+ * Verifies that an authenticated user owns the on-chain `donorAddress` that sent a
+ * USDC deposit (either stored directly on `User` or linked on Privy).
+ */
+export async function verifyUserOwnsDepositWallet(
+  user: {
+    privyDid: string;
+    walletAddress: string | null;
+    ethWalletAddress: string | null;
+  },
+  chain: PayoutChain,
+  donorAddress: string
+): Promise<boolean> {
+  const trimmed = donorAddress.trim();
+  if (!trimmed) return false;
+  if (chain === "solana") {
+    if (user.walletAddress && user.walletAddress === trimmed) return true;
+    return verifyPrivyUserOwnsSolanaWallet(user.privyDid, trimmed);
+  }
+  const lower = trimmed.toLowerCase();
+  if (user.ethWalletAddress && user.ethWalletAddress.toLowerCase() === lower) {
+    return true;
+  }
+  return verifyPrivyUserOwnsEthWallet(user.privyDid, lower);
+}
 
 export async function ensurePrizePool(
   topicType: PrizePoolTopicType,
@@ -389,6 +484,7 @@ export async function seedPoolsFromDomainMint(params: {
       donorAddress: params.donorAddress,
       amountMicroUsdc: params.poolSeedMicroUsdc,
       userId: params.userId ?? null,
+      isDomainSeed: true,
     });
   }
 
@@ -553,10 +649,18 @@ export async function recordVerifiedDonation(params: {
   donorAddress: string;
   amountMicroUsdc: bigint;
   userId?: string | null;
+  isDomainSeed?: boolean;
 }) {
   const pool = await ensurePrizePool(params.topicType, params.topicKey, params.label);
 
   const result = await prisma.$transaction(async (tx) => {
+    if (!params.isDomainSeed) {
+      await lockDepositTxHash(tx, params.txHash);
+      if (await isDepositTxAlreadyUsed(tx, params.txHash)) {
+        throw new DuplicateDepositTxError();
+      }
+    }
+
     const donation = await tx.prizePoolDonation.create({
       data: {
         poolId: pool.id,
@@ -646,7 +750,8 @@ export async function distributePoolForEpoch(
     };
   }
 
-  const dayWindow = getCompletedDailyWindow();
+  const dayWindow =
+    getDailyWindowForEpochDate(epochDate) ?? getCompletedDailyWindow();
   const ranked = await getTopCommentersForPool(
     pool.topicType as PrizePoolTopicType,
     pool.topicKey,
@@ -937,8 +1042,8 @@ export async function claimUserRewards(params: {
     throw new Error("No accrued USDC rewards available to claim yet.");
   }
 
+  let txHash: string | null = null;
   try {
-    let txHash: string;
     if (params.chain === "solana") {
       txHash = await sendSolanaUsdcPayout(addr, locked.total);
     } else if (getPrivyEthServerWallet()) {
@@ -992,11 +1097,19 @@ export async function claimUserRewards(params: {
       txHash,
     };
   } catch (err) {
-    // Release lock cleanly on payout failure so user never loses accrued balance
-    await prisma.prizePoolEarning.updateMany({
-      where: { id: { in: locked.ids }, status: "claiming" },
-      data: { status: "accrued" },
-    });
+    // Only release lock if the on-chain payout did NOT succeed; never revert to "accrued"
+    // after a txHash was broadcast or a user could double-claim on-chain.
+    if (!txHash) {
+      await prisma.prizePoolEarning.updateMany({
+        where: { id: { in: locked.ids }, status: "claiming" },
+        data: { status: "accrued" },
+      });
+    } else {
+      console.error(
+        "[prize-pools] CRITICAL: on-chain payout succeeded but post-payout DB update failed; keeping status='claiming' to prevent double-claim",
+        { userId: params.userId, txHash, earningIds: locked.ids, err }
+      );
+    }
 
     const rawMsg = err instanceof Error ? err.message : String(err);
     const lower = rawMsg.toLowerCase();

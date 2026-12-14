@@ -1,3 +1,5 @@
+import { pctFromBps } from "@/lib/format";
+
 type Pool = {
   memberCount: number;
   commentCount: number;
@@ -9,13 +11,6 @@ function formatUsd(cents: number) {
   return (cents / 100).toLocaleString(undefined, {
     style: "currency",
     currency: "USD",
-    maximumFractionDigits: 2,
-  });
-}
-
-function pctFromBps(bps: number) {
-  return (bps / 100).toLocaleString(undefined, {
-    minimumFractionDigits: 0,
     maximumFractionDigits: 2,
   });
 }

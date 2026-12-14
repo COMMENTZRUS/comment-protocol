@@ -140,29 +140,62 @@ export async function verifyDomainDnsTxt(apex: string, token: string): Promise<D
   };
 }
 
-export function sanitizeSponsorProfileInput(input: {
-  brandName?: unknown;
-  description?: unknown;
-  ctaLabel?: unknown;
-  ctaUrl?: unknown;
-  pinnedNote?: unknown;
-}):
+export type SponsorProfileFields = {
+  brandName: string;
+  description: string;
+  ctaLabel: string;
+  ctaUrl: string;
+  pinnedNote: string;
+};
+
+export function sanitizeSponsorProfileInput(
+  input: {
+    brandName?: unknown;
+    description?: unknown;
+    ctaLabel?: unknown;
+    ctaUrl?: unknown;
+    pinnedNote?: unknown;
+  },
+  existing?: Partial<SponsorProfileFields>
+):
   | {
       ok: true;
-      data: {
-        brandName: string;
-        description: string;
-        ctaLabel: string;
-        ctaUrl: string;
-        pinnedNote: string;
-      };
+      data: SponsorProfileFields;
     }
   | { ok: false; error: string } {
-  const brandName = typeof input.brandName === "string" ? input.brandName.trim() : "";
-  const description = typeof input.description === "string" ? input.description.trim() : "";
-  const ctaLabel = typeof input.ctaLabel === "string" ? input.ctaLabel.trim() : "";
-  const ctaUrlRaw = typeof input.ctaUrl === "string" ? input.ctaUrl.trim() : "";
-  const pinnedNote = typeof input.pinnedNote === "string" ? input.pinnedNote.trim() : "";
+  const resolveField = (
+    raw: unknown,
+    fallback: string | undefined,
+    fieldName: string
+  ): { ok: true; value: string } | { ok: false; error: string } => {
+    if (raw === undefined) {
+      return { ok: true, value: (fallback ?? "").trim() };
+    }
+    if (raw === null) {
+      return { ok: true, value: "" };
+    }
+    if (typeof raw !== "string") {
+      return { ok: false, error: `${fieldName} must be a string.` };
+    }
+    return { ok: true, value: raw.trim() };
+  };
+
+  const brandNameRes = resolveField(input.brandName, existing?.brandName, "Brand name");
+  if (!brandNameRes.ok) return brandNameRes;
+  const descriptionRes = resolveField(input.description, existing?.description, "Banner description");
+  if (!descriptionRes.ok) return descriptionRes;
+  const ctaLabelRes = resolveField(input.ctaLabel, existing?.ctaLabel, "CTA button label");
+  if (!ctaLabelRes.ok) return ctaLabelRes;
+  const ctaUrlRes = resolveField(input.ctaUrl, existing?.ctaUrl, "CTA URL");
+  if (!ctaUrlRes.ok) return ctaUrlRes;
+  const pinnedNoteRes = resolveField(input.pinnedNote, existing?.pinnedNote, "Pinned note");
+  if (!pinnedNoteRes.ok) return pinnedNoteRes;
+
+  const brandName = brandNameRes.value;
+  const description = descriptionRes.value;
+  const ctaLabel = ctaLabelRes.value;
+  const ctaUrlRaw = ctaUrlRes.value;
+  const pinnedNote = pinnedNoteRes.value;
 
   if (brandName.length > 80) {
     return { ok: false, error: "Brand name must be 80 characters or fewer." };

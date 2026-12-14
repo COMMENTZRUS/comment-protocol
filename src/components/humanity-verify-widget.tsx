@@ -1,22 +1,30 @@
 "use client";
 
 import { IDKitWidget, VerificationLevel } from "@worldcoin/idkit";
-import { usePrivy } from "@privy-io/react-auth";
 import { useCallback, useState } from "react";
+import { useAppAuth } from "@/components/app-auth-context";
 
 const APP_ID = process.env.NEXT_PUBLIC_WORLD_ID_APP_ID?.trim() ?? "";
 const ACTION = process.env.NEXT_PUBLIC_WORLD_ID_ACTION?.trim() ?? "comment-protocol-humanity";
 
 export function HumanityVerifyWidget() {
-  const { authenticated, getAccessToken, user } = usePrivy();
+  const { ready, authenticated, getAccessToken, solanaWalletAddress, connectedWallets } =
+    useAppAuth();
   const [status, setStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const linkedSolanaWallet =
+    connectedWallets.find(
+      (w) =>
+        w.chainType === "solana" &&
+        w.address.trim().length > 0 &&
+        !w.address.trim().startsWith("0x"),
+    )?.address ?? null;
+
   const wallet =
-    (user as { wallet?: { address?: string } } | null)?.wallet?.address ??
-    (user as { linkedAccounts?: { type: string; address?: string }[] } | null)?.linkedAccounts?.find(
-      (a) => a.type === "wallet",
-    )?.address;
+    solanaWalletAddress && !solanaWalletAddress.startsWith("0x")
+      ? solanaWalletAddress
+      : linkedSolanaWallet;
 
   const onSuccess = useCallback(
     async (proof: {
@@ -30,27 +38,42 @@ export function HumanityVerifyWidget() {
         setError("Sign in with your Solana wallet first.");
         return;
       }
-      const token = await getAccessToken();
-      const res = await fetch("/api/v1/humanity/worldid/confirm", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          wallet,
-          nullifierHash: proof.nullifier_hash,
-          merkleRoot: proof.merkle_root,
-          proof: proof.proof,
-          verificationLevel: proof.verification_level ?? "orb",
-        }),
-      });
-      const data = (await res.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
-      if (!res.ok) {
-        setError(data?.error ?? "Verification failed");
-        return;
+      try {
+        const token = await getAccessToken();
+        if (!token) {
+          setError("Could not read access token. Please sign in again.");
+          return;
+        }
+        const res = await fetch("/api/v1/humanity/worldid/confirm", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            wallet,
+            nullifierHash: proof.nullifier_hash,
+            merkleRoot: proof.merkle_root,
+            proof: proof.proof,
+            verificationLevel: proof.verification_level ?? "orb",
+          }),
+        });
+        const data = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          error?: string;
+        } | null;
+        if (!res.ok) {
+          setError(data?.error ?? `Verification failed (${res.status})`);
+          return;
+        }
+        setStatus("Verified human (tier 3). You can close this page.");
+      } catch (err) {
+        setError(
+          err instanceof Error
+            ? err.message
+            : "Network error during World ID verification.",
+        );
       }
-      setStatus("Verified human (tier 3). You can close this page.");
     },
     [authenticated, getAccessToken, wallet],
   );
@@ -63,8 +86,20 @@ export function HumanityVerifyWidget() {
     );
   }
 
+  if (!ready) {
+    return <p style={{ fontSize: 14 }}>Loading authentication…</p>;
+  }
+
   if (!authenticated) {
     return <p style={{ fontSize: 14 }}>Sign in with Privy (Solana wallet) to verify humanity.</p>;
+  }
+
+  if (!wallet) {
+    return (
+      <p style={{ fontSize: 14 }}>
+        Connect or link a Solana wallet to your account before verifying with World ID.
+      </p>
+    );
   }
 
   return (
@@ -72,7 +107,7 @@ export function HumanityVerifyWidget() {
       <IDKitWidget
         app_id={APP_ID}
         action={ACTION}
-        signal={wallet ?? ""}
+        signal={wallet}
         onSuccess={onSuccess}
         verification_level={VerificationLevel.Orb}
       >

@@ -3,6 +3,8 @@
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { useAppAuth } from "@/components/app-auth-context";
+import { formatMicroUsdc } from "@/lib/format";
+import { useCopyFeedback } from "@/lib/clipboard";
 
 type SponsorDirectoryItem = {
   id: string;
@@ -55,16 +57,6 @@ type DnsCheckDiagnostic = {
   recordCount: number;
 };
 
-function formatUsdc(microStr: string): string {
-  const num = Number(microStr || "0") / 1_000_000;
-  if (!Number.isFinite(num) || num <= 0) return "$0.00";
-  if (num < 0.01) return "<$0.01";
-  return `$${num.toLocaleString("en-US", {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  })}`;
-}
-
 export function SponsorsClient({
   initialHostname = "",
 }: {
@@ -75,6 +67,7 @@ export function SponsorsClient({
   const [sponsors, setSponsors] = useState<SponsorDirectoryItem[]>([]);
   const [myClaims, setMyClaims] = useState<MyClaimItem[]>([]);
   const [loadingList, setLoadingList] = useState(true);
+  const [listError, setListError] = useState<string | null>(null);
 
   // Claim / DNS challenge state
   const [domainInput, setDomainInput] = useState(initialHostname);
@@ -101,20 +94,11 @@ export function SponsorsClient({
     text: string;
   } | null>(null);
 
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
-
-  const copyText = useCallback(async (key: string, text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopiedKey(key);
-      setTimeout(() => setCopiedKey((cur) => (cur === key ? null : cur)), 1800);
-    } catch {
-      // Clipboard blocked
-    }
-  }, []);
+  const { copiedKey, copyText } = useCopyFeedback(1800);
 
   const loadSponsors = useCallback(async () => {
     setLoadingList(true);
+    setListError(null);
     try {
       const headers: Record<string, string> = {};
       if (authenticated) {
@@ -122,14 +106,19 @@ export function SponsorsClient({
         if (token) headers.Authorization = `Bearer ${token}`;
       }
       const res = await fetch("/api/sponsors", { headers, cache: "no-store" });
-      if (res.ok) {
-        const data = (await res.json()) as {
-          sponsors?: SponsorDirectoryItem[];
-          myClaims?: MyClaimItem[];
-        };
-        setSponsors(data.sponsors ?? []);
-        setMyClaims(data.myClaims ?? []);
+      const data = (await res.json().catch(() => null)) as {
+        sponsors?: SponsorDirectoryItem[];
+        myClaims?: MyClaimItem[];
+        error?: string;
+      } | null;
+      if (!res.ok) {
+        setListError(data?.error || `Could not load verified sponsors (${res.status})`);
+        return;
       }
+      setSponsors(data?.sponsors ?? []);
+      setMyClaims(data?.myClaims ?? []);
+    } catch {
+      setListError("Network error while loading verified sponsors.");
     } finally {
       setLoadingList(false);
     }
@@ -182,9 +171,9 @@ export function SponsorsClient({
         },
         body: JSON.stringify({ hostname: trimmed }),
       });
-      const data = (await res.json()) as ChallengeResponse;
-      if (!res.ok) {
-        setChallengeError(data.error || "Could not create DNS challenge.");
+      const data = (await res.json().catch(() => null)) as ChallengeResponse | null;
+      if (!res.ok || !data) {
+        setChallengeError(data?.error || `Could not create DNS challenge (${res.status}).`);
         return;
       }
       setChallenge(data);
@@ -223,7 +212,7 @@ export function SponsorsClient({
         },
         body: JSON.stringify({ hostname }),
       });
-      const data = (await res.json()) as {
+      const data = (await res.json().catch(() => null)) as {
         ok?: boolean;
         verified?: boolean;
         matchedHost?: string;
@@ -237,11 +226,11 @@ export function SponsorsClient({
           ctaUrl: string;
           pinnedNote: string;
         };
-      };
+      } | null;
 
-      if (data.checkedHosts) setCheckedHosts(data.checkedHosts);
+      if (data?.checkedHosts) setCheckedHosts(data.checkedHosts);
 
-      if (data.ok && data.verified) {
+      if (res.ok && data?.ok && data.verified) {
         setVerifySuccess(true);
         setVerifyMessage(
           `✓ Verified via DNS TXT on ${data.matchedHost ?? hostname}! You can now customize your sponsor banner & pinned message below.`
@@ -260,7 +249,7 @@ export function SponsorsClient({
       } else {
         setVerifySuccess(false);
         setVerifyMessage(
-          data.error || "TXT record not found yet. Wait a minute for DNS propagation and try again."
+          data?.error || "TXT record not found yet. Wait a minute for DNS propagation and try again."
         );
       }
     } catch {
@@ -302,11 +291,11 @@ export function SponsorsClient({
           }),
         }
       );
-      const data = (await res.json()) as { ok?: boolean; error?: string };
+      const data = (await res.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
       if (!res.ok) {
         setProfileNotice({
           kind: "err",
-          text: data.error || "Could not save sponsor settings.",
+          text: data?.error || `Could not save sponsor settings (${res.status}).`,
         });
         return;
       }
@@ -588,7 +577,7 @@ export function SponsorsClient({
                       </span>
                     )}
                     <span className="text-xs font-semibold text-emerald-800">
-                      Pool: {formatUsdc(claim.poolBalanceMicroUsdc)}
+                      Pool: {formatMicroUsdc(claim.poolBalanceMicroUsdc, { subCentMode: "lessThanCent" })}
                     </span>
                   </div>
                   {!claim.verified && (
@@ -814,6 +803,17 @@ export function SponsorsClient({
           <div className="py-8 text-center text-xs text-zinc-500">
             Loading verified sponsors…
           </div>
+        ) : listError ? (
+          <div className="py-6 text-center space-y-2">
+            <p className="text-xs font-semibold text-red-700">{listError}</p>
+            <button
+              type="button"
+              onClick={() => void loadSponsors()}
+              className="cursor-pointer rounded border-2 border-zinc-900 bg-white px-3 py-1 text-xs font-bold text-zinc-900 hover:bg-zinc-100"
+            >
+              Retry
+            </button>
+          </div>
         ) : sponsors.length === 0 ? (
           <div className="py-8 text-center space-y-2">
             <div className="text-sm font-bold text-zinc-800">
@@ -846,13 +846,13 @@ export function SponsorsClient({
                       </Link>
                     </div>
                     <span className="rounded border border-emerald-700/40 bg-emerald-100 px-2 py-0.5 text-xs font-bold text-emerald-900">
-                      {formatUsdc(sp.poolBalanceMicroUsdc)} USDC
+                      {formatMicroUsdc(sp.poolBalanceMicroUsdc, { subCentMode: "lessThanCent" })} USDC
                     </span>
                   </div>
                   <div className="mt-0.5 font-mono text-xs text-zinc-500 break-all">
                     {sp.hostname} · {sp.commentCount} comments
                     {sp.dailyPayoutMicroUsdc !== "0" && (
-                      <> · {formatUsdc(sp.dailyPayoutMicroUsdc)}/day</>
+                      <> · {formatMicroUsdc(sp.dailyPayoutMicroUsdc, { subCentMode: "lessThanCent" })}/day</>
                     )}
                   </div>
                   {sp.description && (

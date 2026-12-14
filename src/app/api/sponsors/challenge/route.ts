@@ -1,6 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
+import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { getAuthedDbUser } from "@/lib/auth-user";
+import { parseJsonObject } from "@/lib/api-helpers";
+import { apexHostCandidates } from "@/lib/hostname";
+import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 import {
   computeDomainVerificationToken,
   formatTxtRecordValue,
@@ -11,6 +15,11 @@ import {
 export const dynamic = "force-dynamic";
 
 export async function POST(req: NextRequest) {
+  const rl = await checkRateLimit(`sponsors:challenge:${getClientIp(req)}`, 15, 60);
+  if (!rl.allowed) {
+    return rateLimitResponse(rl.retryAfterSeconds);
+  }
+
   const user = await getAuthedDbUser(req.headers.get("authorization"));
   if (!user) {
     return NextResponse.json(
@@ -19,10 +28,8 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  let body: { hostname?: unknown } = {};
-  try {
-    body = (await req.json()) as { hostname?: unknown };
-  } catch {
+  const body = await parseJsonObject(req);
+  if (!body) {
     return NextResponse.json({ error: "Invalid JSON body." }, { status: 400 });
   }
 
@@ -38,29 +45,20 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const candidates = [apex, `www.${apex}`];
-  let domain = await prisma.domain.findFirst({
+  const candidates = apexHostCandidates(apex);
+  const domain = await prisma.domain.findFirst({
     where: { hostname: { in: candidates } },
     orderBy: { createdAt: "asc" },
   });
-
-  if (!domain) {
-    domain = await prisma.domain.create({
-      data: {
-        hostname: apex,
-        pool: { create: {} },
-      },
-    });
-  }
 
   const token = computeDomainVerificationToken(apex, user.id);
   const [txtHost, fallbackTxtHost] = getTxtRecordHosts(apex);
   const txtValue = formatTxtRecordValue(token);
 
-  const existing = await prisma.domainSponsor.findFirst({
-    where: {
-      OR: [{ hostname: apex }, { domainId: domain.id }],
-    },
+  let existing = await prisma.domainSponsor.findFirst({
+    where: domain
+      ? { OR: [{ hostname: apex }, { domainId: domain.id }] }
+      : { hostname: apex },
   });
 
   let verified = false;
@@ -68,33 +66,53 @@ export async function POST(req: NextRequest) {
   let alreadyClaimedByOther = false;
 
   if (!existing) {
-    await prisma.domainSponsor.create({
-      data: {
-        domainId: domain.id,
-        hostname: apex,
-        ownerUserId: user.id,
-        verificationToken: token,
-        verified: false,
-      },
-    });
-    isOwner = true;
-  } else if (existing.ownerUserId === user.id) {
-    isOwner = true;
-    verified = existing.verified;
-    if (existing.verificationToken !== token) {
-      await prisma.domainSponsor.update({
-        where: { id: existing.id },
-        data: { verificationToken: token },
-      });
+    if (domain) {
+      // Only persist a pending DomainSponsor row if the Domain already exists.
+      // Never create a Domain row before DNS ownership is proven.
+      try {
+        await prisma.domainSponsor.create({
+          data: {
+            domainId: domain.id,
+            hostname: apex,
+            ownerUserId: user.id,
+            verificationToken: token,
+            verified: false,
+          },
+        });
+        isOwner = true;
+      } catch (err) {
+        if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
+          existing = await prisma.domainSponsor.findFirst({
+            where: { OR: [{ hostname: apex }, { domainId: domain.id }] },
+          });
+        } else {
+          throw err;
+        }
+      }
+    } else {
+      isOwner = true;
     }
-  } else {
-    // Another user has a row (pending or verified). Never clobber it before DNS proof succeeds.
-    alreadyClaimedByOther = existing.verified;
+  }
+
+  if (existing) {
+    if (existing.ownerUserId === user.id) {
+      isOwner = true;
+      verified = existing.verified;
+      if (existing.verificationToken !== token) {
+        await prisma.domainSponsor.update({
+          where: { id: existing.id },
+          data: { verificationToken: token },
+        });
+      }
+    } else {
+      // Another user has a row (pending or verified). Never clobber it before DNS proof succeeds.
+      alreadyClaimedByOther = existing.verified;
+    }
   }
 
   return NextResponse.json({
     hostname: apex,
-    domainHostname: domain.hostname,
+    domainHostname: domain?.hostname ?? apex,
     txtHost,
     fallbackTxtHost,
     txtValue,

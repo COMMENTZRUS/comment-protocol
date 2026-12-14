@@ -1,28 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
-import { v1CorsHeaders, withV1Cors } from "@/lib/protocol/cors";
-import { buildCommentTree } from "@/lib/comments";
+import { v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
+import type { CommentNode } from "@/lib/comments";
+import { cleanHostParam } from "@/lib/hostname";
+import { fetchScopedComments, findDomainAndPoolByApex } from "@/lib/api-helpers";
 
 export const dynamic = "force-dynamic";
 
 export async function OPTIONS(req: NextRequest) {
-  return new NextResponse(null, {
-    status: 204,
-    headers: v1CorsHeaders(req.headers.get("origin")),
-  });
-}
-
-function cleanHostParam(raw: string): string | null {
-  const cleaned = decodeURIComponent(raw)
-    .trim()
-    .toLowerCase()
-    .replace(/^https?:\/\//, "")
-    .split("/")[0]
-    .split(":")[0]
-    .replace(/^www\./, "");
-  if (!cleaned || !cleaned.includes(".") || cleaned.length > 253) return null;
-  if (!/^[a-z0-9.-]+$/.test(cleaned)) return null;
-  return cleaned;
+  return v1CorsPreflight(req);
 }
 
 /**
@@ -41,48 +26,17 @@ export async function GET(
     return withV1Cors(NextResponse.json({ error: "Invalid hostname" }, { status: 400 }), origin);
   }
 
-  let apex: string | null = null;
-  try {
-    apex = cleanHostParam(rawHost);
-  } catch {
-    apex = null;
-  }
+  const apex = cleanHostParam(rawHost);
   if (!apex) {
     return withV1Cors(NextResponse.json({ error: "Invalid hostname" }, { status: 400 }), origin);
   }
 
-  const candidates = [apex, `www.${apex}`];
+  const { domain, prizePool: pool } = await findDomainAndPoolByApex(apex);
 
-  const [domain, pool] = await Promise.all([
-    prisma.domain.findFirst({
-      where: { hostname: { in: candidates } },
-      include: { pool: true },
-      orderBy: { createdAt: "asc" },
-    }),
-    prisma.prizePool.findFirst({
-      where: {
-        topicType: "domain",
-        topicKey: { in: candidates },
-      },
-      orderBy: [{ solanaBalanceMicroUsdc: "desc" }, { ethBalanceMicroUsdc: "desc" }],
-    }),
-  ]);
-
-  let domainComments: ReturnType<typeof buildCommentTree> = [];
+  let domainComments: CommentNode[] = [];
   if (domain) {
-    const rows = await prisma.comment.findMany({
-      where: {
-        domainId: domain.id,
-        mapPlaceId: null,
-        starObjectId: null,
-        kalshiMarketId: null,
-        chainTransactionId: null,
-      },
-      include: { user: true },
-      orderBy: { createdAt: "asc" },
-      take: 80,
-    });
-    domainComments = buildCommentTree(rows);
+    const { tree } = await fetchScopedComments("domainId", domain.id, { take: 80 });
+    domainComments = tree;
   }
 
   const totalBalance = pool

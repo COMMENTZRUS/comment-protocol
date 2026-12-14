@@ -20,7 +20,11 @@ const DEFAULT_TAP_MIRRORS = [
   "https://simbad.unistra.fr/simbad/sim-tap/sync",
 ];
 
-const TAP_TIMEOUT_MS = Number(process.env.SIMBAD_TAP_TIMEOUT_MS ?? "9000");
+const parsedTapTimeout = Number(process.env.SIMBAD_TAP_TIMEOUT_MS ?? "9000");
+const TAP_TIMEOUT_MS =
+  Number.isFinite(parsedTapTimeout) && parsedTapTimeout > 0
+    ? parsedTapTimeout
+    : 9000;
 const HEALTHY_MIRROR_TTL_MS = 5 * 60 * 1000;
 
 let preferredMirror: { url: string; expiresAt: number } | null = null;

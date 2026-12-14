@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { explorerTxUrl, isSupportedTxChainId, txChainVm } from "@/lib/evm-chains";
+import { explorerTxUrl, parseSupportedChainId, txChainVm } from "@/lib/evm-chains";
 import { isValidTxId, normalizeTxId } from "@/lib/chain-tx";
 import { fetchTxDetail } from "@/lib/tx-fetch";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
@@ -17,8 +17,8 @@ export async function GET(req: NextRequest) {
   if ((chainRaw && chainRaw.length > 20) || hashRaw.length > 200) {
     return NextResponse.json({ error: "Query parameter too long" }, { status: 400 });
   }
-  const chainId = chainRaw != null ? Number.parseInt(chainRaw, 10) : NaN;
-  if (!Number.isFinite(chainId) || !isSupportedTxChainId(chainId)) {
+  const chainId = parseSupportedChainId(chainRaw);
+  if (chainId === null) {
     return NextResponse.json({ error: "Invalid or unsupported chainId" }, { status: 400 });
   }
   if (!isValidTxId(chainId, hashRaw)) {

@@ -1,6 +1,7 @@
 import { prisma } from "@/lib/prisma";
 import { txChainVm } from "@/lib/evm-chains";
 import type { FetchedTxDetail } from "@/lib/eth-json-rpc";
+import { shortAddr } from "@/lib/format";
 
 const EVM_TX_HASH_RE = /^0x[a-fA-F0-9]{64}$/;
 /** Base58 (Solana tx signatures are ~88 chars; allow a small range). */
@@ -30,11 +31,6 @@ export function isValidTxId(chainId: number, raw: string): boolean {
   if (vm === "solana") return isValidSolanaSignature(t);
   if (vm === "evm") return EVM_TX_HASH_RE.test(t);
   return false;
-}
-
-function shortAddr(a: string): string {
-  if (!a || a.length < 12) return a;
-  return `${a.slice(0, 6)}…${a.slice(-4)}`;
 }
 
 export function defaultTxLabel(detail: {

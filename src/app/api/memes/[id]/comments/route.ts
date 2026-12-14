@@ -1,9 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { getAuthedDbUser } from "@/lib/auth-user";
-import { buildCommentTree } from "@/lib/comments";
-
-const MAX_BODY = 8000;
+import {
+  commentScopeData,
+  fetchScopedComments,
+  parseCommentPostRequest,
+  verifyParentInScope,
+} from "@/lib/api-helpers";
 
 export async function GET(
   _req: NextRequest,
@@ -16,19 +18,7 @@ export async function GET(
     return NextResponse.json({ error: "Meme not found" }, { status: 404 });
   }
 
-  const rows = await prisma.comment.findMany({
-    where: {
-      memeId: meme.id,
-      domainId: null,
-      mapPlaceId: null,
-      starObjectId: null,
-      kalshiMarketId: null,
-      chainTransactionId: null,
-    },
-    include: { user: { select: { id: true, username: true, karma: true } } },
-    orderBy: { createdAt: "asc" },
-    take: 500,
-  });
+  const { tree } = await fetchScopedComments("memeId", meme.id);
 
   return NextResponse.json({
     meme: {
@@ -37,7 +27,7 @@ export async function GET(
       imageUrl: meme.imageUrl,
       createdAt: meme.createdAt.toISOString(),
     },
-    comments: buildCommentTree(rows),
+    comments: tree,
   });
 }
 
@@ -46,35 +36,15 @@ export async function POST(
   context: { params: Promise<{ id: string }> }
 ) {
   const { id } = await context.params;
-  const authedUser = await getAuthedDbUser(req.headers.get("authorization"));
-  if (!authedUser) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const parsedReq = await parseCommentPostRequest(req, {
+    rateLimitPrefix: "memes:comments:post",
+    limit: 30,
+    windowSec: 60,
+  });
+  if (!parsedReq.ok) {
+    return parsedReq.response;
   }
-
-  let body: unknown;
-  try {
-    body = await req.json();
-  } catch {
-    return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
-  }
-  if (
-    typeof body !== "object" ||
-    body === null ||
-    typeof (body as { body?: unknown }).body !== "string"
-  ) {
-    return NextResponse.json({ error: "Expected { body: string }" }, { status: 400 });
-  }
-  const text = (body as { body: string; parentId?: unknown }).body.trim();
-  const parentIdRaw = (body as { parentId?: unknown }).parentId;
-  const parentId =
-    typeof parentIdRaw === "string" && parentIdRaw.length > 0 ? parentIdRaw : null;
-
-  if (text.length === 0 || text.length > MAX_BODY) {
-    return NextResponse.json(
-      { error: `Body must be 1-${MAX_BODY} characters` },
-      { status: 400 }
-    );
-  }
+  const { user: authedUser, body: text, parentId } = parsedReq;
 
   const meme = await prisma.meme.findUnique({ where: { id } });
   if (!meme) {
@@ -82,30 +52,15 @@ export async function POST(
   }
 
   if (parentId) {
-    const parent = await prisma.comment.findFirst({
-      where: {
-        id: parentId,
-        memeId: meme.id,
-        domainId: null,
-        mapPlaceId: null,
-        starObjectId: null,
-        kalshiMarketId: null,
-        chainTransactionId: null,
-      },
-    });
-    if (!parent) {
+    const validParent = await verifyParentInScope("memeId", meme.id, parentId);
+    if (!validParent) {
       return NextResponse.json({ error: "Parent comment not found" }, { status: 400 });
     }
   }
 
   const comment = await prisma.comment.create({
     data: {
-      memeId: meme.id,
-      domainId: null,
-      mapPlaceId: null,
-      starObjectId: null,
-      kalshiMarketId: null,
-      chainTransactionId: null,
+      ...commentScopeData("memeId", meme.id),
       userId: authedUser.id,
       parentId,
       body: text,

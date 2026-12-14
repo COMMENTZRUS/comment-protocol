@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { getAuthedDbUser } from "@/lib/auth-user";
-import { withV1Cors, v1CorsHeaders } from "@/lib/protocol/cors";
+import { v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
 import { getThreadByTargetHash, type ProtocolCommentTreeNode } from "@/lib/protocol/service";
 
 function collectCommentIds(nodes: ProtocolCommentTreeNode[], out: string[] = []): string[] {
@@ -18,10 +18,7 @@ const VALID_SORT = new Set(["newest", "reputation", "verified_human_first", "con
 const VALID_FILTER = new Set(["all", "verified_human", "high_reputation", "staked_claims"]);
 
 export async function OPTIONS(req: NextRequest) {
-  return new NextResponse(null, {
-    status: 204,
-    headers: v1CorsHeaders(req.headers.get("origin")),
-  });
+  return v1CorsPreflight(req);
 }
 
 export async function GET(

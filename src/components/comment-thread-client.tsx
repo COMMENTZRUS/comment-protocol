@@ -2,11 +2,13 @@
 
 import Link from "next/link";
 import { useAppAuth } from "@/components/app-auth-context";
-import { useEffect, useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import type { CommentNode } from "@/lib/comments";
 import type { ThreadContext } from "@/lib/comment-navigation";
 import { commentVotesUrl, threadBaseUrl, threadReplyUrl } from "@/lib/comment-navigation";
 import { formatShortRelative } from "@/lib/relative-time";
+
+const emptySubscribe = () => () => {};
 
 function isSafeHttpUrl(raw?: string | null): raw is string {
   if (!raw) return false;
@@ -21,20 +23,31 @@ function isSafeHttpUrl(raw?: string | null): raw is string {
 function CommentAuthorLink({
   node,
   visualStyle,
+  embedMode,
+  isDarkHn,
 }: {
   node: CommentNode;
   visualStyle: "galaxy" | "hn";
+  embedMode?: boolean;
+  isDarkHn?: boolean;
 }) {
   const un = node.authorUsername;
   const display = un ? `@${un}` : node.authorLabel;
   if (un) {
     const href = `/user/${encodeURIComponent(un)}`;
     if (visualStyle === "hn") {
+      const cls = isDarkHn
+        ? "font-bold text-zinc-100 hover:underline"
+        : "font-bold text-zinc-900 hover:underline";
+      if (embedMode) {
+        return (
+          <a href={href} target="_blank" rel="noopener noreferrer" className={cls}>
+            {display}
+          </a>
+        );
+      }
       return (
-        <Link
-          href={href}
-          className="font-bold text-zinc-900 hover:underline"
-        >
+        <Link href={href} className={cls}>
           {display}
         </Link>
       );
@@ -46,7 +59,11 @@ function CommentAuthorLink({
     );
   }
   if (visualStyle === "hn") {
-    return <span className="font-bold text-zinc-900">{display}</span>;
+    return (
+      <span className={isDarkHn ? "font-bold text-zinc-100" : "font-bold text-zinc-900"}>
+        {display}
+      </span>
+    );
   }
   return <span className="font-medium text-violet-200">{display}</span>;
 }
@@ -56,13 +73,18 @@ export function CommentThreadClient({
   context,
   visualStyle = "galaxy",
   emptyHint,
+  embedMode,
+  embedTheme,
 }: {
   nodes: CommentNode[];
   context: ThreadContext;
   visualStyle?: "galaxy" | "hn";
   emptyHint?: string;
+  embedMode?: boolean;
+  embedTheme?: "light" | "dark";
 }) {
   const { ready, authenticated, getAccessToken } = useAppAuth();
+  const mounted = useSyncExternalStore(emptySubscribe, () => true, () => false);
   const [viewerId, setViewerId] = useState<string | null>(null);
   const [voted, setVoted] = useState<Set<string>>(() => new Set());
   const [scoreOverride, setScoreOverride] = useState<Record<string, number>>({});
@@ -156,7 +178,13 @@ export function CommentThreadClient({
   if (nodes.length === 0) {
     if (visualStyle === "hn") {
       return (
-        <p className="text-[12px] text-[#828282]">{hint}</p>
+        <p
+          className={`text-[12px] ${
+            embedTheme === "dark" ? "text-zinc-400" : "text-[#828282]"
+          }`}
+        >
+          {hint}
+        </p>
       );
     }
     return <p className="text-sm text-white/60">{hint}</p>;
@@ -181,6 +209,9 @@ export function CommentThreadClient({
           scoreOverride={scoreOverride}
           onVote={vote}
           visualStyle={visualStyle}
+          embedMode={embedMode}
+          embedTheme={embedTheme}
+          mounted={mounted}
         />
       ))}
     </ul>
@@ -195,6 +226,9 @@ function CommentBranch({
   scoreOverride,
   onVote,
   visualStyle,
+  embedMode,
+  embedTheme,
+  mounted,
 }: {
   node: CommentNode;
   context: ThreadContext;
@@ -203,30 +237,62 @@ function CommentBranch({
   scoreOverride: Record<string, number>;
   onVote: (id: string, source?: "comment" | "protocol") => void;
   visualStyle: "galaxy" | "hn";
+  embedMode?: boolean;
+  embedTheme?: "light" | "dark";
+  mounted: boolean;
 }) {
-  const rel = formatShortRelative(node.createdAt);
+  const rel = mounted ? formatShortRelative(node.createdAt) : "";
   const score = scoreOverride[node.id] ?? node.score;
   const isOwn = viewerId !== null && node.authorUserId === viewerId;
   const hasVoted = voted.has(node.id);
   const canVote = viewerId !== null && !isOwn && !hasVoted;
-  const base = threadBaseUrl(context);
+  const embedOpts = embedMode ? { embedMode, embedTheme } : undefined;
+  const base = threadBaseUrl(context, embedOpts);
+  const replyHref = threadReplyUrl(context, node.id, embedOpts);
   const parentHref =
     node.parentId != null ? `${base}#c-${node.parentId}` : null;
   const clickablePageUrl = isSafeHttpUrl(node.pageUrl) ? node.pageUrl : null;
+  const isDarkHn = visualStyle === "hn" && embedTheme === "dark";
 
   if (visualStyle === "hn") {
     return (
       <li
         id={`c-${node.id}`}
-        className="min-w-0 max-w-full overflow-hidden rounded border border-zinc-300 bg-[#f6f6ef] px-2.5 py-2 text-xs text-zinc-900 sm:px-3"
+        className={`min-w-0 max-w-full overflow-hidden rounded border px-2.5 py-2 text-xs sm:px-3 ${
+          isDarkHn
+            ? "border-zinc-700 bg-zinc-900 text-zinc-100"
+            : "border-zinc-300 bg-[#f6f6ef] text-zinc-900"
+        }`}
       >
-        <div className="mb-1 flex items-start justify-between gap-2 text-[11px] text-zinc-600 sm:gap-3">
+        <div
+          className={`mb-1 flex items-start justify-between gap-2 text-[11px] sm:gap-3 ${
+            isDarkHn ? "text-zinc-400" : "text-zinc-600"
+          }`}
+        >
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-              <CommentAuthorLink node={node} visualStyle="hn" />
-              <span className="text-zinc-500">{rel}</span>
-              {isOwn ? <span className="text-zinc-500">(you)</span> : null}
-              {hasVoted ? <span className="text-amber-800">· voted</span> : null}
+              <CommentAuthorLink
+                node={node}
+                visualStyle="hn"
+                embedMode={embedMode}
+                isDarkHn={isDarkHn}
+              />
+              <span
+                suppressHydrationWarning
+                className={isDarkHn ? "text-zinc-400" : "text-zinc-500"}
+              >
+                {rel}
+              </span>
+              {isOwn ? (
+                <span className={isDarkHn ? "text-zinc-400" : "text-zinc-500"}>
+                  (you)
+                </span>
+              ) : null}
+              {hasVoted ? (
+                <span className={isDarkHn ? "text-amber-300" : "text-amber-800"}>
+                  · voted
+                </span>
+              ) : null}
             </div>
             {clickablePageUrl ? (
               <a
@@ -234,7 +300,11 @@ function CommentBranch({
                 target="_blank"
                 rel="noopener noreferrer"
                 title={clickablePageUrl}
-                className="mt-0.5 block max-w-full truncate font-mono text-[10px] text-zinc-600 underline decoration-zinc-400/70 hover:text-blue-700 hover:decoration-blue-700"
+                className={`mt-0.5 block max-w-full truncate font-mono text-[10px] underline ${
+                  isDarkHn
+                    ? "text-zinc-400 decoration-zinc-600 hover:text-sky-300 hover:decoration-sky-300"
+                    : "text-zinc-600 decoration-zinc-400/70 hover:text-blue-700 hover:decoration-blue-700"
+                }`}
               >
                 {clickablePageUrl}
               </a>
@@ -244,36 +314,67 @@ function CommentBranch({
             <button
               type="button"
               onClick={() => onVote(node.id, node.source)}
-              className="shrink-0 cursor-pointer font-mono font-bold text-amber-800 hover:text-amber-950"
+              className={`shrink-0 cursor-pointer font-mono font-bold ${
+                isDarkHn
+                  ? "text-amber-300 hover:text-amber-200"
+                  : "text-amber-800 hover:text-amber-950"
+              }`}
               aria-label="Upvote"
               title="Upvote comment"
             >
               ▲ {score}
             </button>
           ) : (
-            <span className="shrink-0 font-mono font-bold text-amber-800">
+            <span
+              className={`shrink-0 font-mono font-bold ${
+                isDarkHn ? "text-amber-300" : "text-amber-800"
+              }`}
+            >
               ▲ {score}
             </span>
           )}
         </div>
-        <p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-sm text-zinc-900">
+        <p
+          className={`whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-sm ${
+            isDarkHn ? "text-zinc-100" : "text-zinc-900"
+          }`}
+        >
           {node.body}
         </p>
-        <div className="mt-1.5 flex flex-wrap gap-x-3 text-[11px] text-zinc-600">
+        <div
+          className={`mt-1.5 flex flex-wrap gap-x-3 text-[11px] ${
+            isDarkHn ? "text-zinc-400" : "text-zinc-600"
+          }`}
+        >
           {parentHref ? (
-            <a href={parentHref} className="underline hover:text-zinc-900">
+            <a
+              href={parentHref}
+              className={
+                isDarkHn
+                  ? "underline hover:text-zinc-100"
+                  : "underline hover:text-zinc-900"
+              }
+            >
               parent
             </a>
           ) : null}
           <Link
-            href={threadReplyUrl(context, node.id)}
-            className="underline hover:text-zinc-900"
+            href={replyHref}
+            className={
+              isDarkHn
+                ? "underline hover:text-zinc-100"
+                : "underline hover:text-zinc-900"
+            }
           >
             reply
           </Link>
         </div>
         {node.children.length > 0 ? (
-          <ul className="mt-2.5 ml-1 min-w-0 space-y-2 border-l-2 border-zinc-300 pl-2 sm:ml-2 sm:pl-3">
+          <ul
+            className={`mt-2.5 ml-1 min-w-0 space-y-2 border-l-2 pl-2 sm:ml-2 sm:pl-3 ${
+              isDarkHn ? "border-zinc-700" : "border-zinc-300"
+            }`}
+          >
             {node.children.map((c) => (
               <CommentBranch
                 key={c.id}
@@ -284,6 +385,9 @@ function CommentBranch({
                 scoreOverride={scoreOverride}
                 onVote={onVote}
                 visualStyle={visualStyle}
+                embedMode={embedMode}
+                embedTheme={embedTheme}
+                mounted={mounted}
               />
             ))}
           </ul>
@@ -292,16 +396,20 @@ function CommentBranch({
     );
   }
 
-  const time = new Date(node.createdAt).toLocaleString(undefined, {
-    dateStyle: "medium",
-    timeStyle: "short",
-  });
+  const time = mounted
+    ? new Date(node.createdAt).toLocaleString(undefined, {
+        dateStyle: "medium",
+        timeStyle: "short",
+      })
+    : "";
 
   return (
     <li id={`c-${node.id}`} className="min-w-0 max-w-full border-l-2 border-white/15 pl-3 text-sm sm:pl-4">
       <div className="flex flex-wrap items-baseline gap-2 text-white/90">
-        <CommentAuthorLink node={node} visualStyle="galaxy" />
-        <span className="text-white/40">· {time}</span>
+        <CommentAuthorLink node={node} visualStyle="galaxy" embedMode={embedMode} />
+        <span suppressHydrationWarning className="text-white/40">
+          {time ? `· ${time}` : ""}
+        </span>
         <span className="text-white/50">
           {score} {score === 1 ? "point" : "points"}
         </span>
@@ -330,10 +438,7 @@ function CommentBranch({
             parent
           </a>
         ) : null}
-        <Link
-          href={threadReplyUrl(context, node.id)}
-          className="hover:underline"
-        >
+        <Link href={replyHref} className="hover:underline">
           reply
         </Link>
       </div>
@@ -349,6 +454,9 @@ function CommentBranch({
               scoreOverride={scoreOverride}
               onVote={onVote}
               visualStyle={visualStyle}
+              embedMode={embedMode}
+              embedTheme={embedTheme}
+              mounted={mounted}
             />
           ))}
         </ul>

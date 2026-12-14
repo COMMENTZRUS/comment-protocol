@@ -13,7 +13,9 @@ export async function getAuthedDbUserWithMeta(authorization: string | null) {
       where: { id: extSession.uid },
     });
     if (!user || user.privyDid !== extSession.did) return null;
-    await ensureHumanityTierForAuthedUser(user.id);
+    if ((user.humanityTier ?? 0) < HUMANITY_TIER_PRIVY_AUTH) {
+      await ensureHumanityTierForAuthedUser(user.id);
+    }
     return { user, verifiedExtPubkey: extSession.epk };
   }
 
@@ -24,7 +26,9 @@ export async function getAuthedDbUserWithMeta(authorization: string | null) {
     create: { privyDid: verified.userId, humanityTier: HUMANITY_TIER_PRIVY_AUTH },
     update: {},
   });
-  await ensureHumanityTierForAuthedUser(user.id);
+  if ((user.humanityTier ?? 0) < HUMANITY_TIER_PRIVY_AUTH) {
+    await ensureHumanityTierForAuthedUser(user.id);
+  }
   return { user, verifiedExtPubkey: null as string | null };
 }
 

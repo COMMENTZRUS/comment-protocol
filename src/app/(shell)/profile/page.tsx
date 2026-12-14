@@ -8,6 +8,7 @@ import { NavPills } from "@/components/nav-pills";
 import { useAppAuth } from "@/components/app-auth-context";
 import { UsdcWalletsPanel } from "@/components/usdc-wallets-panel";
 import { ConnectedWalletsPanel } from "@/components/connected-wallets-panel";
+import { formatMicroUsdc } from "@/lib/format";
 
 type Badge = {
   key: string;
@@ -30,13 +31,6 @@ type MeResponse = {
   reputationMicroUsdc: string;
   badges: Badge[];
 };
-
-function fmtUsdc(microStr: string): string {
-  const raw = BigInt(microStr || "0");
-  const whole = raw / BigInt(1000000);
-  const cents = (raw % BigInt(1000000)) / BigInt(10000);
-  return `$${whole.toLocaleString("en-US")}.${cents.toString().padStart(2, "0")}`;
-}
 
 export default function ProfilePage() {
   const {
@@ -248,7 +242,7 @@ export default function ProfilePage() {
                   </h2>
                   {BigInt(me.reputationMicroUsdc || "0") > BigInt(0) && (
                     <span className="rounded-full border border-blue-700 bg-blue-50 px-2 py-0.5 font-mono text-[11px] font-bold text-blue-800">
-                      {fmtUsdc(me.reputationMicroUsdc)} Rep
+                      {formatMicroUsdc(me.reputationMicroUsdc)} Rep
                     </span>
                   )}
                   {me.badges.map((badge) => (

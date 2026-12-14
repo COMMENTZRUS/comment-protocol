@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { getAuthedDbUser } from "@/lib/auth-user";
-import { withV1Cors, v1CorsHeaders } from "@/lib/protocol/cors";
+import { v1CorsHeaders, v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
 import { NOTE_STATUSES } from "@/lib/protocol/community-notes";
+import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 
 const MIN_REPUTATION_FOR_NOTE = 5;
 const MAX_NOTE_BODY_LENGTH = 2000;
@@ -29,10 +30,7 @@ function validateSources(raw: unknown): string[] | null {
 }
 
 export async function OPTIONS(req: NextRequest) {
-  return new NextResponse(null, {
-    status: 204,
-    headers: v1CorsHeaders(req.headers.get("origin")),
-  });
+  return v1CorsPreflight(req);
 }
 
 /** LATENT — Community Notes list (no product UI). */
@@ -86,6 +84,11 @@ export async function POST(
   context: { params: Promise<{ commentId: string }> },
 ) {
   const origin = req.headers.get("origin");
+  const rl = await checkRateLimit(`v1:comment:notes:${getClientIp(req)}`, 20, 60);
+  if (!rl.allowed) {
+    return rateLimitResponse(rl.retryAfterSeconds, v1CorsHeaders(origin));
+  }
+
   const { commentId } = await context.params;
   const user = await getAuthedDbUser(req.headers.get("authorization"));
   if (!user) {

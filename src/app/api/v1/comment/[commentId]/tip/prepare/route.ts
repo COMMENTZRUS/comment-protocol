@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthedDbUser } from "@/lib/auth-user";
 import { verifyPrivyUserOwnsSolanaWallet } from "@/lib/privy";
-import { withV1Cors, v1CorsHeaders } from "@/lib/protocol/cors";
+import { v1CorsHeaders, v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
 import { isValidSolanaPubkey } from "@/lib/protocol/signature";
 import {
   confirmCommentTip,
@@ -10,53 +10,72 @@ import {
   TipError,
   type TipMint,
 } from "@/lib/protocol/tips";
+import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
+
+const MAX_TIP_AMOUNT = 1_000_000;
 
 export async function OPTIONS(req: NextRequest) {
-  return new NextResponse(null, {
-    status: 204,
-    headers: v1CorsHeaders(req.headers.get("origin")),
-  });
+  return v1CorsPreflight(req);
 }
 
 export async function POST(
   req: NextRequest,
-  context: { params: Promise<{ id: string }> },
+  context: { params: Promise<{ commentId: string }> },
 ) {
   const origin = req.headers.get("origin");
-  const { id: commentId } = await context.params;
+  const rl = await checkRateLimit(`v1:comment:tip-prepare:${getClientIp(req)}`, 20, 60);
+  if (!rl.allowed) {
+    return rateLimitResponse(rl.retryAfterSeconds, v1CorsHeaders(origin));
+  }
+
+  const user = await getAuthedDbUser(req.headers.get("authorization"));
+  if (!user) {
+    return withV1Cors(NextResponse.json({ error: "Unauthorized" }, { status: 401 }), origin);
+  }
+
+  const { commentId } = await context.params;
   const body = (await req.json().catch(() => null)) as {
-    fromWallet?: string;
-    mint?: string;
-    amount?: number;
-    action?: string;
-    txSignature?: string;
+    fromWallet?: unknown;
+    mint?: unknown;
+    amount?: unknown;
+    action?: unknown;
+    txSignature?: unknown;
   } | null;
 
-  if (!body?.fromWallet || !isValidSolanaPubkey(body.fromWallet)) {
+  const fromWallet = typeof body?.fromWallet === "string" ? body.fromWallet.trim() : "";
+  if (!fromWallet || !isValidSolanaPubkey(fromWallet)) {
     return withV1Cors(NextResponse.json({ error: "Invalid fromWallet" }, { status: 400 }), origin);
   }
 
-  const mint = (body.mint === "USDC" ? "USDC" : "SOL") as TipMint;
+  const ownsWallet =
+    user.walletAddress === fromWallet ||
+    (await verifyPrivyUserOwnsSolanaWallet(user.privyDid, fromWallet));
+  if (!ownsWallet) {
+    return withV1Cors(NextResponse.json({ error: "Forbidden" }, { status: 403 }), origin);
+  }
+
+  const rawMint = body?.mint === undefined ? "SOL" : body.mint;
+  if (rawMint !== "SOL" && rawMint !== "USDC") {
+    return withV1Cors(
+      NextResponse.json({ error: "mint must be 'SOL' or 'USDC'" }, { status: 400 }),
+      origin,
+    );
+  }
+  const mint: TipMint = rawMint;
+
+  if (
+    typeof body?.amount !== "number" ||
+    !Number.isFinite(body.amount) ||
+    body.amount <= 0 ||
+    body.amount > MAX_TIP_AMOUNT
+  ) {
+    return withV1Cors(NextResponse.json({ error: "Invalid amount" }, { status: 400 }), origin);
+  }
 
   if (body.action === "confirm") {
-    const user = await getAuthedDbUser(req.headers.get("authorization"));
-    if (!user) {
-      return withV1Cors(NextResponse.json({ error: "Unauthorized" }, { status: 401 }), origin);
-    }
-
-    const ownsWallet =
-      user.walletAddress === body.fromWallet ||
-      (await verifyPrivyUserOwnsSolanaWallet(user.privyDid, body.fromWallet));
-    if (!ownsWallet) {
-      return withV1Cors(NextResponse.json({ error: "Forbidden" }, { status: 403 }), origin);
-    }
-
     if (
       typeof body.txSignature !== "string" ||
-      !isValidSolanaSignature(body.txSignature) ||
-      typeof body.amount !== "number" ||
-      !Number.isFinite(body.amount) ||
-      body.amount <= 0
+      !isValidSolanaSignature(body.txSignature.trim())
     ) {
       return withV1Cors(
         NextResponse.json({ error: "Invalid confirm fields" }, { status: 400 }),
@@ -67,10 +86,10 @@ export async function POST(
     try {
       const result = await confirmCommentTip({
         commentId,
-        fromWallet: body.fromWallet,
+        fromWallet,
         mint,
         amount: body.amount,
-        txSignature: body.txSignature,
+        txSignature: body.txSignature.trim(),
         fromUserId: user.id,
       });
       return withV1Cors(NextResponse.json({ ok: true, tipId: result.id }), origin);
@@ -85,14 +104,10 @@ export async function POST(
     }
   }
 
-  if (typeof body.amount !== "number" || !Number.isFinite(body.amount) || body.amount <= 0) {
-    return withV1Cors(NextResponse.json({ error: "Invalid amount" }, { status: 400 }), origin);
-  }
-
   try {
     const prepared = await prepareCommentTipTransaction({
       commentId,
-      fromWallet: body.fromWallet,
+      fromWallet,
       mint,
       amount: body.amount,
     });

@@ -86,8 +86,30 @@ export function attachSignature(
   return { ...comment, signature };
 }
 
+function sortKeysDeep(value: unknown): unknown {
+  if (value !== null && typeof value === "object") {
+    const maybeToJson = (value as { toJSON?: unknown }).toJSON;
+    if (typeof maybeToJson === "function") {
+      return sortKeysDeep((maybeToJson as () => unknown).call(value));
+    }
+    if (Array.isArray(value)) {
+      return value.map(sortKeysDeep);
+    }
+    const record = value as Record<string, unknown>;
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(record).sort()) {
+      const entry = record[key];
+      if (entry !== undefined) {
+        sorted[key] = sortKeysDeep(entry);
+      }
+    }
+    return sorted;
+  }
+  return value;
+}
+
 export function canonicalJson(comment: CanonicalCommentV1): string {
-  return JSON.stringify(comment, Object.keys(comment).sort());
+  return JSON.stringify(sortKeysDeep(comment));
 }
 
 export function cidHashFromCid(cid: string): string {

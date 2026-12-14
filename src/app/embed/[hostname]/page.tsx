@@ -3,32 +3,16 @@ import { DomainSponsorBanner } from "@/components/domain-sponsor-banner";
 import { CommentThreadClient } from "@/components/comment-thread-client";
 import { CommentForm } from "@/components/comment-form";
 import { EmbedHeightReporter } from "@/components/embed-height-reporter";
-import { prisma } from "@/lib/prisma";
-import { buildUnifiedDomainCommentTree } from "@/lib/comments";
+import { findDomainAndPoolByApex, loadDomainThreadData } from "@/lib/api-helpers";
+import { formatMicroUsdc } from "@/lib/format";
 import { normalizePageUrl } from "@/lib/page-url";
-import { normalizeHostnameInput } from "@/lib/hostname";
+import {
+  decodeHostnameParam,
+  normalizeHostnameInput,
+  stripWww,
+} from "@/lib/hostname";
 
 export const dynamic = "force-dynamic";
-
-function targetUrlMatchesHost(targetId: string, apex: string): boolean {
-  try {
-    const u = new URL(targetId);
-    const h = u.hostname.toLowerCase().replace(/^www\./, "");
-    return h === apex || h.endsWith(`.${apex}`);
-  } catch {
-    return false;
-  }
-}
-
-function formatUsdc(micro: bigint): string {
-  const num = Number(micro) / 1_000_000;
-  if (!Number.isFinite(num) || num <= 0) return "$0.00";
-  if (num < 0.01) return "<$0.01";
-  return `$${num.toLocaleString("en-US", {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  })}`;
-}
 
 export default async function EmbedThreadPage({
   params,
@@ -44,33 +28,17 @@ export default async function EmbedThreadPage({
 }) {
   const { hostname: raw } = await params;
   const sp = await searchParams;
-  const decoded = decodeURIComponent(raw).toLowerCase().trim();
+  const decoded = decodeHostnameParam(raw) ?? "";
   const normalized = normalizeHostnameInput(decoded) ?? decoded;
-  const apex = normalized.replace(/^www\./, "");
-  const candidates = Array.from(new Set([normalized, apex, `www.${apex}`]));
+  const apex = stripWww(normalized);
   const replyId =
     typeof sp.reply === "string" && sp.reply.length > 0 ? sp.reply : null;
   const pageUrl = normalizePageUrl(sp.url);
   const dark = sp.theme === "dark";
+  const embedTheme: "dark" | "light" = dark ? "dark" : "light";
   const embedId = typeof sp.embedId === "string" ? sp.embedId : "";
 
-  const [domain, prizePool] = await Promise.all([
-    prisma.domain.findFirst({
-      where: { hostname: { in: candidates } },
-      include: { pool: true },
-      orderBy: { createdAt: "asc" },
-    }),
-    prisma.prizePool.findFirst({
-      where: {
-        topicType: "domain",
-        topicKey: { in: candidates },
-      },
-      orderBy: [
-        { solanaBalanceMicroUsdc: "desc" },
-        { ethBalanceMicroUsdc: "desc" },
-      ],
-    }),
-  ]);
+  const { domain, prizePool } = await findDomainAndPoolByApex(apex);
 
   if (!domain) {
     const createHref = `https://www.commentprotocol.com/?domain=${encodeURIComponent(apex)}`;
@@ -129,56 +97,11 @@ export default async function EmbedThreadPage({
     );
   }
 
-  const [rows, rawProtocolComments, sponsor] = await Promise.all([
-    prisma.comment.findMany({
-      where: {
-        domainId: domain.id,
-        ...(pageUrl ? { pageUrl } : {}),
-        mapPlaceId: null,
-        starObjectId: null,
-        kalshiMarketId: null,
-        chainTransactionId: null,
-      },
-      include: { user: true },
-      orderBy: { createdAt: "asc" },
-    }),
-    prisma.protocolComment.findMany({
-      where: {
-        hidden: false,
-        targetType: "url",
-        targetId: { contains: apex, mode: "insensitive" },
-      },
-      include: {
-        user: {
-          select: {
-            id: true,
-            username: true,
-            humanityTier: true,
-            protocolReputationScore: true,
-          },
-        },
-      },
-      orderBy: { createdAt: "asc" },
-      take: 100,
-    }),
-    prisma.domainSponsor.findFirst({
-      where: {
-        verified: true,
-        OR: [{ domainId: domain.id }, { hostname: apex }],
-      },
-    }),
-  ]);
-
-  const protocolComments = rawProtocolComments.filter((c) =>
-    targetUrlMatchesHost(c.targetId, apex)
-  );
-  const tree = buildUnifiedDomainCommentTree(rows, protocolComments);
-  const parentId =
-    replyId &&
-    (rows.some((r) => r.id === replyId) ||
-      protocolComments.some((c) => c.id === replyId))
-      ? replyId
-      : null;
+  const { rows, protocolComments, sponsor, tree, parentId } =
+    await loadDomainThreadData(domain.id, domain.hostname, {
+      pageUrl,
+      replyId,
+    });
 
   const totalPoolMicro = prizePool
     ? prizePool.solanaBalanceMicroUsdc + prizePool.ethBalanceMicroUsdc
@@ -224,8 +147,9 @@ export default async function EmbedThreadPage({
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <span className="rounded border border-emerald-400/50 bg-emerald-950/90 px-2 py-0.5 text-[11px] font-bold text-emerald-300">
-                Pool: {formatUsdc(totalPoolMicro)} USDC
-                {dailyMicro > BigInt(0) && ` (${formatUsdc(dailyMicro)}/day)`}
+                Pool: {formatMicroUsdc(totalPoolMicro, { subCentMode: "lessThanCent" })} USDC
+                {dailyMicro > BigInt(0) &&
+                  ` (${formatMicroUsdc(dailyMicro, { subCentMode: "lessThanCent" })}/day)`}
               </span>
               <a
                 href={`https://www.commentprotocol.com/thread/${encodeURIComponent(domain.hostname)}`}
@@ -260,7 +184,7 @@ export default async function EmbedThreadPage({
           <div
             className={`border-b-2 px-3.5 py-3.5 ${
               dark
-                ? "border-zinc-700 bg-zinc-900 text-zinc-100 [&_*]:!text-zinc-100"
+                ? "border-zinc-700 bg-zinc-900 text-zinc-100"
                 : "border-zinc-900 bg-[#f6f6ef]"
             }`}
           >
@@ -291,6 +215,8 @@ export default async function EmbedThreadPage({
                 ...(pageUrl ? { pageUrl } : {}),
               }}
               visualStyle="hn"
+              embedMode
+              embedTheme={embedTheme}
             />
           </div>
 
@@ -307,6 +233,8 @@ export default async function EmbedThreadPage({
               }}
               parentId={parentId}
               visualStyle="hn"
+              embedMode
+              embedTheme={embedTheme}
             />
           </div>
 

@@ -60,8 +60,10 @@ export async function GET(req: NextRequest) {
   const pixelsRaw = req.nextUrl.searchParams.get("pixels");
   const sizeRaw = req.nextUrl.searchParams.get("size");
 
-  const ra = raRaw != null ? Number(raRaw) : Number.NaN;
-  const dec = decRaw != null ? Number(decRaw) : Number.NaN;
+  const raTrim = raRaw?.trim() ?? "";
+  const decTrim = decRaw?.trim() ?? "";
+  const ra = raTrim ? Number(raTrim) : Number.NaN;
+  const dec = decTrim ? Number(decTrim) : Number.NaN;
   if (
     !Number.isFinite(ra) ||
     !Number.isFinite(dec) ||
@@ -76,8 +78,10 @@ export async function GET(req: NextRequest) {
     );
   }
 
-  const pixelsParsed = pixelsRaw != null ? Number(pixelsRaw) : 500;
-  const sizeParsed = sizeRaw != null ? Number(sizeRaw) : 0.5;
+  const pixelsTrim = pixelsRaw?.trim() ?? "";
+  const sizeTrim = sizeRaw?.trim() ?? "";
+  const pixelsParsed = pixelsTrim ? Number(pixelsTrim) : 500;
+  const sizeParsed = sizeTrim ? Number(sizeTrim) : 0.5;
   const pixels = Number.isFinite(pixelsParsed)
     ? Math.min(800, Math.max(100, Math.round(pixelsParsed)))
     : 500;

@@ -1,6 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
+import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { getAuthedDbUser } from "@/lib/auth-user";
+import { parseJsonObject } from "@/lib/api-helpers";
+import { apexHostCandidates } from "@/lib/hostname";
+import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 import {
   computeDomainVerificationToken,
   normalizeSponsorApex,
@@ -10,6 +14,11 @@ import {
 export const dynamic = "force-dynamic";
 
 export async function POST(req: NextRequest) {
+  const rl = await checkRateLimit(`sponsors:verify:${getClientIp(req)}`, 10, 60);
+  if (!rl.allowed) {
+    return rateLimitResponse(rl.retryAfterSeconds);
+  }
+
   const user = await getAuthedDbUser(req.headers.get("authorization"));
   if (!user) {
     return NextResponse.json(
@@ -18,10 +27,8 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  let body: { hostname?: unknown } = {};
-  try {
-    body = (await req.json()) as { hostname?: unknown };
-  } catch {
+  const body = await parseJsonObject(req);
+  if (!body) {
     return NextResponse.json({ error: "Invalid JSON body." }, { status: 400 });
   }
 
@@ -51,40 +58,60 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const candidates = [apex, `www.${apex}`];
+  const candidates = apexHostCandidates(apex);
   let domain = await prisma.domain.findFirst({
     where: { hostname: { in: candidates } },
     orderBy: { createdAt: "asc" },
   });
   if (!domain) {
-    domain = await prisma.domain.create({
-      data: {
-        hostname: apex,
-        pool: { create: {} },
-      },
-    });
+    try {
+      domain = await prisma.domain.create({
+        data: {
+          hostname: apex,
+          pool: { create: {} },
+        },
+      });
+    } catch (err) {
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
+        domain = await prisma.domain.findFirst({
+          where: { hostname: { in: candidates } },
+          orderBy: { createdAt: "asc" },
+        });
+      } else {
+        throw err;
+      }
+    }
+  }
+  if (!domain) {
+    return NextResponse.json(
+      { error: "Could not resolve domain record. Please retry." },
+      { status: 500 }
+    );
   }
 
+  const now = new Date();
+  let sponsor;
   const existing = await prisma.domainSponsor.findFirst({
     where: {
       OR: [{ hostname: apex }, { domainId: domain.id }],
     },
   });
 
-  const now = new Date();
-  const sponsor = existing
-    ? await prisma.domainSponsor.update({
-        where: { id: existing.id },
-        data: {
-          hostname: apex,
-          domainId: domain.id,
-          ownerUserId: user.id,
-          verificationToken: expectedToken,
-          verified: true,
-          verifiedAt: now,
-        },
-      })
-    : await prisma.domainSponsor.create({
+  if (existing) {
+    sponsor = await prisma.domainSponsor.update({
+      where: { id: existing.id },
+      data: {
+        hostname: apex,
+        domainId: domain.id,
+        ownerUserId: user.id,
+        verificationToken: expectedToken,
+        verified: true,
+        verifiedAt: now,
+      },
+    });
+  } else {
+    try {
+      sponsor = await prisma.domainSponsor.create({
         data: {
           domainId: domain.id,
           hostname: apex,
@@ -95,6 +122,33 @@ export async function POST(req: NextRequest) {
           brandName: apex,
         },
       });
+    } catch (err) {
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
+        const raced = await prisma.domainSponsor.findFirst({
+          where: { OR: [{ hostname: apex }, { domainId: domain.id }] },
+        });
+        if (!raced) {
+          return NextResponse.json(
+            { error: "Sponsor verification conflict. Please retry." },
+            { status: 409 }
+          );
+        }
+        sponsor = await prisma.domainSponsor.update({
+          where: { id: raced.id },
+          data: {
+            hostname: apex,
+            domainId: domain.id,
+            ownerUserId: user.id,
+            verificationToken: expectedToken,
+            verified: true,
+            verifiedAt: now,
+          },
+        });
+      } else {
+        throw err;
+      }
+    }
+  }
 
   return NextResponse.json({
     ok: true,

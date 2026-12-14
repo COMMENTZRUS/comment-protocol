@@ -1,18 +1,20 @@
 import { NextRequest, NextResponse } from "next/server";
+import type { Prisma } from "@prisma/client";
 import { getAuthedDbUser } from "@/lib/auth-user";
 import { prisma } from "@/lib/prisma";
+import { commentScopeFilter } from "@/lib/api-helpers";
 import { formatPlaceKey, parseLatLngQuery } from "@/lib/place-key";
 import { isValidTxId, normalizeTxId } from "@/lib/chain-tx";
-import { isSupportedTxChainId } from "@/lib/evm-chains";
+import { parseSupportedChainId } from "@/lib/evm-chains";
+import {
+  apexHostCandidates,
+  decodeHostnameParam,
+  stripWww,
+  targetUrlMatchesHost,
+} from "@/lib/hostname";
+import { isValidKalshiTicker } from "@/lib/kalshi-market";
 import { normalizePageUrl } from "@/lib/page-url";
-
-function normalizeHostname(raw: string): string | null {
-  try {
-    return decodeURIComponent(raw).toLowerCase();
-  } catch {
-    return null;
-  }
-}
+import { normalizeUrlTarget, targetHash } from "@/lib/protocol/target";
 
 export async function GET(req: NextRequest) {
   const user = await getAuthedDbUser(req.headers.get("authorization"));
@@ -24,34 +26,88 @@ export async function GET(req: NextRequest) {
   const pageUrl = normalizePageUrl(req.nextUrl.searchParams.get("pageUrl"));
   const placeLat = req.nextUrl.searchParams.get("placeLat");
   const placeLng = req.nextUrl.searchParams.get("placeLng");
+  const memeId = req.nextUrl.searchParams.get("memeId");
   const podcastId = req.nextUrl.searchParams.get("podcastId");
   const starOid = req.nextUrl.searchParams.get("starOid");
   const kalshiTicker = req.nextUrl.searchParams.get("kalshiTicker");
 
   if (hostname) {
-    const host = normalizeHostname(hostname);
+    const host = decodeHostnameParam(hostname);
     if (!host) {
       return NextResponse.json({ error: "Invalid hostname encoding" }, { status: 400 });
     }
-    const domain = await prisma.domain.findUnique({ where: { hostname: host } });
+    const candidates = apexHostCandidates(host);
+    const domain = await prisma.domain.findFirst({
+      where: { hostname: { in: candidates } },
+      orderBy: { createdAt: "asc" },
+    });
     if (!domain) {
       return NextResponse.json({ error: "Domain not found" }, { status: 404 });
     }
-    const votes = await prisma.commentVote.findMany({
-      where: {
-        userId: user.id,
-        comment: {
-          domainId: domain.id,
-          ...(pageUrl ? { pageUrl } : {}),
-          mapPlaceId: null,
-          starObjectId: null,
-          kalshiMarketId: null,
-          chainTransactionId: null,
+
+    const apex = stripWww(domain.hostname);
+    const normalizedPageTarget = pageUrl ? normalizeUrlTarget(pageUrl) : null;
+    const pageTargetHash = pageUrl ? targetHash("url", pageUrl) : null;
+
+    const protocolCommentWhere: Prisma.ProtocolCommentWhereInput =
+      pageUrl && normalizedPageTarget && pageTargetHash
+        ? {
+            hidden: false,
+            targetType: "url",
+            OR: [
+              { targetHash: pageTargetHash },
+              { targetId: normalizedPageTarget },
+              ...(pageUrl !== normalizedPageTarget ? [{ targetId: pageUrl }] : []),
+            ],
+          }
+        : {
+            hidden: false,
+            targetType: "url",
+            targetId: { contains: apex, mode: "insensitive" },
+          };
+
+    const [votes, protoVotes] = await Promise.all([
+      prisma.commentVote.findMany({
+        where: {
+          userId: user.id,
+          comment: {
+            ...commentScopeFilter("domainId", domain.id),
+            ...(pageUrl ? { pageUrl } : {}),
+          },
         },
-      },
-      select: { commentId: true },
-    });
-    return NextResponse.json({ commentIds: votes.map((v) => v.commentId) });
+        select: { commentId: true },
+      }),
+      prisma.protocolCommentVote.findMany({
+        where: {
+          userId: user.id,
+          voteType: "up",
+          comment: protocolCommentWhere,
+        },
+        select: {
+          commentId: true,
+          comment: { select: { targetId: true, targetHash: true } },
+        },
+      }),
+    ]);
+
+    const matchingProtoIds = protoVotes
+      .filter((v) => {
+        if (!targetUrlMatchesHost(v.comment.targetId, apex)) return false;
+        if (pageUrl && normalizedPageTarget && pageTargetHash) {
+          return (
+            v.comment.targetHash === pageTargetHash ||
+            v.comment.targetId === pageUrl ||
+            normalizeUrlTarget(v.comment.targetId) === normalizedPageTarget
+          );
+        }
+        return true;
+      })
+      .map((v) => v.commentId);
+
+    const commentIds = Array.from(
+      new Set([...votes.map((v) => v.commentId), ...matchingProtoIds])
+    );
+    return NextResponse.json({ commentIds });
   }
 
   const coords = parseLatLngQuery(placeLat ?? undefined, placeLng ?? undefined);
@@ -64,13 +120,24 @@ export async function GET(req: NextRequest) {
     const votes = await prisma.commentVote.findMany({
       where: {
         userId: user.id,
-        comment: {
-          mapPlaceId: place.id,
-          domainId: null,
-          starObjectId: null,
-          kalshiMarketId: null,
-          chainTransactionId: null,
-        },
+        comment: commentScopeFilter("mapPlaceId", place.id),
+      },
+      select: { commentId: true },
+    });
+    return NextResponse.json({ commentIds: votes.map((v) => v.commentId) });
+  }
+
+  if (memeId && memeId.trim().length > 0) {
+    const meme = await prisma.meme.findUnique({
+      where: { id: memeId.trim() },
+    });
+    if (!meme) {
+      return NextResponse.json({ commentIds: [] });
+    }
+    const votes = await prisma.commentVote.findMany({
+      where: {
+        userId: user.id,
+        comment: commentScopeFilter("memeId", meme.id),
       },
       select: { commentId: true },
     });
@@ -87,14 +154,7 @@ export async function GET(req: NextRequest) {
     const votes = await prisma.commentVote.findMany({
       where: {
         userId: user.id,
-        comment: {
-          podcastId: podcast.id,
-          domainId: null,
-          mapPlaceId: null,
-          starObjectId: null,
-          kalshiMarketId: null,
-          chainTransactionId: null,
-        },
+        comment: commentScopeFilter("podcastId", podcast.id),
       },
       select: { commentId: true },
     });
@@ -111,20 +171,14 @@ export async function GET(req: NextRequest) {
     const votes = await prisma.commentVote.findMany({
       where: {
         userId: user.id,
-        comment: {
-          starObjectId: star.id,
-          domainId: null,
-          mapPlaceId: null,
-          kalshiMarketId: null,
-          chainTransactionId: null,
-        },
+        comment: commentScopeFilter("starObjectId", star.id),
       },
       select: { commentId: true },
     });
     return NextResponse.json({ commentIds: votes.map((v) => v.commentId) });
   }
 
-  if (kalshiTicker && /^[A-Za-z0-9][A-Za-z0-9-]{0,127}$/.test(kalshiTicker.trim())) {
+  if (kalshiTicker && isValidKalshiTicker(kalshiTicker.trim())) {
     const km = await prisma.kalshiMarket.findUnique({
       where: { ticker: kalshiTicker.trim() },
     });
@@ -134,28 +188,16 @@ export async function GET(req: NextRequest) {
     const votes = await prisma.commentVote.findMany({
       where: {
         userId: user.id,
-        comment: {
-          kalshiMarketId: km.id,
-          domainId: null,
-          mapPlaceId: null,
-          starObjectId: null,
-          chainTransactionId: null,
-        },
+        comment: commentScopeFilter("kalshiMarketId", km.id),
       },
       select: { commentId: true },
     });
     return NextResponse.json({ commentIds: votes.map((v) => v.commentId) });
   }
 
-  const txChainIdRaw = req.nextUrl.searchParams.get("txChainId");
+  const txChainId = parseSupportedChainId(req.nextUrl.searchParams.get("txChainId"));
   const txHashParam = (req.nextUrl.searchParams.get("txHash") ?? "").trim();
-  const txChainId =
-    txChainIdRaw != null ? Number.parseInt(txChainIdRaw, 10) : NaN;
-  if (
-    Number.isFinite(txChainId) &&
-    isSupportedTxChainId(txChainId) &&
-    isValidTxId(txChainId, txHashParam)
-  ) {
+  if (txChainId !== null && isValidTxId(txChainId, txHashParam)) {
     const txHash = normalizeTxId(txChainId, txHashParam);
     const ct = await prisma.chainTransaction.findUnique({
       where: {
@@ -168,13 +210,7 @@ export async function GET(req: NextRequest) {
     const votes = await prisma.commentVote.findMany({
       where: {
         userId: user.id,
-        comment: {
-          chainTransactionId: ct.id,
-          domainId: null,
-          mapPlaceId: null,
-          starObjectId: null,
-          kalshiMarketId: null,
-        },
+        comment: commentScopeFilter("chainTransactionId", ct.id),
       },
       select: { commentId: true },
     });
@@ -184,7 +220,7 @@ export async function GET(req: NextRequest) {
   return NextResponse.json(
     {
       error:
-        "Provide hostname, placeLat+placeLng, podcastId, starOid, kalshiTicker, or txChainId+txHash",
+        "Provide hostname, placeLat+placeLng, memeId, podcastId, starOid, kalshiTicker, or txChainId+txHash",
     },
     { status: 400 }
   );

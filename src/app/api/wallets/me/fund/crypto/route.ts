@@ -15,6 +15,12 @@ import {
   verifyEthUsdcDeposit,
   verifySolanaUsdcDeposit,
 } from "@/lib/prize-pools/verify-usdc";
+import {
+  DuplicateDepositTxError,
+  isDepositTxAlreadyUsed,
+  lockDepositTxHash,
+  verifyUserOwnsDepositWallet,
+} from "@/lib/prize-pools/service";
 
 const FUNDABLE_WALLETS = new Set(["reputation", "tip_jar"]);
 const EVM_TX_RE = /^0x[0-9a-f]{64}$/;
@@ -69,12 +75,8 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  // Prevent replay across both UserWalletLedger and PrizePoolDonation tables
-  const [existingLedger, existingDonation] = await Promise.all([
-    prisma.userWalletLedger.findUnique({ where: { txHash }, select: { id: true } }),
-    prisma.prizePoolDonation.findUnique({ where: { txHash }, select: { id: true } }),
-  ]);
-  if (existingLedger || existingDonation) {
+  // Prevent replay across all 4 deposit/mint tables before RPC verification
+  if (await isDepositTxAlreadyUsed(prisma, txHash)) {
     return NextResponse.json(
       { error: "This transaction has already been credited." },
       { status: 409 }
@@ -115,6 +117,21 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: verified.error }, { status: 400 });
   }
 
+  const ownsDonorWallet = await verifyUserOwnsDepositWallet(
+    user,
+    chain,
+    verified.donorAddress
+  );
+  if (!ownsDonorWallet) {
+    return NextResponse.json(
+      {
+        error:
+          "This transaction was sent from a wallet that is not linked to your account.",
+      },
+      { status: 403 }
+    );
+  }
+
   const amountMicro = verified.amountMicroUsdc;
   if (amountMicro < BigInt(10000)) {
     return NextResponse.json(
@@ -125,6 +142,11 @@ export async function POST(req: NextRequest) {
 
   try {
     const updatedUser = await prisma.$transaction(async (tx) => {
+      await lockDepositTxHash(tx, txHash);
+      if (await isDepositTxAlreadyUsed(tx, txHash)) {
+        throw new DuplicateDepositTxError();
+      }
+
       await tx.userWalletLedger.create({
         data: {
           userId: user.id,
@@ -164,8 +186,8 @@ export async function POST(req: NextRequest) {
     });
   } catch (err) {
     if (
-      err instanceof Prisma.PrismaClientKnownRequestError &&
-      err.code === "P2002"
+      err instanceof DuplicateDepositTxError ||
+      (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002")
     ) {
       return NextResponse.json(
         { error: "This transaction has already been credited." },

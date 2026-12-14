@@ -13,10 +13,14 @@ export function CommentForm({
   context,
   parentId,
   visualStyle = "galaxy",
+  embedMode,
+  embedTheme,
 }: {
   context: ThreadContext;
   parentId: string | null;
   visualStyle?: "galaxy" | "hn";
+  embedMode?: boolean;
+  embedTheme?: "light" | "dark";
 }) {
   const { ready, authenticated, login, getAccessToken, privyClientConfigured } =
     useAppAuth();
@@ -25,7 +29,11 @@ export function CommentForm({
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const base = threadBaseUrl(context);
+  const base = threadBaseUrl(
+    context,
+    embedMode ? { embedMode, embedTheme } : undefined
+  );
+  const isDarkHn = visualStyle === "hn" && embedTheme === "dark";
 
   async function onSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -162,27 +170,37 @@ export function CommentForm({
 
   const shell =
     visualStyle === "hn"
-      ? "space-y-2 rounded border border-zinc-300 bg-[#f6f6ef] p-3 text-zinc-900"
+      ? isDarkHn
+        ? "space-y-2 rounded border border-zinc-700 bg-zinc-900 p-3 text-zinc-100"
+        : "space-y-2 rounded border border-zinc-300 bg-[#f6f6ef] p-3 text-zinc-900"
       : "space-y-2 rounded border border-white/20 bg-black/40 p-4";
 
   const labelCls =
     visualStyle === "hn"
-      ? "text-[11px] font-bold uppercase tracking-wide text-zinc-600"
+      ? isDarkHn
+        ? "text-[11px] font-bold uppercase tracking-wide text-zinc-400"
+        : "text-[11px] font-bold uppercase tracking-wide text-zinc-600"
       : "text-xs font-medium uppercase tracking-wide text-white/50";
 
   const inputCls =
     visualStyle === "hn"
-      ? "w-full resize-y rounded border border-zinc-300 bg-white px-2.5 py-2 text-sm text-zinc-900 placeholder:text-zinc-400 focus:border-zinc-900 focus:outline-none"
+      ? isDarkHn
+        ? "w-full resize-y rounded border border-zinc-700 bg-zinc-950 px-2.5 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-zinc-400 focus:outline-none"
+        : "w-full resize-y rounded border border-zinc-300 bg-white px-2.5 py-2 text-sm text-zinc-900 placeholder:text-zinc-400 focus:border-zinc-900 focus:outline-none"
       : "w-full resize-y rounded border border-white/20 bg-zinc-950/80 px-3 py-2 text-sm text-white placeholder:text-white/30 focus:border-violet-500 focus:outline-none";
 
   const btnCls =
     visualStyle === "hn"
-      ? "cursor-pointer rounded border-2 border-zinc-900 bg-zinc-900 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-50"
+      ? isDarkHn
+        ? "cursor-pointer rounded border-2 border-zinc-500 bg-zinc-100 px-3.5 py-1.5 text-xs font-bold text-zinc-900 hover:bg-white disabled:cursor-not-allowed disabled:opacity-50"
+        : "cursor-pointer rounded border-2 border-zinc-900 bg-zinc-900 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-50"
       : "rounded-md bg-violet-600 px-4 py-2 text-sm font-medium text-white hover:bg-violet-500 disabled:cursor-not-allowed disabled:opacity-50";
 
   const guestCls =
     visualStyle === "hn"
-      ? "rounded border border-zinc-300 bg-[#f6f6ef] px-3 py-2.5 text-xs text-zinc-800"
+      ? isDarkHn
+        ? "rounded border border-zinc-700 bg-zinc-900 px-3 py-2.5 text-xs text-zinc-200"
+        : "rounded border border-zinc-300 bg-[#f6f6ef] px-3 py-2.5 text-xs text-zinc-800"
       : "rounded border border-white/20 bg-black/40 px-4 py-3 text-sm text-white/80";
 
   if (!ready) {
@@ -190,7 +208,9 @@ export function CommentForm({
       <div
         className={
           visualStyle === "hn"
-            ? "h-24 animate-pulse rounded border border-zinc-300 bg-[#f6f6ef]"
+            ? isDarkHn
+              ? "h-24 animate-pulse rounded border border-zinc-700 bg-zinc-900"
+              : "h-24 animate-pulse rounded border border-zinc-300 bg-[#f6f6ef]"
             : "h-24 animate-pulse rounded border border-white/10 bg-white/5"
         }
       />
@@ -205,7 +225,9 @@ export function CommentForm({
           onClick={() => login()}
           className={
             visualStyle === "hn"
-              ? "cursor-pointer font-bold text-blue-700 underline hover:text-blue-900"
+              ? isDarkHn
+                ? "cursor-pointer font-bold text-sky-400 underline hover:text-sky-300"
+                : "cursor-pointer font-bold text-blue-700 underline hover:text-blue-900"
               : "font-medium text-violet-300 underline hover:text-violet-200"
           }
         >
@@ -232,7 +254,9 @@ export function CommentForm({
         <div
           className={
             visualStyle === "hn"
-              ? "flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#828282]"
+              ? isDarkHn
+                ? "flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-400"
+                : "flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#828282]"
               : "flex flex-wrap items-center justify-between gap-2 text-xs text-violet-200"
           }
         >
@@ -241,7 +265,9 @@ export function CommentForm({
             href={base}
             className={
               visualStyle === "hn"
-                ? "text-[#ff6600] underline"
+                ? isDarkHn
+                  ? "text-amber-300 underline hover:text-amber-200"
+                  : "text-[#ff6600] underline"
                 : "text-white/70 underline hover:text-white"
             }
           >
@@ -273,7 +299,11 @@ export function CommentForm({
       {error ? (
         <p
           className={
-            visualStyle === "hn" ? "text-[12px] text-red-700" : "text-sm text-red-300"
+            visualStyle === "hn"
+              ? isDarkHn
+                ? "text-[12px] text-red-400"
+                : "text-[12px] text-red-700"
+              : "text-sm text-red-300"
           }
         >
           {error}

@@ -1,9 +1,26 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useAppAuth } from "@/components/app-auth-context";
 import type { PayoutChain } from "@/lib/prize-pools/config";
+import {
+  CANONICAL_ETH_USDC_CONTRACT,
+  CANONICAL_SOLANA_USDC_MINT,
+  formatMicroUsdc,
+  formatMicroUsdcInput,
+  isValidEthAddress,
+  parseUsdcToMicro,
+  shortAddr,
+  topicHref,
+} from "@/lib/format";
+import {
+  encodeErc20Transfer,
+  ensureEvmChainAndSend,
+  getInjectedEvmProvider,
+  getInjectedSolanaProvider,
+} from "@/lib/wallet-usdc";
+import { useCopyFeedback } from "@/lib/clipboard";
 import {
   getBrowserSolanaRpcUrl,
   waitForSolanaTxStatus,
@@ -67,72 +84,6 @@ type WalletsMePayload = {
   withdrawals: WithdrawalEntry[];
 };
 
-const CANONICAL_SOLANA_USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
-const CANONICAL_ETHEREUM_USDC_CONTRACT = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
-
-function fmtUsdc(microStr: string | bigint): string {
-  const raw = typeof microStr === "bigint" ? microStr : BigInt(microStr || "0");
-  const neg = raw < BigInt(0);
-  const abs = neg ? -raw : raw;
-  const whole = abs / BigInt(1000000);
-  const frac = abs % BigInt(1000000);
-  const cents = frac / BigInt(10000);
-  const prefix = neg ? "-$" : "$";
-  if (whole === BigInt(0) && cents === BigInt(0) && frac > BigInt(0)) {
-    return `${prefix}0.${frac.toString().padStart(6, "0").replace(/0+$/, "")}`;
-  }
-  return `${prefix}${whole.toLocaleString("en-US")}.${cents.toString().padStart(2, "0")}`;
-}
-
-function parseUsdcMicro(input: string): bigint | null {
-  const clean = input.trim().replace(/^\$/, "");
-  if (!/^\d+(\.\d{1,6})?$/.test(clean)) return null;
-  const [wholePart, fracPart = ""] = clean.split(".");
-  const micro =
-    BigInt(wholePart) * BigInt(1000000) + BigInt(fracPart.padEnd(6, "0"));
-  if (micro < BigInt(10000) || micro > BigInt("1000000000000")) return null;
-  return micro;
-}
-
-function encodeErc20Transfer(toAddress: string, amountMicro: bigint): `0x${string}` {
-  const cleanAddr = toAddress.trim().toLowerCase();
-  if (!/^0x[0-9a-f]{40}$/.test(cleanAddr)) {
-    throw new Error("Invalid Ethereum destination address.");
-  }
-  const toPadded = cleanAddr.slice(2).padStart(64, "0");
-  const amtHex = amountMicro.toString(16).padStart(64, "0");
-  return `0xa9059cbb${toPadded}${amtHex}` as `0x${string}`;
-}
-
-function topicHref(row: PoolBreakdownRow): string {
-  switch (row.topicType) {
-    case "domain":
-      return `/thread/${encodeURIComponent(row.topicKey)}`;
-    case "meme":
-      return `/memes?meme=${encodeURIComponent(row.topicKey)}`;
-    case "market":
-      return `/markets?ticker=${encodeURIComponent(row.topicKey)}`;
-    case "podcast":
-      return `/podcasts?id=${encodeURIComponent(row.topicKey)}`;
-    case "star":
-      return `/stars?oid=${encodeURIComponent(row.topicKey)}`;
-    case "place": {
-      const [lat, lng] = row.topicKey.split(",");
-      return lat && lng
-        ? `/locations?lat=${encodeURIComponent(lat)}&lng=${encodeURIComponent(lng)}`
-        : "/locations";
-    }
-    case "tx": {
-      const [chainId, hash] = row.topicKey.split(":");
-      return chainId && hash
-        ? `/txs?chain=${encodeURIComponent(chainId)}&hash=${encodeURIComponent(hash)}`
-        : "/txs";
-    }
-    default:
-      return "/pools";
-  }
-}
-
 export function UsdcWalletsPanel() {
   const {
     authenticated,
@@ -151,6 +102,7 @@ export function UsdcWalletsPanel() {
   // Tip destination state
   const [savingDest, setSavingDest] = useState(false);
   const [destSavedMsg, setDestSavedMsg] = useState<string | null>(null);
+  const [destError, setDestError] = useState<string | null>(null);
 
   // Active drawer under the 3 wallet cards: "none" | "collect" | "withdraw" | "reputation" | "tip_jar"
   const [activePanel, setActivePanel] = useState<
@@ -161,6 +113,8 @@ export function UsdcWalletsPanel() {
   const [collectChain, setCollectChain] = useState<PayoutChain>("solana");
   const [collectSolAddr, setCollectSolAddr] = useState("");
   const [collectEthAddr, setCollectEthAddr] = useState("");
+  const solPrefilledRef = useRef(false);
+  const ethPrefilledRef = useRef(false);
   const [collectBusy, setCollectBusy] = useState(false);
   const [collectMsg, setCollectMsg] = useState<string | null>(null);
   const [collectErr, setCollectErr] = useState<string | null>(null);
@@ -180,7 +134,7 @@ export function UsdcWalletsPanel() {
   const [fundBusy, setFundBusy] = useState(false);
   const [fundStatus, setFundStatus] = useState<string | null>(null);
   const [fundError, setFundError] = useState<string | null>(null);
-  const [copiedAddr, setCopiedAddr] = useState(false);
+  const { copiedKey, copyText } = useCopyFeedback(1800);
 
   // Collapsible wallet history
   const [showHistory, setShowHistory] = useState(false);
@@ -213,8 +167,20 @@ export function UsdcWalletsPanel() {
       const pref: PayoutChain =
         payload.preferredPayoutChain === "ethereum" ? "ethereum" : "solana";
       setCollectChain(pref);
-      setCollectSolAddr((prev) => prev || payload.walletAddress || solanaWalletAddress || "");
-      setCollectEthAddr((prev) => prev || payload.ethWalletAddress || ethWalletAddress || "");
+      if (!solPrefilledRef.current) {
+        const initialSol = payload.walletAddress || solanaWalletAddress || "";
+        if (initialSol) {
+          solPrefilledRef.current = true;
+          setCollectSolAddr((prev) => prev || initialSol);
+        }
+      }
+      if (!ethPrefilledRef.current) {
+        const initialEth = payload.ethWalletAddress || ethWalletAddress || "";
+        if (initialEth) {
+          ethPrefilledRef.current = true;
+          setCollectEthAddr((prev) => prev || initialEth);
+        }
+      }
       setWithdrawChain(pref);
       setWithdrawAddress((prev) =>
         prev ||
@@ -240,15 +206,22 @@ export function UsdcWalletsPanel() {
     }
   }, []);
 
-  // Keep connected Privy wallets synced into empty destination fields
+  // Prefill connected Privy wallets once on initial hydration (never snap back when user clears input)
   useEffect(() => {
-    if (solanaWalletAddress && !collectSolAddr) setCollectSolAddr(solanaWalletAddress);
-    if (ethWalletAddress && !collectEthAddr) setCollectEthAddr(ethWalletAddress);
-  }, [solanaWalletAddress, ethWalletAddress, collectSolAddr, collectEthAddr]);
+    if (solanaWalletAddress && !solPrefilledRef.current) {
+      solPrefilledRef.current = true;
+      setCollectSolAddr((prev) => prev || solanaWalletAddress);
+    }
+    if (ethWalletAddress && !ethPrefilledRef.current) {
+      ethPrefilledRef.current = true;
+      setCollectEthAddr((prev) => prev || ethWalletAddress);
+    }
+  }, [solanaWalletAddress, ethWalletAddress]);
 
   async function handleTipDestinationChange(next: WalletBucket) {
     setSavingDest(true);
     setDestSavedMsg(null);
+    setDestError(null);
     try {
       const token = await getAccessToken();
       if (!token) {
@@ -267,7 +240,12 @@ export function UsdcWalletsPanel() {
         setData((prev) => (prev ? { ...prev, tipDestination: next } : prev));
         setDestSavedMsg("Saved");
         setTimeout(() => setDestSavedMsg(null), 2000);
+      } else {
+        const j = (await res.json().catch(() => null)) as { error?: string } | null;
+        setDestError(j?.error || `Could not save tip destination (${res.status})`);
       }
+    } catch {
+      setDestError("Network error saving tip destination.");
     } finally {
       setSavingDest(false);
     }
@@ -346,17 +324,11 @@ export function UsdcWalletsPanel() {
             const raw = Uint8Array.from(atob(prep.serializedTxBase64), (c) => c.charCodeAt(0));
             const tx = Transaction.from(raw);
             let sig: string;
-            const win = window as Window & {
-              phantom?: {
-                solana?: {
-                  signAndSendTransaction: (t: unknown) => Promise<{ signature: string } | string>;
-                };
-              };
-            };
+            const injectedSol = getInjectedSolanaProvider();
             if (sendPrivySolanaTransaction && solanaWalletAddress === dest) {
               sig = await sendPrivySolanaTransaction(tx, connection);
-            } else if (win.phantom?.solana) {
-              const sent = await win.phantom.solana.signAndSendTransaction(tx);
+            } else if (injectedSol) {
+              const sent = await injectedSol.signAndSendTransaction(tx);
               sig = typeof sent === "string" ? sent : sent.signature;
             } else {
               throw new Error(
@@ -384,7 +356,7 @@ export function UsdcWalletsPanel() {
               throw new Error(conf.error || "On-chain withdraw succeeded, confirmation failed.");
             }
             setCollectMsg(
-              `Withdrew ${fmtUsdc(conf.claimedMicroUsdc ?? "0")} USDC directly from ${
+              `Withdrew ${formatMicroUsdc(conf.claimedMicroUsdc ?? "0")} USDC directly from ${
                 prep.claimablePools.length
               } on-chain Solana splitter ${
                 prep.claimablePools.length === 1 ? "vault" : "vaults"
@@ -415,7 +387,7 @@ export function UsdcWalletsPanel() {
       };
       if (!res.ok) throw new Error(j.error || "Collect failed.");
       setCollectMsg(
-        `Collected ${fmtUsdc(j.claimedMicroUsdc ?? "0")} USDC on ${
+        `Collected ${formatMicroUsdc(j.claimedMicroUsdc ?? "0")} USDC on ${
           collectChain === "ethereum" ? "Ethereum" : "Solana"
         }! Tx: ${j.txHash ?? ""}`
       );
@@ -432,13 +404,16 @@ export function UsdcWalletsPanel() {
     setWithdrawError(null);
     setWithdrawSuccess(null);
 
-    const amount = Number(withdrawAmount.trim());
-    const available = Number(BigInt(data.commentEarningsMicroUsdc)) / 1_000_000;
-    if (!Number.isFinite(amount) || amount < 0.01) {
+    const availableMicro = BigInt(data.commentEarningsMicroUsdc || "0");
+    const amountMicro = parseUsdcToMicro(withdrawAmount, {
+      minMicro: BigInt(10_000),
+      maxMicro: BigInt("1000000000000"),
+    });
+    if (!amountMicro) {
       setWithdrawError("Enter a valid USDC amount (minimum $0.01).");
       return;
     }
-    if (amount > available + 1e-9) {
+    if (amountMicro > availableMicro) {
       setWithdrawError("Amount exceeds your withdrawable Comment Earnings balance.");
       return;
     }
@@ -461,7 +436,7 @@ export function UsdcWalletsPanel() {
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
-          amountUsdc: amount,
+          amountUsdc: Number(amountMicro) / 1_000_000,
           chain: withdrawChain,
           destinationAddress: withdrawAddress.trim(),
         }),
@@ -471,7 +446,7 @@ export function UsdcWalletsPanel() {
         throw new Error(payload?.error || `Withdrawal request failed (${res.status})`);
       }
       setWithdrawSuccess(
-        `Withdrawal of $${amount.toFixed(2)} USDC (${withdrawChain === "ethereum" ? "ETH" : "SOL"}) requested.`
+        `Withdrawal of ${formatMicroUsdc(amountMicro)} USDC (${withdrawChain === "ethereum" ? "ETH" : "SOL"}) requested.`
       );
       setWithdrawAmount("");
       await loadWallets();
@@ -508,7 +483,7 @@ export function UsdcWalletsPanel() {
       throw new Error(payload?.error || `Verification failed (${res.status})`);
     }
     setFundStatus(
-      `Verified & credited ${fmtUsdc(payload?.creditedMicroUsdc ?? "0")} USDC to your ${
+      `Verified & credited ${formatMicroUsdc(payload?.creditedMicroUsdc ?? "0")} USDC to your ${
         wallet === "reputation" ? "Reputation Wallet" : "Tip Jar"
       }!`
     );
@@ -528,7 +503,10 @@ export function UsdcWalletsPanel() {
     setFundError(null);
     setFundStatus(null);
 
-    const amountMicro = parseUsdcMicro(fundAmount);
+    const amountMicro = parseUsdcToMicro(fundAmount, {
+      minMicro: BigInt(10_000),
+      maxMicro: BigInt("1000000000000"),
+    });
     if (!amountMicro) {
       setFundError("Enter a valid USDC amount (minimum $0.01).");
       return;
@@ -553,25 +531,10 @@ export function UsdcWalletsPanel() {
 
         const connection = new Connection(getBrowserSolanaRpcUrl(), "confirmed");
 
-        const win = window as unknown as {
-          solana?: {
-            connect?: () => Promise<{ publicKey?: { toString(): string } }>;
-            publicKey?: { toString(): string };
-            signAndSendTransaction?: (tx: unknown) => Promise<{ signature: string } | string>;
-          };
-          phantom?: {
-            solana?: {
-              connect?: () => Promise<{ publicKey?: { toString(): string } }>;
-              publicKey?: { toString(): string };
-              signAndSendTransaction?: (tx: unknown) => Promise<{ signature: string } | string>;
-            };
-          };
-        };
-
         let senderPubkeyStr: string | null = solanaWalletAddress;
-        const injected = win.phantom?.solana ?? win.solana;
+        const injected = getInjectedSolanaProvider();
 
-        if (!senderPubkeyStr && injected?.connect) {
+        if (!senderPubkeyStr && injected) {
           const connected = await injected.connect();
           senderPubkeyStr =
             connected?.publicKey?.toString() ?? injected.publicKey?.toString() ?? null;
@@ -601,7 +564,7 @@ export function UsdcWalletsPanel() {
         let sig: string;
         if (sendPrivySolanaTransaction && solanaWalletAddress === senderPubkeyStr) {
           sig = await sendPrivySolanaTransaction(tx, connection);
-        } else if (injected?.signAndSendTransaction) {
+        } else if (injected) {
           const res = await injected.signAndSendTransaction(tx);
           sig = typeof res === "string" ? res : res.signature;
         } else {
@@ -614,36 +577,29 @@ export function UsdcWalletsPanel() {
         await verifyCryptoDeposit(targetWallet, "solana", sig);
       } else {
         const treasury = data.config.ethereumTreasury;
-        if (!treasury || !/^0x[0-9a-fA-F]{40}$/.test(treasury)) {
+        if (!treasury || !isValidEthAddress(treasury)) {
           throw new Error("Ethereum USDC treasury address is not configured yet.");
         }
         if (
           data.config.ethereumUsdcContract.toLowerCase() !==
-          CANONICAL_ETHEREUM_USDC_CONTRACT
+          CANONICAL_ETH_USDC_CONTRACT
         ) {
           throw new Error("Unexpected Ethereum USDC contract configuration.");
         }
 
         const callData = encodeErc20Transfer(treasury, amountMicro);
         const targetChainId = data.config.ethChainId || 1;
-        const targetChainHex = `0x${targetChainId.toString(16)}`;
 
         setFundStatus("Approve the USDC transfer in your Ethereum wallet…");
         let txHash: string;
         if (sendPrivyEthTransaction) {
           txHash = await sendPrivyEthTransaction({
-            to: CANONICAL_ETHEREUM_USDC_CONTRACT as `0x${string}`,
+            to: CANONICAL_ETH_USDC_CONTRACT as `0x${string}`,
             data: callData,
             chainId: targetChainId,
           });
         } else {
-          const ethProvider = (
-            window as unknown as {
-              ethereum?: {
-                request: (args: { method: string; params?: unknown[] }) => Promise<unknown>;
-              };
-            }
-          ).ethereum;
+          const ethProvider = getInjectedEvmProvider();
           if (!ethProvider) {
             throw new Error(
               "No Ethereum wallet detected. Send USDC to the address below and paste the 0x tx hash."
@@ -655,39 +611,12 @@ export function UsdcWalletsPanel() {
           const from = accounts?.[0];
           if (!from) throw new Error("No Ethereum account connected.");
 
-          const currentChain = String(
-            (await ethProvider.request({ method: "eth_chainId" })) ?? ""
-          ).toLowerCase();
-          if (currentChain !== targetChainHex) {
-            try {
-              await ethProvider.request({
-                method: "wallet_switchEthereumChain",
-                params: [{ chainId: targetChainHex }],
-              });
-            } catch {
-              throw new Error(
-                `Please switch your Ethereum wallet to chain ${targetChainHex} before sending USDC.`
-              );
-            }
-            const verifiedChain = String(
-              (await ethProvider.request({ method: "eth_chainId" })) ?? ""
-            ).toLowerCase();
-            if (verifiedChain !== targetChainHex) {
-              throw new Error(`Wallet must be on Ethereum chain ${targetChainHex}.`);
-            }
-          }
-
-          txHash = (await ethProvider.request({
-            method: "eth_sendTransaction",
-            params: [
-              {
-                from,
-                to: CANONICAL_ETHEREUM_USDC_CONTRACT,
-                data: callData,
-                value: "0x0",
-              },
-            ],
-          })) as string;
+          txHash = await ensureEvmChainAndSend(ethProvider, {
+            targetChainId,
+            from,
+            to: CANONICAL_ETH_USDC_CONTRACT,
+            data: callData,
+          });
         }
 
         setManualTxHash(txHash);
@@ -778,11 +707,11 @@ export function UsdcWalletsPanel() {
           <div>
             <p className="text-xs font-black text-zinc-900">1. Comment Earnings</p>
             <p className="mt-1.5 text-2xl font-black text-emerald-700">
-              {fmtUsdc(commentEarningsMicro)}{" "}
+              {formatMicroUsdc(commentEarningsMicro)}{" "}
               <span className="text-xs font-semibold text-zinc-500">USDC</span>
             </p>
             <p className="mt-1 text-xs font-bold text-amber-700">
-              + {fmtUsdc(prizePoolAccruedMicro)} prize pools claimable
+              + {formatMicroUsdc(prizePoolAccruedMicro)} prize pools claimable
             </p>
             <p className="mt-1 text-[11px] leading-snug text-zinc-600">
               Earned from tips &amp; daily Top-30 prize pools. Collect rewards or withdraw to your USDC wallet.
@@ -800,7 +729,7 @@ export function UsdcWalletsPanel() {
             >
               💸 {activePanel === "collect" ? "Close Collect" : "Collect"}
               {prizePoolAccruedMicro > BigInt(0) && activePanel !== "collect"
-                ? ` (${fmtUsdc(prizePoolAccruedMicro)})`
+                ? ` (${formatMicroUsdc(prizePoolAccruedMicro)})`
                 : ""}
             </button>
             <button
@@ -822,7 +751,7 @@ export function UsdcWalletsPanel() {
           <div>
             <p className="text-xs font-black text-zinc-900">2. Reputation Wallet</p>
             <p className="mt-1.5 text-2xl font-black text-blue-700">
-              {fmtUsdc(reputationMicro)}{" "}
+              {formatMicroUsdc(reputationMicro)}{" "}
               <span className="text-xs font-semibold text-zinc-500">USDC</span>
             </p>
             <p className="mt-1 text-[11px] leading-snug text-zinc-600">
@@ -849,7 +778,7 @@ export function UsdcWalletsPanel() {
           <div>
             <p className="text-xs font-black text-zinc-900">3. Tip Jar</p>
             <p className="mt-1.5 text-2xl font-black text-orange-600">
-              {fmtUsdc(tipJarMicro)}{" "}
+              {formatMicroUsdc(tipJarMicro)}{" "}
               <span className="text-xs font-semibold text-zinc-500">USDC</span>
             </p>
             <p className="mt-1 text-[11px] leading-snug text-zinc-600">
@@ -878,6 +807,9 @@ export function UsdcWalletsPanel() {
           Where should incoming USDC tips be sent?
           {destSavedMsg ? (
             <span className="ml-2 font-normal text-emerald-700">({destSavedMsg})</span>
+          ) : null}
+          {destError ? (
+            <span className="ml-2 font-semibold text-red-700">{destError}</span>
           ) : null}
         </p>
         <div className="flex flex-wrap gap-4 text-[11px] text-zinc-800">
@@ -928,11 +860,11 @@ export function UsdcWalletsPanel() {
               <p className="mt-0.5 text-zinc-700">
                 Claimable now:{" "}
                 <strong className="text-emerald-700">
-                  {fmtUsdc(prizePoolAccruedMicro)} USDC
+                  {formatMicroUsdc(prizePoolAccruedMicro)} USDC
                 </strong>
                 {prizePoolClaimedMicro > BigInt(0) ? (
                   <span className="ml-2 text-zinc-500">
-                    ({fmtUsdc(prizePoolClaimedMicro)} already collected)
+                    ({formatMicroUsdc(prizePoolClaimedMicro)} already collected)
                   </span>
                 ) : null}
               </p>
@@ -999,7 +931,7 @@ export function UsdcWalletsPanel() {
             >
               {collectBusy
                 ? "Collecting…"
-                : `Collect ${fmtUsdc(prizePoolAccruedMicro)} (${
+                : `Collect ${formatMicroUsdc(prizePoolAccruedMicro)} (${
                     collectChain === "ethereum" ? "ETH" : "SOL"
                   })`}
             </button>
@@ -1026,18 +958,18 @@ export function UsdcWalletsPanel() {
                       className="flex flex-wrap items-center justify-between gap-2 py-1.5"
                     >
                       <Link
-                        href={topicHref(p)}
+                        href={topicHref(p.topicType, p.topicKey, "/pools")}
                         className="font-semibold text-blue-700 underline hover:text-blue-900"
                       >
                         {p.label}
                       </Link>
                       <div className="flex items-center gap-2 font-mono text-[11px]">
                         <span className="font-bold text-emerald-700">
-                          {fmtUsdc(poolAccrued)} claimable
+                          {formatMicroUsdc(poolAccrued)} claimable
                         </span>
                         {BigInt(p.claimedMicroUsdc || "0") > BigInt(0) ? (
                           <span className="text-zinc-500">
-                            ({fmtUsdc(p.claimedMicroUsdc)} collected)
+                            ({formatMicroUsdc(p.claimedMicroUsdc)} collected)
                           </span>
                         ) : null}
                       </div>
@@ -1059,7 +991,7 @@ export function UsdcWalletsPanel() {
             </p>
             <p className="mt-0.5 text-[11px] text-zinc-600">
               Available to withdraw:{" "}
-              <strong>{fmtUsdc(commentEarningsMicro)} USDC</strong>. (Reputation Wallet and Tip Jar balances cannot be withdrawn.)
+              <strong>{formatMicroUsdc(commentEarningsMicro)} USDC</strong>. (Reputation Wallet and Tip Jar balances cannot be withdrawn.)
             </p>
           </div>
 
@@ -1077,9 +1009,7 @@ export function UsdcWalletsPanel() {
               <button
                 type="button"
                 onClick={() =>
-                  setWithdrawAmount(
-                    (Number(commentEarningsMicro) / 1_000_000).toFixed(2)
-                  )
+                  setWithdrawAmount(formatMicroUsdcInput(commentEarningsMicro))
                 }
                 className="cursor-pointer rounded border border-zinc-900 bg-zinc-100 px-2.5 py-1 text-[11px] font-bold text-zinc-900 hover:bg-zinc-200"
               >
@@ -1210,14 +1140,10 @@ export function UsdcWalletsPanel() {
                 </code>
                 <button
                   type="button"
-                  onClick={() => {
-                    void navigator.clipboard?.writeText(activeTreasury);
-                    setCopiedAddr(true);
-                    setTimeout(() => setCopiedAddr(false), 1800);
-                  }}
+                  onClick={() => void copyText("treasury", activeTreasury)}
                   className="cursor-pointer rounded border border-zinc-400 bg-white px-2 py-0.5 text-[10px] font-bold text-zinc-800 hover:bg-zinc-100"
                 >
-                  {copiedAddr ? "Copied" : "Copy"}
+                  {copiedKey === "treasury" ? "Copied" : "Copy"}
                 </button>
               </div>
             </div>
@@ -1279,52 +1205,113 @@ export function UsdcWalletsPanel() {
           >
             {showHistory
               ? "Hide wallet history"
-              : `Show wallet history (${data.ledger.length})`}
+              : `Show wallet history (${data.ledger.length + data.withdrawals.length})`}
           </button>
 
           {showHistory && (
-            <div className="mt-2 rounded border border-zinc-300 bg-white p-3 text-xs">
-              {data.ledger.map((row) => {
-                const amt = BigInt(row.amountMicroUsdc || "0");
-                return (
-                  <div
-                    key={row.id}
-                    className="flex items-center justify-between gap-2 border-b border-zinc-100 py-1.5 last:border-b-0"
-                  >
-                    <span className="text-zinc-800">
-                      <strong className="capitalize">
-                        {row.wallet.replace("_", " ")}
-                      </strong>{" "}
-                      · {row.note || row.kind}
-                      {row.txHash ? (
-                        <>
-                          {" "}
-                          <a
-                            href={
-                              row.chain === "ethereum"
-                                ? `https://etherscan.io/tx/${encodeURIComponent(row.txHash)}`
-                                : `https://solscan.io/tx/${encodeURIComponent(row.txHash)}`
-                            }
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="font-mono text-[10px] font-semibold text-blue-700 underline hover:text-blue-900"
-                          >
-                            tx ↗
-                          </a>
-                        </>
-                      ) : null}
-                    </span>
-                    <span
-                      className={`whitespace-nowrap font-mono font-bold ${
-                        amt >= BigInt(0) ? "text-emerald-700" : "text-red-700"
-                      }`}
+            <div className="mt-2 space-y-3 rounded border border-zinc-300 bg-white p-3 text-xs">
+              {data.withdrawals.length > 0 && (
+                <div>
+                  <p className="mb-1 text-[11px] font-bold uppercase tracking-wider text-zinc-500">
+                    Withdrawal Requests ({data.withdrawals.length})
+                  </p>
+                  {data.withdrawals.map((w) => (
+                    <div
+                      key={w.id}
+                      className="flex items-center justify-between gap-2 border-b border-zinc-100 py-1.5 last:border-b-0"
                     >
-                      {amt >= BigInt(0) ? "+" : ""}
-                      {fmtUsdc(amt)}
-                    </span>
-                  </div>
-                );
-              })}
+                      <span className="text-zinc-800">
+                        <strong className="uppercase">
+                          {w.chain === "ethereum" ? "ETH" : "SOL"}
+                        </strong>{" "}
+                        → <code className="font-mono text-[11px]">{shortAddr(w.destinationAddress)}</code>{" "}
+                        <span
+                          className={`ml-1 rounded px-1.5 py-0.5 text-[10px] font-bold uppercase ${
+                            w.status === "completed" || w.status === "paid"
+                              ? "bg-emerald-100 text-emerald-800"
+                              : w.status === "failed" || w.status === "rejected"
+                                ? "bg-red-100 text-red-800"
+                                : "bg-amber-100 text-amber-800"
+                          }`}
+                        >
+                          {w.status}
+                        </span>
+                        {w.payoutTxHash ? (
+                          <>
+                            {" "}
+                            <a
+                              href={
+                                w.chain === "ethereum"
+                                  ? `https://etherscan.io/tx/${encodeURIComponent(w.payoutTxHash)}`
+                                  : `https://solscan.io/tx/${encodeURIComponent(w.payoutTxHash)}`
+                              }
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="font-mono text-[10px] font-semibold text-blue-700 underline hover:text-blue-900"
+                            >
+                              tx ↗
+                            </a>
+                          </>
+                        ) : null}
+                      </span>
+                      <span className="whitespace-nowrap font-mono font-bold text-zinc-900">
+                        {formatMicroUsdc(w.amountMicroUsdc)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {data.ledger.length > 0 && (
+                <div>
+                  {data.withdrawals.length > 0 && (
+                    <p className="mb-1 text-[11px] font-bold uppercase tracking-wider text-zinc-500">
+                      Ledger Activity ({data.ledger.length})
+                    </p>
+                  )}
+                  {data.ledger.map((row) => {
+                    const amt = BigInt(row.amountMicroUsdc || "0");
+                    return (
+                      <div
+                        key={row.id}
+                        className="flex items-center justify-between gap-2 border-b border-zinc-100 py-1.5 last:border-b-0"
+                      >
+                        <span className="text-zinc-800">
+                          <strong className="capitalize">
+                            {row.wallet.replace("_", " ")}
+                          </strong>{" "}
+                          · {row.note || row.kind}
+                          {row.txHash ? (
+                            <>
+                              {" "}
+                              <a
+                                href={
+                                  row.chain === "ethereum"
+                                    ? `https://etherscan.io/tx/${encodeURIComponent(row.txHash)}`
+                                    : `https://solscan.io/tx/${encodeURIComponent(row.txHash)}`
+                                }
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="font-mono text-[10px] font-semibold text-blue-700 underline hover:text-blue-900"
+                              >
+                                tx ↗
+                              </a>
+                            </>
+                          ) : null}
+                        </span>
+                        <span
+                          className={`whitespace-nowrap font-mono font-bold ${
+                            amt >= BigInt(0) ? "text-emerald-700" : "text-red-700"
+                          }`}
+                        >
+                          {amt >= BigInt(0) ? "+" : ""}
+                          {formatMicroUsdc(amt)}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
         </div>

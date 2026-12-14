@@ -1,8 +1,10 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useSyncExternalStore } from "react";
 
 const DISMISS_KEY = "cp_home_how_it_works_dismissed";
+
+const emptySubscribe = () => () => {};
 
 function readDismissed(): boolean {
   try {
@@ -13,12 +15,13 @@ function readDismissed(): boolean {
 }
 
 export function HowItWorks() {
-  const [hidden, setHidden] = useState(readDismissed);
+  const storedHidden = useSyncExternalStore(emptySubscribe, readDismissed, () => false);
+  const [dismissedNow, setDismissedNow] = useState(false);
 
-  if (hidden) return null;
+  if (storedHidden || dismissedNow) return null;
 
   function dismiss() {
-    setHidden(true);
+    setDismissedNow(true);
     try {
       window.localStorage.setItem(DISMISS_KEY, "1");
     } catch {

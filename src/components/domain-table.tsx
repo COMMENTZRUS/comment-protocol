@@ -1,31 +1,8 @@
 import Link from "next/link";
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
-import { formatMicroUsdc } from "@/lib/prize-pools/config";
-import { normalizeHostnameInput } from "@/lib/hostname";
-
-function extractApexHost(targetType: string, targetId: string): string | null {
-  if (targetType === "domain") {
-    return normalizeHostnameInput(targetId.trim().toLowerCase().replace(/^www\./, ""));
-  }
-  if (targetType === "url") {
-    try {
-      const u = new URL(targetId);
-      if (u.protocol !== "http:" && u.protocol !== "https:") return null;
-      return normalizeHostnameInput(u.hostname.toLowerCase().replace(/^www\./, ""));
-    } catch {
-      return null;
-    }
-  }
-  return null;
-}
-
-function pctFromBps(bps: number) {
-  return (bps / 100).toLocaleString(undefined, {
-    minimumFractionDigits: 0,
-    maximumFractionDigits: 2,
-  });
-}
+import { formatMicroUsdc, pctFromBps } from "@/lib/format";
+import { extractApexHostFromTarget, stripWww } from "@/lib/hostname";
 
 function schemaMissingMessage() {
   return (
@@ -79,11 +56,11 @@ export async function DomainTable() {
 
     if (extRows.length > 0) {
       const existingApex = new Set(
-        domains.map((d) => d.hostname.toLowerCase().replace(/^www\./, ""))
+        domains.map((d) => stripWww(d.hostname))
       );
       const missingCounts = new Map<string, number>();
       for (const r of extRows) {
-        const apex = extractApexHost(r.targetType, r.targetId);
+        const apex = extractApexHostFromTarget(r.targetType, r.targetId);
         if (!apex || existingApex.has(apex)) continue;
         missingCounts.set(apex, (missingCounts.get(apex) ?? 0) + 1);
       }

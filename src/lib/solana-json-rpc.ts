@@ -11,23 +11,35 @@ export function getSolanaRpcUrl(): string {
   return "https://api.mainnet-beta.solana.com";
 }
 
-async function solanaRpc<T>(method: string, params: unknown[]): Promise<T> {
-  const url = getSolanaRpcUrl();
+export async function jsonRpcPost<T>(
+  url: string,
+  method: string,
+  params: unknown[],
+  timeoutMs = 8_000,
+): Promise<T> {
   const res = await fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
     cache: "no-store",
-    signal: AbortSignal.timeout(8_000),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   if (!res.ok) {
-    throw new Error(`Solana RPC HTTP ${res.status}`);
+    throw new Error(`RPC HTTP ${res.status}`);
   }
   const j = (await res.json()) as JsonRpcResponse<T>;
   if (j.error) {
-    throw new Error(j.error.message ?? "Solana RPC error");
+    throw new Error(j.error.message ?? "RPC error");
   }
   return j.result as T;
+}
+
+export async function solanaRpc<T>(
+  method: string,
+  params: unknown[],
+  timeoutMs = 8_000,
+): Promise<T> {
+  return jsonRpcPost<T>(getSolanaRpcUrl(), method, params, timeoutMs);
 }
 
 function accountKeyAt(

@@ -25,7 +25,7 @@ export async function GET(req: NextRequest) {
       tickers: ticker,
       limit: "5",
     });
-    const m = page.markets?.[0];
+    const m = page.markets?.find((item) => item.ticker === ticker);
     if (!m) {
       return NextResponse.json({ error: "Market not found" }, { status: 404 });
     }

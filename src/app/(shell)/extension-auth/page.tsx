@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { AppShell } from "@/components/app-shell";
 import { useAppAuth } from "@/components/app-auth-context";
 
-type AuthStage = "init" | "invalid" | "needs_login" | "minting" | "connected" | "error";
+type AuthStage = "init" | "ready" | "invalid" | "needs_login" | "minting" | "connected" | "error";
 
 export default function ExtensionAuthPage() {
   const { ready, authenticated, login, logout, getAccessToken } = useAppAuth();
@@ -68,7 +68,7 @@ export default function ExtensionAuthPage() {
   }, [extPubkey, stateParam, getAccessToken]);
 
   useEffect(() => {
-    if (stage === "invalid" || !extPubkey || !stateParam) return;
+    if (stage === "invalid" || stage === "error" || !extPubkey || !stateParam) return;
     if (!ready) return;
     if (!authenticated) {
       mintedRef.current = false;
@@ -104,7 +104,7 @@ export default function ExtensionAuthPage() {
             </p>
           )}
 
-          {(stage === "init" || stage === "minting") && (
+          {(stage === "init" || stage === "ready" || stage === "minting") && (
             <p className="py-4 text-sm font-semibold text-zinc-700">
               {stage === "minting"
                 ? "Connecting your account to the browser extension…"
@@ -165,7 +165,11 @@ export default function ExtensionAuthPage() {
               </p>
               <button
                 type="button"
-                onClick={() => void mintSession()}
+                onClick={() => {
+                  mintedRef.current = false;
+                  setErrMsg(null);
+                  setStage("ready");
+                }}
                 className="w-full cursor-pointer rounded border-2 border-zinc-900 bg-green-500 px-4 py-2 text-xs font-black text-white shadow-[3px_3px_0_#18181b] hover:bg-green-600"
               >
                 Try Again
