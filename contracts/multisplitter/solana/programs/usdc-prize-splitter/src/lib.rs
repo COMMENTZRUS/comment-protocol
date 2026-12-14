@@ -42,21 +42,12 @@ pub mod usdc_prize_splitter {
         ctx: Context<TransferConfigAdmin>,
         new_admin: Pubkey,
     ) -> Result<()> {
-        require!(new_admin != Pubkey::default(), PrizeSplitterError::InvalidOwner);
-        ctx.accounts.config.pending_admin = new_admin;
-        Ok(())
+        propose_config_admin(&mut ctx.accounts.config, new_admin)
     }
 
     /// SC-01 / SC-13: Step 2 of two-step ProtocolConfig admin transfer.
     pub fn accept_config_admin(ctx: Context<AcceptConfigAdmin>) -> Result<()> {
-        let config = &mut ctx.accounts.config;
-        require!(
-            config.pending_admin != Pubkey::default(),
-            PrizeSplitterError::Unauthorized
-        );
-        config.admin = ctx.accounts.pending_admin.key();
-        config.pending_admin = Pubkey::default();
-        Ok(())
+        finalize_config_admin(&mut ctx.accounts.config, &ctx.accounts.pending_admin.key())
     }
 
     /// Initialize a per-domain / per-topic USDC prize pool with paired Reserve & Splitter vaults.
@@ -381,19 +372,7 @@ pub mod usdc_prize_splitter {
         let user_share = &mut ctx.accounts.user_share;
 
         let available = available_allotment(pool, pre_splitter_bal, user_share)?;
-        require!(available > 0, PrizeSplitterError::InsufficientBalance);
-
-        let max_withdrawable = available.min(pre_splitter_bal as u128);
-        let to_withdraw = if amount == 0 {
-            u64::try_from(max_withdrawable).map_err(|_| PrizeSplitterError::MathOverflow)?
-        } else {
-            require!(
-                (amount as u128) <= max_withdrawable,
-                PrizeSplitterError::InsufficientBalance
-            );
-            amount
-        };
-        require!(to_withdraw > 0, PrizeSplitterError::ZeroAmount);
+        let to_withdraw = compute_withdraw_amount(available, pre_splitter_bal, amount)?;
 
         let topic_hash = pool.topic_hash;
         let pool_bump = pool.bump;
@@ -517,21 +496,12 @@ pub mod usdc_prize_splitter {
 
     /// SC-13: Step 1 of two-step pool ownership transfer (rejects default/zero pubkey).
     pub fn transfer_ownership(ctx: Context<TransferOwnership>, new_owner: Pubkey) -> Result<()> {
-        require!(new_owner != Pubkey::default(), PrizeSplitterError::InvalidOwner);
-        ctx.accounts.pool.pending_owner = new_owner;
-        Ok(())
+        propose_pool_owner(&mut ctx.accounts.pool, new_owner)
     }
 
     /// SC-13: Step 2 of two-step pool ownership transfer.
     pub fn accept_ownership(ctx: Context<AcceptOwnership>) -> Result<()> {
-        let pool = &mut ctx.accounts.pool;
-        require!(
-            pool.pending_owner != Pubkey::default(),
-            PrizeSplitterError::Unauthorized
-        );
-        pool.owner = ctx.accounts.pending_owner.key();
-        pool.pending_owner = Pubkey::default();
-        Ok(())
+        finalize_pool_owner(&mut ctx.accounts.pool, &ctx.accounts.pending_owner.key())
     }
 }
 
@@ -543,33 +513,7 @@ fn execute_drip_daily<'info>(
     token_program: &Program<'info, Token>,
 ) -> Result<()> {
     let clock = Clock::get()?;
-    if pool.last_drip_ts != 0 {
-        require!(
-            clock.unix_timestamp >= pool.last_drip_ts + MIN_DRIP_INTERVAL_SECS,
-            PrizeSplitterError::TooSoonToDrip
-        );
-    }
-    require!(
-        pool.total_shares > 0 && pool.total_users > 0,
-        PrizeSplitterError::NoActiveShareholders
-    );
-
-    let reserve_bal = reserve_vault.amount;
-    let full_daily = ((reserve_bal as u128)
-        .checked_mul(pool.daily_bps as u128)
-        .ok_or(PrizeSplitterError::MathOverflow)?
-        / (BPS_DENOMINATOR as u128)) as u64;
-    // If fewer than 30 commenters are active, scale pro-rata (multiply before divide — SC-16)
-    // and leave unused slots in the reserve vault.
-    let active_slots = pool.total_users.min(MAX_TOP_SLOTS);
-    let drip_amount = if active_slots >= MAX_TOP_SLOTS {
-        full_daily
-    } else {
-        ((full_daily as u128)
-            .checked_mul(active_slots as u128)
-            .ok_or(PrizeSplitterError::MathOverflow)?
-            / (MAX_TOP_SLOTS as u128)) as u64
-    };
+    let drip_amount = compute_drip_daily_amount(pool, reserve_vault.amount, clock.unix_timestamp)?;
 
     // SC-03: If funds were parked while total_shares == 0, release them across all active holders.
     if drip_amount == 0 {
@@ -625,6 +569,94 @@ fn execute_drip_daily<'info>(
 pub(crate) fn validate_config_factory(signer: &Pubkey) -> Result<()> {
     require_keys_eq!(*signer, CONFIG_FACTORY, PrizeSplitterError::Unauthorized);
     Ok(())
+}
+
+pub(crate) fn propose_config_admin(config: &mut ProtocolConfig, new_admin: Pubkey) -> Result<()> {
+    require!(new_admin != Pubkey::default(), PrizeSplitterError::InvalidOwner);
+    config.pending_admin = new_admin;
+    Ok(())
+}
+
+pub(crate) fn finalize_config_admin(config: &mut ProtocolConfig, signer: &Pubkey) -> Result<()> {
+    require!(
+        config.pending_admin != Pubkey::default(),
+        PrizeSplitterError::Unauthorized
+    );
+    require_keys_eq!(*signer, config.pending_admin, PrizeSplitterError::Unauthorized);
+    config.admin = *signer;
+    config.pending_admin = Pubkey::default();
+    Ok(())
+}
+
+pub(crate) fn propose_pool_owner(pool: &mut PrizePoolState, new_owner: Pubkey) -> Result<()> {
+    require!(new_owner != Pubkey::default(), PrizeSplitterError::InvalidOwner);
+    pool.pending_owner = new_owner;
+    Ok(())
+}
+
+pub(crate) fn finalize_pool_owner(pool: &mut PrizePoolState, signer: &Pubkey) -> Result<()> {
+    require!(
+        pool.pending_owner != Pubkey::default(),
+        PrizeSplitterError::Unauthorized
+    );
+    require_keys_eq!(*signer, pool.pending_owner, PrizeSplitterError::Unauthorized);
+    pool.owner = *signer;
+    pool.pending_owner = Pubkey::default();
+    Ok(())
+}
+
+pub(crate) fn compute_drip_daily_amount(
+    pool: &PrizePoolState,
+    reserve_bal: u64,
+    now_ts: i64,
+) -> Result<u64> {
+    if pool.last_drip_ts != 0 {
+        let earliest = pool
+            .last_drip_ts
+            .checked_add(MIN_DRIP_INTERVAL_SECS)
+            .ok_or(PrizeSplitterError::MathOverflow)?;
+        require!(now_ts >= earliest, PrizeSplitterError::TooSoonToDrip);
+    }
+    require!(
+        pool.total_shares > 0 && pool.total_users > 0,
+        PrizeSplitterError::NoActiveShareholders
+    );
+
+    let full_daily = ((reserve_bal as u128)
+        .checked_mul(pool.daily_bps as u128)
+        .ok_or(PrizeSplitterError::MathOverflow)?
+        / (BPS_DENOMINATOR as u128)) as u64;
+    // Scale pro-rata directly from on-chain `pool.total_users` (multiply before divide — SC-16).
+    let active_slots = pool.total_users.min(MAX_TOP_SLOTS);
+    let drip_amount = if active_slots >= MAX_TOP_SLOTS {
+        full_daily
+    } else {
+        ((full_daily as u128)
+            .checked_mul(active_slots as u128)
+            .ok_or(PrizeSplitterError::MathOverflow)?
+            / (MAX_TOP_SLOTS as u128)) as u64
+    };
+    Ok(drip_amount)
+}
+
+pub(crate) fn compute_withdraw_amount(
+    available: u128,
+    pre_splitter_bal: u64,
+    requested_amount: u64,
+) -> Result<u64> {
+    require!(available > 0, PrizeSplitterError::InsufficientBalance);
+    let max_withdrawable = available.min(pre_splitter_bal as u128);
+    let to_withdraw = if requested_amount == 0 {
+        u64::try_from(max_withdrawable).map_err(|_| PrizeSplitterError::MathOverflow)?
+    } else {
+        require!(
+            (requested_amount as u128) <= max_withdrawable,
+            PrizeSplitterError::InsufficientBalance
+        );
+        requested_amount
+    };
+    require!(to_withdraw > 0, PrizeSplitterError::ZeroAmount);
+    Ok(to_withdraw)
 }
 
 pub(crate) fn init_pool_governance_if_needed(
@@ -1751,5 +1783,148 @@ mod tests {
         assert_eq!(pool.unallocated_usdc, 0);
         assert_eq!(available_allotment(&pool, 1_000_000, &u1).unwrap(), 250_000);
         assert_eq!(available_allotment(&pool, 1_000_000, &u2).unwrap(), 750_000);
+    }
+
+    #[test]
+    fn sc01_sc13_two_step_config_admin_transfer() {
+        let initial_admin = CONFIG_FACTORY;
+        let next_admin = Pubkey::new_unique();
+        let stranger = Pubkey::new_unique();
+        let mut config = ProtocolConfig {
+            admin: initial_admin,
+            pending_admin: Pubkey::default(),
+            usdc_mint: pubkey!("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"),
+            bump: 255,
+        };
+
+        // Cannot propose default pubkey or accept when no pending_admin is set.
+        assert_eq!(
+            propose_config_admin(&mut config, Pubkey::default()).unwrap_err(),
+            error!(PrizeSplitterError::InvalidOwner)
+        );
+        assert_eq!(
+            finalize_config_admin(&mut config, &next_admin).unwrap_err(),
+            error!(PrizeSplitterError::Unauthorized)
+        );
+
+        // Step 1: Current admin proposes next_admin (admin does not change yet).
+        assert!(propose_config_admin(&mut config, next_admin).is_ok());
+        assert_eq!(config.admin, initial_admin);
+        assert_eq!(config.pending_admin, next_admin);
+
+        // Wrong signer cannot accept.
+        assert_eq!(
+            finalize_config_admin(&mut config, &stranger).unwrap_err(),
+            error!(PrizeSplitterError::Unauthorized)
+        );
+        assert_eq!(config.admin, initial_admin);
+
+        // Step 2: next_admin signs and accepts -> admin updated and pending_admin cleared.
+        assert!(finalize_config_admin(&mut config, &next_admin).is_ok());
+        assert_eq!(config.admin, next_admin);
+        assert_eq!(config.pending_admin, Pubkey::default());
+    }
+
+    #[test]
+    fn sc13_two_step_pool_ownership_transfer() {
+        let old_owner = Pubkey::new_unique();
+        let next_owner = Pubkey::new_unique();
+        let stranger = Pubkey::new_unique();
+        let mut pool = sample_pool(old_owner, 100);
+
+        assert_eq!(
+            propose_pool_owner(&mut pool, Pubkey::default()).unwrap_err(),
+            error!(PrizeSplitterError::InvalidOwner)
+        );
+        assert_eq!(
+            finalize_pool_owner(&mut pool, &next_owner).unwrap_err(),
+            error!(PrizeSplitterError::Unauthorized)
+        );
+
+        assert!(propose_pool_owner(&mut pool, next_owner).is_ok());
+        assert_eq!(pool.owner, old_owner);
+        assert_eq!(pool.pending_owner, next_owner);
+
+        assert_eq!(
+            finalize_pool_owner(&mut pool, &stranger).unwrap_err(),
+            error!(PrizeSplitterError::Unauthorized)
+        );
+
+        assert!(finalize_pool_owner(&mut pool, &next_owner).is_ok());
+        assert_eq!(pool.owner, next_owner);
+        assert_eq!(pool.pending_owner, Pubkey::default());
+    }
+
+    #[test]
+    fn sc06_sc16_drip_daily_reads_onchain_total_users_and_enforces_23h_guard() {
+        let owner = Pubkey::new_unique();
+        let mut pool = sample_pool(owner, 100); // 1% daily
+        let now = 1_800_000_000_i64;
+
+        // Zero shareholders or shares MUST fail.
+        assert_eq!(
+            compute_drip_daily_amount(&pool, 30_000_000, now).unwrap_err(),
+            error!(PrizeSplitterError::NoActiveShareholders)
+        );
+
+        // 15 active users out of 30 max slots -> half of 1% of 30 USDC = 150,000 micro-USDC ($0.15).
+        pool.total_users = 15;
+        pool.total_shares = 1_500;
+        assert_eq!(
+            compute_drip_daily_amount(&pool, 30_000_000, now).unwrap(),
+            150_000
+        );
+
+        // >= 30 active users -> capped at 100% of daily_bps (300,000 micro-USDC = $0.30).
+        pool.total_users = 45;
+        assert_eq!(
+            compute_drip_daily_amount(&pool, 30_000_000, now).unwrap(),
+            300_000
+        );
+
+        // 23-hour cadence guard rejects premature drip and allows exact threshold.
+        pool.last_drip_ts = now;
+        assert_eq!(
+            compute_drip_daily_amount(&pool, 30_000_000, now + MIN_DRIP_INTERVAL_SECS - 1)
+                .unwrap_err(),
+            error!(PrizeSplitterError::TooSoonToDrip)
+        );
+        assert_eq!(
+            compute_drip_daily_amount(&pool, 30_000_000, now + MIN_DRIP_INTERVAL_SECS).unwrap(),
+            300_000
+        );
+    }
+
+    #[test]
+    fn withdraw_usdc_enforces_bounds_and_partial_or_full_allotment() {
+        // Zero available balance rejected.
+        assert_eq!(
+            compute_withdraw_amount(0, 1_000_000, 0).unwrap_err(),
+            error!(PrizeSplitterError::InsufficientBalance)
+        );
+        // Vault balance 0 rejected even if available > 0.
+        assert_eq!(
+            compute_withdraw_amount(500_000, 0, 0).unwrap_err(),
+            error!(PrizeSplitterError::ZeroAmount)
+        );
+        // Over-withdrawal rejected.
+        assert_eq!(
+            compute_withdraw_amount(500_000, 1_000_000, 500_001).unwrap_err(),
+            error!(PrizeSplitterError::InsufficientBalance)
+        );
+        // Partial withdrawal succeeds.
+        assert_eq!(
+            compute_withdraw_amount(500_000, 1_000_000, 200_000).unwrap(),
+            200_000
+        );
+        // Full withdrawal (`amount == 0`) withdraws min(available, pre_splitter_bal).
+        assert_eq!(
+            compute_withdraw_amount(500_000, 1_000_000, 0).unwrap(),
+            500_000
+        );
+        assert_eq!(
+            compute_withdraw_amount(500_000, 350_000, 0).unwrap(),
+            350_000
+        );
     }
 }
