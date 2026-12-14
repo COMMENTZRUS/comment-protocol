@@ -441,12 +441,18 @@ export function UsdcWalletsPanel() {
           destinationAddress: withdrawAddress.trim(),
         }),
       });
-      const payload = (await res.json().catch(() => null)) as { error?: string } | null;
+      const payload = (await res.json().catch(() => null)) as {
+        error?: string;
+        withdrawal?: { status?: string; payoutTxHash?: string | null };
+      } | null;
       if (!res.ok) {
-        throw new Error(payload?.error || `Withdrawal request failed (${res.status})`);
+        throw new Error(payload?.error || `Withdrawal failed (${res.status})`);
       }
+      const txShort = payload?.withdrawal?.payoutTxHash
+        ? ` (tx ${payload.withdrawal.payoutTxHash.slice(0, 10)}…)`
+        : "";
       setWithdrawSuccess(
-        `Withdrawal of ${formatMicroUsdc(amountMicro)} USDC (${withdrawChain === "ethereum" ? "ETH" : "SOL"}) requested.`
+        `Sent ${formatMicroUsdc(amountMicro)} USDC (${withdrawChain === "ethereum" ? "ETH" : "SOL"}) on-chain${txShort}!`
       );
       setWithdrawAmount("");
       await loadWallets();

@@ -7,6 +7,7 @@ import type { CommentNode } from "@/lib/comments";
 import type { ThreadContext } from "@/lib/comment-navigation";
 import { commentVotesUrl, threadBaseUrl, threadReplyUrl } from "@/lib/comment-navigation";
 import { formatShortRelative } from "@/lib/relative-time";
+import { CommentTipButton } from "@/components/comment-tip-button";
 
 const emptySubscribe = () => () => {};
 
@@ -368,6 +369,15 @@ function CommentBranch({
           >
             reply
           </Link>
+          <CommentTipButton
+            commentId={node.id}
+            recipientUserId={node.authorUserId}
+            recipientUsername={node.authorUsername}
+            authorLabel={node.authorLabel}
+            isOwn={isOwn}
+            dark={isDarkHn}
+            embedMode={embedMode}
+          />
         </div>
         {node.children.length > 0 ? (
           <ul
@@ -441,6 +451,15 @@ function CommentBranch({
         <Link href={replyHref} className="hover:underline">
           reply
         </Link>
+        <CommentTipButton
+          commentId={node.id}
+          recipientUserId={node.authorUserId}
+          recipientUsername={node.authorUsername}
+          authorLabel={node.authorLabel}
+          isOwn={isOwn}
+          dark
+          embedMode={embedMode}
+        />
       </div>
       {node.children.length > 0 ? (
         <ul className="mt-4 space-y-4">
