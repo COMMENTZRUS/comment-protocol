@@ -9,6 +9,7 @@
     "start": "next start",
     "lint": "eslint",
     "contracts:check": "node scripts/contracts-check.mjs",
+    "protocol:verify": "node scripts/verify-from-solana.mjs --self-test",
     "postinstall": "prisma generate",
     "db:generate": "prisma generate",
     "db:push": "prisma db push",

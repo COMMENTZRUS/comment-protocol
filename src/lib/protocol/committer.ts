@@ -13,7 +13,7 @@ import {
   signAndSendSolanaTxViaPrivy,
 } from "@/lib/privy-server-wallets";
 import { getSolanaRpcUrl } from "@/lib/solana-json-rpc";
-import { pinJsonObject } from "@/lib/protocol/ipfs";
+import { isSyntheticCid, pinJsonObject } from "@/lib/protocol/ipfs";
 import {
   batchIdFromCommentIds,
   buildMerkleTree,
@@ -49,10 +49,13 @@ function redactRpcError(err: unknown): string {
 type PendingComment = {
   id: string;
   appId: string;
+  targetType: string;
   targetHash: string;
+  parentId: string | null;
   cidHash: string;
   authorWallet: string;
   cid: string;
+  createdAt: Date;
 };
 
 export type CommitBatchResult = {
@@ -91,6 +94,12 @@ async function commitAppBatch(rows: PendingComment[]): Promise<CommitBatchResult
   const commentIds = sorted.map((r) => r.id);
 
   if (!privyWallet && !fallbackKeypair) {
+    if (process.env.NODE_ENV === "production") {
+      console.warn(
+        "[committer] No Solana committer wallet configured (PRIVY_SOLANA_WALLET_ID / COMMITTER_KEYPAIR); marking batch indexed without on-chain anchor for app",
+        appId,
+      );
+    }
     await prisma.protocolComment.updateMany({
       where: { id: { in: commentIds }, commitmentStatus: "committing" },
       data: { commitmentStatus: "indexed" },
@@ -113,19 +122,31 @@ async function commitAppBatch(rows: PendingComment[]): Promise<CommitBatchResult
     const merkleRootHex = root.toString("hex");
     const treeIdHashHex = sha256Hex(`batch:${appId}:${onChainBatchId.toString()}`);
 
-    const manifestLeaves = leafMetas.map((meta, leafIndex) => ({
-      leafIndex,
-      leafHash: leafBuffers[leafIndex].toString("hex"),
-      commentId: meta.id,
-      cidHash: meta.cidHash,
-      targetHash: meta.targetHash,
-      author: meta.author,
-    }));
+    // Include each comment's real IPFS CID (alongside cidHash) so any third party
+    // starting from Solana Memo -> manifestCid -> IPFS can independently fetch,
+    // verify Ed25519 signatures, and rebuild the full comment log without Postgres.
+    const manifestLeaves = leafMetas.map((meta, leafIndex) => {
+      const row = sorted[leafIndex];
+      return {
+        leafIndex,
+        leafHash: leafBuffers[leafIndex].toString("hex"),
+        commentId: meta.id,
+        cid: row.cid,
+        ipfsUri: `ipfs://${row.cid}`,
+        cidHash: meta.cidHash,
+        targetHash: meta.targetHash,
+        targetType: row.targetType,
+        parentId: row.parentId,
+        author: meta.author,
+        createdAt: row.createdAt.toISOString(),
+      };
+    });
 
     const { cid: manifestCid, cidHash: manifestCidHash } = await pinJsonObject(
       "comment-protocol-batch-manifest.v1",
       {
         version: 1,
+        schema: "comment-protocol-batch-manifest.v1",
         anchor: "solana-memo-v2",
         appId,
         onChainBatchId: onChainBatchId.toString(),
@@ -135,6 +156,13 @@ async function commitAppBatch(rows: PendingComment[]): Promise<CommitBatchResult
         leaves: manifestLeaves,
       },
     );
+
+    const allowSynthetic =
+      process.env.PROTOCOL_IPFS_SYNTHETIC_FALLBACK === "true" ||
+      process.env.PROTOCOL_IPFS_SYNTHETIC_FALLBACK === "1";
+    if (process.env.NODE_ENV === "production" && !allowSynthetic && isSyntheticCid(manifestCid)) {
+      throw new Error("Refusing to anchor synthetic manifest CID to Solana in production");
+    }
 
     // Compact UTF-8 Memo payload (~175 bytes, well within Solana's 566-byte Memo limit).
     const memoPayload = JSON.stringify({
@@ -285,10 +313,13 @@ export async function processPendingCommitsWithDetails(limit = 1000): Promise<{
     select: {
       id: true,
       appId: true,
+      targetType: true,
       targetHash: true,
+      parentId: true,
       cidHash: true,
       authorWallet: true,
       cid: true,
+      createdAt: true,
     },
   });
 
