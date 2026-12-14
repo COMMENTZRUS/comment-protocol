@@ -88,33 +88,26 @@ contract PrizePoolVault is Ownable {
             splitter.setSharesMulti(topCommenters);
         }
 
+        _drip();
+    }
+
+    /**
+     * @notice Trigger the daily drip without modifying shares, reading the live
+     *         `activeShareholders()` count directly from the paired splitter (capped at 30).
+     */
+    function dripDaily() external onlyOwner {
+        if (lastDripAt != 0 && block.timestamp < uint256(lastDripAt) + MIN_DRIP_INTERVAL) {
+            revert TooSoonToDrip(uint64(uint256(lastDripAt) + MIN_DRIP_INTERVAL));
+        }
+        _drip();
+    }
+
+    function _drip() internal {
         uint256 activeSlots = splitter.activeShareholders();
         if (activeSlots > 0 && splitter.unallocated(address(usdc)) > 0) {
             splitter.releaseUnallocated(address(usdc));
         }
 
-        uint256 drip = nextDripAmount(activeSlots);
-
-        if (drip > 0) {
-            lastDripAt = uint64(block.timestamp);
-            usdc.safeTransfer(address(splitter), drip);
-            totalDistributed += drip;
-            emit DailyDrip(drip, usdc.balanceOf(address(this)), lastDripAt);
-        } else {
-            emit DailyDrip(0, usdc.balanceOf(address(this)), lastDripAt);
-        }
-    }
-
-    /**
-     * @notice Trigger the daily drip without modifying shares (supplying active commenter count <= 30).
-     */
-    function dripDaily(uint256 activeSlots) external onlyOwner {
-        if (lastDripAt != 0 && block.timestamp < uint256(lastDripAt) + MIN_DRIP_INTERVAL) {
-            revert TooSoonToDrip(uint64(uint256(lastDripAt) + MIN_DRIP_INTERVAL));
-        }
-        if (splitter.activeShareholders() > 0 && splitter.unallocated(address(usdc)) > 0) {
-            splitter.releaseUnallocated(address(usdc));
-        }
         uint256 drip = nextDripAmount(activeSlots);
         if (drip > 0) {
             lastDripAt = uint64(block.timestamp);

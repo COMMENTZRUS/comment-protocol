@@ -413,4 +413,83 @@ contract AuditFixesTest {
         usdc.mint(address(vault), 2900);
         _assertEq(vault.nextDripAmount(15), 14, "multiply-before-divide preserves precision");
     }
+
+    function test_CPL4_PrizePoolVault_DripDailyReadsLiveActiveShareholders() public {
+        vm.warp(1_700_000_000);
+
+        MockUSDC usdc = new MockUSDC();
+        AdminControlledSplitter template = new AdminControlledSplitter(address(this));
+        PrizePoolFactory factory = new PrizePoolFactory(
+            address(this),
+            address(usdc),
+            address(template)
+        );
+
+        (address vaultAddr, address splitterAddr) = factory.createPool("dripdaily.test", address(this));
+        PrizePoolVault vault = PrizePoolVault(vaultAddr);
+        AdminControlledSplitter splitter = AdminControlledSplitter(payable(splitterAddr));
+
+        // Fund vault with 30,000 USDC (1% full daily = 300 USDC)
+        usdc.mint(address(this), 30_000e6);
+        usdc.approve(vaultAddr, 30_000e6);
+        vault.deposit(30_000e6);
+
+        // With 0 active shareholders, dripDaily() reads 0 on-chain -> drips 0 and keeps lastDripAt == 0
+        vault.dripDaily();
+        _assertEq(vault.totalDistributed(), 0, "0 active shareholders drips 0");
+        _assertEq(vault.lastDripAt(), 0, "drip==0 must not advance lastDripAt");
+
+        // Configure 10 active commenters (10/30 of 300 USDC = 100 USDC on day 1)
+        HolderAndShares[] memory ten = new HolderAndShares[](10);
+        for (uint256 i = 0; i < 10; i++) {
+            ten[i] = HolderAndShares({
+                shareholder: address(uint160(0x2000 + i)),
+                shares: 10
+            });
+        }
+        vault.syncSharesAndDrip(ten);
+        _assertEq(splitter.activeShareholders(), 10, "10 active shareholders");
+        _assertEq(vault.totalDistributed(), 100e6, "day 1 dripped 10/30 = 100 USDC");
+
+        // Calling dripDaily() too soon (< 23h) must revert with TooSoonToDrip
+        vm.warp(block.timestamp + 22 hours);
+        (bool earlyOk, bytes memory earlyRet) = address(vault).call(
+            abi.encodeWithSelector(PrizePoolVault.dripDaily.selector)
+        );
+        require(!earlyOk, "early dripDaily must revert");
+        require(
+            earlyRet.length >= 4 && bytes4(earlyRet) == PrizePoolVault.TooSoonToDrip.selector,
+            "reverted with TooSoonToDrip"
+        );
+
+        // Day 2 (+24h from day 1): dripDaily() reads 10 active shareholders on-chain (not 30!)
+        // Reserve is 29,900 USDC -> fullDaily = 299 USDC -> 10/30 = 99_666_666 micro-USDC
+        vm.warp(block.timestamp + 2 hours);
+        vault.dripDaily();
+        uint256 reserveDay2 = 29_900e6;
+        uint256 expectedDay2 = (((reserveDay2 * 100) / 10_000) * 10) / 30;
+        _assertEq(
+            vault.totalDistributed(),
+            100e6 + expectedDay2,
+            "day 2 dripDaily scaled by live 10/30 active shareholders"
+        );
+    }
+
+    function test_CPM1_ReleaseUnallocatedRevertsWhenZeroShares() public {
+        MockUSDC usdc = new MockUSDC();
+        AdminControlledSplitter splitter = new AdminControlledSplitter(address(this));
+        splitter.init(address(this), _makeTokens1(address(usdc)), address(0), 0);
+        usdc.mint(address(splitter), 100e6);
+        splitter.saveRPS();
+        _assertEq(splitter.unallocated(address(usdc)), 100e6, "parked");
+
+        (bool ok, bytes memory ret) = address(splitter).call(
+            abi.encodeWithSelector(AdminControlledSplitter.releaseUnallocated.selector, address(usdc))
+        );
+        require(!ok, "releaseUnallocated with 0 shares must revert");
+        require(
+            ret.length >= 4 && bytes4(ret) == NoActiveShareholders.selector,
+            "reverted with NoActiveShareholders"
+        );
+    }
 }
