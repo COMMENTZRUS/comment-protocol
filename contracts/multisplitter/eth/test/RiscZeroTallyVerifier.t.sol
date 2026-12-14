@@ -3,6 +3,10 @@ pragma solidity ^0.8.27;
 
 import "../contracts/RiscZeroTallyVerifier.sol";
 
+interface Vm {
+    function warp(uint256 newTimestamp) external;
+}
+
 contract MockRiscZeroRouter is IRiscZeroVerifier {
     bool public shouldReject;
 
@@ -21,11 +25,14 @@ contract MockRiscZeroRouter is IRiscZeroVerifier {
 }
 
 contract RiscZeroTallyVerifierTest {
+    Vm internal constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
     MockRiscZeroRouter internal router;
     RiscZeroTallyVerifier internal verifier;
     bytes32 internal constant IMAGE_ID = keccak256("comment-protocol-risc0-guest-v1");
 
     function setUp() public {
+        // 2026-12-14T12:00:00Z = 1797249600
+        vm.warp(1_797_249_600);
         router = new MockRiscZeroRouter();
         verifier = new RiscZeroTallyVerifier(address(this), address(router), IMAGE_ID);
     }
@@ -86,7 +93,6 @@ contract RiscZeroTallyVerifierTest {
 
         RiscZeroTallyVerifier.EvmWinner[] memory winners = verifier.getProvenWinners(poolHash, 20261214);
         require(winners.length == 1, "stored winners len");
-        require(winners[0].solanaPubkey == solPk, "sol pk mismatch");
         require(winners[0].evmAddress == evmWinner, "evm addr mismatch");
         require(winners[0].score == 42, "score mismatch");
         require(winners[0].commentCount == 3, "count mismatch");
@@ -98,10 +104,62 @@ contract RiscZeroTallyVerifierTest {
         require(!replayOk, "duplicate epoch must revert");
     }
 
+    function testRejectsFutureEpochAndNonZeroTrailingBytes() public {
+        bytes32 poolHash = keccak256("domain:example.com");
+        bytes32 voteRoot = keccak256("root");
+
+        // Future epoch 2099-12-31 must revert (blocks permanent pool lockout)
+        bytes memory futureJournal = _encodeJournal(
+            20991231,
+            poolHash,
+            voteRoot,
+            bytes32(uint256(1)),
+            address(0x1111),
+            10,
+            1
+        );
+        (bool futureOk, ) = address(verifier).call(
+            abi.encodeWithSelector(RiscZeroTallyVerifier.verifyAndRecordTally.selector, hex"deadbeef", futureJournal)
+        );
+        require(!futureOk, "future epoch must revert");
+
+        // Non-zero byte in unused trailing slot must revert
+        bytes memory dirtyJournal = _encodeJournal(
+            20261214,
+            poolHash,
+            voteRoot,
+            bytes32(uint256(1)),
+            address(0x1111),
+            10,
+            1
+        );
+        dirtyJournal[1988] = bytes1(uint8(1));
+        (bool dirtyOk, ) = address(verifier).call(
+            abi.encodeWithSelector(RiscZeroTallyVerifier.verifyAndRecordTally.selector, hex"deadbeef", dirtyJournal)
+        );
+        require(!dirtyOk, "dirty trailing byte must revert");
+    }
+
+    function testImageIdTimelock() public {
+        bytes32 nextId = keccak256("comment-protocol-risc0-guest-v2");
+        verifier.proposeImageId(nextId);
+
+        // Executing before 48h must revert
+        (bool earlyOk, ) = address(verifier).call(
+            abi.encodeWithSelector(RiscZeroTallyVerifier.executeImageId.selector)
+        );
+        require(!earlyOk, "early execute must revert");
+
+        // Executing after 48h succeeds
+        vm.warp(block.timestamp + 48 hours);
+        verifier.executeImageId();
+        require(verifier.imageId() == nextId, "imageId should update after timelock");
+    }
+
     function testRejectedProofReverts() public {
         router.setReject(true);
         bytes memory journal = _encodeJournal(
-            20261215,
+            20261214,
             keccak256("domain:example.com"),
             keccak256("root"),
             bytes32(uint256(1)),

@@ -48,6 +48,11 @@ function loadFallbackCommitterKeypair(): Keypair | null {
 export async function anchorSolanaMemo(
   memoPayload: string,
 ): Promise<{ sig: string; slot: number } | null> {
+  if (Buffer.byteLength(memoPayload, "utf8") > 566) {
+    throw new Error(
+      `Solana SPL Memo payload exceeds 566-byte limit (${Buffer.byteLength(memoPayload, "utf8")} bytes)`,
+    );
+  }
   const privyWallet = getPrivySolanaServerWallet();
   const fallbackKeypair = privyWallet ? null : loadFallbackCommitterKeypair();
   if (!privyWallet && !fallbackKeypair) {
@@ -329,17 +334,36 @@ type QueuedActionItem = {
   kind: "vote" | "delete" | "moderation";
   rowId: string;
   appId: string;
+  signature: string | null;
   payload: CanonicalActionV1;
 };
 
 /**
  * Batch-pins pending signed votes, author deletes, and moderation labels into ONE
  * IPFS JSON bundle per active app and anchors its RFC-6962 Merkle root via SPL Memo v2.
+ * Uses atomic `UPDATE ... RETURNING` claims + signature guards so concurrent cron
+ * runs never double-anchor and mid-flight vote flips are never clobbered.
  */
 export async function processPendingActionBatches(limit = 2000): Promise<{
   processed: number;
   batches: ActionBatchResult[];
 }> {
+  const staleBefore = new Date(Date.now() - 15 * 60 * 1000);
+  await Promise.all([
+    prisma.protocolCommentVote.updateMany({
+      where: { commitmentStatus: "committing", updatedAt: { lt: staleBefore } },
+      data: { commitmentStatus: "pending" },
+    }),
+    prisma.protocolComment.updateMany({
+      where: { deleteCommitmentStatus: "committing", authorDeletedAt: { lt: staleBefore } },
+      data: { deleteCommitmentStatus: "pending" },
+    }),
+    prisma.protocolModerationAction.updateMany({
+      where: { commitmentStatus: "committing", createdAt: { lt: staleBefore } },
+      data: { commitmentStatus: "pending" },
+    }),
+  ]);
+
   const [pendingVotes, pendingDeletes, pendingMods] = await Promise.all([
     prisma.protocolCommentVote.findMany({
       where: {
@@ -350,6 +374,7 @@ export async function processPendingActionBatches(limit = 2000): Promise<{
       take: limit,
       select: {
         id: true,
+        signature: true,
         signedPayloadJson: true,
         comment: { select: { appId: true } },
       },
@@ -364,6 +389,7 @@ export async function processPendingActionBatches(limit = 2000): Promise<{
       select: {
         id: true,
         appId: true,
+        deleteSignature: true,
         deletePayloadJson: true,
       },
     }),
@@ -376,11 +402,38 @@ export async function processPendingActionBatches(limit = 2000): Promise<{
       take: Math.min(limit, 500),
       select: {
         id: true,
+        signature: true,
         signedPayloadJson: true,
         comment: { select: { appId: true } },
       },
     }),
   ]);
+
+  // Atomically claim candidate rows to prevent concurrent cron double-anchoring
+  const claimedVoteIds = new Set<string>();
+  if (pendingVotes.length > 0) {
+    const ids = pendingVotes.map((v) => v.id);
+    const rows = await prisma.$queryRaw<Array<{ id: string }>>(
+      Prisma.sql`UPDATE "ProtocolCommentVote" SET "commitmentStatus" = 'committing' WHERE "id" IN (${Prisma.join(ids)}) AND "commitmentStatus" = 'pending' RETURNING "id"`,
+    );
+    for (const r of rows) claimedVoteIds.add(r.id);
+  }
+  const claimedDeleteIds = new Set<string>();
+  if (pendingDeletes.length > 0) {
+    const ids = pendingDeletes.map((d) => d.id);
+    const rows = await prisma.$queryRaw<Array<{ id: string }>>(
+      Prisma.sql`UPDATE "ProtocolComment" SET "deleteCommitmentStatus" = 'committing' WHERE "id" IN (${Prisma.join(ids)}) AND "deleteCommitmentStatus" = 'pending' RETURNING "id"`,
+    );
+    for (const r of rows) claimedDeleteIds.add(r.id);
+  }
+  const claimedModIds = new Set<string>();
+  if (pendingMods.length > 0) {
+    const ids = pendingMods.map((m) => m.id);
+    const rows = await prisma.$queryRaw<Array<{ id: string }>>(
+      Prisma.sql`UPDATE "ProtocolModerationAction" SET "commitmentStatus" = 'committing' WHERE "id" IN (${Prisma.join(ids)}) AND "commitmentStatus" = 'pending' RETURNING "id"`,
+    );
+    for (const r of rows) claimedModIds.add(r.id);
+  }
 
   const byApp = new Map<string, QueuedActionItem[]>();
   const pushItem = (item: QueuedActionItem) => {
@@ -390,42 +443,54 @@ export async function processPendingActionBatches(limit = 2000): Promise<{
   };
 
   for (const v of pendingVotes) {
-    if (!v.signedPayloadJson) continue;
+    if (!claimedVoteIds.has(v.id) || !v.signedPayloadJson) continue;
     try {
       pushItem({
         kind: "vote",
         rowId: v.id,
         appId: v.comment.appId,
+        signature: v.signature,
         payload: JSON.parse(v.signedPayloadJson) as CanonicalActionV1,
       });
     } catch {
-      /* skip malformed row */
+      await prisma.protocolCommentVote.updateMany({
+        where: { id: v.id, commitmentStatus: "committing" },
+        data: { commitmentStatus: "invalid" },
+      });
     }
   }
   for (const d of pendingDeletes) {
-    if (!d.deletePayloadJson) continue;
+    if (!claimedDeleteIds.has(d.id) || !d.deletePayloadJson) continue;
     try {
       pushItem({
         kind: "delete",
         rowId: d.id,
         appId: d.appId,
+        signature: d.deleteSignature,
         payload: JSON.parse(d.deletePayloadJson) as CanonicalActionV1,
       });
     } catch {
-      /* skip malformed row */
+      await prisma.protocolComment.updateMany({
+        where: { id: d.id, deleteCommitmentStatus: "committing" },
+        data: { deleteCommitmentStatus: "invalid" },
+      });
     }
   }
   for (const m of pendingMods) {
-    if (!m.signedPayloadJson) continue;
+    if (!claimedModIds.has(m.id) || !m.signedPayloadJson) continue;
     try {
       pushItem({
         kind: "moderation",
         rowId: m.id,
         appId: m.comment.appId,
+        signature: m.signature,
         payload: JSON.parse(m.signedPayloadJson) as CanonicalActionV1,
       });
     } catch {
-      /* skip malformed row */
+      await prisma.protocolModerationAction.updateMany({
+        where: { id: m.id, commitmentStatus: "committing" },
+        data: { commitmentStatus: "invalid" },
+      });
     }
   }
 
@@ -452,19 +517,19 @@ export async function processPendingActionBatches(limit = 2000): Promise<{
     if (!privyWallet && !fallbackKeypair) {
       if (voteIds.length > 0) {
         await prisma.protocolCommentVote.updateMany({
-          where: { id: { in: voteIds }, commitmentStatus: "pending" },
+          where: { id: { in: voteIds }, commitmentStatus: "committing" },
           data: { commitmentStatus: "indexed" },
         });
       }
       if (deleteIds.length > 0) {
         await prisma.protocolComment.updateMany({
-          where: { id: { in: deleteIds }, deleteCommitmentStatus: "pending" },
+          where: { id: { in: deleteIds }, deleteCommitmentStatus: "committing" },
           data: { deleteCommitmentStatus: "indexed" },
         });
       }
       if (modIds.length > 0) {
         await prisma.protocolModerationAction.updateMany({
-          where: { id: { in: modIds }, commitmentStatus: "pending" },
+          where: { id: { in: modIds }, commitmentStatus: "committing" },
           data: { commitmentStatus: "indexed" },
         });
       }
@@ -543,8 +608,13 @@ export async function processPendingActionBatches(limit = 2000): Promise<{
         const item = sorted[i];
         const leafHex = leafBuffers[i].toString("hex");
         if (item.kind === "vote") {
-          await prisma.protocolCommentVote.update({
-            where: { id: item.rowId },
+          // Guard on signature + committing so mid-flight vote flips stay pending!
+          await prisma.protocolCommentVote.updateMany({
+            where: {
+              id: item.rowId,
+              commitmentStatus: "committing",
+              ...(item.signature ? { signature: item.signature } : {}),
+            },
             data: {
               commitmentStatus: "committed",
               actionBatchId: batchRow.id,
@@ -553,16 +623,22 @@ export async function processPendingActionBatches(limit = 2000): Promise<{
             },
           });
         } else if (item.kind === "delete") {
-          await prisma.protocolComment.update({
-            where: { id: item.rowId },
+          await prisma.protocolComment.updateMany({
+            where: {
+              id: item.rowId,
+              deleteCommitmentStatus: "committing",
+            },
             data: {
               deleteCommitmentStatus: "committed",
               deleteActionBatchId: batchRow.id,
             },
           });
         } else {
-          await prisma.protocolModerationAction.update({
-            where: { id: item.rowId },
+          await prisma.protocolModerationAction.updateMany({
+            where: {
+              id: item.rowId,
+              commitmentStatus: "committing",
+            },
             data: {
               commitmentStatus: "committed",
               actionBatchId: batchRow.id,
@@ -586,6 +662,24 @@ export async function processPendingActionBatches(limit = 2000): Promise<{
     } catch (err) {
       const cleanErr = redactRpcError(err);
       console.error("[committer] action batch anchor failed for app", appId, cleanErr);
+      if (voteIds.length > 0) {
+        await prisma.protocolCommentVote.updateMany({
+          where: { id: { in: voteIds }, commitmentStatus: "committing" },
+          data: { commitmentStatus: "pending" },
+        });
+      }
+      if (deleteIds.length > 0) {
+        await prisma.protocolComment.updateMany({
+          where: { id: { in: deleteIds }, deleteCommitmentStatus: "committing" },
+          data: { deleteCommitmentStatus: "pending" },
+        });
+      }
+      if (modIds.length > 0) {
+        await prisma.protocolModerationAction.updateMany({
+          where: { id: { in: modIds }, commitmentStatus: "committing" },
+          data: { commitmentStatus: "pending" },
+        });
+      }
       batches.push({
         appId,
         actionCount: sorted.length,

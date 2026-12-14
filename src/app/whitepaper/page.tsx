@@ -9,7 +9,7 @@ import "./whitepaper.css";
 export const metadata: Metadata = {
   title: "Whitepaper — Comment Protocol",
   description:
-    "Comment Protocol v1.0 technical whitepaper: decentralized comment attestation, reputation, and moderation on Solana.",
+    "Plain-English guide to Comment Protocol: portable comments on any webpage, cryptographic IPFS + Solana receipts, daily 1% USDC Prize Pools, and RISC Zero dual-chain verification.",
 };
 
 function loadWhitepaper(): string {

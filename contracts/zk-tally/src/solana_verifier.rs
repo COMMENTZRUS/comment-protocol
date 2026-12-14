@@ -74,8 +74,11 @@ pub fn risc0_system_state_digest(merkle_root: &[u8; 32], pc: u32) -> [u8; 32] {
 
 /// Computes the canonical RISC Zero `ReceiptClaim` digest for an ok-exited guest
 /// (`exit_code = (Halted, 0)`, `input = 0`, `post = SystemState(0, 0)`).
+///
+/// NOTE: In RISC Zero (`ReceiptClaimLib.ok` in `IRiscZeroVerifier.sol`), `image_id`
+/// IS ALREADY the `pre` `SystemState` digest — never double-hash `image_id`!
 pub fn risc0_receipt_claim_digest(image_id: &[u8; 32], journal_bytes: &[u8]) -> [u8; 32] {
-    let pre = risc0_system_state_digest(image_id, 0);
+    let pre = *image_id;
     let post = risc0_system_state_digest(&[0u8; 32], 0);
     let j_digest = journal_digest(journal_bytes);
     let output = risc0_output_digest(&j_digest);

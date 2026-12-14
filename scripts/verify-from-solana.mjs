@@ -112,10 +112,21 @@ function buildMerkleRoot(leafBuffers) {
   return layer[0];
 }
 
+const HEX_64_RE = /^[0-9a-f]{64}$/i;
+const SINGLE_LINE_CTRL_RE = /[\r\n\0]/;
+
+function assertSingleLine(name, value) {
+  if (typeof value !== "string" || SINGLE_LINE_CTRL_RE.test(value)) {
+    throw new Error(`Invalid control character in signed field: ${name}`);
+  }
+}
+
 function timingSafeHexEqual(aHex, bHex) {
+  if (typeof aHex !== "string" || typeof bHex !== "string") return false;
+  if (!HEX_64_RE.test(aHex) || !HEX_64_RE.test(bHex)) return false;
   const a = Buffer.from(aHex, "hex");
   const b = Buffer.from(bHex, "hex");
-  return a.length === b.length && a.length > 0 && timingSafeEqual(a, b);
+  return a.length === 32 && b.length === 32 && timingSafeEqual(a, b);
 }
 
 function verifyEd25519(messageStr, signatureB58, pubkeyB58) {
@@ -130,6 +141,13 @@ function verifyEd25519(messageStr, signatureB58, pubkeyB58) {
 }
 
 function buildCommentSigMsg(comment) {
+  assertSingleLine("schema", comment.schema);
+  assertSingleLine("author", comment.author);
+  assertSingleLine("target_hash", comment.target_hash);
+  assertSingleLine("parent", comment.parent ?? "");
+  assertSingleLine("created_at", comment.created_at);
+  assertSingleLine("nonce", comment.nonce);
+  assertSingleLine("client", comment.client);
   return [
     COMMENT_SIGNATURE_DOMAIN,
     comment.schema,
@@ -144,6 +162,13 @@ function buildCommentSigMsg(comment) {
 }
 
 function buildVoteSigMsg(vote) {
+  assertSingleLine("schema", vote.schema);
+  assertSingleLine("voter", vote.voter);
+  assertSingleLine("comment_id", vote.comment_id);
+  assertSingleLine("comment_cid_hash", vote.comment_cid_hash);
+  assertSingleLine("created_at", vote.created_at);
+  assertSingleLine("nonce", vote.nonce);
+  assertSingleLine("client", vote.client);
   return [
     VOTE_SIGNATURE_DOMAIN,
     vote.schema,
@@ -158,6 +183,13 @@ function buildVoteSigMsg(vote) {
 }
 
 function buildDeleteSigMsg(del) {
+  assertSingleLine("schema", del.schema);
+  assertSingleLine("author", del.author);
+  assertSingleLine("comment_id", del.comment_id);
+  assertSingleLine("comment_cid_hash", del.comment_cid_hash);
+  assertSingleLine("created_at", del.created_at);
+  assertSingleLine("nonce", del.nonce);
+  assertSingleLine("client", del.client);
   return [
     DELETE_SIGNATURE_DOMAIN,
     del.schema,
@@ -171,6 +203,14 @@ function buildDeleteSigMsg(del) {
 }
 
 function buildModerationSigMsg(mod) {
+  assertSingleLine("schema", mod.schema);
+  assertSingleLine("moderator", mod.moderator);
+  assertSingleLine("comment_id", mod.comment_id);
+  assertSingleLine("action", mod.action);
+  assertSingleLine("note_hash", mod.note_hash);
+  assertSingleLine("created_at", mod.created_at);
+  assertSingleLine("nonce", mod.nonce);
+  assertSingleLine("client", mod.client);
   return [
     MODERATION_SIGNATURE_DOMAIN,
     mod.schema,
@@ -185,19 +225,34 @@ function buildModerationSigMsg(mod) {
 }
 
 function verifyCommentSignature(comment) {
-  return verifyEd25519(buildCommentSigMsg(comment), comment.signature, comment.author);
+  if (!comment || comment.protocol !== "comment-protocol" || comment.schema !== "comment.v1") {
+    return false;
+  }
+  try {
+    return verifyEd25519(buildCommentSigMsg(comment), comment.signature, comment.author);
+  } catch {
+    return false;
+  }
 }
 
 function verifyActionSignature(action) {
-  if (!action || typeof action !== "object") return false;
-  if (action.schema === "vote.v1") {
-    return verifyEd25519(buildVoteSigMsg(action), action.signature, action.voter);
-  }
-  if (action.schema === "delete.v1") {
-    return verifyEd25519(buildDeleteSigMsg(action), action.signature, action.author);
-  }
-  if (action.schema === "moderation.v1") {
-    return verifyEd25519(buildModerationSigMsg(action), action.signature, action.moderator);
+  if (!action || typeof action !== "object" || action.protocol !== "comment-protocol") return false;
+  try {
+    if (action.schema === "vote.v1") {
+      if (action.value !== 1 && action.value !== -1 && action.value !== 0) return false;
+      return verifyEd25519(buildVoteSigMsg(action), action.signature, action.voter);
+    }
+    if (action.schema === "delete.v1") {
+      return verifyEd25519(buildDeleteSigMsg(action), action.signature, action.author);
+    }
+    if (action.schema === "moderation.v1") {
+      if (action.action !== "hide" && action.action !== "unhide" && action.action !== "warn") {
+        return false;
+      }
+      return verifyEd25519(buildModerationSigMsg(action), action.signature, action.moderator);
+    }
+  } catch {
+    return false;
   }
   return false;
 }
@@ -259,7 +314,7 @@ async function fetchIpfsJson(cid, customFetcher) {
   throw new Error(`Failed to fetch IPFS CID ${cid}: ${lastErr}`);
 }
 
-async function verifyCommentManifest(manifest, expectedRootHex, fetchJson) {
+async function verifyCommentManifest(manifest, expectedRootHex, fetchJson, opts = {}) {
   if (!manifest || !Array.isArray(manifest.leaves) || manifest.leaves.length === 0) {
     throw new Error("Manifest has no leaves");
   }
@@ -293,6 +348,9 @@ async function verifyCommentManifest(manifest, expectedRootHex, fetchJson) {
   const missingCids = [];
   for (const leaf of manifest.leaves) {
     if (!leaf.cid) {
+      if (opts.requireCids) {
+        throw new Error(`Manifest leaf ${leaf.commentId} missing required IPFS cid`);
+      }
       missingCids.push(leaf.commentId);
       continue;
     }
@@ -378,7 +436,11 @@ async function verifyActionBundle(bundle, expectedRootHex) {
  */
 function computeDeterministicTopN(comments, actions, topN = 30) {
   const commentById = new Map();
-  for (const c of comments) commentById.set(c.commentId, c);
+  for (const c of comments) {
+    if (!commentById.has(c.commentId)) {
+      commentById.set(c.commentId, c);
+    }
+  }
 
   const deletedIds = new Set();
   const latestVoteByKey = new Map();
@@ -390,20 +452,28 @@ function computeDeterministicTopN(comments, actions, topN = 30) {
         deletedIds.add(act.comment_id);
       }
     } else if (act.schema === "vote.v1") {
+      if (act.value !== 1 && act.value !== -1 && act.value !== 0) continue;
       const target = commentById.get(act.comment_id);
       if (!target) continue;
       if (target.cidHash !== act.comment_cid_hash) continue;
       if (act.voter === target.author) continue;
       const key = `${act.voter}:${act.comment_id}`;
       const prev = latestVoteByKey.get(key);
-      if (!prev || act.created_at >= prev.created_at) {
+      const actTs = Date.parse(act.created_at);
+      const prevTs = prev ? Date.parse(prev.created_at) : -Infinity;
+      if (!Number.isFinite(actTs)) continue;
+      if (
+        !prev ||
+        actTs > prevTs ||
+        (actTs === prevTs && (act.nonce ?? "") > (prev.nonce ?? ""))
+      ) {
         latestVoteByKey.set(key, act);
       }
     }
   }
 
   const scoreByComment = new Map();
-  for (const c of comments) {
+  for (const c of commentById.values()) {
     if (!deletedIds.has(c.commentId)) scoreByComment.set(c.commentId, 1);
   }
   for (const vote of latestVoteByKey.values()) {
@@ -412,7 +482,7 @@ function computeDeterministicTopN(comments, actions, topN = 30) {
   }
 
   const byAuthor = new Map();
-  for (const c of comments) {
+  for (const c of commentById.values()) {
     const sc = scoreByComment.get(c.commentId);
     if (sc === undefined || sc <= 0) continue;
     const cur = byAuthor.get(c.author) ?? { wallet: c.author, score: 0, commentCount: 0 };
@@ -457,10 +527,19 @@ async function verifyTallyReceipt(receipt, expectedVoteRoot, fetchJson) {
     throw new Error(`On-chain dailyVoteRoot mismatch: expected=${expectedVoteRoot} computed=${computedDailyVoteRoot}`);
   }
 
+  if (receipt.poolHash) {
+    const expectedPoolHash = sha256Hex(`${receipt.topicType}:${receipt.topicKey}`);
+    if (!timingSafeHexEqual(receipt.poolHash, expectedPoolHash)) {
+      throw new Error(`poolHash mismatch: receipt=${receipt.poolHash} expected=${expectedPoolHash}`);
+    }
+  }
+
   const allComments = [];
   for (const cb of commentBatches) {
     const manifest = await fetchJson(cb.manifestCid);
-    const verified = await verifyCommentManifest(manifest, cb.merkleRoot, fetchJson);
+    const verified = await verifyCommentManifest(manifest, cb.merkleRoot, fetchJson, {
+      requireCids: true,
+    });
     allComments.push(...verified.comments);
   }
   const allActions = [];
@@ -823,7 +902,16 @@ async function main() {
       sig,
       { encoding: "jsonParsed", maxSupportedTransactionVersion: 0 },
     ]);
+    if (!tx) {
+      throw new Error(`Transaction not found on Solana RPC: ${sig}`);
+    }
+    if (tx.meta?.err) {
+      throw new Error(`Solana transaction failed on-chain (${sig}): ${JSON.stringify(tx.meta.err)}`);
+    }
     const memos = extractProtocolMemosFromTx(tx);
+    if (args.tx && memos.length === 0) {
+      throw new Error(`No Comment Protocol SPL Memo found in transaction ${sig}`);
+    }
     for (const memo of memos) {
       const payload = await fetchIpfsJson(memo.m);
       let result;

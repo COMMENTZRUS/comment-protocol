@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
+import { v1CorsHeaders, v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
 import { isValidTopicType, normalizeTopicKey } from "@/lib/prize-pools/config";
+import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 
 export const dynamic = "force-dynamic";
 
@@ -18,9 +19,23 @@ export async function GET(
   context: { params: Promise<{ topicType: string; topicKey: string }> },
 ) {
   const origin = req.headers.get("origin");
+  const rl = await checkRateLimit(`v1:pools:receipts:${getClientIp(req)}`, 60, 60);
+  if (!rl.allowed) {
+    return rateLimitResponse(rl.retryAfterSeconds, v1CorsHeaders(origin));
+  }
+
   const { topicType: rawType, topicKey: rawKey } = await context.params;
-  const topicType = decodeURIComponent(rawType).trim().toLowerCase();
-  const decodedKey = decodeURIComponent(rawKey).trim();
+  let topicType = "";
+  let decodedKey = "";
+  try {
+    topicType = decodeURIComponent(rawType).trim().toLowerCase();
+    decodedKey = decodeURIComponent(rawKey).trim();
+  } catch {
+    return withV1Cors(
+      NextResponse.json({ error: "Malformed URL encoding in pool identifier" }, { status: 400 }),
+      origin,
+    );
+  }
 
   if (!isValidTopicType(topicType) || !decodedKey || decodedKey.length > 256) {
     return withV1Cors(

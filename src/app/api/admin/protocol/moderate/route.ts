@@ -1,6 +1,7 @@
 import { Prisma } from "@prisma/client";
 import { NextRequest, NextResponse } from "next/server";
 import { requireProtocolAdmin } from "@/lib/protocol/admin-auth";
+import { getAuthedDbUserWithMeta } from "@/lib/auth-user";
 import {
   canonicalActionJson,
   isTimestampWithinWindow,
@@ -77,7 +78,12 @@ export async function POST(req: NextRequest) {
         origin,
       );
     }
+    const authMeta = await getAuthedDbUserWithMeta(req.headers.get("authorization"));
+    const allowedModKeys = new Set<string>();
+    if (admin.walletAddress) allowedModKeys.add(admin.walletAddress);
+    if (authMeta?.verifiedExtPubkey) allowedModKeys.add(authMeta.verifiedExtPubkey);
     if (
+      !allowedModKeys.has(signedMod.moderator) ||
       signedMod.comment_id !== commentId ||
       signedMod.action !== action ||
       signedMod.note_hash !== noteHashForModeration(note) ||
@@ -85,7 +91,17 @@ export async function POST(req: NextRequest) {
       !verifySignedModeration(signedMod)
     ) {
       return withV1Cors(
-        NextResponse.json({ error: "Invalid signedModeration signature or payload mismatch" }, { status: 400 }),
+        NextResponse.json({ error: "Invalid signedModeration signature, moderator key, or payload mismatch" }, { status: 400 }),
+        origin,
+      );
+    }
+    const replayMod = await prisma.protocolModerationAction.findFirst({
+      where: { signature: signedMod.signature },
+      select: { id: true },
+    });
+    if (replayMod) {
+      return withV1Cors(
+        NextResponse.json({ error: "Moderation signature already used" }, { status: 409 }),
         origin,
       );
     }
@@ -101,70 +117,50 @@ export async function POST(req: NextRequest) {
     : { commitmentStatus: "legacy" };
 
   try {
-    const existing = await prisma.protocolComment.findUnique({
-      where: { id: commentId },
-      select: {
-        id: true,
-        commitmentStatus: true,
-        commitTxSignature: true,
-        protocolBatchId: true,
-        authorDeletedAt: true,
-      },
-    });
-    if (!existing) {
-      return withV1Cors(NextResponse.json({ error: "Comment not found" }, { status: 404 }), origin);
-    }
+    const outcome = await prisma.$transaction(async (tx) => {
+      const existing = await tx.protocolComment.findUnique({
+        where: { id: commentId },
+        select: {
+          id: true,
+          commitmentStatus: true,
+          commitTxSignature: true,
+          protocolBatchId: true,
+          authorDeletedAt: true,
+        },
+      });
+      if (!existing) return { status: 404 as const, error: "Comment not found" };
 
-    if (action === "unhide" && existing.authorDeletedAt) {
-      return withV1Cors(
-        NextResponse.json(
-          { error: "Author-deleted comments cannot be restored by moderation" },
-          { status: 409 },
-        ),
-        origin,
-      );
-    }
-
-    if (action === "hide") {
-      await prisma.$transaction([
-        prisma.protocolComment.update({
+      if (action === "unhide") {
+        if (existing.authorDeletedAt) {
+          return {
+            status: 409 as const,
+            error: "Author-deleted comments cannot be restored by moderation",
+          };
+        }
+        const restoredStatus =
+          existing.commitmentStatus === "hidden"
+            ? existing.commitTxSignature || existing.protocolBatchId
+              ? "committed"
+              : "pending"
+            : existing.commitmentStatus;
+        const updated = await tx.protocolComment.updateMany({
+          where: { id: commentId, authorDeletedAt: null },
+          data: { hidden: false, commitmentStatus: restoredStatus },
+        });
+        if (updated.count === 0) {
+          return {
+            status: 409 as const,
+            error: "Author-deleted comments cannot be restored by moderation",
+          };
+        }
+      } else if (action === "hide") {
+        await tx.protocolComment.update({
           where: { id: commentId },
           data: { hidden: true, commitmentStatus: "hidden" },
-        }),
-        prisma.protocolModerationAction.create({
-          data: {
-            commentId,
-            adminDid: admin.privyDid,
-            action,
-            note: note ?? null,
-            ...modSignatureFields,
-          },
-        }),
-      ]);
-    } else if (action === "unhide") {
-      const restoredStatus =
-        existing.commitmentStatus === "hidden"
-          ? existing.commitTxSignature || existing.protocolBatchId
-            ? "committed"
-            : "pending"
-          : existing.commitmentStatus;
-      await prisma.$transaction([
-        prisma.protocolComment.update({
-          where: { id: commentId },
-          data: { hidden: false, commitmentStatus: restoredStatus },
-        }),
-        prisma.protocolModerationAction.create({
-          data: {
-            commentId,
-            adminDid: admin.privyDid,
-            action,
-            note: note ?? null,
-            ...modSignatureFields,
-          },
-        }),
-      ]);
-    } else {
-      await prisma.protocolModerationAction.create({
+        });
+      }
+
+      await tx.protocolModerationAction.create({
         data: {
           commentId,
           adminDid: admin.privyDid,
@@ -173,6 +169,14 @@ export async function POST(req: NextRequest) {
           ...modSignatureFields,
         },
       });
+      return { status: 200 as const };
+    });
+
+    if (outcome.status !== 200) {
+      return withV1Cors(
+        NextResponse.json({ error: outcome.error }, { status: outcome.status }),
+        origin,
+      );
     }
 
     return withV1Cors(NextResponse.json({ ok: true, signed: Boolean(signedMod) }), origin);

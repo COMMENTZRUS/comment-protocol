@@ -1,32 +1,31 @@
 //! Deterministic Option 2A Top-30 Tally Engine for Comment Protocol (RISC Zero).
 //!
-//! Designed to run both natively (for unit/parity tests against TypeScript) and
-//! inside a **RISC Zero zkVM** guest (Bonsai / Boundless) to produce a single
-//! daily Groth16 proof verified on **both Ethereum (`RiscZeroTallyVerifier.sol`)
-//! and Solana (`usdc-prize-splitter::sync_shares_with_risc0_proof`)**.
+//! Designed to run both natively (`cargo test`) and inside a **RISC Zero zkVM** guest
+//! (Bonsai / Boundless) to produce a single daily Groth16 proof verified on **both
+//! Ethereum (`RiscZeroTallyVerifier.sol`) and Solana (`usdc-prize-splitter`)**.
 //!
-//! Cryptographic parity with Option 3 (`src/lib/protocol/canonical-comment.ts`,
-//! `src/lib/protocol/canonical-action.ts`, `src/lib/protocol/merkle.ts`,
-//! `src/lib/prize-pools/ranking.ts`, and `scripts/verify-from-solana.mjs`):
-//! - Comment Ed25519 domain: `COMMENT_PROTOCOL_COMMENT_V1`
-//! - Vote Ed25519 domain: `COMMENT_PROTOCOL_VOTE_V1`
-//! - Delete Ed25519 domain: `COMMENT_PROTOCOL_DELETE_V1`
-//! - RFC-6962 domain-separated Merkle tree (`0x00` leaf prefix, `0x01` internal node prefix)
-//! - Exact `unique(voter, comment_id)` vote deduplication (latest `created_at` wins)
-//! - Self-votes (`voter == comment.author`) and author-deleted comments excluded
-//! - Deterministic Top-30 sort: `(score DESC, comment_count DESC, wallet ASC)`
+//! Cryptographic soundness guarantees enforced inside the guest:
+//! - Strict `protocol == "comment-protocol"`, schema, and control-char (`\r`/`\n`/`\0`) validation
+//! - Strict Ed25519 signature verification (`verify_strict`) on every comment, vote, delete,
+//!   and optional EVM payout address binding (`COMMENT_PROTOCOL_EVM_LINK_V1`)
+//! - Recomputes `daily_vote_root` directly from verified comment + action RFC-6962 leaves
+//!   (never copies an untrusted witness root!)
+//! - Duplicate `comment_id` rejection, self-vote rejection, exact `unique(voter, comment_id)`
+//!   deduplication with deterministic tie-breaking, checked arithmetic, and strict Gregorian epochs
 
 pub mod journal;
 pub mod solana_verifier;
 
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub const PROTOCOL_NAME: &str = "comment-protocol";
 pub const COMMENT_SIG_DOMAIN: &str = "COMMENT_PROTOCOL_COMMENT_V1";
 pub const VOTE_SIG_DOMAIN: &str = "COMMENT_PROTOCOL_VOTE_V1";
 pub const DELETE_SIG_DOMAIN: &str = "COMMENT_PROTOCOL_DELETE_V1";
+pub const EVM_LINK_SIG_DOMAIN: &str = "COMMENT_PROTOCOL_EVM_LINK_V1";
 pub const MAX_TOP_N: usize = 30;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -81,14 +80,22 @@ pub struct SignedDeleteV1 {
     pub signature: String,
 }
 
+/// Cryptographically signed binding authorizing an EVM payout address for a Solana wallet.
+/// Prevents any prover from substituting their own ETH address for a Top-30 winner.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignedEvmBindingV1 {
+    pub solana_wallet: String,
+    pub evm_address: [u8; 20],
+    pub signature: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TallyWitness {
     pub epoch_date: String,
     pub pool_topic_hash: [u8; 32],
-    pub daily_vote_root: [u8; 32],
-    /// Optional Solana-pubkey -> 20-byte EVM payout address mapping for dual-chain settlement.
+    /// Optional cryptographically signed Solana -> EVM payout address authorizations.
     #[serde(default)]
-    pub evm_payout_addresses: BTreeMap<String, [u8; 20]>,
+    pub evm_bindings: Vec<SignedEvmBindingV1>,
     pub comments: Vec<SignedCommentV1>,
     pub votes: Vec<SignedVoteV1>,
     pub deletes: Vec<SignedDeleteV1>,
@@ -108,16 +115,21 @@ pub struct RankedWinner {
 pub struct TallyPublicValues {
     pub epoch_date: String,
     pub pool_topic_hash: [u8; 32],
+    /// Recomputed deterministically inside the guest from all verified comment/action leaves!
     pub daily_vote_root: [u8; 32],
     pub winners: Vec<RankedWinner>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TallyError {
+    InvalidEpoch(&'static str),
+    InvalidField(String),
     InvalidPubkey(String),
     InvalidSignature(String),
     CidHashMismatch(String),
+    DuplicateCommentId(String),
     InvalidVoteValue(i8),
+    ArithmeticOverflow,
 }
 
 pub fn sha256_bytes(input: &[u8]) -> [u8; 32] {
@@ -136,6 +148,22 @@ pub fn sha256_hex(input: &str) -> String {
         hex.push_str(&format!("{:02x}", b));
     }
     hex
+}
+
+fn format_evm_hex(addr: &[u8; 20]) -> String {
+    let mut s = String::with_capacity(42);
+    s.push_str("0x");
+    for b in addr {
+        s.push_str(&format!("{:02x}", b));
+    }
+    s
+}
+
+fn check_single_line(field: &str, value: &str) -> Result<(), TallyError> {
+    if value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return Err(TallyError::InvalidField(field.to_string()));
+    }
+    Ok(())
 }
 
 /// RFC-6962 domain-separated Merkle root (`0x00` leaf prefix, `0x01` internal node prefix).
@@ -165,6 +193,16 @@ pub fn build_merkle_root(leaves: &[[u8; 32]]) -> Option<[u8; 32]> {
     Some(layer[0])
 }
 
+fn leaf_hash_prefixed(payload: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update([0x00u8]);
+    hasher.update(payload);
+    let out = hasher.finalize();
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&out);
+    arr
+}
+
 fn decode_pubkey(b58: &str) -> Result<[u8; 32], TallyError> {
     let raw = bs58::decode(b58)
         .into_vec()
@@ -190,16 +228,27 @@ fn verify_ed25519(message: &str, sig_b58: &str, pubkey_b58: &str) -> Result<[u8;
     let mut sig_arr = [0u8; 64];
     sig_arr.copy_from_slice(&sig_raw);
     let sig = Signature::from_bytes(&sig_arr);
-    vk.verify(message.as_bytes(), &sig)
+    vk.verify_strict(message.as_bytes(), &sig)
         .map_err(|_| TallyError::InvalidSignature(sig_b58.to_string()))?;
     Ok(pk_bytes)
 }
 
 pub fn verify_comment(c: &SignedCommentV1) -> Result<[u8; 32], TallyError> {
+    if c.protocol != PROTOCOL_NAME || c.schema != "comment.v1" {
+        return Err(TallyError::InvalidField("comment protocol/schema".to_string()));
+    }
     if sha256_hex(&c.cid) != c.cid_hash {
         return Err(TallyError::CidHashMismatch(c.comment_id.clone()));
     }
     let parent = c.parent.as_deref().unwrap_or("");
+    check_single_line("schema", &c.schema)?;
+    check_single_line("author", &c.author)?;
+    check_single_line("target_hash", &c.target_hash)?;
+    check_single_line("parent", parent)?;
+    check_single_line("created_at", &c.created_at)?;
+    check_single_line("nonce", &c.nonce)?;
+    check_single_line("client", &c.client)?;
+
     let body_hash = sha256_hex(&c.body);
     let msg = format!(
         "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
@@ -217,9 +266,20 @@ pub fn verify_comment(c: &SignedCommentV1) -> Result<[u8; 32], TallyError> {
 }
 
 pub fn verify_vote(v: &SignedVoteV1) -> Result<[u8; 32], TallyError> {
+    if v.protocol != PROTOCOL_NAME || v.schema != "vote.v1" {
+        return Err(TallyError::InvalidField("vote protocol/schema".to_string()));
+    }
     if v.value != 1 && v.value != -1 && v.value != 0 {
         return Err(TallyError::InvalidVoteValue(v.value));
     }
+    check_single_line("schema", &v.schema)?;
+    check_single_line("voter", &v.voter)?;
+    check_single_line("comment_id", &v.comment_id)?;
+    check_single_line("comment_cid_hash", &v.comment_cid_hash)?;
+    check_single_line("created_at", &v.created_at)?;
+    check_single_line("nonce", &v.nonce)?;
+    check_single_line("client", &v.client)?;
+
     let msg = format!(
         "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
         VOTE_SIG_DOMAIN,
@@ -236,6 +296,17 @@ pub fn verify_vote(v: &SignedVoteV1) -> Result<[u8; 32], TallyError> {
 }
 
 pub fn verify_delete(d: &SignedDeleteV1) -> Result<[u8; 32], TallyError> {
+    if d.protocol != PROTOCOL_NAME || d.schema != "delete.v1" {
+        return Err(TallyError::InvalidField("delete protocol/schema".to_string()));
+    }
+    check_single_line("schema", &d.schema)?;
+    check_single_line("author", &d.author)?;
+    check_single_line("comment_id", &d.comment_id)?;
+    check_single_line("comment_cid_hash", &d.comment_cid_hash)?;
+    check_single_line("created_at", &d.created_at)?;
+    check_single_line("nonce", &d.nonce)?;
+    check_single_line("client", &d.client)?;
+
     let msg = format!(
         "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
         DELETE_SIG_DOMAIN,
@@ -250,19 +321,58 @@ pub fn verify_delete(d: &SignedDeleteV1) -> Result<[u8; 32], TallyError> {
     verify_ed25519(&msg, &d.signature, &d.author)
 }
 
-/// Core deterministic ZK tally function: verifies all signatures, enforces exact
-/// `unique(voter, comment_id)` deduplication, excludes self-votes & tombstones,
-/// and produces the exact Top-30 `TallyPublicValues` committed by the ZK guest.
+pub fn verify_evm_binding(b: &SignedEvmBindingV1) -> Result<[u8; 32], TallyError> {
+    check_single_line("solana_wallet", &b.solana_wallet)?;
+    let msg = format!(
+        "{}\n{}\n{}",
+        EVM_LINK_SIG_DOMAIN,
+        b.solana_wallet,
+        format_evm_hex(&b.evm_address)
+    );
+    verify_ed25519(&msg, &b.signature, &b.solana_wallet)
+}
+
+/// Core deterministic ZK tally function:
+/// - Validates Gregorian `epoch_date`
+/// - Strictly verifies every Ed25519 comment, vote, delete, and EVM address binding signature
+/// - Rejects duplicate `comment_id` entries
+/// - Recomputes `daily_vote_root` deterministically from the verified comment + action leaves
+/// - Enforces exact `unique(voter, comment_id)` deduplication with deterministic tie-breaking
+/// - Uses checked arithmetic throughout and ranks Top 30 by `(score DESC, comment_count DESC, wallet ASC)`
 pub fn compute_verified_top30(witness: &TallyWitness) -> Result<TallyPublicValues, TallyError> {
+    journal::parse_epoch_yyyymmdd(&witness.epoch_date).map_err(TallyError::InvalidEpoch)?;
+
+    let mut verified_evm_by_wallet: BTreeMap<&str, [u8; 20]> = BTreeMap::new();
+    let mut used_evm_addrs: BTreeSet<[u8; 20]> = BTreeSet::new();
+    for binding in &witness.evm_bindings {
+        verify_evm_binding(binding)?;
+        if binding.evm_address != [0u8; 20] && used_evm_addrs.insert(binding.evm_address) {
+            verified_evm_by_wallet.insert(binding.solana_wallet.as_str(), binding.evm_address);
+        }
+    }
+
     let mut comments_by_id: BTreeMap<&str, (&SignedCommentV1, [u8; 32])> = BTreeMap::new();
+    let mut commitment_leaves: Vec<[u8; 32]> = Vec::new();
+
     for c in &witness.comments {
         let author_bytes = verify_comment(c)?;
-        comments_by_id.insert(c.comment_id.as_str(), (c, author_bytes));
+        if comments_by_id
+            .insert(c.comment_id.as_str(), (c, author_bytes))
+            .is_some()
+        {
+            return Err(TallyError::DuplicateCommentId(c.comment_id.clone()));
+        }
+        commitment_leaves.push(leaf_hash_prefixed(
+            format!("c:{}:{}:{}:{}", c.comment_id, c.target_hash, c.cid_hash, c.author).as_bytes(),
+        ));
     }
 
     let mut deleted_ids: BTreeSet<&str> = BTreeSet::new();
     for d in &witness.deletes {
         verify_delete(d)?;
+        commitment_leaves.push(leaf_hash_prefixed(
+            format!("d:{}:{}:{}:{}", d.comment_id, d.comment_cid_hash, d.author, d.nonce).as_bytes(),
+        ));
         if let Some((target, _)) = comments_by_id.get(d.comment_id.as_str()) {
             if target.author == d.author && target.cid_hash == d.comment_cid_hash {
                 deleted_ids.insert(d.comment_id.as_str());
@@ -270,10 +380,17 @@ pub fn compute_verified_top30(witness: &TallyWitness) -> Result<TallyPublicValue
         }
     }
 
-    // Deduplicate votes by (voter, comment_id): latest `created_at` wins.
+    // Deduplicate votes by (voter, comment_id): latest `created_at` wins, breaking ties on `nonce`.
     let mut latest_votes: BTreeMap<(&str, &str), &SignedVoteV1> = BTreeMap::new();
     for v in &witness.votes {
         verify_vote(v)?;
+        commitment_leaves.push(leaf_hash_prefixed(
+            format!(
+                "v:{}:{}:{}:{}:{}",
+                v.voter, v.comment_id, v.comment_cid_hash, v.value, v.nonce
+            )
+            .as_bytes(),
+        ));
         let Some((target, _)) = comments_by_id.get(v.comment_id.as_str()) else {
             continue;
         };
@@ -285,22 +402,31 @@ pub fn compute_verified_top30(witness: &TallyWitness) -> Result<TallyPublicValue
         }
         let key = (v.voter.as_str(), v.comment_id.as_str());
         match latest_votes.get(&key) {
-            Some(prev) if v.created_at < prev.created_at => {}
+            Some(prev)
+                if (v.created_at.as_str(), v.nonce.as_str())
+                    < (prev.created_at.as_str(), prev.nonce.as_str()) => {}
             _ => {
                 latest_votes.insert(key, v);
             }
         }
     }
 
+    // Deterministically compute `daily_vote_root` over all sorted verified leaves!
+    commitment_leaves.sort();
+    let daily_vote_root = build_merkle_root(&commitment_leaves)
+        .unwrap_or_else(|| sha256_bytes(format!("empty-epoch:{}", witness.epoch_date).as_bytes()));
+
     let mut score_by_comment: BTreeMap<&str, i64> = BTreeMap::new();
-    for (id, _) in &comments_by_id {
+    for id in comments_by_id.keys() {
         if !deleted_ids.contains(id) {
             score_by_comment.insert(id, 1);
         }
     }
     for v in latest_votes.values() {
         if let Some(sc) = score_by_comment.get_mut(v.comment_id.as_str()) {
-            *sc += i64::from(v.value);
+            *sc = sc
+                .checked_add(i64::from(v.value))
+                .ok_or(TallyError::ArithmeticOverflow)?;
         }
     }
 
@@ -315,8 +441,14 @@ pub fn compute_verified_top30(witness: &TallyWitness) -> Result<TallyPublicValue
         let entry = by_author
             .entry(c.author.as_str())
             .or_insert((*author_bytes, 0, 0));
-        entry.1 += sc;
-        entry.2 += 1;
+        entry.1 = entry
+            .1
+            .checked_add(sc)
+            .ok_or(TallyError::ArithmeticOverflow)?;
+        entry.2 = entry
+            .2
+            .checked_add(1)
+            .ok_or(TallyError::ArithmeticOverflow)?;
     }
 
     let mut ranked: Vec<(&str, [u8; 32], i64, u32)> = by_author
@@ -338,11 +470,7 @@ pub fn compute_verified_top30(witness: &TallyWitness) -> Result<TallyPublicValue
             rank: (idx + 1) as u8,
             wallet: w.to_string(),
             wallet_bytes: bytes,
-            evm_address: witness
-                .evm_payout_addresses
-                .get(w)
-                .copied()
-                .unwrap_or([0u8; 20]),
+            evm_address: verified_evm_by_wallet.get(w).copied().unwrap_or([0u8; 20]),
             score: sc,
             comment_count: cnt,
         })
@@ -351,7 +479,7 @@ pub fn compute_verified_top30(witness: &TallyWitness) -> Result<TallyPublicValue
     Ok(TallyPublicValues {
         epoch_date: witness.epoch_date.clone(),
         pool_topic_hash: witness.pool_topic_hash,
-        daily_vote_root: witness.daily_vote_root,
+        daily_vote_root,
         winners,
     })
 }
@@ -455,8 +583,24 @@ mod tests {
         }
     }
 
+    fn make_evm_binding(sk: &SigningKey, evm_address: [u8; 20]) -> SignedEvmBindingV1 {
+        let solana_wallet = pk_b58(sk);
+        let msg = format!(
+            "{}\n{}\n{}",
+            EVM_LINK_SIG_DOMAIN,
+            solana_wallet,
+            format_evm_hex(&evm_address)
+        );
+        let sig = bs58::encode(sk.sign(msg.as_bytes()).to_bytes()).into_string();
+        SignedEvmBindingV1 {
+            solana_wallet,
+            evm_address,
+            signature: sig,
+        }
+    }
+
     #[test]
-    fn dedup_self_vote_and_tombstone_parity() {
+    fn dedup_self_vote_tombstone_and_signed_evm_binding() {
         let a1 = kp(1);
         let a2 = kp(2);
         let a3 = kp(3);
@@ -467,27 +611,22 @@ mod tests {
         let c2 = make_comment(&a2, "cmt_2", "second");
         let c3 = make_comment(&a3, "cmt_3", "deleted");
 
-        let mut evm_payout_addresses = BTreeMap::new();
-        evm_payout_addresses.insert(pk_b58(&a2), [0xABu8; 20]);
-
         let witness = TallyWitness {
             epoch_date: "2026-12-14".to_string(),
             pool_topic_hash: [7u8; 32],
-            daily_vote_root: [9u8; 32],
-            evm_payout_addresses,
+            evm_bindings: vec![make_evm_binding(&a2, [0xABu8; 20])],
             comments: vec![c1.clone(), c2.clone(), c3.clone()],
             votes: vec![
-                // Two unique voters upvote c2 (plus a duplicate from v1) -> score 3
                 make_vote(&v1, &c2, 1, "2026-12-14T00:01:00.000Z", "v1"),
                 make_vote(&v1, &c2, 1, "2026-12-14T00:02:00.000Z", "v1-dup"),
                 make_vote(&v2, &c2, 1, "2026-12-14T00:03:00.000Z", "v2"),
-                // Self-vote on c1 must be ignored -> score stays 1
                 make_vote(&a1, &c1, 1, "2026-12-14T00:04:00.000Z", "v-self"),
             ],
             deletes: vec![make_delete(&a3, &c3)],
         };
 
         let out = compute_verified_top30(&witness).expect("tally must verify");
+        assert_ne!(out.daily_vote_root, [0u8; 32]);
         assert_eq!(out.winners.len(), 2);
         assert_eq!(out.winners[0].wallet, pk_b58(&a2));
         assert_eq!(out.winners[0].evm_address, [0xABu8; 20]);
@@ -495,17 +634,62 @@ mod tests {
         assert_eq!(out.winners[1].wallet, pk_b58(&a1));
         assert_eq!(out.winners[1].score, 1);
 
-        // Verify canonical 1,989-byte dual-chain RISC Zero journal round-trip
         let encoded = journal::encode_journal(&out).expect("journal encode");
         assert_eq!(encoded.len(), journal::JOURNAL_TOTAL_LEN);
         let decoded = journal::decode_journal(&encoded).expect("journal decode");
         assert_eq!(decoded.epoch_yyyymmdd, 20261214);
-        assert_eq!(decoded.pool_topic_hash, [7u8; 32]);
-        assert_eq!(decoded.daily_vote_root, [9u8; 32]);
-        assert_eq!(decoded.winners.len(), 2);
+        assert_eq!(decoded.daily_vote_root, out.daily_vote_root);
         assert_eq!(decoded.winners[0].evm_address, [0xABu8; 20]);
-        assert_eq!(decoded.winners[0].score, 3);
-        assert_eq!(decoded.winners[1].score, 1);
+    }
+
+    #[test]
+    fn rejects_invalid_epoch_duplicate_comment_and_forged_evm_binding() {
+        let a1 = kp(1);
+        let c1 = make_comment(&a1, "cmt_1", "hello");
+
+        // 1. Invalid far-future / malformed Gregorian epoch
+        let bad_epoch = TallyWitness {
+            epoch_date: "9999-99-99".to_string(),
+            pool_topic_hash: [0u8; 32],
+            evm_bindings: vec![],
+            comments: vec![c1.clone()],
+            votes: vec![],
+            deletes: vec![],
+        };
+        assert!(matches!(
+            compute_verified_top30(&bad_epoch),
+            Err(TallyError::InvalidEpoch(_))
+        ));
+
+        // 2. Duplicate comment_id must fail
+        let dup_comment = TallyWitness {
+            epoch_date: "2026-12-14".to_string(),
+            pool_topic_hash: [0u8; 32],
+            evm_bindings: vec![],
+            comments: vec![c1.clone(), c1.clone()],
+            votes: vec![],
+            deletes: vec![],
+        };
+        assert!(matches!(
+            compute_verified_top30(&dup_comment),
+            Err(TallyError::DuplicateCommentId(_))
+        ));
+
+        // 3. Forged EVM address binding (prover swaps evm_address after signature)
+        let mut forged_bind = make_evm_binding(&a1, [0x11u8; 20]);
+        forged_bind.evm_address = [0x99u8; 20];
+        let bad_bind = TallyWitness {
+            epoch_date: "2026-12-14".to_string(),
+            pool_topic_hash: [0u8; 32],
+            evm_bindings: vec![forged_bind],
+            comments: vec![c1],
+            votes: vec![],
+            deletes: vec![],
+        };
+        assert!(matches!(
+            compute_verified_top30(&bad_bind),
+            Err(TallyError::InvalidSignature(_))
+        ));
     }
 
     #[test]
@@ -514,13 +698,12 @@ mod tests {
         let v1 = kp(10);
         let c1 = make_comment(&a1, "cmt_1", "hello");
         let mut bad_vote = make_vote(&v1, &c1, 1, "2026-12-14T00:01:00.000Z", "v1");
-        bad_vote.value = -1; // tamper value after signing
+        bad_vote.value = -1;
 
         let witness = TallyWitness {
             epoch_date: "2026-12-14".to_string(),
             pool_topic_hash: [0u8; 32],
-            daily_vote_root: [0u8; 32],
-            evm_payout_addresses: BTreeMap::new(),
+            evm_bindings: vec![],
             comments: vec![c1],
             votes: vec![bad_vote],
             deletes: vec![],

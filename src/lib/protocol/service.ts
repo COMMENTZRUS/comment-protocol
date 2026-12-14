@@ -602,15 +602,19 @@ export async function voteProtocolComment(
 
     const value = voteType === "up" ? 1 : -1;
     let signedFields: {
-      voterWallet?: string;
-      signedPayloadJson?: string;
-      signature?: string;
-      nonce?: string;
+      voterWallet: string | null;
+      signedPayloadJson: string | null;
+      signature: string | null;
+      nonce: string | null;
       commitmentStatus: string;
       actionBatchId: null;
       leafIndex: null;
       leafHash: null;
     } = {
+      voterWallet: null,
+      signedPayloadJson: null,
+      signature: null,
+      nonce: null,
       commitmentStatus: "legacy",
       actionBatchId: null,
       leafIndex: null,
@@ -642,6 +646,18 @@ export async function voteProtocolComment(
       }
       if (sv.voter === comment.authorWallet) {
         throw new Error("Cannot vote on your own comment");
+      }
+      const replayHit = await tx.protocolCommentVote.findFirst({
+        where: {
+          OR: [
+            { signature: sv.signature },
+            { voterWallet: sv.voter, nonce: sv.nonce },
+          ],
+        },
+        select: { id: true },
+      });
+      if (replayHit) {
+        throw new Error("Vote signature or nonce already used");
       }
       signed = true;
       signedFields = {

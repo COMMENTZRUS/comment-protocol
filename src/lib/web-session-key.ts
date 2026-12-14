@@ -6,6 +6,7 @@ import nacl from "tweetnacl";
 const STORAGE_KEY = "cp_web_delegated_session_v1";
 
 export type WebDelegatedSession = {
+  ownerId: string;
   sessionToken: string;
   expiresAt: string;
   pubkey: string;
@@ -51,18 +52,21 @@ function generateNonce(): string {
     .replace(/=+$/g, "");
 }
 
-function loadCachedSession(): WebDelegatedSession | null {
+function loadCachedSession(expectedOwnerId: string): WebDelegatedSession | null {
   if (typeof window === "undefined") return null;
   try {
     const raw = window.sessionStorage.getItem(STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<WebDelegatedSession>;
     if (
+      typeof parsed.ownerId !== "string" ||
+      parsed.ownerId !== expectedOwnerId ||
       typeof parsed.sessionToken !== "string" ||
       typeof parsed.pubkey !== "string" ||
       typeof parsed.secretKeyBase64 !== "string" ||
       typeof parsed.expiresAt !== "string"
     ) {
+      window.sessionStorage.removeItem(STORAGE_KEY);
       return null;
     }
     if (Date.parse(parsed.expiresAt) <= Date.now() + 60_000) {
@@ -85,14 +89,16 @@ export function clearWebDelegatedSession(): void {
 }
 
 /**
- * Generates an ephemeral Ed25519 keypair once per browser session and binds it
- * to the authenticated Privy user via `/api/auth/extension-session`, enabling
- * 1-click cryptographically signed votes & actions with zero wallet popups.
+ * Generates an ephemeral Ed25519 keypair once per browser session (bound to `ownerId`)
+ * and registers it with the authenticated Privy user via `/api/v1/extension/session`,
+ * enabling 1-click cryptographically signed votes & actions with zero wallet popups.
  */
 export async function getOrCreateWebDelegatedSession(
   getAccessToken: () => Promise<string | null>,
+  ownerId: string,
 ): Promise<WebDelegatedSession | null> {
-  const cached = loadCachedSession();
+  if (!ownerId) return null;
+  const cached = loadCachedSession(ownerId);
   if (cached) return cached;
 
   const privyToken = await getAccessToken().catch(() => null);
@@ -103,7 +109,7 @@ export async function getOrCreateWebDelegatedSession(
   const secretKeyBase64 = bytesToBase64(kp.secretKey);
 
   try {
-    const res = await fetch("/api/auth/extension-session", {
+    const res = await fetch("/api/v1/extension/session", {
       method: "POST",
       headers: {
         Authorization: `Bearer ${privyToken}`,
@@ -118,6 +124,7 @@ export async function getOrCreateWebDelegatedSession(
     };
     if (!data.sessionToken || !data.expiresAt) return null;
     const session: WebDelegatedSession = {
+      ownerId,
       sessionToken: data.sessionToken,
       expiresAt: data.expiresAt,
       pubkey,

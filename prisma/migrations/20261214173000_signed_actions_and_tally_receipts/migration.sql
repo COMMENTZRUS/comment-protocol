@@ -87,6 +87,16 @@ BEGIN
   END IF;
 END $$;
 
+CREATE INDEX IF NOT EXISTS "ProtocolComment_deleteCommitmentStatus_idx"
+  ON "ProtocolComment"("deleteCommitmentStatus");
+
+CREATE INDEX IF NOT EXISTS "ProtocolActionBatch_createdAt_idx"
+  ON "ProtocolActionBatch"("createdAt");
+
+UPDATE "ProtocolCommentVote"
+  SET "value" = -1
+  WHERE "voteType" = 'down' AND "value" = 1;
+
 ALTER TABLE "PrizePoolDistribution"
   ADD COLUMN IF NOT EXISTS "dailyVoteRoot" TEXT,
   ADD COLUMN IF NOT EXISTS "tallyReceiptCid" TEXT,

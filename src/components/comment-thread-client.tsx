@@ -143,8 +143,8 @@ export function CommentThreadClient({
       let authBearer: string | null = null;
       let signedVote: ReturnType<typeof signWebVotePayload> | undefined;
 
-      if (cidHash) {
-        const delegated = await getOrCreateWebDelegatedSession(getAccessToken);
+      if (cidHash && viewerId) {
+        const delegated = await getOrCreateWebDelegatedSession(getAccessToken, viewerId);
         if (delegated) {
           authBearer = delegated.sessionToken;
           signedVote = signWebVotePayload({

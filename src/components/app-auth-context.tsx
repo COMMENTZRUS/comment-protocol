@@ -16,6 +16,7 @@ import {
 import { createSolanaRpc, createSolanaRpcSubscriptions } from "@solana/kit";
 import type { Connection, Transaction } from "@solana/web3.js";
 import { getBrowserSolanaRpcUrl } from "@/lib/solana-client-rpc";
+import { clearWebDelegatedSession } from "@/lib/web-session-key";
 import {
   createContext,
   useCallback,
@@ -339,13 +340,19 @@ function PrivyBridge({ children }: { children: ReactNode }) {
     });
   }, [privy.user?.linkedAccounts, solanaWallets, ethWallets]);
 
+  const privyLogout = privy.logout;
+  const logout = useCallback(async () => {
+    clearWebDelegatedSession();
+    return privyLogout();
+  }, [privyLogout]);
+
   const value = useMemo<AppAuthContextValue>(
     () => ({
       ready: privy.ready,
       authenticated: privy.authenticated,
       user: privy.user,
       login: privy.login,
-      logout: privy.logout,
+      logout,
       getAccessToken: privy.getAccessToken,
       linkWallet: privy.linkWallet,
       connectWallet: privy.connectWallet,
@@ -365,7 +372,7 @@ function PrivyBridge({ children }: { children: ReactNode }) {
       privy.authenticated,
       privy.user,
       privy.login,
-      privy.logout,
+      logout,
       privy.getAccessToken,
       privy.linkWallet,
       privy.connectWallet,

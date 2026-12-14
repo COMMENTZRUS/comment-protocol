@@ -2,11 +2,7 @@
 pragma solidity ^0.8.27;
 
 /// @notice Standard RISC Zero Groth16 router verifier interface (Ethereum Mainnet / Sepolia).
-/// @dev Deployed canonical RISC Zero Verifier Router addresses:
-///      https://dev.risczero.com/api/blockchain-integration/contracts/verifier
 interface IRiscZeroVerifier {
-    /// @notice Verifies that `seal` is a valid RISC Zero receipt for `imageId` and `journalDigest`.
-    ///         Reverts if verification fails.
     function verify(
         bytes calldata seal,
         bytes32 imageId,
@@ -15,47 +11,51 @@ interface IRiscZeroVerifier {
 }
 
 /// @title RiscZeroTallyVerifier
-/// @notice Dual-chain Ethereum verifier for Comment Protocol's daily Top-30 RISC Zero proof.
-///         Verifies the exact same 1,989-byte canonical binary journal (`contracts/zk-tally/src/journal.rs`)
-///         and RISC Zero Groth16 `seal` used on Solana, allowing one daily Bonsai/Boundless proof
-///         to settle BOTH Ethereum and Solana prize-pool Multi-Splitters permissionlessly.
+/// @notice Gas-optimized, timelocked dual-chain Ethereum verifier for Comment Protocol's
+///         daily Top-30 RISC Zero proof (`contracts/zk-tally/src/journal.rs`).
+///         Verifies the exact same 1,989-byte canonical binary journal and Groth16 seal
+///         used on Solana, allowing one daily Bonsai/Boundless proof to settle both chains.
 contract RiscZeroTallyVerifier {
     uint256 public constant MAX_TOP_N = 30;
     uint256 public constant JOURNAL_HEADER_LEN = 69; // 4 (epoch) + 32 (poolHash) + 32 (voteRoot) + 1 (count)
     uint256 public constant WINNER_SLOT_LEN = 64; // 32 (solPubkey) + 20 (evmAddr) + 8 (score) + 4 (commentCount)
     uint256 public constant JOURNAL_TOTAL_LEN = JOURNAL_HEADER_LEN + MAX_TOP_N * WINNER_SLOT_LEN; // 1,989 bytes
+    uint64 public constant IMAGE_ID_TIMELOCK = 48 hours;
 
     address public owner;
     address public pendingOwner;
     IRiscZeroVerifier public immutable riscZeroVerifier;
     bytes32 public imageId;
 
+    bytes32 public pendingImageId;
+    uint64 public imageIdExecutableAt;
+
+    /// @dev Packed into 3 storage slots (2x bytes32 + 1 packed metadata slot).
     struct ProvenEpoch {
-        uint32 epochYyyymmdd;
         bytes32 dailyVoteRoot;
         bytes32 journalDigest;
+        uint32 epochYyyymmdd;
         uint8 winnerCount;
         uint64 verifiedAt;
     }
 
+    /// @dev Packed into a single 32-byte storage slot (20 + 8 + 4 = 32 bytes),
+    ///      saving ~663,000 gas per 30-winner daily settlement vs storing Solana pubkeys on EVM.
     struct EvmWinner {
-        bytes32 solanaPubkey;
         address evmAddress;
         uint64 score;
         uint32 commentCount;
     }
 
-    /// @notice Last monotonically proven epoch (YYYYMMDD) per `poolTopicHash`.
     mapping(bytes32 => uint32) public lastProvenEpoch;
-
-    /// @notice Proven epoch metadata per `(poolTopicHash, epochYyyymmdd)`.
     mapping(bytes32 => mapping(uint32 => ProvenEpoch)) public provenEpochs;
-
-    /// @notice Proven Top-30 winners per `(poolTopicHash, epochYyyymmdd)`.
     mapping(bytes32 => mapping(uint32 => EvmWinner[])) private _provenWinners;
 
     event OwnershipTransferStarted(address indexed previousOwner, address indexed newOwner);
+    event OwnershipTransferCancelled(address indexed cancelledPendingOwner);
     event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
+    event ImageIdProposed(bytes32 indexed proposedImageId, uint64 executableAt);
+    event ImageIdProposalCancelled(bytes32 indexed cancelledImageId);
     event ImageIdUpdated(bytes32 indexed oldImageId, bytes32 indexed newImageId);
     event DailyTallyProven(
         bytes32 indexed poolTopicHash,
@@ -70,8 +70,15 @@ contract RiscZeroTallyVerifier {
     error InvalidAddress();
     error InvalidJournalLength(uint256 actual, uint256 expected);
     error InvalidWinnerCount(uint8 count);
+    error InvalidEpochDate(uint32 epochYyyymmdd);
+    error FutureEpochNotAllowed(uint32 epochYyyymmdd, uint256 currentUtcDay);
     error StaleOrDuplicateEpoch(bytes32 poolTopicHash, uint32 epochYyyymmdd, uint32 lastEpoch);
+    error NonZeroTrailingJournalBytes();
+    error InvalidWinnerSlot(uint256 index);
+    error DuplicateWinner(uint256 index);
     error InvalidImageId();
+    error NoPendingImageId();
+    error TimelockNotElapsed(uint64 executableAt);
 
     modifier onlyOwner() {
         if (msg.sender != owner) revert NotOwner();
@@ -97,6 +104,12 @@ contract RiscZeroTallyVerifier {
         emit OwnershipTransferStarted(owner, newOwner);
     }
 
+    function cancelOwnershipTransfer() external onlyOwner {
+        address cancelled = pendingOwner;
+        pendingOwner = address(0);
+        emit OwnershipTransferCancelled(cancelled);
+    }
+
     function acceptOwnership() external {
         if (msg.sender != pendingOwner) revert NotPendingOwner();
         address prev = owner;
@@ -105,18 +118,103 @@ contract RiscZeroTallyVerifier {
         emit OwnershipTransferred(prev, owner);
     }
 
-    /// @notice Updates the pinned RISC Zero guest ELF `imageId` when the tally guest upgrades.
-    function setImageId(bytes32 newImageId) external onlyOwner {
+    /// @notice Proposes a new RISC Zero guest ELF `imageId` subject to a 48-hour timelock.
+    function proposeImageId(bytes32 newImageId) external onlyOwner {
         if (newImageId == bytes32(0)) revert InvalidImageId();
+        pendingImageId = newImageId;
+        imageIdExecutableAt = uint64(block.timestamp) + IMAGE_ID_TIMELOCK;
+        emit ImageIdProposed(newImageId, imageIdExecutableAt);
+    }
+
+    function cancelPendingImageId() external onlyOwner {
+        bytes32 cancelled = pendingImageId;
+        if (cancelled == bytes32(0)) revert NoPendingImageId();
+        pendingImageId = bytes32(0);
+        imageIdExecutableAt = 0;
+        emit ImageIdProposalCancelled(cancelled);
+    }
+
+    function executeImageId() external onlyOwner {
+        bytes32 next = pendingImageId;
+        if (next == bytes32(0)) revert NoPendingImageId();
+        if (block.timestamp < imageIdExecutableAt) {
+            revert TimelockNotElapsed(imageIdExecutableAt);
+        }
         bytes32 prev = imageId;
-        imageId = newImageId;
-        emit ImageIdUpdated(prev, newImageId);
+        imageId = next;
+        pendingImageId = bytes32(0);
+        imageIdExecutableAt = 0;
+        emit ImageIdUpdated(prev, next);
+    }
+
+    /// @dev Converts Gregorian YYYY-MM-DD (year >= 2024) to days since 1970-01-01 (Howard Hinnant algorithm).
+    function _validateAndEpochToUnixDay(uint32 epochYyyymmdd) internal pure returns (uint256) {
+        uint256 year = epochYyyymmdd / 10_000;
+        uint256 month = (epochYyyymmdd / 100) % 100;
+        uint256 day = epochYyyymmdd % 100;
+        if (year < 2024 || year > 2100 || month < 1 || month > 12 || day == 0) {
+            revert InvalidEpochDate(epochYyyymmdd);
+        }
+        bool isLeap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+        uint256 maxDay = month == 2
+            ? (isLeap ? 29 : 28)
+            : (month == 4 || month == 6 || month == 9 || month == 11 ? 30 : 31);
+        if (day > maxDay) {
+            revert InvalidEpochDate(epochYyyymmdd);
+        }
+        uint256 y = month <= 2 ? year - 1 : year;
+        uint256 era = y / 400;
+        uint256 yoe = y - era * 400;
+        uint256 mp = month > 2 ? month - 3 : month + 9;
+        uint256 doy = (153 * mp + 2) / 5 + day - 1;
+        uint256 doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        return era * 146_097 + doe - 719_468;
+    }
+
+    function _validateJournalWinners(bytes calldata journal, uint8 winnerCount) internal pure {
+        uint256 trailingStart = JOURNAL_HEADER_LEN + uint256(winnerCount) * WINNER_SLOT_LEN;
+        for (uint256 p = trailingStart; p < JOURNAL_TOTAL_LEN; p++) {
+            if (journal[p] != 0) revert NonZeroTrailingJournalBytes();
+        }
+
+        bytes32[30] memory seenSol;
+        address[30] memory seenEvm;
+        for (uint256 i = 0; i < winnerCount; i++) {
+            uint256 off = JOURNAL_HEADER_LEN + i * WINNER_SLOT_LEN;
+            bytes32 solPk = bytes32(journal[off : off + 32]);
+            address evmAddr = address(bytes20(journal[off + 32 : off + 52]));
+            uint64 sc = uint64(bytes8(journal[off + 52 : off + 60]));
+            uint32 cnt = uint32(bytes4(journal[off + 60 : off + 64]));
+            if (solPk == bytes32(0) || sc == 0 || cnt == 0) {
+                revert InvalidWinnerSlot(i);
+            }
+            for (uint256 j = 0; j < i; j++) {
+                if (seenSol[j] == solPk) revert DuplicateWinner(i);
+                if (evmAddr != address(0) && seenEvm[j] == evmAddr) revert DuplicateWinner(i);
+            }
+            seenSol[i] = solPk;
+            seenEvm[i] = evmAddr;
+        }
+    }
+
+    function _storeProvenWinners(
+        bytes32 poolTopicHash,
+        uint32 epochYyyymmdd,
+        bytes calldata journal,
+        uint8 winnerCount
+    ) internal {
+        EvmWinner[] storage list = _provenWinners[poolTopicHash][epochYyyymmdd];
+        for (uint256 i = 0; i < winnerCount; i++) {
+            uint256 off = JOURNAL_HEADER_LEN + i * WINNER_SLOT_LEN;
+            address evmAddr = address(bytes20(journal[off + 32 : off + 52]));
+            uint64 sc = uint64(bytes8(journal[off + 52 : off + 60]));
+            uint32 cnt = uint32(bytes4(journal[off + 60 : off + 64]));
+            list.push(EvmWinner({ evmAddress: evmAddr, score: sc, commentCount: cnt }));
+        }
     }
 
     /// @notice Permissionlessly verifies a daily RISC Zero Groth16 proof and records the
     ///         proven Top-30 winners for `poolTopicHash` on Ethereum.
-    /// @dev Phase 2 hook: `@ftdp/eth-splitter` v2 reads `getProvenWinners(poolTopicHash, epoch)`
-    ///      to sync Top-30 EVM share slots trustlessly.
     function verifyAndRecordTally(
         bytes calldata seal,
         bytes calldata journal
@@ -133,9 +231,7 @@ contract RiscZeroTallyVerifier {
             revert InvalidJournalLength(journal.length, JOURNAL_TOTAL_LEN);
         }
 
-        bytes32 digest = sha256(journal);
-        riscZeroVerifier.verify(seal, imageId, digest);
-
+        // Perform all cheap bounds, calendar, and replay checks BEFORE expensive Groth16 verify()
         epochYyyymmdd = uint32(bytes4(journal[0:4]));
         poolTopicHash = bytes32(journal[4:36]);
         dailyVoteRoot = bytes32(journal[36:68]);
@@ -145,36 +241,34 @@ contract RiscZeroTallyVerifier {
             revert InvalidWinnerCount(winnerCount);
         }
 
+        {
+            uint256 epochUnixDay = _validateAndEpochToUnixDay(epochYyyymmdd);
+            uint256 currentUtcDay = block.timestamp / 1 days;
+            if (epochUnixDay > currentUtcDay) {
+                revert FutureEpochNotAllowed(epochYyyymmdd, currentUtcDay);
+            }
+        }
+
         uint32 prevEpoch = lastProvenEpoch[poolTopicHash];
         if (epochYyyymmdd <= prevEpoch) {
             revert StaleOrDuplicateEpoch(poolTopicHash, epochYyyymmdd, prevEpoch);
         }
 
+        _validateJournalWinners(journal, winnerCount);
+
+        bytes32 digest = sha256(journal);
+        riscZeroVerifier.verify(seal, imageId, digest);
+
         lastProvenEpoch[poolTopicHash] = epochYyyymmdd;
         provenEpochs[poolTopicHash][epochYyyymmdd] = ProvenEpoch({
-            epochYyyymmdd: epochYyyymmdd,
             dailyVoteRoot: dailyVoteRoot,
             journalDigest: digest,
+            epochYyyymmdd: epochYyyymmdd,
             winnerCount: winnerCount,
             verifiedAt: uint64(block.timestamp)
         });
 
-        EvmWinner[] storage list = _provenWinners[poolTopicHash][epochYyyymmdd];
-        for (uint256 i = 0; i < winnerCount; i++) {
-            uint256 off = JOURNAL_HEADER_LEN + i * WINNER_SLOT_LEN;
-            bytes32 solPubkey = bytes32(journal[off : off + 32]);
-            address evmAddr = address(bytes20(journal[off + 32 : off + 52]));
-            uint64 score = uint64(bytes8(journal[off + 52 : off + 60]));
-            uint32 commentCount = uint32(bytes4(journal[off + 60 : off + 64]));
-            list.push(
-                EvmWinner({
-                    solanaPubkey: solPubkey,
-                    evmAddress: evmAddr,
-                    score: score,
-                    commentCount: commentCount
-                })
-            );
-        }
+        _storeProvenWinners(poolTopicHash, epochYyyymmdd, journal, winnerCount);
 
         emit DailyTallyProven(
             poolTopicHash,
@@ -185,7 +279,6 @@ contract RiscZeroTallyVerifier {
         );
     }
 
-    /// @notice Returns the proven Top-30 winners for `(poolTopicHash, epochYyyymmdd)`.
     function getProvenWinners(
         bytes32 poolTopicHash,
         uint32 epochYyyymmdd

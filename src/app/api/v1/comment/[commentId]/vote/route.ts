@@ -16,6 +16,7 @@ const SAFE_VOTE_ERRORS = new Set([
   "Vote timestamp outside allowed window",
   "Invalid vote signature",
   "Signed vote voter key not linked to authenticated session",
+  "Vote signature or nonce already used",
 ]);
 
 export async function OPTIONS(req: NextRequest) {
