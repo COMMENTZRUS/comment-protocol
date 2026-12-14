@@ -1,0 +1,12 @@
+[package]
+name = "comment-protocol-risc0-guest"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "RISC Zero zkVM guest program producing dual-chain (Ethereum + Solana) Top-30 tally proofs."
+
+[workspace]
+
+[dependencies]
+comment-protocol-zk-tally = { path = "../.." }
+risc0-zkvm = { version = "1.2", default-features = false, features = ["std"] }

@@ -3,7 +3,7 @@ name = "comment-protocol-zk-tally"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Deterministic Option 2A Top-30 vote tally core & SP1 zkVM guest logic for Comment Protocol Multi-Splitter."
+description = "Deterministic Option 2A Top-30 vote tally core, RISC Zero zkVM guest, and dual-chain (Ethereum + Solana) verification helpers."
 
 [dependencies]
 bs58 = "0.5"

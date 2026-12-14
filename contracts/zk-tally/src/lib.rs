@@ -1,8 +1,9 @@
-//! Deterministic Option 2A Top-30 Tally Engine for Comment Protocol.
+//! Deterministic Option 2A Top-30 Tally Engine for Comment Protocol (RISC Zero).
 //!
 //! Designed to run both natively (for unit/parity tests against TypeScript) and
-//! inside an SP1 / RISC Zero zkVM guest to produce a single daily Groth16 proof
-//! consumed by `usdc-prize-splitter::sync_shares_with_zk_proof`.
+//! inside a **RISC Zero zkVM** guest (Bonsai / Boundless) to produce a single
+//! daily Groth16 proof verified on **both Ethereum (`RiscZeroTallyVerifier.sol`)
+//! and Solana (`usdc-prize-splitter::sync_shares_with_risc0_proof`)**.
 //!
 //! Cryptographic parity with Option 3 (`src/lib/protocol/canonical-comment.ts`,
 //! `src/lib/protocol/canonical-action.ts`, `src/lib/protocol/merkle.ts`,
@@ -14,6 +15,9 @@
 //! - Exact `unique(voter, comment_id)` vote deduplication (latest `created_at` wins)
 //! - Self-votes (`voter == comment.author`) and author-deleted comments excluded
 //! - Deterministic Top-30 sort: `(score DESC, comment_count DESC, wallet ASC)`
+
+pub mod journal;
+pub mod solana_verifier;
 
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -82,6 +86,9 @@ pub struct TallyWitness {
     pub epoch_date: String,
     pub pool_topic_hash: [u8; 32],
     pub daily_vote_root: [u8; 32],
+    /// Optional Solana-pubkey -> 20-byte EVM payout address mapping for dual-chain settlement.
+    #[serde(default)]
+    pub evm_payout_addresses: BTreeMap<String, [u8; 20]>,
     pub comments: Vec<SignedCommentV1>,
     pub votes: Vec<SignedVoteV1>,
     pub deletes: Vec<SignedDeleteV1>,
@@ -92,6 +99,7 @@ pub struct RankedWinner {
     pub rank: u8,
     pub wallet: String,
     pub wallet_bytes: [u8; 32],
+    pub evm_address: [u8; 20],
     pub score: i64,
     pub comment_count: u32,
 }
@@ -330,6 +338,11 @@ pub fn compute_verified_top30(witness: &TallyWitness) -> Result<TallyPublicValue
             rank: (idx + 1) as u8,
             wallet: w.to_string(),
             wallet_bytes: bytes,
+            evm_address: witness
+                .evm_payout_addresses
+                .get(w)
+                .copied()
+                .unwrap_or([0u8; 20]),
             score: sc,
             comment_count: cnt,
         })
@@ -454,10 +467,14 @@ mod tests {
         let c2 = make_comment(&a2, "cmt_2", "second");
         let c3 = make_comment(&a3, "cmt_3", "deleted");
 
+        let mut evm_payout_addresses = BTreeMap::new();
+        evm_payout_addresses.insert(pk_b58(&a2), [0xABu8; 20]);
+
         let witness = TallyWitness {
             epoch_date: "2026-12-14".to_string(),
             pool_topic_hash: [7u8; 32],
             daily_vote_root: [9u8; 32],
+            evm_payout_addresses,
             comments: vec![c1.clone(), c2.clone(), c3.clone()],
             votes: vec![
                 // Two unique voters upvote c2 (plus a duplicate from v1) -> score 3
@@ -473,9 +490,22 @@ mod tests {
         let out = compute_verified_top30(&witness).expect("tally must verify");
         assert_eq!(out.winners.len(), 2);
         assert_eq!(out.winners[0].wallet, pk_b58(&a2));
+        assert_eq!(out.winners[0].evm_address, [0xABu8; 20]);
         assert_eq!(out.winners[0].score, 3);
         assert_eq!(out.winners[1].wallet, pk_b58(&a1));
         assert_eq!(out.winners[1].score, 1);
+
+        // Verify canonical 1,989-byte dual-chain RISC Zero journal round-trip
+        let encoded = journal::encode_journal(&out).expect("journal encode");
+        assert_eq!(encoded.len(), journal::JOURNAL_TOTAL_LEN);
+        let decoded = journal::decode_journal(&encoded).expect("journal decode");
+        assert_eq!(decoded.epoch_yyyymmdd, 20261214);
+        assert_eq!(decoded.pool_topic_hash, [7u8; 32]);
+        assert_eq!(decoded.daily_vote_root, [9u8; 32]);
+        assert_eq!(decoded.winners.len(), 2);
+        assert_eq!(decoded.winners[0].evm_address, [0xABu8; 20]);
+        assert_eq!(decoded.winners[0].score, 3);
+        assert_eq!(decoded.winners[1].score, 1);
     }
 
     #[test]
@@ -490,6 +520,7 @@ mod tests {
             epoch_date: "2026-12-14".to_string(),
             pool_topic_hash: [0u8; 32],
             daily_vote_root: [0u8; 32],
+            evm_payout_addresses: BTreeMap::new(),
             comments: vec![c1],
             votes: vec![bad_vote],
             deletes: vec![],
