@@ -8,14 +8,16 @@ export const metadata: Metadata = {
     "Get the Comment Protocol browser extension for Chrome, Brave, or Firefox.",
 };
 
-/** Store URLs (override via env; Chrome/Brave fall back to the GitHub repo until published). */
+/** Published store URLs (still overridable via env vars). */
+const DEFAULT_CHROME_WEBSTORE_URL =
+  "https://chromewebstore.google.com/detail/comment-protocol/illecjalkjnggloldjbachhcaheclmjn";
 const DEFAULT_FIREFOX_AMO_URL =
   "https://addons.mozilla.org/en-US/firefox/addon/comment-protocol-extenstion/";
 
 function extUrl(kind: "chrome" | "firefox" | "brave"): string {
-  const base = "https://github.com/COMMENTZRUS/comment-protocol-extensions";
   const chrome =
-    process.env.NEXT_PUBLIC_EXTENSION_CHROME_WEBSTORE_URL?.trim() || base;
+    process.env.NEXT_PUBLIC_EXTENSION_CHROME_WEBSTORE_URL?.trim() ||
+    DEFAULT_CHROME_WEBSTORE_URL;
   const firefox =
     process.env.NEXT_PUBLIC_EXTENSION_FIREFOX_AMO_URL?.trim() ||
     DEFAULT_FIREFOX_AMO_URL;
@@ -105,11 +107,10 @@ export default function DownloadPage() {
         </div>
 
         <p className="download-page__sr-hint">
-          Each <strong>Download</strong> opens the listing or source for that browser (same URL
-          until separate store links are configured).{" "}
-          <strong>Chrome, Brave, and Edge</strong> use the browser <strong>side panel</strong>;{" "}
-          <strong>Firefox</strong> uses the extension <strong>sidebar</strong> (same UI). Always verify
-          with an unpacked build for your browser.{" "}
+          Each <strong>Download</strong> opens the official browser extension store listing.{" "}
+          <strong>Chrome, Brave, and Edge</strong> use the browser <strong>side panel</strong> (press{" "}
+          <code>Alt+C</code> to toggle); <strong>Firefox</strong> uses the extension{" "}
+          <strong>sidebar</strong> (same UI).{" "}
           <Link href="/privacy" className="download-page__hint-link">
             Privacy policy
           </Link>
