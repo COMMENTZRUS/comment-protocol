@@ -392,10 +392,12 @@ export function PrizePoolPanel({
           <div className="flex flex-wrap items-center justify-between gap-x-5 gap-y-1 text-sm">
             <span className="font-bold text-black">{headerBar.title}</span>
             <span className="text-zinc-700">
-              {headerBar.memberCount.toLocaleString()} members
+              {headerBar.memberCount.toLocaleString()}{" "}
+              {headerBar.memberCount === 1 ? "member" : "members"}
             </span>
             <span className="text-zinc-700">
-              {headerBar.commentCount.toLocaleString()} comments
+              {headerBar.commentCount.toLocaleString()}{" "}
+              {headerBar.commentCount === 1 ? "comment" : "comments"}
             </span>
             <span className="font-semibold text-zinc-900">1% daily</span>
             <span className="font-extrabold uppercase tracking-wide text-green-600">
@@ -435,10 +437,18 @@ export function PrizePoolPanel({
               {headerBar.title}
             </span>
             <span className="text-zinc-800">
-              {Math.max(headerBar.memberCount, leaderboard.length, allTimeCollectors.length).toLocaleString()} members
+              {(() => {
+                const count = Math.max(
+                  headerBar.memberCount,
+                  leaderboard.length,
+                  allTimeCollectors.length
+                );
+                return `${count.toLocaleString()} ${count === 1 ? "member" : "members"}`;
+              })()}
             </span>
             <span className="text-zinc-800">
-              {headerBar.commentCount.toLocaleString()} comments
+              {headerBar.commentCount.toLocaleString()}{" "}
+              {headerBar.commentCount === 1 ? "comment" : "comments"}
             </span>
             <span className="font-semibold text-zinc-900">{dailyPct}% daily</span>
             <span className="font-extrabold uppercase tracking-wide text-green-600">

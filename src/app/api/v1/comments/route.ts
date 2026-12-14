@@ -49,7 +49,7 @@ async function syncExtensionCommentToDomainPool(
           creationTxSignature: null,
           pool: {
             create: {
-              memberCount: 0,
+              memberCount: 1,
               commentCount: 1,
               dailyDistributionBps: 100,
               prizePoolCents: 0,

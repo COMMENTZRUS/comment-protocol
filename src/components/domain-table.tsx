@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
+import { getUniqueMemberCountsByDomain } from "@/lib/domain-members";
 import { formatMicroUsdc, pctFromBps } from "@/lib/format";
 import { extractApexHostFromTarget, stripWww } from "@/lib/hostname";
 
@@ -123,6 +124,8 @@ export async function DomainTable() {
     );
   }
 
+  const memberCounts = await getUniqueMemberCountsByDomain(domains);
+
   const prizeByHost = new Map(
     prizePools.map((pp) => [pp.topicKey.toLowerCase(), pp])
   );
@@ -138,9 +141,10 @@ export async function DomainTable() {
       const displayMicroUsdc =
         liveMicroUsdc > fallbackMicro ? liveMicroUsdc : fallbackMicro;
       const dailyBps = pp?.dailyDistributionBps ?? p?.dailyDistributionBps ?? 100;
+      const memberCount = memberCounts.get(d.id) ?? 0;
       return {
         domain: d,
-        memberCount: p?.memberCount ?? 0,
+        memberCount,
         commentCount: p?.commentCount ?? 0,
         dailyBps,
         displayMicroUsdc,
@@ -169,8 +173,14 @@ export async function DomainTable() {
             {configured ? (
               <>
                 <div className="col-span-full flex flex-wrap gap-x-3 gap-y-1 text-xs text-zinc-700 md:hidden">
-                  <span>{memberCount.toLocaleString()} members</span>
-                  <span>{commentCount.toLocaleString()} comments</span>
+                  <span>
+                    {memberCount.toLocaleString()}{" "}
+                    {memberCount === 1 ? "member" : "members"}
+                  </span>
+                  <span>
+                    {commentCount.toLocaleString()}{" "}
+                    {commentCount === 1 ? "comment" : "comments"}
+                  </span>
                   <span>{pctFromBps(dailyBps)}% daily</span>
                   <span className="font-extrabold uppercase tracking-wide text-green-600">
                     {formatMicroUsdc(displayMicroUsdc)} prize pool
@@ -178,10 +188,12 @@ export async function DomainTable() {
                 </div>
                 <div className="hidden md:contents">
                   <span className="text-zinc-800">
-                    {memberCount.toLocaleString()} members
+                    {memberCount.toLocaleString()}{" "}
+                    {memberCount === 1 ? "member" : "members"}
                   </span>
                   <span className="text-zinc-800">
-                    {commentCount.toLocaleString()} comments
+                    {commentCount.toLocaleString()}{" "}
+                    {commentCount === 1 ? "comment" : "comments"}
                   </span>
                   <span className="text-zinc-800">
                     {pctFromBps(dailyBps)}% daily

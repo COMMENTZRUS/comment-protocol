@@ -3,6 +3,7 @@ import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { getAuthedDbUser } from "@/lib/auth-user";
 import { parseJsonObject } from "@/lib/api-helpers";
+import { getUniqueMemberCountsByDomain } from "@/lib/domain-members";
 import { normalizeHostnameInput } from "@/lib/hostname";
 import { verifyPrivyUserOwnsSolanaWallet } from "@/lib/privy";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
@@ -84,13 +85,14 @@ export async function GET(req: NextRequest) {
     include: { pool: true },
     take: 200,
   });
+  const memberCounts = await getUniqueMemberCountsByDomain(domains);
   return NextResponse.json(
     domains.map((d) => ({
       id: d.id,
       hostname: d.hostname,
       pool: d.pool
         ? {
-            memberCount: d.pool.memberCount,
+            memberCount: memberCounts.get(d.id) ?? 0,
             commentCount: d.pool.commentCount,
             dailyDistributionBps: d.pool.dailyDistributionBps,
             prizePoolCents: d.pool.prizePoolCents,

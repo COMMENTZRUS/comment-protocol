@@ -10,6 +10,7 @@ import { CommentThreadClient } from "@/components/comment-thread-client";
 import { CommentForm } from "@/components/comment-form";
 import { prisma } from "@/lib/prisma";
 import { loadDomainThreadData } from "@/lib/api-helpers";
+import { countUniqueDomainMembers } from "@/lib/domain-members";
 import { apexHostCandidates, decodeHostnameParam, stripWww } from "@/lib/hostname";
 import { normalizePageUrl } from "@/lib/page-url";
 
@@ -43,6 +44,7 @@ export default async function ThreadPage({
       pageUrl,
       replyId,
     });
+  const uniqueMemberCount = countUniqueDomainMembers(rows, protocolComments);
 
   return (
     <AppShell wide>
@@ -57,7 +59,7 @@ export default async function ThreadPage({
           embedded
           headerBar={{
             title: domain.hostname,
-            memberCount: domain.pool?.memberCount ?? 0,
+            memberCount: uniqueMemberCount,
             commentCount: Math.max(
               domain.pool?.commentCount ?? 0,
               rows.length + protocolComments.length
