@@ -17,9 +17,10 @@
 /.next/
 /out/
 
-# foundry
+# foundry & rust
 contracts/multisplitter/eth/out/
 contracts/multisplitter/eth/cache/
+contracts/zk-tally/target/
 
 # production
 /build

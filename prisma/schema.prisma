@@ -292,8 +292,13 @@ model ProtocolComment {
   leafHash           String?
   merkleRoot         String?
   merkleProof        Json?
-  hidden             Boolean             @default(false)
-  createdAt        DateTime              @default(now())
+  hidden                 Boolean              @default(false)
+  authorDeletedAt        DateTime?
+  deletePayloadJson      String?              @db.Text
+  deleteSignature        String?
+  deleteCommitmentStatus String?
+  deleteActionBatchId    String?
+  createdAt              DateTime             @default(now())
   votes            ProtocolCommentVote[]
   reports          ProtocolReport[]
   moderationActions ProtocolModerationAction[]
@@ -385,6 +390,27 @@ model ProtocolBatch {
   @@index([appId])
 }
 
+/// Multi-action Merkle batch (signed votes, author deletes, moderation labels)
+/// pinned as one IPFS JSON bundle per 10-minute cron window and anchored via SPL Memo v2.
+model ProtocolActionBatch {
+  id                String                     @id @default(cuid())
+  appId             String
+  onChainBatchId    BigInt
+  merkleRoot        String
+  bundleCid         String
+  bundleCidHash     String
+  actionCount       Int
+  commitTxSignature String?
+  solanaBatchPubkey String?
+  onChainSlot       BigInt?
+  createdAt         DateTime                   @default(now())
+  votes             ProtocolCommentVote[]
+  moderationActions ProtocolModerationAction[]
+
+  @@unique([appId, onChainBatchId])
+  @@index([appId, createdAt])
+}
+
 model ProtocolReport {
   id         String          @id @default(cuid())
   commentId  String
@@ -401,15 +427,25 @@ model ProtocolReport {
 }
 
 model ProtocolModerationAction {
-  id         String          @id @default(cuid())
-  commentId  String
-  comment    ProtocolComment @relation(fields: [commentId], references: [id], onDelete: Cascade)
-  adminDid   String
-  action     String
-  note       String?
-  createdAt  DateTime        @default(now())
+  id                String               @id @default(cuid())
+  commentId         String
+  comment           ProtocolComment      @relation(fields: [commentId], references: [id], onDelete: Cascade)
+  adminDid          String
+  action            String
+  note              String?
+  moderatorWallet   String?
+  signedPayloadJson String?              @db.Text
+  signature         String?
+  commitmentStatus  String               @default("legacy")
+  actionBatchId     String?
+  actionBatch       ProtocolActionBatch? @relation(fields: [actionBatchId], references: [id], onDelete: SetNull)
+  leafIndex         Int?
+  leafHash          String?
+  createdAt         DateTime             @default(now())
 
   @@index([commentId])
+  @@index([commitmentStatus])
+  @@index([actionBatchId])
 }
 
 /// Community Notes — LATENT (backend only, no product UI until Phase 3).
@@ -506,16 +542,29 @@ model ProtocolCommentTip {
 }
 
 model ProtocolCommentVote {
-  id        String          @id @default(cuid())
-  userId    String
-  commentId String
-  voteType  String
-  user      User            @relation(fields: [userId], references: [id], onDelete: Cascade)
-  comment   ProtocolComment @relation(fields: [commentId], references: [id], onDelete: Cascade)
-  createdAt DateTime        @default(now())
+  id                String               @id @default(cuid())
+  userId            String
+  commentId         String
+  voteType          String
+  value             Int                  @default(1)
+  voterWallet       String?
+  signedPayloadJson String?              @db.Text
+  signature         String?
+  nonce             String?
+  commitmentStatus  String               @default("legacy")
+  actionBatchId     String?
+  actionBatch       ProtocolActionBatch? @relation(fields: [actionBatchId], references: [id], onDelete: SetNull)
+  leafIndex         Int?
+  leafHash          String?
+  user              User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  comment           ProtocolComment      @relation(fields: [commentId], references: [id], onDelete: Cascade)
+  createdAt         DateTime             @default(now())
+  updatedAt         DateTime             @default(now()) @updatedAt
 
   @@unique([userId, commentId])
   @@index([commentId])
+  @@index([commitmentStatus])
+  @@index([actionBatchId])
 }
 
 /// Dev / fallback IPFS blob store when no external pin service is configured.
@@ -590,6 +639,9 @@ model PrizePoolDistribution {
   recipientCount       Int
   solanaTxSig          String?
   ethTxHash            String?
+  dailyVoteRoot        String?
+  tallyReceiptCid      String?
+  tallyTxSignature     String?
   status               String             @default("completed")
   createdAt            DateTime           @default(now())
   earnings             PrizePoolEarning[]

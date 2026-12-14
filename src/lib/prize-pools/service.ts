@@ -12,6 +12,7 @@ import {
   getAssociatedTokenAddressSync,
 } from "@solana/spl-token";
 import { prisma } from "@/lib/prisma";
+import { anchorDailyTallyReceipt } from "@/lib/protocol/committer";
 import { verifyPrivyUserOwnsSolanaWallet } from "@/lib/privy";
 import { getSolanaRpcUrl } from "@/lib/solana-json-rpc";
 import {
@@ -813,6 +814,65 @@ export async function distributePoolForEpoch(
     console.error("[prize-pools] on-chain Solana splitter sync error:", err);
   }
 
+  // Pin & anchor an auditable daily Top-30 tally receipt (IPFS + Solana Memo v2)
+  // referencing the epoch's anchored comment & signed-action batches so anyone
+  // (and Phase 2 Option 2A's ZK prover) can independently verify the Top-30 winners.
+  let dailyVoteRoot: string | null = null;
+  let tallyReceiptCid: string | null = null;
+  let tallyTxSignature: string | null = null;
+  try {
+    const [commentBatches, actionBatches] = await Promise.all([
+      prisma.protocolBatch.findMany({
+        where: {
+          createdAt: { gte: dayWindow.since, lt: dayWindow.until },
+        },
+        orderBy: { createdAt: "asc" },
+        select: {
+          appId: true,
+          merkleRoot: true,
+          manifestCid: true,
+          commitTxSignature: true,
+        },
+      }),
+      prisma.protocolActionBatch.findMany({
+        where: {
+          createdAt: { gte: dayWindow.since, lt: dayWindow.until },
+        },
+        orderBy: { createdAt: "asc" },
+        select: {
+          appId: true,
+          merkleRoot: true,
+          bundleCid: true,
+          commitTxSignature: true,
+        },
+      }),
+    ]);
+
+    const tallyRes = await anchorDailyTallyReceipt({
+      epochDate,
+      topicType: pool.topicType,
+      topicKey: pool.topicKey,
+      windowStartIso: dayWindow.since.toISOString(),
+      windowEndIso: dayWindow.until.toISOString(),
+      commentBatches,
+      actionBatches,
+      top30: allocations.map((a) => ({
+        rank: a.rank,
+        wallet: a.walletAddress,
+        ethWallet: a.ethWalletAddress,
+        score: a.score,
+        commentCount: a.commentCount,
+        shareBps: a.shareBps,
+        amountMicroUsdc: a.amountMicroUsdc.toString(),
+      })),
+    });
+    dailyVoteRoot = tallyRes.dailyVoteRoot;
+    tallyReceiptCid = tallyRes.receiptCid;
+    tallyTxSignature = tallyRes.txSignature;
+  } catch (err) {
+    console.error("[prize-pools] daily tally receipt anchor error:", err);
+  }
+
   const updatedPool = await prisma.$transaction(async (tx) => {
     const dist = await tx.prizePoolDistribution.create({
       data: {
@@ -824,6 +884,9 @@ export async function distributePoolForEpoch(
         ethDripMicroUsdc: ethDrip,
         recipientCount: allocations.length,
         solanaTxSig: solanaOnChainTxSig,
+        dailyVoteRoot,
+        tallyReceiptCid,
+        tallyTxSignature,
         status: "completed",
       },
     });

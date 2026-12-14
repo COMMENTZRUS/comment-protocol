@@ -17,6 +17,8 @@ export type CommentNode = {
   pageUrl?: string | null;
   /** Internal vote-endpoint discriminator (never surfaced differently in UI). */
   source?: "comment" | "protocol";
+  /** SHA-256 hex of IPFS CID for protocol comments (enables signed vote.v1 / delete.v1). */
+  cidHash?: string | null;
   humanityTier?: number;
   authorReputation?: number;
   commitmentStatus?: string;
@@ -118,6 +120,7 @@ export type ProtocolCommentLike = {
   authorWallet: string;
   userId: string | null;
   score: number;
+  cidHash?: string | null;
   commitmentStatus: string;
   onChainBatchId: bigint | string | null;
   user: {
@@ -175,6 +178,7 @@ export function buildUnifiedDomainCommentTree(
       score: row.score,
       pageUrl: /^https?:\/\//i.test(row.targetId) ? row.targetId : null,
       source: "protocol",
+      cidHash: row.cidHash ?? null,
       humanityTier: row.user?.humanityTier ?? 0,
       authorReputation: row.user?.protocolReputationScore ?? 0,
       commitmentStatus: row.commitmentStatus,

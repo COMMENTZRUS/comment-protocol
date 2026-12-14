@@ -1,43 +1,81 @@
 import { NextRequest, NextResponse } from "next/server";
+import { getAuthedDbUserWithMeta } from "@/lib/auth-user";
+import { v1CorsHeaders, v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
+import { parseSignedDelete } from "@/lib/protocol/canonical-action";
+import { deleteProtocolCommentByAuthor } from "@/lib/protocol/service";
+import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 
-import { v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
-
-import { getCommentById } from "@/lib/protocol/service";
-
-
+const SAFE_DELETE_ERRORS = new Set([
+  "Comment not found",
+  "Signed delete comment_id mismatch",
+  "Signed delete comment_cid_hash mismatch",
+  "Delete timestamp outside allowed window",
+  "Invalid delete signature",
+  "Not authorized to delete this comment",
+]);
 
 export async function OPTIONS(req: NextRequest) {
   return v1CorsPreflight(req);
 }
 
-
-
-export async function GET(
-
+/**
+ * Author-signed permanent comment deletion (`delete.v1`).
+ * Once signed and queued into `ProtocolActionBatch`, admins cannot un-delete it.
+ */
+export async function DELETE(
   req: NextRequest,
-
   context: { params: Promise<{ commentId: string }> },
-
 ) {
-
   const origin = req.headers.get("origin");
-
-  const { commentId } = await context.params;
-
-
-
-  const comment = await getCommentById(commentId);
-
-  if (!comment) {
-
-    return withV1Cors(NextResponse.json({ error: "Not found" }, { status: 404 }), origin);
-
+  const rl = await checkRateLimit(`v1:comment:delete:${getClientIp(req)}`, 30, 60);
+  if (!rl.allowed) {
+    return rateLimitResponse(rl.retryAfterSeconds, v1CorsHeaders(origin));
   }
 
+  const { commentId } = await context.params;
+  const authed = await getAuthedDbUserWithMeta(req.headers.get("authorization"));
+  if (!authed) {
+    return withV1Cors(NextResponse.json({ error: "Unauthorized" }, { status: 401 }), origin);
+  }
 
+  let body: unknown;
+  try {
+    body = await req.json();
+  } catch {
+    return withV1Cors(NextResponse.json({ error: "Invalid JSON" }, { status: 400 }), origin);
+  }
 
-  return withV1Cors(NextResponse.json(comment), origin);
+  const rawDelete =
+    typeof body === "object" && body !== null
+      ? (body as Record<string, unknown>).signedDelete ?? body
+      : null;
+  const signedDelete = parseSignedDelete(rawDelete);
+  if (!signedDelete) {
+    return withV1Cors(
+      NextResponse.json({ error: "Valid signedDelete (delete.v1) payload required" }, { status: 400 }),
+      origin,
+    );
+  }
 
+  try {
+    await deleteProtocolCommentByAuthor(
+      commentId,
+      authed.user.id,
+      signedDelete,
+      authed.verifiedExtPubkey,
+    );
+    return withV1Cors(NextResponse.json({ ok: true, deleted: true }), origin);
+  } catch (err) {
+    const message =
+      err instanceof Error && SAFE_DELETE_ERRORS.has(err.message)
+        ? err.message
+        : "Delete failed";
+    const status =
+      message === "Comment not found"
+        ? 404
+        : message === "Not authorized to delete this comment"
+          ? 403
+          : 400;
+    return withV1Cors(NextResponse.json({ error: message }, { status }), origin);
+  }
 }
-
-

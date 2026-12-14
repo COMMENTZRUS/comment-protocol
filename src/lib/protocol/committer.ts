@@ -15,6 +15,10 @@ import {
 import { getSolanaRpcUrl } from "@/lib/solana-json-rpc";
 import { isSyntheticCid, pinJsonObject } from "@/lib/protocol/ipfs";
 import {
+  leafHashForAction,
+  type CanonicalActionV1,
+} from "@/lib/protocol/canonical-action";
+import {
   batchIdFromCommentIds,
   buildMerkleTree,
   leafHashForComment,
@@ -37,6 +41,69 @@ function loadFallbackCommitterKeypair(): Keypair | null {
     return Keypair.fromSecretKey(bs58.decode(raw));
   } catch {
     return null;
+  }
+}
+
+/** Shared SPL Memo v2 broadcaster (Privy Server Wallet or fallback keypair). Returns null if unconfigured. */
+export async function anchorSolanaMemo(
+  memoPayload: string,
+): Promise<{ sig: string; slot: number } | null> {
+  const privyWallet = getPrivySolanaServerWallet();
+  const fallbackKeypair = privyWallet ? null : loadFallbackCommitterKeypair();
+  if (!privyWallet && !fallbackKeypair) {
+    return null;
+  }
+
+  const signerPubkey = privyWallet
+    ? new PublicKey(privyWallet.address)
+    : fallbackKeypair!.publicKey;
+
+  const memoIx = new TransactionInstruction({
+    programId: new PublicKey(SOLANA_MEMO_PROGRAM_ID),
+    keys: [{ pubkey: signerPubkey, isSigner: true, isWritable: false }],
+    data: Buffer.from(memoPayload, "utf8"),
+  });
+
+  const connection = new Connection(getSolanaRpcUrl(), "confirmed");
+  let sig: string;
+
+  if (privyWallet) {
+    const tx = new Transaction().add(memoIx);
+    sig = await signAndSendSolanaTxViaPrivy(tx, connection);
+  } else {
+    const { blockhash, lastValidBlockHeight } =
+      await connection.getLatestBlockhash("confirmed");
+    const tx = new Transaction({
+      feePayer: fallbackKeypair!.publicKey,
+      blockhash,
+      lastValidBlockHeight,
+    }).add(memoIx);
+    tx.sign(fallbackKeypair!);
+    sig = await connection.sendRawTransaction(tx.serialize(), {
+      skipPreflight: false,
+      preflightCommitment: "confirmed",
+    });
+    const conf = await connection.confirmTransaction(
+      { signature: sig, blockhash, lastValidBlockHeight },
+      "confirmed",
+    );
+    if (conf.value.err) {
+      throw new Error(
+        `Solana memo commit failed on-chain (${sig}): ${JSON.stringify(conf.value.err)}`,
+      );
+    }
+  }
+
+  const slot = await connection.getSlot("confirmed");
+  return { sig, slot };
+}
+
+function assertNonSyntheticInProd(cid: string, label: string): void {
+  const allowSynthetic =
+    process.env.PROTOCOL_IPFS_SYNTHETIC_FALLBACK === "true" ||
+    process.env.PROTOCOL_IPFS_SYNTHETIC_FALLBACK === "1";
+  if (process.env.NODE_ENV === "production" && !allowSynthetic && isSyntheticCid(cid)) {
+    throw new Error(`Refusing to anchor synthetic ${label} CID to Solana in production`);
   }
 }
 
@@ -157,12 +224,7 @@ async function commitAppBatch(rows: PendingComment[]): Promise<CommitBatchResult
       },
     );
 
-    const allowSynthetic =
-      process.env.PROTOCOL_IPFS_SYNTHETIC_FALLBACK === "true" ||
-      process.env.PROTOCOL_IPFS_SYNTHETIC_FALLBACK === "1";
-    if (process.env.NODE_ENV === "production" && !allowSynthetic && isSyntheticCid(manifestCid)) {
-      throw new Error("Refusing to anchor synthetic manifest CID to Solana in production");
-    }
+    assertNonSyntheticInProd(manifestCid, "manifest");
 
     // Compact UTF-8 Memo payload (~175 bytes, well within Solana's 566-byte Memo limit).
     const memoPayload = JSON.stringify({
@@ -175,47 +237,11 @@ async function commitAppBatch(rows: PendingComment[]): Promise<CommitBatchResult
       m: manifestCid,
     });
 
-    const signerPubkey = privyWallet
-      ? new PublicKey(privyWallet.address)
-      : fallbackKeypair!.publicKey;
-
-    const memoIx = new TransactionInstruction({
-      programId: new PublicKey(SOLANA_MEMO_PROGRAM_ID),
-      keys: [{ pubkey: signerPubkey, isSigner: true, isWritable: false }],
-      data: Buffer.from(memoPayload, "utf8"),
-    });
-
-    const connection = new Connection(getSolanaRpcUrl(), "confirmed");
-    let sig: string;
-
-    if (privyWallet) {
-      const tx = new Transaction().add(memoIx);
-      sig = await signAndSendSolanaTxViaPrivy(tx, connection);
-    } else {
-      const { blockhash, lastValidBlockHeight } =
-        await connection.getLatestBlockhash("confirmed");
-      const tx = new Transaction({
-        feePayer: fallbackKeypair!.publicKey,
-        blockhash,
-        lastValidBlockHeight,
-      }).add(memoIx);
-      tx.sign(fallbackKeypair!);
-      sig = await connection.sendRawTransaction(tx.serialize(), {
-        skipPreflight: false,
-        preflightCommitment: "confirmed",
-      });
-      const conf = await connection.confirmTransaction(
-        { signature: sig, blockhash, lastValidBlockHeight },
-        "confirmed",
-      );
-      if (conf.value.err) {
-        throw new Error(
-          `Solana memo commit failed on-chain (${sig}): ${JSON.stringify(conf.value.err)}`,
-        );
-      }
+    const anchored = await anchorSolanaMemo(memoPayload);
+    if (!anchored) {
+      throw new Error("Solana committer wallet unavailable");
     }
-
-    const slot = await connection.getSlot("confirmed");
+    const { sig, slot } = anchored;
 
     const batchRow = await prisma.protocolBatch.upsert({
       where: { appId_onChainBatchId: { appId, onChainBatchId } },
@@ -288,13 +314,394 @@ export async function enqueueCommentCommit(_commentId: string): Promise<void> {
   /* no-op — daily cron batches pending comments */
 }
 
+export type ActionBatchResult = {
+  appId: string;
+  actionCount: number;
+  status: "committed" | "indexed" | "failed";
+  onChainBatchId?: string;
+  merkleRoot?: string;
+  bundleCid?: string;
+  commitTxSignature?: string;
+  error?: string;
+};
+
+type QueuedActionItem = {
+  kind: "vote" | "delete" | "moderation";
+  rowId: string;
+  appId: string;
+  payload: CanonicalActionV1;
+};
+
 /**
- * Collect pending comments, group by app, and anchor each app's Merkle root
- * via a single Solana Memo Program transaction.
+ * Batch-pins pending signed votes, author deletes, and moderation labels into ONE
+ * IPFS JSON bundle per active app and anchors its RFC-6962 Merkle root via SPL Memo v2.
+ */
+export async function processPendingActionBatches(limit = 2000): Promise<{
+  processed: number;
+  batches: ActionBatchResult[];
+}> {
+  const [pendingVotes, pendingDeletes, pendingMods] = await Promise.all([
+    prisma.protocolCommentVote.findMany({
+      where: {
+        commitmentStatus: "pending",
+        signedPayloadJson: { not: null },
+      },
+      orderBy: { updatedAt: "asc" },
+      take: limit,
+      select: {
+        id: true,
+        signedPayloadJson: true,
+        comment: { select: { appId: true } },
+      },
+    }),
+    prisma.protocolComment.findMany({
+      where: {
+        deleteCommitmentStatus: "pending",
+        deletePayloadJson: { not: null },
+      },
+      orderBy: { authorDeletedAt: "asc" },
+      take: Math.min(limit, 500),
+      select: {
+        id: true,
+        appId: true,
+        deletePayloadJson: true,
+      },
+    }),
+    prisma.protocolModerationAction.findMany({
+      where: {
+        commitmentStatus: "pending",
+        signedPayloadJson: { not: null },
+      },
+      orderBy: { createdAt: "asc" },
+      take: Math.min(limit, 500),
+      select: {
+        id: true,
+        signedPayloadJson: true,
+        comment: { select: { appId: true } },
+      },
+    }),
+  ]);
+
+  const byApp = new Map<string, QueuedActionItem[]>();
+  const pushItem = (item: QueuedActionItem) => {
+    const list = byApp.get(item.appId) ?? [];
+    list.push(item);
+    byApp.set(item.appId, list);
+  };
+
+  for (const v of pendingVotes) {
+    if (!v.signedPayloadJson) continue;
+    try {
+      pushItem({
+        kind: "vote",
+        rowId: v.id,
+        appId: v.comment.appId,
+        payload: JSON.parse(v.signedPayloadJson) as CanonicalActionV1,
+      });
+    } catch {
+      /* skip malformed row */
+    }
+  }
+  for (const d of pendingDeletes) {
+    if (!d.deletePayloadJson) continue;
+    try {
+      pushItem({
+        kind: "delete",
+        rowId: d.id,
+        appId: d.appId,
+        payload: JSON.parse(d.deletePayloadJson) as CanonicalActionV1,
+      });
+    } catch {
+      /* skip malformed row */
+    }
+  }
+  for (const m of pendingMods) {
+    if (!m.signedPayloadJson) continue;
+    try {
+      pushItem({
+        kind: "moderation",
+        rowId: m.id,
+        appId: m.comment.appId,
+        payload: JSON.parse(m.signedPayloadJson) as CanonicalActionV1,
+      });
+    } catch {
+      /* skip malformed row */
+    }
+  }
+
+  if (byApp.size === 0) return { processed: 0, batches: [] };
+
+  const batches: ActionBatchResult[] = [];
+  let processed = 0;
+
+  for (const [appId, items] of byApp.entries()) {
+    const sorted = [...items].sort((a, b) =>
+      `${a.kind}:${a.rowId}` < `${b.kind}:${b.rowId}`
+        ? -1
+        : `${a.kind}:${a.rowId}` > `${b.kind}:${b.rowId}`
+          ? 1
+          : 0,
+    );
+
+    const voteIds = sorted.filter((i) => i.kind === "vote").map((i) => i.rowId);
+    const deleteIds = sorted.filter((i) => i.kind === "delete").map((i) => i.rowId);
+    const modIds = sorted.filter((i) => i.kind === "moderation").map((i) => i.rowId);
+
+    const privyWallet = getPrivySolanaServerWallet();
+    const fallbackKeypair = privyWallet ? null : loadFallbackCommitterKeypair();
+    if (!privyWallet && !fallbackKeypair) {
+      if (voteIds.length > 0) {
+        await prisma.protocolCommentVote.updateMany({
+          where: { id: { in: voteIds }, commitmentStatus: "pending" },
+          data: { commitmentStatus: "indexed" },
+        });
+      }
+      if (deleteIds.length > 0) {
+        await prisma.protocolComment.updateMany({
+          where: { id: { in: deleteIds }, deleteCommitmentStatus: "pending" },
+          data: { deleteCommitmentStatus: "indexed" },
+        });
+      }
+      if (modIds.length > 0) {
+        await prisma.protocolModerationAction.updateMany({
+          where: { id: { in: modIds }, commitmentStatus: "pending" },
+          data: { commitmentStatus: "indexed" },
+        });
+      }
+      batches.push({ appId, actionCount: sorted.length, status: "indexed" });
+      processed += sorted.length;
+      continue;
+    }
+
+    try {
+      const leafBuffers = sorted.map((item) => leafHashForAction(item.payload));
+      const { root } = buildMerkleTree(leafBuffers);
+      const merkleRootHex = root.toString("hex");
+      const onChainBatchId = batchIdFromCommentIds(
+        sorted.map((item, idx) => `${item.kind}:${item.rowId}:${leafBuffers[idx].toString("hex")}`),
+      );
+
+      const bundleLeaves = sorted.map((item, leafIndex) => ({
+        leafIndex,
+        leafHash: leafBuffers[leafIndex].toString("hex"),
+        kind: item.kind,
+        action: item.payload,
+      }));
+
+      const { cid: bundleCid, cidHash: bundleCidHash } = await pinJsonObject(
+        "comment-protocol-action-batch.v1",
+        {
+          version: 1,
+          schema: "comment-protocol-action-batch.v1",
+          anchor: "solana-memo-v2",
+          appId,
+          onChainBatchId: onChainBatchId.toString(),
+          merkleRoot: merkleRootHex,
+          actionCount: sorted.length,
+          leaves: bundleLeaves,
+        },
+      );
+      assertNonSyntheticInProd(bundleCid, "action-batch");
+
+      const memoPayload = JSON.stringify({
+        p: "comment-protocol",
+        v: 1,
+        t: "actions",
+        app: appId,
+        b: onChainBatchId.toString(),
+        n: sorted.length,
+        r: merkleRootHex,
+        m: bundleCid,
+      });
+
+      const anchored = await anchorSolanaMemo(memoPayload);
+      if (!anchored) {
+        throw new Error("Solana committer wallet unavailable");
+      }
+
+      const batchRow = await prisma.protocolActionBatch.upsert({
+        where: { appId_onChainBatchId: { appId, onChainBatchId } },
+        create: {
+          appId,
+          onChainBatchId,
+          merkleRoot: merkleRootHex,
+          bundleCid,
+          bundleCidHash,
+          actionCount: sorted.length,
+          commitTxSignature: anchored.sig,
+          solanaBatchPubkey: SOLANA_MEMO_PROGRAM_ID,
+          onChainSlot: BigInt(anchored.slot),
+        },
+        update: {
+          commitTxSignature: anchored.sig,
+          solanaBatchPubkey: SOLANA_MEMO_PROGRAM_ID,
+          onChainSlot: BigInt(anchored.slot),
+        },
+      });
+
+      for (let i = 0; i < sorted.length; i++) {
+        const item = sorted[i];
+        const leafHex = leafBuffers[i].toString("hex");
+        if (item.kind === "vote") {
+          await prisma.protocolCommentVote.update({
+            where: { id: item.rowId },
+            data: {
+              commitmentStatus: "committed",
+              actionBatchId: batchRow.id,
+              leafIndex: i,
+              leafHash: leafHex,
+            },
+          });
+        } else if (item.kind === "delete") {
+          await prisma.protocolComment.update({
+            where: { id: item.rowId },
+            data: {
+              deleteCommitmentStatus: "committed",
+              deleteActionBatchId: batchRow.id,
+            },
+          });
+        } else {
+          await prisma.protocolModerationAction.update({
+            where: { id: item.rowId },
+            data: {
+              commitmentStatus: "committed",
+              actionBatchId: batchRow.id,
+              leafIndex: i,
+              leafHash: leafHex,
+            },
+          });
+        }
+      }
+
+      batches.push({
+        appId,
+        actionCount: sorted.length,
+        status: "committed",
+        onChainBatchId: onChainBatchId.toString(),
+        merkleRoot: merkleRootHex,
+        bundleCid,
+        commitTxSignature: anchored.sig,
+      });
+      processed += sorted.length;
+    } catch (err) {
+      const cleanErr = redactRpcError(err);
+      console.error("[committer] action batch anchor failed for app", appId, cleanErr);
+      batches.push({
+        appId,
+        actionCount: sorted.length,
+        status: "failed",
+        error: cleanErr,
+      });
+    }
+  }
+
+  return { processed, batches };
+}
+
+export type DailyTallyReceiptInput = {
+  epochDate: string;
+  topicType: string;
+  topicKey: string;
+  windowStartIso: string;
+  windowEndIso: string;
+  commentBatches: Array<{
+    appId: string;
+    merkleRoot: string;
+    manifestCid: string;
+    commitTxSignature: string | null;
+  }>;
+  actionBatches: Array<{
+    appId: string;
+    merkleRoot: string;
+    bundleCid: string;
+    commitTxSignature: string | null;
+  }>;
+  top30: Array<{
+    rank: number;
+    wallet: string | null;
+    ethWallet: string | null;
+    score: number;
+    commentCount: number;
+    shareBps: number;
+    amountMicroUsdc: string;
+  }>;
+};
+
+/**
+ * Computes a deterministic `dailyVoteRoot` over the epoch's anchored comment & action
+ * batch Merkle roots, pins a `comment-protocol-tally-receipt.v1` JSON to IPFS, and
+ * anchors it via SPL Memo v2 so any verifier (or Option 2A ZK prover) can audit Top-30 payouts.
+ */
+export async function anchorDailyTallyReceipt(input: DailyTallyReceiptInput): Promise<{
+  dailyVoteRoot: string;
+  receiptCid: string;
+  txSignature: string | null;
+}> {
+  const rootInputs = [
+    ...input.commentBatches.map((b) => `c:${b.appId}:${b.merkleRoot}`),
+    ...input.actionBatches.map((b) => `a:${b.appId}:${b.merkleRoot}`),
+  ].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+  const dailyVoteRoot =
+    rootInputs.length > 0
+      ? buildMerkleTree(
+          rootInputs.map((entry) =>
+            Buffer.from(sha256Hex(`daily-root-leaf:${entry}`), "hex"),
+          ),
+        ).root.toString("hex")
+      : sha256Hex(`empty-epoch:${input.epochDate}:${input.topicType}:${input.topicKey}`);
+
+  const poolHash = sha256Hex(`${input.topicType}:${input.topicKey}`);
+  const receiptObj = {
+    version: 1,
+    schema: "comment-protocol-tally-receipt.v1",
+    anchor: "solana-memo-v2",
+    epochDate: input.epochDate,
+    topicType: input.topicType,
+    topicKey: input.topicKey,
+    poolHash,
+    windowStart: input.windowStartIso,
+    windowEnd: input.windowEndIso,
+    dailyVoteRoot,
+    commentBatches: input.commentBatches,
+    actionBatches: input.actionBatches,
+    top30: input.top30,
+  };
+
+  const { cid: receiptCid } = await pinJsonObject(
+    "comment-protocol-tally-receipt.v1",
+    receiptObj,
+  );
+  assertNonSyntheticInProd(receiptCid, "tally-receipt");
+
+  const memoPayload = JSON.stringify({
+    p: "comment-protocol",
+    v: 1,
+    t: "tally",
+    ph: poolHash.slice(0, 16),
+    e: input.epochDate,
+    vr: dailyVoteRoot,
+    n: input.top30.length,
+    m: receiptCid,
+  });
+
+  const anchored = await anchorSolanaMemo(memoPayload);
+  return {
+    dailyVoteRoot,
+    receiptCid,
+    txSignature: anchored?.sig ?? null,
+  };
+}
+
+/**
+ * Collect pending comments AND pending signed actions (votes, deletes, moderations),
+ * group by app, and anchor each app's Merkle root via Solana Memo Program v2.
  */
 export async function processPendingCommitsWithDetails(limit = 1000): Promise<{
   processed: number;
   batches: CommitBatchResult[];
+  actionsProcessed: number;
+  actionBatches: ActionBatchResult[];
 }> {
   // Recover any rows stranded in "committing" from an interrupted prior run.
   const staleBefore = new Date(Date.now() - 15 * 60 * 1000);
@@ -323,27 +730,36 @@ export async function processPendingCommitsWithDetails(limit = 1000): Promise<{
     },
   });
 
-  if (pending.length === 0) return { processed: 0, batches: [] };
-
-  const byApp = new Map<string, PendingComment[]>();
-  for (const row of pending) {
-    const group = byApp.get(row.appId) ?? [];
-    group.push(row);
-    byApp.set(row.appId, group);
-  }
-
   const batches: CommitBatchResult[] = [];
   let processed = 0;
-  for (const group of byApp.values()) {
-    const res = await commitAppBatch(group);
-    if (res) {
-      batches.push(res);
-      if (res.status !== "failed") {
-        processed += res.leafCount;
+
+  if (pending.length > 0) {
+    const byApp = new Map<string, PendingComment[]>();
+    for (const row of pending) {
+      const group = byApp.get(row.appId) ?? [];
+      group.push(row);
+      byApp.set(row.appId, group);
+    }
+
+    for (const group of byApp.values()) {
+      const res = await commitAppBatch(group);
+      if (res) {
+        batches.push(res);
+        if (res.status !== "failed") {
+          processed += res.leafCount;
+        }
       }
     }
   }
-  return { processed, batches };
+
+  const actionRes = await processPendingActionBatches(limit * 2);
+
+  return {
+    processed,
+    batches,
+    actionsProcessed: actionRes.processed,
+    actionBatches: actionRes.batches,
+  };
 }
 
 /** Backwards-compatible wrapper returning total committed comment count. */

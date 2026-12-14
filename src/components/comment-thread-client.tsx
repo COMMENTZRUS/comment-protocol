@@ -8,6 +8,10 @@ import type { ThreadContext } from "@/lib/comment-navigation";
 import { commentVotesUrl, threadBaseUrl, threadReplyUrl } from "@/lib/comment-navigation";
 import { formatShortRelative } from "@/lib/relative-time";
 import { CommentTipButton } from "@/components/comment-tip-button";
+import {
+  getOrCreateWebDelegatedSession,
+  signWebVotePayload,
+} from "@/lib/web-session-key";
 
 const emptySubscribe = () => () => {};
 
@@ -130,17 +134,42 @@ export function CommentThreadClient({
     };
   }, [ready, authenticated, getAccessToken, votesUrl, votesKey]);
 
-  async function vote(commentId: string, source?: "comment" | "protocol") {
-    const token = await getAccessToken();
-    if (!token) return;
+  async function vote(
+    commentId: string,
+    source?: "comment" | "protocol",
+    cidHash?: string | null,
+  ) {
     if (source === "protocol") {
+      let authBearer: string | null = null;
+      let signedVote: ReturnType<typeof signWebVotePayload> | undefined;
+
+      if (cidHash) {
+        const delegated = await getOrCreateWebDelegatedSession(getAccessToken);
+        if (delegated) {
+          authBearer = delegated.sessionToken;
+          signedVote = signWebVotePayload({
+            session: delegated,
+            commentId,
+            commentCidHash: cidHash,
+            value: 1,
+          });
+        }
+      }
+      if (!authBearer) {
+        authBearer = await getAccessToken();
+      }
+      if (!authBearer) return;
+
       const res = await fetch(`/api/v1/comment/${encodeURIComponent(commentId)}/vote`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
+          Authorization: `Bearer ${authBearer}`,
         },
-        body: JSON.stringify({ voteType: "up" }),
+        body: JSON.stringify({
+          voteType: "up",
+          ...(signedVote ? { signedVote } : {}),
+        }),
       });
       if (!res.ok) return;
       const j = (await res.json()) as { score?: number };
@@ -150,6 +179,8 @@ export function CommentThreadClient({
       setVoted((prev) => new Set(prev).add(commentId));
       return;
     }
+    const token = await getAccessToken();
+    if (!token) return;
     const res = await fetch(`/api/comments/${commentId}/vote`, {
       method: "POST",
       headers: {
@@ -236,7 +267,7 @@ function CommentBranch({
   viewerId: string | null;
   voted: Set<string>;
   scoreOverride: Record<string, number>;
-  onVote: (id: string, source?: "comment" | "protocol") => void;
+  onVote: (id: string, source?: "comment" | "protocol", cidHash?: string | null) => void;
   visualStyle: "galaxy" | "hn";
   embedMode?: boolean;
   embedTheme?: "light" | "dark";
@@ -314,7 +345,7 @@ function CommentBranch({
           {canVote ? (
             <button
               type="button"
-              onClick={() => onVote(node.id, node.source)}
+              onClick={() => onVote(node.id, node.source, node.cidHash)}
               className={`shrink-0 cursor-pointer font-mono font-bold ${
                 isDarkHn
                   ? "text-amber-300 hover:text-amber-200"
@@ -426,7 +457,7 @@ function CommentBranch({
         {canVote ? (
           <button
             type="button"
-            onClick={() => onVote(node.id)}
+            onClick={() => onVote(node.id, node.source, node.cidHash)}
             className="text-xs font-medium text-violet-300 hover:text-lime-300 hover:underline"
           >
             ▲ upvote

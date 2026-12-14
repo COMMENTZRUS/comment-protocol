@@ -261,11 +261,15 @@ export async function getTopCommentersForPool(
     }
   }
 
+  // Deterministic ZK-ready sort: (score DESC, commentCount DESC, wallet ASC)
+  // Uses ASCII code-point ordering (< / >) so TypeScript and Rust ZK guest match byte-for-byte.
   const sorted = [...scoresByUser.values()]
     .sort((a, b) => {
       if (b.score !== a.score) return b.score - a.score;
       if (b.commentCount !== a.commentCount) return b.commentCount - a.commentCount;
-      return a.userId.localeCompare(b.userId);
+      const keyA = a.walletAddress || a.ethWalletAddress || a.userId;
+      const keyB = b.walletAddress || b.ethWalletAddress || b.userId;
+      return keyA < keyB ? -1 : keyA > keyB ? 1 : 0;
     })
     .slice(0, limit);
 

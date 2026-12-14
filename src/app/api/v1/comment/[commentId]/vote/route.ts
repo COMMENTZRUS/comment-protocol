@@ -1,13 +1,21 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { getAuthedDbUser } from "@/lib/auth-user";
+import { getAuthedDbUserWithMeta } from "@/lib/auth-user";
 import { v1CorsHeaders, v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
+import { parseSignedVote } from "@/lib/protocol/canonical-action";
 import { voteProtocolComment } from "@/lib/protocol/service";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 
 const SAFE_VOTE_ERRORS = new Set([
   "Comment not found",
   "Cannot vote on your own comment",
+  "Signed vote payload required",
+  "Signed vote comment_id mismatch",
+  "Signed vote comment_cid_hash mismatch",
+  "Signed vote value mismatch",
+  "Vote timestamp outside allowed window",
+  "Invalid vote signature",
+  "Signed vote voter key not linked to authenticated session",
 ]);
 
 export async function OPTIONS(req: NextRequest) {
@@ -26,7 +34,7 @@ export async function POST(
 
   const { commentId } = await context.params;
 
-  const authed = await getAuthedDbUser(req.headers.get("authorization"));
+  const authed = await getAuthedDbUserWithMeta(req.headers.get("authorization"));
   if (!authed) {
     return withV1Cors(NextResponse.json({ error: "Unauthorized" }, { status: 401 }), origin);
   }
@@ -38,10 +46,23 @@ export async function POST(
     return withV1Cors(NextResponse.json({ error: "Invalid JSON" }, { status: 400 }), origin);
   }
 
+  const record = typeof body === "object" && body !== null ? (body as Record<string, unknown>) : {};
+  const rawSignedVote = record.signedVote;
+  const parsedSignedVote = rawSignedVote !== undefined ? parseSignedVote(rawSignedVote) : null;
+  if (rawSignedVote !== undefined && !parsedSignedVote) {
+    return withV1Cors(
+      NextResponse.json({ error: "Malformed signedVote payload" }, { status: 400 }),
+      origin,
+    );
+  }
+
   const rawVoteType =
-    typeof body === "object" && body !== null
-      ? (body as { voteType?: unknown }).voteType
-      : undefined;
+    record.voteType ??
+    (parsedSignedVote?.value === 1
+      ? "up"
+      : parsedSignedVote?.value === -1
+        ? "down"
+        : undefined);
 
   if (rawVoteType !== "up" && rawVoteType !== "down") {
     return withV1Cors(
@@ -51,13 +72,20 @@ export async function POST(
   }
 
   try {
-    await voteProtocolComment(commentId, authed.id, rawVoteType);
+    const result = await voteProtocolComment(
+      commentId,
+      authed.user.id,
+      rawVoteType,
+      parsedSignedVote
+        ? { signedVote: parsedSignedVote, verifiedExtPubkey: authed.verifiedExtPubkey }
+        : undefined,
+    );
     const updated = await prisma.protocolComment.findUnique({
       where: { id: commentId },
       select: { score: true },
     });
     return withV1Cors(
-      NextResponse.json({ ok: true, score: updated?.score ?? 0 }),
+      NextResponse.json({ ok: true, score: updated?.score ?? 0, signed: result.signed }),
       origin,
     );
   } catch (err) {

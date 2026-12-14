@@ -6,6 +6,14 @@ import type { CanonicalCommentV1, CommentTargetType } from "./constants";
 import { MAX_BODY_LENGTH, MAX_COMMENT_JSON_BYTES } from "./constants";
 
 import { attachSignature } from "./canonical-comment";
+import {
+  canonicalActionJson,
+  isTimestampWithinWindow,
+  verifySignedDelete,
+  verifySignedVote,
+  type CanonicalDeleteV1,
+  type CanonicalVoteV1,
+} from "./canonical-action";
 
 import { categoryTagFromTargetId } from "./category";
 
@@ -545,23 +553,40 @@ export async function getCommentById(commentId: string): Promise<ProtocolComment
 
 
 
+export type SignedVoteContext = {
+  signedVote: CanonicalVoteV1;
+  verifiedExtPubkey?: string | null;
+};
+
 export async function voteProtocolComment(
-
   commentId: string,
-
   userId: string,
-
   voteType: "up" | "down",
+  signedCtx?: SignedVoteContext,
+): Promise<{ signed: boolean }> {
+  const requireSigned = process.env.REQUIRE_SIGNED_VOTES === "true";
+  if (requireSigned && !signedCtx?.signedVote) {
+    throw new Error("Signed vote payload required");
+  }
 
-): Promise<void> {
+  let signed = false;
 
   await prisma.$transaction(async (tx) => {
     const comment = await tx.protocolComment.findUnique({
       where: { id: commentId },
-      select: { id: true, hidden: true, userId: true, authorWallet: true },
+      select: {
+        id: true,
+        hidden: true,
+        authorDeletedAt: true,
+        userId: true,
+        authorWallet: true,
+        cidHash: true,
+      },
     });
 
-    if (!comment || comment.hidden) throw new Error("Comment not found");
+    if (!comment || comment.hidden || comment.authorDeletedAt) {
+      throw new Error("Comment not found");
+    }
 
     const voter = await tx.user.findUnique({
       where: { id: userId },
@@ -575,16 +600,81 @@ export async function voteProtocolComment(
       throw new Error("Cannot vote on your own comment");
     }
 
+    const value = voteType === "up" ? 1 : -1;
+    let signedFields: {
+      voterWallet?: string;
+      signedPayloadJson?: string;
+      signature?: string;
+      nonce?: string;
+      commitmentStatus: string;
+      actionBatchId: null;
+      leafIndex: null;
+      leafHash: null;
+    } = {
+      commitmentStatus: "legacy",
+      actionBatchId: null,
+      leafIndex: null,
+      leafHash: null,
+    };
+
+    if (signedCtx?.signedVote) {
+      const sv = signedCtx.signedVote;
+      if (sv.comment_id !== commentId) {
+        throw new Error("Signed vote comment_id mismatch");
+      }
+      if (sv.comment_cid_hash !== comment.cidHash) {
+        throw new Error("Signed vote comment_cid_hash mismatch");
+      }
+      if (sv.value !== value) {
+        throw new Error("Signed vote value mismatch");
+      }
+      if (!isTimestampWithinWindow(sv.created_at)) {
+        throw new Error("Vote timestamp outside allowed window");
+      }
+      if (!verifySignedVote(sv)) {
+        throw new Error("Invalid vote signature");
+      }
+      const allowedKeys = new Set<string>();
+      if (voter?.walletAddress) allowedKeys.add(voter.walletAddress);
+      if (signedCtx.verifiedExtPubkey) allowedKeys.add(signedCtx.verifiedExtPubkey);
+      if (allowedKeys.size === 0 || !allowedKeys.has(sv.voter)) {
+        throw new Error("Signed vote voter key not linked to authenticated session");
+      }
+      if (sv.voter === comment.authorWallet) {
+        throw new Error("Cannot vote on your own comment");
+      }
+      signed = true;
+      signedFields = {
+        voterWallet: sv.voter,
+        signedPayloadJson: canonicalActionJson(sv),
+        signature: sv.signature,
+        nonce: sv.nonce,
+        commitmentStatus: "pending",
+        actionBatchId: null,
+        leafIndex: null,
+        leafHash: null,
+      };
+    }
+
     const existing = await tx.protocolCommentVote.findUnique({
       where: { userId_commentId: { userId, commentId } },
     });
 
     if (existing) {
-      if (existing.voteType === voteType) return;
+      if (existing.voteType === voteType) {
+        // Allow upgrading a previously unsigned ("legacy") vote to a cryptographically signed vote
+        if (signed && existing.commitmentStatus === "legacy") {
+          await tx.protocolCommentVote.update({
+            where: { id: existing.id },
+            data: { value, ...signedFields },
+          });
+        }
+        return;
+      }
 
       const updated = await tx.protocolCommentVote.updateMany({
         where: { id: existing.id, voteType: existing.voteType },
-        data: { voteType },
+        data: { voteType, value, ...signedFields },
       });
 
       if (updated.count === 1) {
@@ -607,7 +697,7 @@ export async function voteProtocolComment(
     }
 
     await tx.protocolCommentVote.create({
-      data: { userId, commentId, voteType },
+      data: { userId, commentId, voteType, value, ...signedFields },
     });
 
     await tx.protocolComment.update({
@@ -620,6 +710,72 @@ export async function voteProtocolComment(
     });
   });
 
+  return { signed };
+}
+
+export async function deleteProtocolCommentByAuthor(
+  commentId: string,
+  userId: string,
+  signedDelete: CanonicalDeleteV1,
+  verifiedExtPubkey?: string | null,
+): Promise<void> {
+  if (signedDelete.comment_id !== commentId) {
+    throw new Error("Signed delete comment_id mismatch");
+  }
+  if (!isTimestampWithinWindow(signedDelete.created_at)) {
+    throw new Error("Delete timestamp outside allowed window");
+  }
+  if (!verifySignedDelete(signedDelete)) {
+    throw new Error("Invalid delete signature");
+  }
+
+  await prisma.$transaction(async (tx) => {
+    const comment = await tx.protocolComment.findUnique({
+      where: { id: commentId },
+      select: {
+        id: true,
+        userId: true,
+        authorWallet: true,
+        cidHash: true,
+        authorDeletedAt: true,
+      },
+    });
+    if (!comment) throw new Error("Comment not found");
+    if (comment.authorDeletedAt) return;
+
+    if (signedDelete.comment_cid_hash !== comment.cidHash) {
+      throw new Error("Signed delete comment_cid_hash mismatch");
+    }
+
+    const user = await tx.user.findUnique({
+      where: { id: userId },
+      select: { id: true, walletAddress: true },
+    });
+
+    const allowedKeys = new Set<string>();
+    if (user?.walletAddress) allowedKeys.add(user.walletAddress);
+    if (verifiedExtPubkey) allowedKeys.add(verifiedExtPubkey);
+
+    const isOwner =
+      comment.userId === userId ||
+      (user?.walletAddress && user.walletAddress === comment.authorWallet) ||
+      (verifiedExtPubkey && verifiedExtPubkey === comment.authorWallet);
+
+    if (!isOwner || !allowedKeys.has(signedDelete.author)) {
+      throw new Error("Not authorized to delete this comment");
+    }
+
+    await tx.protocolComment.update({
+      where: { id: commentId },
+      data: {
+        hidden: true,
+        authorDeletedAt: new Date(),
+        deletePayloadJson: canonicalActionJson(signedDelete),
+        deleteSignature: signedDelete.signature,
+        deleteCommitmentStatus: "pending",
+      },
+    });
+  });
 }
 
 
