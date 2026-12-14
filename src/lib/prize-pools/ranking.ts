@@ -4,6 +4,8 @@ import {
   stripWww,
   targetUrlMatchesHost,
 } from "@/lib/hostname";
+import { normalizePageUrl } from "@/lib/page-url";
+import { normalizeUrlTarget } from "@/lib/protocol/target";
 import type { PayoutChain, PrizePoolTopicType } from "./config";
 
 export type RankedCommenter = {
@@ -84,6 +86,27 @@ export async function getTopCommentersForPool(
     const chainId = Number(chainStr);
     if (Number.isInteger(chainId) && txHash) {
       whereClause = { chainTransaction: { chainId, txHash } };
+    }
+  } else if (topicType === "topic") {
+    // If this topic pool is scoped to a specific page URL (e.g. from the browser
+    // extension "This Page" prize pool), also rank web/embed Comment rows on that pageUrl.
+    const poolRow = await prisma.prizePool.findUnique({
+      where: { topicType_topicKey: { topicType: "topic", topicKey } },
+      select: { label: true },
+    });
+    const urlCandidates = new Set<string>();
+    const rawPageUrl = normalizePageUrl(poolRow?.label);
+    if (rawPageUrl) {
+      urlCandidates.add(rawPageUrl);
+      urlCandidates.add(normalizeUrlTarget(rawPageUrl));
+    }
+    const rawKeyUrl = normalizePageUrl(topicKey);
+    if (rawKeyUrl) {
+      urlCandidates.add(rawKeyUrl);
+      urlCandidates.add(normalizeUrlTarget(rawKeyUrl));
+    }
+    if (urlCandidates.size > 0) {
+      whereClause = { pageUrl: { in: [...urlCandidates] } };
     }
   }
 

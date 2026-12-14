@@ -1,7 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
+import { prisma } from "@/lib/prisma";
 import { v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
+import { normalizeTargetId, targetHash } from "@/lib/protocol/target";
 import type { CommentNode } from "@/lib/comments";
 import { cleanHostParam } from "@/lib/hostname";
+import { normalizePageUrl } from "@/lib/page-url";
 import { fetchScopedComments, findDomainAndPoolByApex } from "@/lib/api-helpers";
 
 export const dynamic = "force-dynamic";
@@ -11,7 +14,8 @@ export async function OPTIONS(req: NextRequest) {
 }
 
 /**
- * Read-only domain & prize-pool summary for browser extensions.
+ * Read-only domain & prize-pool summary (including optional per-page pool when
+ * `?url=<pageUrl>` is supplied) for browser extensions.
  * Never calls `ensurePrizePool` (so browsing random sites never creates $0 DB rows).
  */
 export async function GET(
@@ -31,7 +35,24 @@ export async function GET(
     return withV1Cors(NextResponse.json({ error: "Invalid hostname" }, { status: 400 }), origin);
   }
 
-  const { domain, prizePool: pool } = await findDomainAndPoolByApex(apex);
+  const rawPageUrl = req.nextUrl.searchParams.get("url");
+  const validPageUrl = normalizePageUrl(rawPageUrl);
+  const canonicalPageUrl = validPageUrl ? normalizeTargetId("url", validPageUrl) : null;
+  const pageTopicKey = canonicalPageUrl ? targetHash("url", canonicalPageUrl) : null;
+
+  const [{ domain, prizePool: pool }, pagePoolRow] = await Promise.all([
+    findDomainAndPoolByApex(apex),
+    pageTopicKey
+      ? prisma.prizePool.findUnique({
+          where: {
+            topicType_topicKey: {
+              topicType: "topic",
+              topicKey: pageTopicKey,
+            },
+          },
+        })
+      : Promise.resolve(null),
+  ]);
 
   let domainComments: CommentNode[] = [];
   if (domain) {
@@ -46,15 +67,29 @@ export async function GET(
     ? (totalBalance * BigInt(pool.dailyDistributionBps)) / BigInt(10000)
     : BigInt(0);
 
+  const pageTotalBalance = pagePoolRow
+    ? pagePoolRow.solanaBalanceMicroUsdc + pagePoolRow.ethBalanceMicroUsdc
+    : BigInt(0);
+  const pageDailyPayout = pagePoolRow
+    ? (pageTotalBalance * BigInt(pagePoolRow.dailyDistributionBps)) / BigInt(10000)
+    : BigInt(0);
+
   const canonicalHost = domain?.hostname ?? pool?.topicKey ?? apex;
+  const threadUrl = domain
+    ? `https://www.commentprotocol.com/thread/${encodeURIComponent(domain.hostname)}`
+    : null;
 
   return withV1Cors(
     NextResponse.json({
       hostname: canonicalHost,
       apex,
       exists: Boolean(domain),
-      threadUrl: domain
-        ? `https://www.commentprotocol.com/thread/${encodeURIComponent(domain.hostname)}`
+      threadUrl,
+      domainPoolUrl: threadUrl
+        ? `${threadUrl}?donate=1`
+        : `https://www.commentprotocol.com/pools?scope=domain&domain=${encodeURIComponent(canonicalHost)}&donate=1`,
+      pagePoolUrl: canonicalPageUrl
+        ? `https://www.commentprotocol.com/pools?scope=page&url=${encodeURIComponent(canonicalPageUrl)}&donate=1`
         : null,
       domainCommentCount: domain
         ? Math.max(domain.pool?.commentCount ?? 0, domainComments.length)
@@ -69,6 +104,19 @@ export async function GET(
               dailyDistributionBps: pool.dailyDistributionBps,
               topN: pool.topN,
               solanaSplitterPda: pool.solanaSplitterPda,
+            }
+          : null,
+      pagePool:
+        pagePoolRow && pageTotalBalance > BigInt(0)
+          ? {
+              id: pagePoolRow.id,
+              topicKey: pagePoolRow.topicKey,
+              label: pagePoolRow.label,
+              totalBalanceMicroUsdc: pageTotalBalance.toString(),
+              dailyPayoutMicroUsdc: pageDailyPayout.toString(),
+              dailyDistributionBps: pagePoolRow.dailyDistributionBps,
+              topN: pagePoolRow.topN,
+              solanaSplitterPda: pagePoolRow.solanaSplitterPda,
             }
           : null,
       domainComments,

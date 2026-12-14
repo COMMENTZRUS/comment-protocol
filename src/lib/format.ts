@@ -153,6 +153,8 @@ export function topicHref(
         ? `/txs?chain=${encodeURIComponent(chainId)}&hash=${encodeURIComponent(hash)}`
         : "/txs";
     }
+    case "topic":
+      return `/pools?topicType=topic&topicKey=${encodeURIComponent(topicKey)}`;
     default:
       return fallback;
   }

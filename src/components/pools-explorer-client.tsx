@@ -1,11 +1,24 @@
 "use client";
 
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import { useAppAuth } from "@/components/app-auth-context";
 import { PrizePoolPanel } from "@/components/prize-pool-panel";
 import { formatMicroUsdc, topicHref } from "@/lib/format";
 import type { PrizePoolTopicType } from "@/lib/prize-pools/config";
+
+export type InitialActivePool = {
+  topicType: PrizePoolTopicType;
+  topicKey: string;
+  label: string;
+  scope?: "page" | "domain";
+  pageUrl?: string;
+  domainHost?: string;
+  defaultOpenDonate?: boolean;
+};
+
+type LauncherType = PrizePoolTopicType | "page";
 
 type PoolRow = {
   id: string;
@@ -53,24 +66,27 @@ const TOPIC_FILTERS: Array<{ key: "" | PrizePoolTopicType; label: string }> = [
   { key: "podcast", label: "📻 Podcasts" },
   { key: "star", label: "✨ Stars" },
   { key: "tx", label: "💸 Txs" },
-  { key: "topic", label: "💬 Topics" },
+  { key: "topic", label: "📄 Pages & Topics" },
 ];
 
-export function PoolsExplorerClient() {
+export function PoolsExplorerClient({
+  initialPool = null,
+}: {
+  initialPool?: InitialActivePool | null;
+}) {
+  const router = useRouter();
   const { authenticated, login, getAccessToken } = useAppAuth();
   const [filterType, setFilterType] = useState<"" | PrizePoolTopicType>("");
   const [data, setData] = useState<PoolsApiResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
 
-  // Quick-launch any domain or topic pool
-  const [launchType, setLaunchType] = useState<PrizePoolTopicType>("domain");
-  const [launchKey, setLaunchKey] = useState("");
-  const [activePool, setActivePool] = useState<{
-    topicType: PrizePoolTopicType;
-    topicKey: string;
-    label: string;
-  } | null>(null);
+  // Quick-launch any page URL, domain, or topic pool
+  const [launchType, setLaunchType] = useState<LauncherType>(
+    initialPool?.scope === "page" ? "page" : initialPool?.topicType ?? "domain"
+  );
+  const [launchKey, setLaunchKey] = useState(initialPool?.label ?? "");
+  const [activePool, setActivePool] = useState<InitialActivePool | null>(initialPool);
 
   const loadPools = useCallback(async () => {
     setLoading(true);
@@ -185,10 +201,10 @@ export function PoolsExplorerClient() {
         </div>
       </div>
 
-      {/* Fund Any Domain or Topic Launcher */}
+      {/* Fund Any Page, Domain, or Topic Launcher */}
       <div className="card">
         <p className="mb-2 text-xs font-black uppercase tracking-wider text-zinc-700">
-          Open or Fund Any Domain / Topic Pool
+          Open or Fund Any Page / Domain / Topic Pool
         </p>
         <form
           className="flex flex-wrap items-center gap-2"
@@ -196,15 +212,30 @@ export function PoolsExplorerClient() {
             e.preventDefault();
             const k = launchKey.trim();
             if (!k) return;
-            setActivePool({ topicType: launchType, topicKey: k, label: k });
+            if (launchType === "page") {
+              const withProto = /^https?:\/\//i.test(k) ? k : `https://${k}`;
+              router.push(`/pools?scope=page&url=${encodeURIComponent(withProto)}&donate=1`);
+              return;
+            }
+            if (launchType === "domain") {
+              router.push(`/pools?scope=domain&domain=${encodeURIComponent(k)}&donate=1`);
+              return;
+            }
+            setActivePool({
+              topicType: launchType,
+              topicKey: k,
+              label: k,
+              defaultOpenDonate: true,
+            });
           }}
         >
           <select
             value={launchType}
-            onChange={(e) => setLaunchType(e.target.value as PrizePoolTopicType)}
+            onChange={(e) => setLaunchType(e.target.value as LauncherType)}
             className="rounded border-2 border-zinc-900 bg-white px-2.5 py-1.5 text-xs font-bold text-zinc-900"
           >
-            <option value="domain">Domain (e.g. x.com)</option>
+            <option value="domain">Domain (entire site, e.g. x.com)</option>
+            <option value="page">Page URL (exact webpage)</option>
             <option value="topic">Custom Discussion Topic</option>
             <option value="market">Market Ticker</option>
             <option value="star">Star OID</option>
@@ -218,9 +249,11 @@ export function PoolsExplorerClient() {
             value={launchKey}
             onChange={(e) => setLaunchKey(e.target.value)}
             placeholder={
-              launchType === "domain"
-                ? "Enter any hostname (e.g. x.com, github.com, cnn.com)"
-                : "Enter topic key or ID…"
+              launchType === "page"
+                ? "Enter exact page URL (e.g. https://example.com/post/123)"
+                : launchType === "domain"
+                  ? "Enter any hostname (e.g. x.com, github.com, cnn.com)"
+                  : "Enter topic key or ID…"
             }
             className="min-w-[240px] flex-1 rounded border-2 border-zinc-900 bg-white px-3 py-1.5 text-xs text-zinc-900"
           />
@@ -233,12 +266,51 @@ export function PoolsExplorerClient() {
         </form>
 
         {activePool && (
-          <div className="mt-3">
+          <div className="mt-3 space-y-2">
+            {(activePool.scope === "page" || activePool.scope === "domain") && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded border-2 border-zinc-900 bg-emerald-50 px-3 py-2 text-xs">
+                <div className="min-w-0">
+                  <span className="font-black uppercase tracking-wider text-emerald-900">
+                    {activePool.scope === "page"
+                      ? "📄 Page Prize Pool (this exact URL)"
+                      : "🌐 Domain Prize Pool (entire domain)"}
+                  </span>
+                  <p className="truncate font-mono text-[11px] text-zinc-700" title={activePool.label}>
+                    {activePool.label}
+                  </p>
+                </div>
+                {activePool.pageUrl && activePool.domainHost && (
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <Link
+                      href={`/pools?scope=page&url=${encodeURIComponent(activePool.pageUrl)}&donate=1`}
+                      className={`rounded border px-2.5 py-1 text-[11px] font-bold ${
+                        activePool.scope === "page"
+                          ? "border-zinc-900 bg-zinc-900 text-white"
+                          : "border-zinc-400 bg-white text-zinc-800 hover:border-zinc-900"
+                      }`}
+                    >
+                      1. This Page
+                    </Link>
+                    <Link
+                      href={`/pools?scope=domain&domain=${encodeURIComponent(activePool.domainHost)}&url=${encodeURIComponent(activePool.pageUrl)}&donate=1`}
+                      className={`rounded border px-2.5 py-1 text-[11px] font-bold ${
+                        activePool.scope === "domain"
+                          ? "border-zinc-900 bg-zinc-900 text-white"
+                          : "border-zinc-400 bg-white text-zinc-800 hover:border-zinc-900"
+                      }`}
+                    >
+                      2. This Domain
+                    </Link>
+                  </div>
+                )}
+              </div>
+            )}
             <PrizePoolPanel
               key={`${activePool.topicType}:${activePool.topicKey}`}
               topicType={activePool.topicType}
               topicKey={activePool.topicKey}
               label={activePool.label}
+              defaultOpenDonate={activePool.defaultOpenDonate}
             />
           </div>
         )}
