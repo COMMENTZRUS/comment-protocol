@@ -22,6 +22,10 @@ export default function Home() {
         <DomainTable />
       </section>
       <div className="home-bottom-privacy-wrap">
+        <Link href="/faq" className="site-header-privacy-bottom">
+          faq
+        </Link>
+        {" · "}
         <Link href="/whitepaper" className="site-header-privacy-bottom">
           whitepaper
         </Link>

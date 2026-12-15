@@ -14,7 +14,8 @@ export function NavPills({
     | "memes"
     | "hall"
     | "sponsors"
-    | "developers";
+    | "developers"
+    | "faq";
 }) {
   const tab = (key: typeof active, href: string, icon: string, label: string) => {
     const on = active === key;
@@ -34,6 +35,7 @@ export function NavPills({
       {tab("pools", "/pools", "💰", "PRIZE POOLS")}
       {tab("sponsors", "/sponsors", "🏷️", "SPONSORS")}
       {tab("developers", "/developers", "🛠️", "DEVELOPERS")}
+      {tab("faq", "/faq", "❓", "FAQ")}
       <a
         href="https://topnews.network"
         className="nav-pill"
