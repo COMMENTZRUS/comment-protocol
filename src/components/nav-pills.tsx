@@ -35,7 +35,6 @@ export function NavPills({
       {tab("pools", "/pools", "💰", "PRIZE POOLS")}
       {tab("sponsors", "/sponsors", "🏷️", "SPONSORS")}
       {tab("developers", "/developers", "🛠️", "DEVELOPERS")}
-      {tab("faq", "/faq", "❓", "FAQ")}
       <a
         href="https://topnews.network"
         className="nav-pill"
@@ -59,6 +58,7 @@ export function NavPills({
       >
         <span aria-hidden>🪙</span> THE OG COLLECTION
       </a>
+      {tab("faq", "/faq", "❓", "FAQ")}
     </nav>
   );
 }
