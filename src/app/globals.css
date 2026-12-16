@@ -738,13 +738,10 @@ body:has(.cp-embed-root) {
 }
 
 .meme-first-header-image {
-  position: absolute;
-  top: 0.35rem;
-  left: 50%;
-  transform: translateX(-50%);
-  width: min(78%, 430px);
+  display: block;
+  margin: 0 auto 0.65rem;
+  width: min(78%, 380px);
   height: auto;
-  z-index: 2;
   pointer-events: none;
 }
 
