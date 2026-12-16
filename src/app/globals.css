@@ -47,6 +47,7 @@ html {
 @media (min-width: 769px) {
   html:not(:has(.cp-embed-root)) {
     font-size: 12px;
+    scrollbar-gutter: stable both-edges;
   }
 }
 
@@ -82,7 +83,7 @@ body:has(.cp-embed-root) {
   align-items: flex-start;
   justify-content: center;
   overflow-x: clip;
-  padding: clamp(0.75rem, 2.2vw, 1.65rem) clamp(0.75rem, 5vw, 4rem);
+  padding: clamp(0.75rem, 2vw, 1.5rem) clamp(1rem, 8.5vw, 8.5rem);
 }
 
 .bg {
@@ -106,18 +107,23 @@ body:has(.cp-embed-root) {
   display: flex;
   width: 100%;
   min-width: 0;
-  max-width: 52rem;
+  max-width: 50rem;
   flex-direction: column;
   gap: 0.9rem;
   margin-top: clamp(0.35rem, 1.5vw, 1rem);
-  margin-inline: auto;
+  margin-left: auto;
+  margin-right: auto;
 }
 
 .content--wide {
-  max-width: 78rem;
+  max-width: 66rem;
 }
 
 @media (max-width: 640px) {
+  .page {
+    padding: 0.75rem 1rem;
+  }
+
   .content {
     align-items: stretch;
     margin-top: 0.25rem;
