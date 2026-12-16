@@ -31,34 +31,40 @@ export function NavPills({
 
   return (
     <nav className="nav-pills" aria-label="Sections">
-      {tab("domains", "/", "🌐", "WEBSITES")}
-      {tab("pools", "/pools", "💰", "PRIZE POOLS")}
-      {tab("sponsors", "/sponsors", "🏷️", "SPONSORS")}
-      {tab("developers", "/developers", "🛠️", "DEVELOPERS")}
-      <a
-        href="https://topnews.network"
-        className="nav-pill"
-        target="_blank"
-        rel="noopener noreferrer"
-      >
-        <span aria-hidden>📺</span> NEWS
-      </a>
-      {tab("memes", "/memes", "🤣", "MEMES")}
-      {tab("locations", "/locations", "📍", "PLACES")}
-      {tab("markets", "/markets", "📈", "MARKETS")}
-      {tab("podcasts", "/podcasts", "📻", "PODCASTS")}
-      {tab("stars", "/stars", "✨", "STARS")}
-      {tab("txs", "/txs", "💸", "TXS")}
-      {tab("hall", "/hall-of-fame", "🏆", "HALL OF FAME")}
-      <a
-        href="https://opensea.io/collection/original-sixty-nine"
-        className="nav-pill"
-        target="_blank"
-        rel="noopener noreferrer"
-      >
-        <span aria-hidden>🪙</span> THE OG COLLECTION
-      </a>
-      {tab("faq", "/faq", "❓", "FAQ")}
+      <div className="nav-pills-row">
+        {tab("domains", "/", "🌐", "WEBSITES")}
+        {tab("pools", "/pools", "💰", "PRIZE POOLS")}
+        {tab("sponsors", "/sponsors", "🏷️", "SPONSORS")}
+        {tab("developers", "/developers", "🛠️", "DEVELOPERS")}
+        <a
+          href="https://topnews.network"
+          className="nav-pill"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          <span aria-hidden>📺</span> NEWS
+        </a>
+      </div>
+      <div className="nav-pills-row">
+        {tab("memes", "/memes", "🤣", "MEMES")}
+        {tab("locations", "/locations", "📍", "PLACES")}
+        {tab("markets", "/markets", "📈", "MARKETS")}
+        {tab("podcasts", "/podcasts", "📻", "PODCASTS")}
+        {tab("stars", "/stars", "✨", "STARS")}
+      </div>
+      <div className="nav-pills-row">
+        {tab("txs", "/txs", "💸", "TXS")}
+        {tab("hall", "/hall-of-fame", "🏆", "HALL OF FAME")}
+        <a
+          href="https://opensea.io/collection/original-sixty-nine"
+          className="nav-pill"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          <span aria-hidden>🪙</span> THE OG COLLECTION
+        </a>
+        {tab("faq", "/faq", "❓", "FAQ")}
+      </div>
     </nav>
   );
 }

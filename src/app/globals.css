@@ -471,7 +471,7 @@ body:has(.cp-embed-root) {
   text-align: center;
 }
 
-/* Nav tabs — white boxes / black border (mock) */
+/* Nav tabs — white boxes / black border (balanced 5 + 5 + 4 rows on desktop) */
 .nav-pills {
   display: flex;
   flex-wrap: wrap;
@@ -479,6 +479,24 @@ body:has(.cp-embed-root) {
   gap: 0.5rem;
   width: 100%;
   align-self: flex-start;
+}
+
+.nav-pills-row {
+  display: contents;
+}
+
+@media (min-width: 720px) {
+  .nav-pills {
+    flex-direction: column;
+    flex-wrap: nowrap;
+  }
+
+  .nav-pills-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+  }
 }
 
 .nav-pill {
