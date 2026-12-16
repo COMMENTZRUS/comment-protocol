@@ -1,0 +1,261 @@
+import { NextRequest, NextResponse } from "next/server";
+import { Prisma } from "@prisma/client";
+import { prisma } from "@/lib/prisma";
+import { verifyCronBearer, getCronSecrets } from "@/lib/cron-auth";
+import { timingSafeEqual } from "node:crypto";
+import {
+  getDailyWindowForEpochDate,
+  isValidEthAddress,
+  isValidSolanaAddress,
+  normalizeTopicKey,
+} from "@/lib/prize-pools/config";
+import { ensurePrizePool } from "@/lib/prize-pools/service";
+import type { ExternalRankingEntry } from "@/lib/prize-pools/ranking";
+import { HUMANITY_TIER_PRIVY_AUTH } from "@/lib/protocol/reputation";
+
+export const dynamic = "force-dynamic";
+
+const MAX_BOARDS_PER_SYNC = 50;
+const MAX_ENTRIES_PER_BOARD = 50;
+
+function verifyL2SyncBearer(authorization: string | null): boolean {
+  const customSecrets = [
+    process.env.L2_RANKING_SYNC_SECRET?.trim(),
+    process.env.PROTOCOL_ADMIN_SECRET?.trim(),
+    ...getCronSecrets(),
+  ].filter((s): s is string => Boolean(s && s.length >= 16));
+
+  if (customSecrets.length === 0) return false;
+  if (!authorization || !authorization.startsWith("Bearer ")) return false;
+  const presented = Buffer.from(authorization.slice(7).trim(), "utf8");
+  for (const secret of customSecrets) {
+    const expected = Buffer.from(secret, "utf8");
+    if (
+      presented.length === expected.length &&
+      timingSafeEqual(presented, expected)
+    ) {
+      return true;
+    }
+  }
+  return verifyCronBearer(authorization);
+}
+
+type SyncBoardPayload = {
+  topicKey?: unknown;
+  label?: unknown;
+  entries?: unknown;
+};
+
+/**
+ * POST /api/v1/pools/sync-rankings
+ * Authenticated server-to-server bridge allowing L2 apps (e.g. TopNews) to push daily
+ * board contributor rankings (headline posts + upvotes + comments) into Comment Protocol L1's
+ * canonical `PoolExternalRanking` table.
+ *
+ * When Comment Protocol's daily `/api/cron/distribute-pools` runs, every funded L2 board pool
+ * distributes 1%/day via the single canonical Solana `usdc-prize-splitter`, anchors an
+ * Option 3 Daily Tally Receipt (IPFS + Solana Memo v2), and credits users' unified L1 wallets.
+ */
+export async function POST(req: NextRequest) {
+  if (!verifyL2SyncBearer(req.headers.get("authorization"))) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+
+  let body: {
+    appId?: unknown;
+    epochDate?: unknown;
+    boards?: unknown;
+  };
+  try {
+    body = (await req.json()) as typeof body;
+  } catch {
+    return NextResponse.json({ error: "Invalid JSON body." }, { status: 400 });
+  }
+
+  const appId =
+    typeof body.appId === "string" ? body.appId.trim().toLowerCase() : "";
+  const epochDate =
+    typeof body.epochDate === "string" ? body.epochDate.trim() : "";
+
+  if (!appId || !/^[a-z0-9_-]{2,32}$/.test(appId)) {
+    return NextResponse.json({ error: "Invalid appId." }, { status: 400 });
+  }
+  if (!getDailyWindowForEpochDate(epochDate)) {
+    return NextResponse.json(
+      { error: "epochDate must be a valid YYYY-MM-DD date." },
+      { status: 400 }
+    );
+  }
+  if (!Array.isArray(body.boards) || body.boards.length === 0) {
+    return NextResponse.json(
+      { error: "boards must be a non-empty array." },
+      { status: 400 }
+    );
+  }
+
+  const boards = (body.boards as SyncBoardPayload[]).slice(0, MAX_BOARDS_PER_SYNC);
+
+  // Pre-resolve / auto-upsert L1 User accounts for any ranked contributor with a Privy DID
+  // so that even a brand-new L2 headline poster receives L1 prize pool earnings seamlessly.
+  const privyCandidates = new Map<
+    string,
+    { username?: string; walletAddress?: string; ethWalletAddress?: string }
+  >();
+  for (const b of boards) {
+    if (!Array.isArray(b.entries)) continue;
+    for (const raw of b.entries.slice(0, MAX_ENTRIES_PER_BOARD)) {
+      if (!raw || typeof raw !== "object") continue;
+      const e = raw as Record<string, unknown>;
+      const privyDid = typeof e.privyDid === "string" ? e.privyDid.trim() : "";
+      if (!privyDid || !privyDid.startsWith("did:privy:")) continue;
+      const username = typeof e.username === "string" ? e.username.trim() : undefined;
+      const walletAddress =
+        typeof e.walletAddress === "string" && isValidSolanaAddress(e.walletAddress.trim())
+          ? e.walletAddress.trim()
+          : undefined;
+      const ethWalletAddress =
+        typeof e.ethWalletAddress === "string" && isValidEthAddress(e.ethWalletAddress.trim())
+          ? e.ethWalletAddress.trim().toLowerCase()
+          : undefined;
+      if (!privyCandidates.has(privyDid)) {
+        privyCandidates.set(privyDid, { username, walletAddress, ethWalletAddress });
+      }
+    }
+  }
+
+  const userIdByPrivyDid = new Map<string, string>();
+  if (privyCandidates.size > 0) {
+    const existingUsers = await prisma.user.findMany({
+      where: { privyDid: { in: Array.from(privyCandidates.keys()) } },
+      select: { id: true, privyDid: true, username: true, walletAddress: true, ethWalletAddress: true },
+    });
+    const existingByPrivy = new Map(existingUsers.map((u) => [u.privyDid, u]));
+
+    for (const [privyDid, meta] of privyCandidates.entries()) {
+      const existing = existingByPrivy.get(privyDid);
+      if (existing) {
+        userIdByPrivyDid.set(privyDid, existing.id);
+        // Best-effort hydrate missing username / wallet address without clobbering existing values
+        const patch: { username?: string; walletAddress?: string; ethWalletAddress?: string } = {};
+        if (!existing.username && meta.username) patch.username = meta.username;
+        if (!existing.walletAddress && meta.walletAddress) patch.walletAddress = meta.walletAddress;
+        if (!existing.ethWalletAddress && meta.ethWalletAddress) {
+          patch.ethWalletAddress = meta.ethWalletAddress;
+        }
+        if (Object.keys(patch).length > 0) {
+          await prisma.user
+            .update({ where: { id: existing.id }, data: patch })
+            .catch(() => null);
+        }
+        continue;
+      }
+
+      try {
+        const created = await prisma.user.create({
+          data: {
+            privyDid,
+            humanityTier: HUMANITY_TIER_PRIVY_AUTH,
+          },
+          select: { id: true },
+        });
+        userIdByPrivyDid.set(privyDid, created.id);
+        if (meta.username) {
+          await prisma.user
+            .update({ where: { id: created.id }, data: { username: meta.username } })
+            .catch(() => null);
+        }
+        if (meta.walletAddress) {
+          await prisma.user
+            .update({ where: { id: created.id }, data: { walletAddress: meta.walletAddress } })
+            .catch(() => null);
+        }
+        if (meta.ethWalletAddress) {
+          await prisma.user
+            .update({ where: { id: created.id }, data: { ethWalletAddress: meta.ethWalletAddress } })
+            .catch(() => null);
+        }
+      } catch {
+        const raced = await prisma.user
+          .findUnique({ where: { privyDid }, select: { id: true } })
+          .catch(() => null);
+        if (raced) userIdByPrivyDid.set(privyDid, raced.id);
+      }
+    }
+  }
+
+  let syncedBoards = 0;
+  for (const b of boards) {
+    const rawKey = typeof b.topicKey === "string" ? b.topicKey.trim() : "";
+    if (!rawKey || rawKey.length > 160) continue;
+    // Enforce namespace prefix `<appId>:` so L2 apps cannot overwrite each other's boards
+    const prefixedKey = rawKey.toLowerCase().startsWith(`${appId}:`)
+      ? rawKey
+      : `${appId}:${rawKey}`;
+    const topicKey = normalizeTopicKey("board", prefixedKey);
+    const label =
+      typeof b.label === "string" && b.label.trim() ? b.label.trim().slice(0, 120) : undefined;
+
+    const pool = await ensurePrizePool("board", topicKey, label);
+
+    const cleanEntries: ExternalRankingEntry[] = [];
+    if (Array.isArray(b.entries)) {
+      for (const raw of b.entries.slice(0, MAX_ENTRIES_PER_BOARD)) {
+        if (!raw || typeof raw !== "object") continue;
+        const e = raw as Record<string, unknown>;
+        const score = Number(e.score);
+        if (!Number.isFinite(score) || score <= 0) continue;
+        const privyDid =
+          typeof e.privyDid === "string" && e.privyDid.trim() ? e.privyDid.trim() : null;
+        const walletAddress =
+          typeof e.walletAddress === "string" && isValidSolanaAddress(e.walletAddress.trim())
+            ? e.walletAddress.trim()
+            : null;
+        const ethWalletAddress =
+          typeof e.ethWalletAddress === "string" && isValidEthAddress(e.ethWalletAddress.trim())
+            ? e.ethWalletAddress.trim().toLowerCase()
+            : null;
+        const username =
+          typeof e.username === "string" && e.username.trim()
+            ? e.username.trim().slice(0, 80)
+            : null;
+        const resolvedUserId = privyDid ? (userIdByPrivyDid.get(privyDid) ?? null) : null;
+        cleanEntries.push({
+          ...(resolvedUserId ? { userId: resolvedUserId } : {}),
+          ...(privyDid ? { privyDid } : {}),
+          ...(walletAddress ? { walletAddress } : {}),
+          ...(ethWalletAddress ? { ethWalletAddress } : {}),
+          ...(username ? { username } : {}),
+          score: Math.round(score),
+          postCount: Math.max(0, Math.floor(Number(e.postCount) || 0)),
+          commentCount: Math.max(0, Math.floor(Number(e.commentCount) || 0)),
+          ...(typeof e.og69Verified === "boolean" ? { og69Verified: e.og69Verified } : {}),
+          ...(typeof e.reputationUsdc === "number" && Number.isFinite(e.reputationUsdc)
+            ? { reputationUsdc: e.reputationUsdc }
+            : {}),
+        });
+      }
+    }
+
+    await prisma.poolExternalRanking.upsert({
+      where: { poolId_epochDate: { poolId: pool.id, epochDate } },
+      create: {
+        poolId: pool.id,
+        appId,
+        epochDate,
+        entries: cleanEntries as unknown as Prisma.InputJsonValue,
+      },
+      update: {
+        appId,
+        entries: cleanEntries as unknown as Prisma.InputJsonValue,
+      },
+    });
+    syncedBoards += 1;
+  }
+
+  return NextResponse.json({
+    ok: true,
+    appId,
+    epochDate,
+    syncedBoards,
+  });
+}

@@ -6,7 +6,24 @@ import {
 } from "@/lib/hostname";
 import { normalizePageUrl } from "@/lib/page-url";
 import { normalizeUrlTarget } from "@/lib/protocol/target";
-import type { PayoutChain, PrizePoolTopicType } from "./config";
+import {
+  getCurrentDailyWindow,
+  type PayoutChain,
+  type PrizePoolTopicType,
+} from "./config";
+
+export type ExternalRankingEntry = {
+  userId?: string | null;
+  privyDid?: string | null;
+  walletAddress?: string | null;
+  ethWalletAddress?: string | null;
+  username?: string | null;
+  score: number;
+  postCount?: number;
+  commentCount: number;
+  og69Verified?: boolean;
+  reputationUsdc?: number;
+};
 
 export type RankedCommenter = {
   rank: number;
@@ -16,7 +33,10 @@ export type RankedCommenter = {
   ethWalletAddress: string | null;
   preferredPayoutChain: PayoutChain;
   score: number;
+  postCount?: number;
   commentCount: number;
+  og69Verified?: boolean;
+  reputationUsdc?: number;
   shareBps: number; // Out of 10_000 for display
 };
 
@@ -56,9 +76,127 @@ export async function getTopCommentersForPool(
       ethWalletAddress: string | null;
       preferredPayoutChain: PayoutChain;
       score: number;
+      postCount?: number;
       commentCount: number;
+      og69Verified?: boolean;
+      reputationUsdc?: number;
     }
   >();
+
+  // L2 board prize pools (e.g. TopNews boards: topicType="board", topicKey="topnews:<category>")
+  // rank contributors using the authenticated L2 daily ranking snapshot (posts + upvotes + comments)
+  // synced into `PoolExternalRanking`.
+  if (topicType === "board") {
+    const targetEpochDate = window?.since
+      ? getCurrentDailyWindow(new Date(window.since.getTime() + 60_000)).epochDate
+      : getCurrentDailyWindow().epochDate;
+
+    const poolRow = await prisma.prizePool.findUnique({
+      where: { topicType_topicKey: { topicType: "board", topicKey: topicKey.toLowerCase() } },
+      select: { id: true },
+    });
+
+    if (poolRow) {
+      const snapshot = await prisma.poolExternalRanking.findUnique({
+        where: { poolId_epochDate: { poolId: poolRow.id, epochDate: targetEpochDate } },
+        select: { entries: true },
+      });
+
+      const rawEntries = Array.isArray(snapshot?.entries)
+        ? (snapshot.entries as unknown as ExternalRankingEntry[])
+        : [];
+
+      if (rawEntries.length > 0) {
+        const userIds = Array.from(
+          new Set(rawEntries.map((e) => e.userId?.trim()).filter((v): v is string => Boolean(v)))
+        );
+        const privyDids = Array.from(
+          new Set(rawEntries.map((e) => e.privyDid?.trim()).filter((v): v is string => Boolean(v)))
+        );
+        const wallets = Array.from(
+          new Set(rawEntries.map((e) => e.walletAddress?.trim()).filter((v): v is string => Boolean(v)))
+        );
+        const usernames = Array.from(
+          new Set(rawEntries.map((e) => e.username?.trim()).filter((v): v is string => Boolean(v)))
+        );
+
+        const orFilters: Array<Record<string, unknown>> = [];
+        if (userIds.length > 0) orFilters.push({ id: { in: userIds } });
+        if (privyDids.length > 0) orFilters.push({ privyDid: { in: privyDids } });
+        if (wallets.length > 0) orFilters.push({ walletAddress: { in: wallets } });
+        for (const uname of usernames) {
+          orFilters.push({ username: { equals: uname, mode: "insensitive" } });
+        }
+
+        const matchedUsers =
+          orFilters.length > 0
+            ? await prisma.user.findMany({
+                where: { OR: orFilters },
+                select: {
+                  id: true,
+                  privyDid: true,
+                  username: true,
+                  walletAddress: true,
+                  ethWalletAddress: true,
+                  preferredPayoutChain: true,
+                },
+              })
+            : [];
+
+        const byId = new Map(matchedUsers.map((u) => [u.id, u]));
+        const byPrivy = new Map(matchedUsers.map((u) => [u.privyDid, u]));
+        const byWallet = new Map(
+          matchedUsers
+            .filter((u) => Boolean(u.walletAddress))
+            .map((u) => [u.walletAddress as string, u])
+        );
+        const byUsername = new Map(
+          matchedUsers
+            .filter((u) => Boolean(u.username))
+            .map((u) => [(u.username as string).toLowerCase(), u])
+        );
+
+        for (const entry of rawEntries) {
+          const score = Number(entry.score);
+          if (!Number.isFinite(score) || score <= 0) continue;
+
+          const resolvedUser =
+            (entry.userId ? byId.get(entry.userId.trim()) : undefined) ??
+            (entry.privyDid ? byPrivy.get(entry.privyDid.trim()) : undefined) ??
+            (entry.walletAddress ? byWallet.get(entry.walletAddress.trim()) : undefined) ??
+            (entry.username ? byUsername.get(entry.username.trim().toLowerCase()) : undefined);
+
+          if (!resolvedUser) continue;
+
+          const prev = scoresByUser.get(resolvedUser.id);
+          const commentCount = Math.max(0, Math.floor(Number(entry.commentCount) || 0));
+          const postCount = Math.max(0, Math.floor(Number(entry.postCount) || 0));
+          if (prev) {
+            prev.score += score;
+            prev.commentCount += commentCount;
+            prev.postCount = (prev.postCount ?? 0) + postCount;
+          } else {
+            scoresByUser.set(resolvedUser.id, {
+              userId: resolvedUser.id,
+              username: entry.username?.trim() || resolvedUser.username,
+              walletAddress: resolvedUser.walletAddress ?? entry.walletAddress?.trim() ?? null,
+              ethWalletAddress: resolvedUser.ethWalletAddress ?? entry.ethWalletAddress?.trim() ?? null,
+              preferredPayoutChain:
+                resolvedUser.preferredPayoutChain === "ethereum" ? "ethereum" : "solana",
+              score,
+              postCount,
+              commentCount,
+              og69Verified: Boolean(entry.og69Verified),
+              reputationUsdc:
+                typeof entry.reputationUsdc === "number" && Number.isFinite(entry.reputationUsdc)
+                  ? entry.reputationUsdc
+                  : undefined,
+            });
+          }
+        }
+      }
+    }
+  }
 
   let whereClause: Record<string, unknown> | null = null;
   if (topicType === "domain") {
@@ -283,7 +421,10 @@ export async function getTopCommentersForPool(
     ethWalletAddress: entry.ethWalletAddress,
     preferredPayoutChain: entry.preferredPayoutChain,
     score: entry.score,
+    ...(entry.postCount !== undefined ? { postCount: entry.postCount } : {}),
     commentCount: entry.commentCount,
+    ...(entry.og69Verified !== undefined ? { og69Verified: entry.og69Verified } : {}),
+    ...(entry.reputationUsdc !== undefined ? { reputationUsdc: entry.reputationUsdc } : {}),
     shareBps: perSlotBps,
   }));
 }

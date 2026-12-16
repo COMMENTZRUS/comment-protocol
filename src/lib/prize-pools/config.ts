@@ -18,6 +18,7 @@ export {
 
 export const VALID_TOPIC_TYPES = [
   "domain",
+  "board",
   "meme",
   "place",
   "market",
@@ -32,6 +33,18 @@ export type PayoutChain = "solana" | "ethereum";
 
 export const DEFAULT_DAILY_DISTRIBUTION_BPS = 100; // 1.00% per day
 export const DEFAULT_TOP_N = 30;
+/** Standard 96.5% pool / 3.5% protocol fee split for board prize pool contributions. */
+export const PRIZE_POOL_SHARE_BPS = 9650;
+export const PRIZE_POOL_FEE_BPS = 350;
+
+export function splitPrizePoolContribution(totalMicroUsdc: bigint): {
+  poolMicroUsdc: bigint;
+  protocolFeeMicroUsdc: bigint;
+} {
+  const poolMicroUsdc = (totalMicroUsdc * BigInt(PRIZE_POOL_SHARE_BPS)) / BigInt(10_000);
+  const protocolFeeMicroUsdc = totalMicroUsdc - poolMicroUsdc;
+  return { poolMicroUsdc, protocolFeeMicroUsdc };
+}
 
 /** Minimum pool balance ($1.00 USDC) required before daily 1% payouts activate. */
 export const MIN_POOL_DISTRIBUTION_MICRO_USDC = BigInt(1_000_000);
@@ -117,7 +130,7 @@ export function isValidSolanaAddress(addr: string): boolean {
 
 export function normalizeTopicKey(topicType: PrizePoolTopicType, rawKey: string): string {
   const trimmed = rawKey.trim();
-  if (topicType === "domain") return trimmed.toLowerCase();
+  if (topicType === "domain" || topicType === "board") return trimmed.toLowerCase();
   return trimmed;
 }
 
@@ -132,6 +145,7 @@ export function deriveSolanaPoolAddresses(topicType: string, topicKey: string): 
   splitterPda: string | null;
   reserveAuthorityPda: string | null;
   reserveUsdcAta: string;
+  splitterUsdcAta: string | null;
 } {
   const programIdStr = getSolanaSplitterProgramId();
   const usdcMint = new PublicKey(SOLANA_USDC_MINT);
@@ -143,6 +157,7 @@ export function deriveSolanaPoolAddresses(topicType: string, topicKey: string): 
       splitterPda: null,
       reserveAuthorityPda: treasury.toBase58(),
       reserveUsdcAta: treasuryAta.toBase58(),
+      splitterUsdcAta: null,
     };
   }
 
@@ -157,11 +172,13 @@ export function deriveSolanaPoolAddresses(topicType: string, topicKey: string): 
     programId
   );
   const reserveUsdcAta = getAssociatedTokenAddressSync(usdcMint, reserveAuthorityPda, true);
+  const splitterUsdcAta = getAssociatedTokenAddressSync(usdcMint, splitterPda, true);
 
   return {
     splitterPda: splitterPda.toBase58(),
     reserveAuthorityPda: reserveAuthorityPda.toBase58(),
     reserveUsdcAta: reserveUsdcAta.toBase58(),
+    splitterUsdcAta: splitterUsdcAta.toBase58(),
   };
 }
 

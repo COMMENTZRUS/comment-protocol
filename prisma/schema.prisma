@@ -577,11 +577,11 @@ model ProtocolIpfsBlob {
   @@index([cidHash])
 }
 
-/// Unified multi-chain USDC prize pool for any domain name or discussion topic.
+/// Unified multi-chain USDC prize pool for any domain name, L2 board, or discussion topic.
 /// Distributes dailyDistributionBps (default 100 = 1% / day) to the Top 30 commenters.
 model PrizePool {
   id                        String                  @id @default(cuid())
-  /// "domain" | "meme" | "place" | "market" | "podcast" | "star" | "tx" | "topic"
+  /// "domain" | "board" | "meme" | "place" | "market" | "podcast" | "star" | "tx" | "topic"
   topicType                 String
   topicKey                  String
   label                     String                  @default("")
@@ -601,9 +601,28 @@ model PrizePool {
   donations                 PrizePoolDonation[]
   distributions             PrizePoolDistribution[]
   earnings                  PrizePoolEarning[]
+  externalRankings          PoolExternalRanking[]
 
   @@unique([topicType, topicKey])
   @@index([topicType])
+}
+
+/// Authenticated L2 daily contributor ranking snapshot (e.g. TopNews board headlines + upvotes + comments)
+/// used by Comment Protocol L1's canonical daily distribution & Daily Tally Receipt pipeline.
+model PoolExternalRanking {
+  id        String    @id @default(cuid())
+  poolId    String
+  pool      PrizePool @relation(fields: [poolId], references: [id], onDelete: Cascade)
+  appId     String
+  /// Daily epoch key (YYYY-MM-DD, 08:00 UTC cutoff matching 3:00 AM EST / Midnight PST).
+  epochDate String
+  /// Ranked contributor entries synced by the L2 app backend.
+  entries   Json
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  @@unique([poolId, epochDate])
+  @@index([appId, epochDate])
 }
 
 /// Verified USDC deposit (Solana SPL or Ethereum ERC-20) funding a prize pool.

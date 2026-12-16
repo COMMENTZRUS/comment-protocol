@@ -1195,3 +1195,123 @@ export async function claimUserRewards(params: {
     throw err;
   }
 }
+
+/**
+ * Collects all non-splitter accrued USDC rewards into the user's withdrawable
+ * `commentEarningsMicroUsdc` wallet bucket (zero gas; user withdraws whenever >= $1 SOL / $10 ETH).
+ * Excludes earnings already dripped into an on-chain Solana Multi-Splitter PDA vault so
+ * those remain claimable trustlessly via `withdraw_usdc` with zero double-claim risk.
+ */
+export async function collectUserRewardsToWallet(params: {
+  userId: string;
+  poolId?: string;
+}): Promise<{
+  collectedMicroUsdc: bigint;
+  earningCount: number;
+  commentEarningsMicroUsdc: bigint;
+}> {
+  return prisma.$transaction(async (tx) => {
+    const rows = await tx.prizePoolEarning.findMany({
+      where: {
+        userId: params.userId,
+        status: "accrued",
+        ...(params.poolId ? { poolId: params.poolId } : {}),
+        NOT: {
+          AND: [
+            { distribution: { solanaTxSig: { not: null } } },
+            { pool: { solanaSplitterPda: { not: null } } },
+            { user: { walletAddress: { not: null } } },
+          ],
+        },
+      },
+      select: { id: true, amountMicroUsdc: true },
+    });
+
+    if (rows.length === 0) {
+      throw new Error("No accrued off-chain USDC rewards available to collect yet.");
+    }
+
+    const total = rows.reduce((sum, r) => sum + r.amountMicroUsdc, BigInt(0));
+    if (total <= BigInt(0)) {
+      throw new Error("No accrued off-chain USDC rewards available to collect yet.");
+    }
+
+    const ids = rows.map((r) => r.id);
+    const updated = await tx.prizePoolEarning.updateMany({
+      where: { id: { in: ids }, status: "accrued" },
+      data: {
+        status: "claimed",
+        claimedAt: new Date(),
+      },
+    });
+    if (updated.count !== ids.length) {
+      throw new Error("Rewards already collected — please refresh.");
+    }
+
+    const nextUser = await tx.user.update({
+      where: { id: params.userId },
+      data: { commentEarningsMicroUsdc: { increment: total } },
+      select: { commentEarningsMicroUsdc: true },
+    });
+
+    await tx.userWalletLedger.create({
+      data: {
+        userId: params.userId,
+        wallet: "comment_earnings",
+        kind: "prize_pool_claim",
+        amountMicroUsdc: total,
+        note: `Collected ${ids.length} daily prize pool ${ids.length === 1 ? "reward" : "rewards"} into Comment Earnings`,
+      },
+    });
+
+    return {
+      collectedMicroUsdc: total,
+      earningCount: ids.length,
+      commentEarningsMicroUsdc: nextUser.commentEarningsMicroUsdc,
+    };
+  });
+}
+
+/**
+ * Best-effort forwards newly donated Solana USDC into a pool's on-chain Multi-Splitter
+ * `reserve_vault` PDA so daily `drip_daily` payouts are 100% trustless on-chain.
+ */
+export async function forwardSolanaPoolContributionToVault(params: {
+  topicType: PrizePoolTopicType;
+  topicKey: string;
+  amountMicroUsdc: bigint;
+}): Promise<{ txSig: string; splitterPda: string; reserveVaultAta: string } | null> {
+  if (params.amountMicroUsdc <= BigInt(0)) return null;
+  try {
+    const forwarded = await depositUsdcToSolanaMultiSplitterPool({
+      topicType: params.topicType,
+      topicKey: params.topicKey,
+      dailyBps: DEFAULT_DAILY_DISTRIBUTION_BPS,
+      amountMicroUsdc: params.amountMicroUsdc,
+      operator: loadSolanaOperatorKeypair(),
+    });
+    if (forwarded) {
+      await prisma.prizePool.updateMany({
+        where: {
+          topicType: params.topicType,
+          topicKey: normalizeTopicKey(params.topicType, params.topicKey),
+        },
+        data: {
+          solanaSplitterPda: forwarded.splitterPda,
+          solanaReserveAddress: forwarded.reserveAuthorityPda,
+        },
+      });
+      return {
+        txSig: forwarded.txSig,
+        splitterPda: forwarded.splitterPda,
+        reserveVaultAta: forwarded.reserveVaultAta,
+      };
+    }
+  } catch (err) {
+    console.error(
+      `[prize-pools] on-chain vault forward failed for ${params.topicType}:${params.topicKey}:`,
+      err
+    );
+  }
+  return null;
+}

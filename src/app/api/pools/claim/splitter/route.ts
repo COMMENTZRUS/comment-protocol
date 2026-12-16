@@ -13,29 +13,38 @@ import {
 } from "@/lib/prize-pools/config";
 import { buildSolanaSplitterWithdrawTx } from "@/lib/prize-pools/multisplitter-sync";
 import { DuplicateDepositTxError, lockDepositTxHash } from "@/lib/prize-pools/service";
+import { v1CorsHeaders, v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
 
 export const dynamic = "force-dynamic";
 
 const MAX_SPLITTER_PDAS = 25;
 
+export async function OPTIONS(req: NextRequest) {
+  return v1CorsPreflight(req);
+}
+
 /**
  * GET /api/pools/claim/splitter?wallet=<solanaAddress>
  * Builds an unsigned trustless `withdraw_usdc(0)` Solana transaction pulling accrued USDC
- * directly from all on-chain domain `splitter_vault` PDAs for the signed-in commenter.
+ * directly from all on-chain domain/board `splitter_vault` PDAs for the signed-in commenter.
  */
 export async function GET(req: NextRequest) {
+  const origin = req.headers.get("origin");
   const user = await getAuthedDbUser(req.headers.get("authorization"));
   if (!user) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    return withV1Cors(NextResponse.json({ error: "Unauthorized" }, { status: 401 }), origin);
   }
 
   const programId = getSolanaSplitterProgramId();
   if (!programId) {
-    return NextResponse.json({
-      enabled: false,
-      serializedTxBase64: null,
-      claimablePools: [],
-    });
+    return withV1Cors(
+      NextResponse.json({
+        enabled: false,
+        serializedTxBase64: null,
+        claimablePools: [],
+      }),
+      origin
+    );
   }
 
   const wallet = (
@@ -44,9 +53,12 @@ export async function GET(req: NextRequest) {
     ""
   ).trim();
   if (!isValidSolanaAddress(wallet)) {
-    return NextResponse.json(
-      { error: "Connect a Solana wallet to claim from on-chain splitter vaults." },
-      { status: 400 }
+    return withV1Cors(
+      NextResponse.json(
+        { error: "Connect a Solana wallet to claim from on-chain splitter vaults." },
+        { status: 400 }
+      ),
+      origin
     );
   }
 
@@ -71,11 +83,14 @@ export async function GET(req: NextRequest) {
   }
 
   if (uniquePools.size === 0) {
-    return NextResponse.json({
-      enabled: true,
-      serializedTxBase64: null,
-      claimablePools: [],
-    });
+    return withV1Cors(
+      NextResponse.json({
+        enabled: true,
+        serializedTxBase64: null,
+        claimablePools: [],
+      }),
+      origin
+    );
   }
 
   const built = await buildSolanaSplitterWithdrawTx({
@@ -83,12 +98,15 @@ export async function GET(req: NextRequest) {
     pools: Array.from(uniquePools.values()),
   });
 
-  return NextResponse.json({
-    enabled: true,
-    programId,
-    serializedTxBase64: built?.serializedTxBase64 ?? null,
-    claimablePools: built?.claimablePools ?? [],
-  });
+  return withV1Cors(
+    NextResponse.json({
+      enabled: true,
+      programId,
+      serializedTxBase64: built?.serializedTxBase64 ?? null,
+      claimablePools: built?.claimablePools ?? [],
+    }),
+    origin
+  );
 }
 
 /**
@@ -97,22 +115,24 @@ export async function GET(req: NextRequest) {
  * on-chain splitter `PrizePoolEarning` rows as `claimed` + logs a `UserWalletLedger` entry.
  */
 export async function POST(req: NextRequest) {
+  const origin = req.headers.get("origin");
+  const corsHeaders = v1CorsHeaders(origin);
+  const respond = (payload: unknown, status = 200) =>
+    withV1Cors(NextResponse.json(payload, { status }), origin);
+
   const rl = await checkRateLimit(`pool-claim-splitter:${getClientIp(req)}`, 20, 60);
   if (!rl.allowed) {
-    return rateLimitResponse(rl.retryAfterSeconds);
+    return rateLimitResponse(rl.retryAfterSeconds, corsHeaders);
   }
 
   const user = await getAuthedDbUser(req.headers.get("authorization"));
   if (!user) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    return respond({ error: "Unauthorized" }, 401);
   }
 
   const programId = getSolanaSplitterProgramId();
   if (!programId) {
-    return NextResponse.json(
-      { error: "Solana Multi-Splitter program is not configured." },
-      { status: 503 }
-    );
+    return respond({ error: "Solana Multi-Splitter program is not configured." }, 503);
   }
 
   const body = (await req.json().catch(() => null)) as {
@@ -136,11 +156,11 @@ export async function POST(req: NextRequest) {
     rawPdas.length === 0 ||
     rawPdas.length > MAX_SPLITTER_PDAS
   ) {
-    return NextResponse.json(
+    return respond(
       {
         error: `Expected { txSignature, walletAddress, splitterPdas[1..${MAX_SPLITTER_PDAS}] }.`,
       },
-      { status: 400 }
+      400
     );
   }
 
@@ -148,11 +168,11 @@ export async function POST(req: NextRequest) {
   const seenPdas = new Set<string>();
   for (const item of rawPdas) {
     if (typeof item !== "string") {
-      return NextResponse.json({ error: "Invalid splitter PDA in list." }, { status: 400 });
+      return respond({ error: "Invalid splitter PDA in list." }, 400);
     }
     const clean = item.trim();
     if (!isValidSolanaAddress(clean)) {
-      return NextResponse.json({ error: "Invalid splitter PDA in list." }, { status: 400 });
+      return respond({ error: "Invalid splitter PDA in list." }, 400);
     }
     if (!seenPdas.has(clean)) {
       seenPdas.add(clean);
@@ -164,10 +184,7 @@ export async function POST(req: NextRequest) {
     user.walletAddress === wallet ||
     (await verifyPrivyUserOwnsSolanaWallet(user.privyDid, wallet));
   if (!ownsWallet) {
-    return NextResponse.json(
-      { error: "Wallet address is not linked to your account." },
-      { status: 403 }
-    );
+    return respond({ error: "Wallet address is not linked to your account." }, 403);
   }
 
   // Reject already-recorded signatures before hitting RPC
@@ -176,9 +193,9 @@ export async function POST(req: NextRequest) {
     prisma.prizePoolEarning.findFirst({ where: { claimTxHash: txSig }, select: { id: true } }),
   ]);
   if (existingLedger || existingEarning) {
-    return NextResponse.json(
+    return respond(
       { error: "This withdraw transaction signature has already been recorded." },
-      { status: 409 }
+      409
     );
   }
 
@@ -188,9 +205,9 @@ export async function POST(req: NextRequest) {
     maxSupportedTransactionVersion: 0,
   });
   if (!tx || tx.meta?.err != null) {
-    return NextResponse.json(
+    return respond(
       { error: "Solana withdraw transaction not confirmed or failed on-chain." },
-      { status: 400 }
+      400
     );
   }
 
@@ -206,9 +223,9 @@ export async function POST(req: NextRequest) {
     if (pk) signerKeys.add(pk.toBase58());
   }
   if (!signerKeys.has(wallet)) {
-    return NextResponse.json(
+    return respond(
       { error: "Solana withdraw transaction was not signed by the specified wallet." },
-      { status: 400 }
+      400
     );
   }
 
@@ -233,12 +250,12 @@ export async function POST(req: NextRequest) {
 
   const verifiedPdas = uniquePdas.filter((p) => invokedPdas.has(p));
   if (!invokedSplitterProgram || verifiedPdas.length === 0) {
-    return NextResponse.json(
+    return respond(
       {
         error:
           "Solana transaction did not invoke the Multi-Splitter program for your wallet and requested vault(s).",
       },
-      { status: 400 }
+      400
     );
   }
 
@@ -295,7 +312,7 @@ export async function POST(req: NextRequest) {
             chain: "solana",
             txHash: txSig,
             note: `Withdrew from on-chain Solana Multi-Splitter vaults (${verifiedPdas.length} ${
-              verifiedPdas.length === 1 ? "domain" : "domains"
+              verifiedPdas.length === 1 ? "pool" : "pools"
             })`,
           },
         });
@@ -304,7 +321,7 @@ export async function POST(req: NextRequest) {
       return { claimedCount: rows.length, total: sum };
     });
 
-    return NextResponse.json({
+    return respond({
       ok: true,
       txSignature: txSig,
       claimedCount,
@@ -315,15 +332,12 @@ export async function POST(req: NextRequest) {
       err instanceof DuplicateDepositTxError ||
       (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002")
     ) {
-      return NextResponse.json(
+      return respond(
         { error: "This withdraw transaction signature has already been recorded." },
-        { status: 409 }
+        409
       );
     }
     console.error("[api/pools/claim/splitter] error:", err);
-    return NextResponse.json(
-      { error: "Failed to confirm Solana splitter withdrawal." },
-      { status: 500 }
-    );
+    return respond({ error: "Failed to confirm Solana splitter withdrawal." }, 500);
   }
 }

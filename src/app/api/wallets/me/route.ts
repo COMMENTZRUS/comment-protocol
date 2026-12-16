@@ -4,7 +4,9 @@ import { getAuthedDbUser } from "@/lib/auth-user";
 import {
   ETH_PRIZE_CHAIN_ID,
   ETH_USDC_ADDRESS,
+  getEthFeeAddress,
   getEthPrizeTreasuryAddress,
+  getSolanaFeeAddress,
   getSolanaPrizeTreasuryAddress,
   SOLANA_USDC_MINT,
 } from "@/lib/prize-pools/config";
@@ -152,6 +154,8 @@ export async function GET(req: NextRequest) {
     config: {
       solanaTreasury: getSolanaPrizeTreasuryAddress(),
       ethereumTreasury: getEthPrizeTreasuryAddress(),
+      revenueSolanaTreasury: getSolanaFeeAddress(),
+      revenueEthereumTreasury: getEthFeeAddress(),
       solanaUsdcMint: SOLANA_USDC_MINT,
       ethereumUsdcContract: ETH_USDC_ADDRESS,
       ethChainId: ETH_PRIZE_CHAIN_ID,

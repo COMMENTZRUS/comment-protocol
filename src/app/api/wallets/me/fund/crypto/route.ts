@@ -3,10 +3,13 @@ import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { getAuthedDbUser } from "@/lib/auth-user";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
+import { v1CorsHeaders, v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
 import {
   ETH_PRIZE_CHAIN_ID,
   ETH_USDC_ADDRESS,
+  getEthFeeAddress,
   getEthPrizeTreasuryAddress,
+  getSolanaFeeAddress,
   getSolanaPrizeTreasuryAddress,
   isValidPayoutChain,
   SOLANA_USDC_MINT,
@@ -22,18 +25,29 @@ import {
   verifyUserOwnsDepositWallet,
 } from "@/lib/prize-pools/service";
 
+export const dynamic = "force-dynamic";
+
 const FUNDABLE_WALLETS = new Set(["reputation", "tip_jar"]);
 const EVM_TX_RE = /^0x[0-9a-f]{64}$/;
 
+export async function OPTIONS(req: NextRequest) {
+  return v1CorsPreflight(req);
+}
+
 export async function POST(req: NextRequest) {
+  const origin = req.headers.get("origin");
+  const corsHeaders = v1CorsHeaders(origin);
+  const respond = (payload: unknown, status = 200) =>
+    withV1Cors(NextResponse.json(payload, { status }), origin);
+
   const rl = await checkRateLimit(`wallet-fund-crypto:${getClientIp(req)}`, 15, 60);
   if (!rl.allowed) {
-    return rateLimitResponse(rl.retryAfterSeconds);
+    return rateLimitResponse(rl.retryAfterSeconds, corsHeaders);
   }
 
   const user = await getAuthedDbUser(req.headers.get("authorization"));
   if (!user) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    return respond({ error: "Unauthorized" }, 401);
   }
 
   let body: {
@@ -44,7 +58,7 @@ export async function POST(req: NextRequest) {
   try {
     body = (await req.json()) as typeof body;
   } catch {
-    return NextResponse.json({ error: "Invalid JSON body." }, { status: 400 });
+    return respond({ error: "Invalid JSON body." }, 400);
   }
 
   const wallet = typeof body.wallet === "string" ? body.wallet.trim().toLowerCase() : "";
@@ -52,69 +66,93 @@ export async function POST(req: NextRequest) {
   const rawTxHash = typeof body.txHash === "string" ? body.txHash.trim() : "";
 
   if (!FUNDABLE_WALLETS.has(wallet)) {
-    return NextResponse.json(
-      { error: "wallet must be 'reputation' or 'tip_jar'." },
-      { status: 400 }
-    );
+    return respond({ error: "wallet must be 'reputation' or 'tip_jar'." }, 400);
   }
   if (!isValidPayoutChain(chain)) {
-    return NextResponse.json(
-      { error: "chain must be 'solana' or 'ethereum'." },
-      { status: 400 }
-    );
+    return respond({ error: "chain must be 'solana' or 'ethereum'." }, 400);
   }
 
   const txHash = chain === "ethereum" ? rawTxHash.toLowerCase() : rawTxHash;
   if (!txHash || txHash.length > 140) {
-    return NextResponse.json({ error: "Missing or invalid transaction hash." }, { status: 400 });
+    return respond({ error: "Missing or invalid transaction hash." }, 400);
   }
   if (chain === "ethereum" && !EVM_TX_RE.test(txHash)) {
-    return NextResponse.json(
+    return respond(
       { error: "Ethereum transaction hash must be a 66-character 0x hex hash." },
-      { status: 400 }
+      400
     );
   }
 
   // Prevent replay across all 4 deposit/mint tables before RPC verification
   if (await isDepositTxAlreadyUsed(prisma, txHash)) {
-    return NextResponse.json(
-      { error: "This transaction has already been credited." },
-      { status: 409 }
-    );
+    return respond({ error: "This transaction has already been credited." }, 409);
   }
 
   let verified;
   if (chain === "solana") {
     const solTreasury = getSolanaPrizeTreasuryAddress();
+    const solRevenue = getSolanaFeeAddress();
     if (!solTreasury) {
-      return NextResponse.json(
-        { error: "Solana USDC treasury is not configured yet." },
-        { status: 503 }
-      );
+      return respond({ error: "Solana USDC treasury is not configured yet." }, 503);
     }
-    verified = await verifySolanaUsdcDeposit({
-      txSignature: txHash,
-      expectedRecipientOwner: solTreasury,
-      usdcMint: SOLANA_USDC_MINT,
-    });
+    // Reputation deposits route to the dedicated Revenue Server Wallet (fallback to Reserve wallet)
+    if (wallet === "reputation" && solRevenue && solRevenue !== solTreasury) {
+      const revCheck = await verifySolanaUsdcDeposit({
+        txSignature: txHash,
+        expectedRecipientOwner: solRevenue,
+        usdcMint: SOLANA_USDC_MINT,
+      });
+      verified = revCheck.ok
+        ? revCheck
+        : await verifySolanaUsdcDeposit({
+            txSignature: txHash,
+            expectedRecipientOwner: solTreasury,
+            usdcMint: SOLANA_USDC_MINT,
+          });
+    } else {
+      verified = await verifySolanaUsdcDeposit({
+        txSignature: txHash,
+        expectedRecipientOwner: solTreasury,
+        usdcMint: SOLANA_USDC_MINT,
+      });
+    }
   } else {
     const ethTreasury = getEthPrizeTreasuryAddress();
+    const ethRevenue = getEthFeeAddress();
     if (!ethTreasury) {
-      return NextResponse.json(
-        { error: "Ethereum USDC treasury is not configured yet." },
-        { status: 503 }
-      );
+      return respond({ error: "Ethereum USDC treasury is not configured yet." }, 503);
     }
-    verified = await verifyEthUsdcDeposit({
-      txHash,
-      expectedRecipientAddress: ethTreasury,
-      usdcContract: ETH_USDC_ADDRESS,
-      chainId: ETH_PRIZE_CHAIN_ID,
-    });
+    if (
+      wallet === "reputation" &&
+      ethRevenue &&
+      ethRevenue.toLowerCase() !== ethTreasury.toLowerCase()
+    ) {
+      const revCheck = await verifyEthUsdcDeposit({
+        txHash,
+        expectedRecipientAddress: ethRevenue,
+        usdcContract: ETH_USDC_ADDRESS,
+        chainId: ETH_PRIZE_CHAIN_ID,
+      });
+      verified = revCheck.ok
+        ? revCheck
+        : await verifyEthUsdcDeposit({
+            txHash,
+            expectedRecipientAddress: ethTreasury,
+            usdcContract: ETH_USDC_ADDRESS,
+            chainId: ETH_PRIZE_CHAIN_ID,
+          });
+    } else {
+      verified = await verifyEthUsdcDeposit({
+        txHash,
+        expectedRecipientAddress: ethTreasury,
+        usdcContract: ETH_USDC_ADDRESS,
+        chainId: ETH_PRIZE_CHAIN_ID,
+      });
+    }
   }
 
   if (!verified.ok) {
-    return NextResponse.json({ error: verified.error }, { status: 400 });
+    return respond({ error: verified.error }, 400);
   }
 
   const ownsDonorWallet = await verifyUserOwnsDepositWallet(
@@ -123,21 +161,15 @@ export async function POST(req: NextRequest) {
     verified.donorAddress
   );
   if (!ownsDonorWallet) {
-    return NextResponse.json(
-      {
-        error:
-          "This transaction was sent from a wallet that is not linked to your account.",
-      },
-      { status: 403 }
+    return respond(
+      { error: "This transaction was sent from a wallet that is not linked to your account." },
+      403
     );
   }
 
   const amountMicro = verified.amountMicroUsdc;
   if (amountMicro < BigInt(10000)) {
-    return NextResponse.json(
-      { error: "Minimum deposit is $0.01 USDC." },
-      { status: 400 }
-    );
+    return respond({ error: "Minimum deposit is $0.01 USDC." }, 400);
   }
 
   try {
@@ -175,12 +207,13 @@ export async function POST(req: NextRequest) {
       });
     });
 
-    return NextResponse.json({
+    return respond({
       ok: true,
       wallet,
       chain,
       txHash,
       creditedMicroUsdc: amountMicro.toString(),
+      creditedUsdc: Number(amountMicro) / 1_000_000,
       reputationMicroUsdc: updatedUser.reputationMicroUsdc.toString(),
       tipJarMicroUsdc: updatedUser.tipJarMicroUsdc.toString(),
     });
@@ -189,15 +222,9 @@ export async function POST(req: NextRequest) {
       err instanceof DuplicateDepositTxError ||
       (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002")
     ) {
-      return NextResponse.json(
-        { error: "This transaction has already been credited." },
-        { status: 409 }
-      );
+      return respond({ error: "This transaction has already been credited." }, 409);
     }
     console.error("[api/wallets/me/fund/crypto] error:", err);
-    return NextResponse.json(
-      { error: "Could not record verified USDC deposit." },
-      { status: 500 }
-    );
+    return respond({ error: "Could not record verified USDC deposit." }, 500);
   }
 }
