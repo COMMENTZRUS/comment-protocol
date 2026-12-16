@@ -179,6 +179,9 @@ export function AddDomainForm() {
   // Optional manual tx hash verification drawer
   const [showManualSig, setShowManualSig] = useState(false);
   const [manualSig, setManualSig] = useState("");
+  const [confirmPermanent, setConfirmPermanent] = useState(false);
+
+  const previewHost = normalizeHostnameInput(host);
 
   useEffect(() => {
     const saved = loadPendingMint();
@@ -271,6 +274,7 @@ export function AddDomainForm() {
       savePendingMint(null);
       setPendingMint(null);
       setHost("");
+      setConfirmPermanent(false);
       setManualSig("");
       setShowManualSig(false);
       setStatusMsg(null);
@@ -628,7 +632,10 @@ export function AddDomainForm() {
             Domain / hostname
             <input
               value={host}
-              onChange={(e) => setHost(e.target.value)}
+              onChange={(e) => {
+                setHost(e.target.value);
+                setConfirmPermanent(false);
+              }}
               className="cp-input"
               placeholder="example.com"
             />
@@ -649,7 +656,8 @@ export function AddDomainForm() {
             disabled={
               pending ||
               !ready ||
-              (authenticated && (!host.trim() || !parseMintAmountMicro(amountInput)))
+              (authenticated &&
+                (!previewHost || !parseMintAmountMicro(amountInput) || !confirmPermanent))
             }
             className="cta cta-inline whitespace-nowrap disabled:cursor-not-allowed disabled:opacity-50"
           >
@@ -660,6 +668,36 @@ export function AddDomainForm() {
                 : `mint ($${formatButtonUsdc(amountInput)} ${payChain === "ethereum" ? "USDC-ETH" : "USDC-SOL"})`}
           </button>
         </form>
+
+        {authenticated && previewHost && (
+          <div className="mt-2.5 rounded border border-amber-400 bg-amber-50 px-3 py-2 text-xs text-amber-950">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-bold">
+                🔒 Permanent, permissionless on-chain vault for <code>{previewHost}</code>
+              </span>
+              <a
+                href={`https://${encodeURIComponent(previewHost)}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="font-bold text-blue-700 underline hover:text-blue-900"
+              >
+                Open https://{previewHost} ↗
+              </a>
+            </div>
+            <label className="mt-1.5 flex cursor-pointer items-start gap-2 text-[11px] leading-snug text-amber-900">
+              <input
+                type="checkbox"
+                checked={confirmPermanent}
+                onChange={(e) => setConfirmPermanent(e.target.checked)}
+                className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-zinc-900"
+              />
+              <span>
+                I verified <strong>{previewHost}</strong> is live and active, and understand on-chain
+                prize pool vaults are permanent, non-transferable, and non-refundable once funded.
+              </span>
+            </label>
+          </div>
+        )}
 
         {statusMsg ? (
           <p className="mt-2 text-xs font-semibold text-blue-700">{statusMsg}</p>

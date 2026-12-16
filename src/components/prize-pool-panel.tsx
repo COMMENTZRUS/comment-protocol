@@ -155,6 +155,7 @@ export function PrizePoolPanel({
   const [donateBusy, setDonateBusy] = useState(false);
   const [donateMsg, setDonateMsg] = useState<string | null>(null);
   const [donateErr, setDonateErr] = useState<string | null>(null);
+  const [confirmPermanent, setConfirmPermanent] = useState(false);
 
   const loadPool = useCallback(async () => {
     try {
@@ -614,14 +615,44 @@ export function PrizePoolPanel({
             />
             <button
               type="button"
-              disabled={donateBusy}
+              disabled={donateBusy || !confirmPermanent}
               onClick={handleWalletDonate}
-              className="cursor-pointer border-2 border-zinc-900 bg-emerald-600 px-3 py-1 font-black text-white hover:bg-emerald-700 disabled:opacity-50"
+              className="cursor-pointer border-2 border-zinc-900 bg-emerald-600 px-3 py-1 font-black text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
             >
               {donateBusy
                 ? "Processing…"
                 : `Send $${donateAmount || "0"} ${donateChain === "solana" ? "USDC-SOL" : "USDC-ETH"}`}
             </button>
+          </div>
+
+          <div className="mt-2.5 rounded border border-amber-400 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-950">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-bold">
+                🔒 Permanent, permissionless on-chain vault for <code>{pool.label}</code>
+              </span>
+              {topicType === "domain" && (
+                <a
+                  href={`https://${encodeURIComponent(pool.topicKey)}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="font-bold text-blue-700 underline hover:text-blue-900"
+                >
+                  Verify https://{pool.topicKey} ↗
+                </a>
+              )}
+            </div>
+            <label className="mt-1 flex cursor-pointer items-start gap-2 leading-snug text-amber-900">
+              <input
+                type="checkbox"
+                checked={confirmPermanent}
+                onChange={(e) => setConfirmPermanent(e.target.checked)}
+                className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-zinc-900"
+              />
+              <span>
+                I verified <strong>{pool.label}</strong> is the intended target and understand
+                on-chain prize pool deposits are permanent, non-transferable, and non-refundable.
+              </span>
+            </label>
           </div>
 
           {/* Direct deposit address + manual tx hash verification */}
