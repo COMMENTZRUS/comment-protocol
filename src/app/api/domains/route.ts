@@ -4,7 +4,8 @@ import { prisma } from "@/lib/prisma";
 import { getAuthedDbUser } from "@/lib/auth-user";
 import { parseJsonObject } from "@/lib/api-helpers";
 import { getUniqueMemberCountsByDomain } from "@/lib/domain-members";
-import { normalizeHostnameInput } from "@/lib/hostname";
+import { normalizeHostnameInput, stripWww } from "@/lib/hostname";
+import { getTopNewsBoardPoolsTotalMicroUsdc } from "@/lib/prize-pools/topnews-aggregate";
 import { verifyPrivyUserOwnsSolanaWallet } from "@/lib/privy";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 import {
@@ -85,20 +86,28 @@ export async function GET(req: NextRequest) {
     include: { pool: true },
     take: 200,
   });
-  const memberCounts = await getUniqueMemberCountsByDomain(domains);
+  const [memberCounts, topNewsBoardsMicroUsdc] = await Promise.all([
+    getUniqueMemberCountsByDomain(domains),
+    getTopNewsBoardPoolsTotalMicroUsdc(),
+  ]);
+  const topNewsBoardsCents = Number(topNewsBoardsMicroUsdc / BigInt(10000));
   return NextResponse.json(
-    domains.map((d) => ({
-      id: d.id,
-      hostname: d.hostname,
-      pool: d.pool
-        ? {
-            memberCount: memberCounts.get(d.id) ?? 0,
-            commentCount: d.pool.commentCount,
-            dailyDistributionBps: d.pool.dailyDistributionBps,
-            prizePoolCents: d.pool.prizePoolCents,
-          }
-        : null,
-    }))
+    domains.map((d) => {
+      const extraCents =
+        stripWww(d.hostname) === "topnews.network" ? topNewsBoardsCents : 0;
+      return {
+        id: d.id,
+        hostname: d.hostname,
+        pool: d.pool
+          ? {
+              memberCount: memberCounts.get(d.id) ?? 0,
+              commentCount: d.pool.commentCount,
+              dailyDistributionBps: d.pool.dailyDistributionBps,
+              prizePoolCents: d.pool.prizePoolCents + extraCents,
+            }
+          : null,
+      };
+    })
   );
 }
 

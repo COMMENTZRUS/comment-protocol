@@ -4,6 +4,7 @@ import { prisma } from "@/lib/prisma";
 import { getUniqueMemberCountsByDomain } from "@/lib/domain-members";
 import { formatMicroUsdc, pctFromBps } from "@/lib/format";
 import { extractApexHostFromTarget, stripWww } from "@/lib/hostname";
+import { getTopNewsBoardPoolsTotalMicroUsdc } from "@/lib/prize-pools/topnews-aggregate";
 
 function schemaMissingMessage() {
   return (
@@ -124,7 +125,10 @@ export async function DomainTable() {
     );
   }
 
-  const memberCounts = await getUniqueMemberCountsByDomain(domains);
+  const [memberCounts, topNewsBoardsMicroUsdc] = await Promise.all([
+    getUniqueMemberCountsByDomain(domains),
+    getTopNewsBoardPoolsTotalMicroUsdc(),
+  ]);
 
   const prizeByHost = new Map(
     prizePools.map((pp) => [pp.topicKey.toLowerCase(), pp])
@@ -138,8 +142,12 @@ export async function DomainTable() {
         ? pp.solanaBalanceMicroUsdc + pp.ethBalanceMicroUsdc
         : BigInt(p?.prizePoolCents ?? 0) * BigInt(10000);
       const fallbackMicro = BigInt(p?.prizePoolCents ?? 0) * BigInt(10000);
-      const displayMicroUsdc =
+      const baseMicroUsdc =
         liveMicroUsdc > fallbackMicro ? liveMicroUsdc : fallbackMicro;
+      // Include all 27 TopNews board prize pools in topnews.network's Websites row total
+      const extraBoardMicro =
+        stripWww(d.hostname) === "topnews.network" ? topNewsBoardsMicroUsdc : BigInt(0);
+      const displayMicroUsdc = baseMicroUsdc + extraBoardMicro;
       const dailyBps = pp?.dailyDistributionBps ?? p?.dailyDistributionBps ?? 100;
       const memberCount = memberCounts.get(d.id) ?? 0;
       return {
@@ -148,7 +156,7 @@ export async function DomainTable() {
         commentCount: p?.commentCount ?? 0,
         dailyBps,
         displayMicroUsdc,
-        configured: Boolean(p || pp),
+        configured: Boolean(p || pp || extraBoardMicro > BigInt(0)),
       };
     })
     .sort((a, b) => {
