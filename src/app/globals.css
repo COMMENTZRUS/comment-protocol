@@ -42,6 +42,14 @@ html {
   color: var(--foreground);
 }
 
+/* 75% desktop scale (12px root) so Comic Sans & cards sit cleanly above the fold;
+   mobile stays at 16px for comfortable tap targets, and third-party embeds stay 100%. */
+@media (min-width: 769px) {
+  html:not(:has(.cp-embed-root)) {
+    font-size: 12px;
+  }
+}
+
 body {
   margin: 0;
   min-height: 100vh;
@@ -74,7 +82,7 @@ body:has(.cp-embed-root) {
   align-items: flex-start;
   justify-content: flex-start;
   overflow-x: clip;
-  padding: clamp(0.75rem, 4vw, 2.5rem);
+  padding: clamp(0.75rem, 2.5vw, 1.75rem);
 }
 
 .bg {
@@ -98,19 +106,19 @@ body:has(.cp-embed-root) {
   display: flex;
   width: 100%;
   min-width: 0;
-  max-width: 42rem;
+  max-width: 52rem;
   flex-direction: column;
-  gap: 1rem;
-  margin-top: clamp(0.5rem, 3vw, 2rem);
+  gap: 0.9rem;
+  margin-top: clamp(0.35rem, 1.5vw, 1rem);
 }
 
 .content--wide {
-  max-width: 72rem;
+  max-width: 90rem;
 }
 
 @media (min-width: 641px) {
   .content {
-    margin-left: clamp(0.5rem, 3vw, 2rem);
+    margin-left: clamp(0.5rem, 2vw, 1.5rem);
   }
 }
 
@@ -196,9 +204,9 @@ body:has(.cp-embed-root) {
   margin-top: 0;
   align-self: stretch;
   height: 100%;
-  max-width: 24rem;
-  padding: 0.95rem 1.1rem 0.85rem;
-  min-height: 210px;
+  max-width: 28rem;
+  padding: 0.9rem 1.1rem 0.85rem;
+  min-height: 0;
 }
 
 .how-it-works-close {
@@ -247,8 +255,8 @@ body:has(.cp-embed-root) {
 }
 
 .add-domain-card-compact {
-  padding: 0.95rem 1.25rem 0.95rem;
-  min-height: 210px;
+  padding: 0.9rem 1.2rem 0.9rem;
+  min-height: 0;
   height: 100%;
   flex: 1;
   width: 100%;
