@@ -21,6 +21,7 @@
 contracts/multisplitter/eth/out/
 contracts/multisplitter/eth/cache/
 contracts/zk-tally/target/
+contracts/zk-tally/*/target/
 
 # production
 /build
@@ -39,6 +40,7 @@ yarn-error.log*
 .env
 .env.*
 !.env.example
+!contracts/zk-tally/.env.example
 
 # vercel
 .vercel

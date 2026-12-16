@@ -13,6 +13,11 @@ import {
 } from "@solana/spl-token";
 import { prisma } from "@/lib/prisma";
 import { anchorDailyTallyReceipt } from "@/lib/protocol/committer";
+import {
+  buildPoolTallyWitness,
+  isRisc0ProverConfigured,
+  proveDailyTallyViaRailway,
+} from "@/lib/protocol/risc0-prover";
 import { verifyPrivyUserOwnsSolanaWallet } from "@/lib/privy";
 import { getSolanaRpcUrl } from "@/lib/solana-json-rpc";
 import {
@@ -848,6 +853,42 @@ export async function distributePoolForEpoch(
       }),
     ]);
 
+    // Optional Option 2A: if self-hosted Railway RISC Zero prover (`RISC0_PROVER_URL`) is configured,
+    // generate a real cryptographic RISC Zero receipt (STARK on CPU today, Groth16 later) and attach
+    // its IPFS proof CID directly to the Daily Tally Receipt & Solana Memo v2 anchor.
+    let zkProof: {
+      proofCid: string;
+      imageId: string;
+      proofMode: string;
+      journalHash: string;
+      claimDigest: string;
+    } | null = null;
+    if (isRisc0ProverConfigured()) {
+      try {
+        const witness = await buildPoolTallyWitness({
+          epochDate,
+          topicType: pool.topicType as PrizePoolTopicType,
+          topicKey: pool.topicKey,
+          since: dayWindow.since,
+          until: dayWindow.until,
+        });
+        if (witness) {
+          const proven = await proveDailyTallyViaRailway(witness);
+          if (proven) {
+            zkProof = {
+              proofCid: proven.proofCid,
+              imageId: proven.imageId,
+              proofMode: proven.proofMode,
+              journalHash: proven.journalHash,
+              claimDigest: proven.claimDigest,
+            };
+          }
+        }
+      } catch (zkErr) {
+        console.error("[prize-pools] Railway RISC Zero proof skipped:", zkErr);
+      }
+    }
+
     const tallyRes = await anchorDailyTallyReceipt({
       epochDate,
       topicType: pool.topicType,
@@ -865,6 +906,7 @@ export async function distributePoolForEpoch(
         shareBps: a.shareBps,
         amountMicroUsdc: a.amountMicroUsdc.toString(),
       })),
+      zkProof,
     });
     dailyVoteRoot = tallyRes.dailyVoteRoot;
     tallyReceiptCid = tallyRes.receiptCid;

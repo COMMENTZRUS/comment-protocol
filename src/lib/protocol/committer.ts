@@ -719,6 +719,13 @@ export type DailyTallyReceiptInput = {
     shareBps: number;
     amountMicroUsdc: string;
   }>;
+  zkProof?: {
+    proofCid: string;
+    imageId: string;
+    proofMode: string;
+    journalHash: string;
+    claimDigest: string;
+  } | null;
 };
 
 /**
@@ -760,6 +767,18 @@ export async function anchorDailyTallyReceipt(input: DailyTallyReceiptInput): Pr
     commentBatches: input.commentBatches,
     actionBatches: input.actionBatches,
     top30: input.top30,
+    ...(input.zkProof
+      ? {
+          zkProof: {
+            system: "risc0",
+            proofCid: input.zkProof.proofCid,
+            imageId: input.zkProof.imageId,
+            proofMode: input.zkProof.proofMode,
+            journalHash: input.zkProof.journalHash,
+            claimDigest: input.zkProof.claimDigest,
+          },
+        }
+      : {}),
   };
 
   const { cid: receiptCid } = await pinJsonObject(
@@ -777,6 +796,7 @@ export async function anchorDailyTallyReceipt(input: DailyTallyReceiptInput): Pr
     vr: dailyVoteRoot,
     n: input.top30.length,
     m: receiptCid,
+    ...(input.zkProof ? { zk: input.zkProof.proofCid } : {}),
   });
 
   const anchored = await anchorSolanaMemo(memoPayload);

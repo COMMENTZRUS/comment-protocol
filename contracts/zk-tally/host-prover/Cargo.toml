@@ -1,0 +1,25 @@
+[package]
+name = "comment-protocol-host-prover"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "RISC Zero host prover binary for Comment Protocol daily Top-30 tally receipts."
+
+[workspace]
+members = [".", "../methods"]
+resolver = "2"
+
+[[bin]]
+name = "comment-protocol-host-prover"
+path = "src/main.rs"
+
+[dependencies]
+comment-protocol-zk-tally = { path = ".." }
+methods = { path = "../methods" }
+risc0-zkvm = { version = "3.1.0", default-features = false, features = ["prove", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+bincode = "1.3"
