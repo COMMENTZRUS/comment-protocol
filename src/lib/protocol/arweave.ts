@@ -3,7 +3,8 @@ import { Keypair } from "@solana/web3.js";
 import bs58 from "bs58";
 import nacl from "tweetnacl";
 
-const DEFAULT_IRYS_UPLOAD_URL = "https://node2.irys.xyz/tx/solana";
+const DEFAULT_ARWEAVE_UPLOAD_URL = "https://upload.ardrive.io/v1/tx/solana";
+const FALLBACK_ARWEAVE_UPLOAD_URL = "https://turbo.ardrive.io/tx/solana";
 const DEFAULT_ARWEAVE_GATEWAY = "https://arweave.net";
 const ARWEAVE_TX_ID_RE = /^[A-Za-z0-9_-]{43}$/;
 const MAX_ARWEAVE_FETCH_BYTES = 512_000;
@@ -42,19 +43,25 @@ export function arweaveTxUrl(txId: string): string {
   return `${getArweaveGatewayUrl()}/${encodeURIComponent(txId)}`;
 }
 
-function getIrysUploadUrl(): string {
-  const raw = (process.env.ARWEAVE_IRYS_UPLOAD_URL || DEFAULT_IRYS_UPLOAD_URL)
+function getArweaveUploadUrls(): string[] {
+  const raw = (
+    process.env.ARWEAVE_UPLOAD_URL ||
+    process.env.ARWEAVE_IRYS_UPLOAD_URL ||
+    ""
+  )
     .trim()
     .replace(/\/+$/, "");
-  try {
-    const parsed = new URL(raw);
-    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
-      return parsed.toString().replace(/\/+$/, "");
+  if (raw) {
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+        return [parsed.toString().replace(/\/+$/, "")];
+      }
+    } catch {
+      /* fallback to defaults */
     }
-  } catch {
-    /* fallback */
   }
-  return DEFAULT_IRYS_UPLOAD_URL;
+  return [DEFAULT_ARWEAVE_UPLOAD_URL, FALLBACK_ARWEAVE_UPLOAD_URL];
 }
 
 function parseSolanaKeypair(raw: string | undefined): Keypair | null {
@@ -225,46 +232,48 @@ export async function uploadJsonToArweave(
     signer,
   });
 
-  const uploadUrl = getIrysUploadUrl();
+  const uploadUrls = getArweaveUploadUrls();
   const timeoutMs = Math.max(
     5_000,
     Number(process.env.ARWEAVE_UPLOAD_TIMEOUT_MS || 20_000) || 20_000,
   );
 
-  try {
-    const res = await fetch(uploadUrl, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/octet-stream",
-      },
-      body: new Uint8Array(binary),
-      signal: AbortSignal.timeout(timeoutMs),
-    });
+  for (const uploadUrl of uploadUrls) {
+    try {
+      const res = await fetch(uploadUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/octet-stream",
+        },
+        body: new Uint8Array(binary),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
 
-    if (!res.ok) {
-      const errText = await res.text().catch(() => "");
+      if (!res.ok) {
+        const errText = await res.text().catch(() => "");
+        console.warn(
+          `[arweave-da] Upload failed (${res.status}) on ${uploadUrl} for ${schemaName}: ${errText.slice(0, 180)}`,
+        );
+        continue;
+      }
+
+      const resJson = (await res.json().catch(() => null)) as { id?: string } | null;
+      const arweaveTxId =
+        resJson?.id && isValidArweaveTxId(resJson.id) ? resJson.id : id;
+
+      return {
+        arweaveTxId,
+        url: arweaveTxUrl(arweaveTxId),
+        byteLength: jsonBytes.byteLength,
+      };
+    } catch (err) {
       console.warn(
-        `[arweave-da] Irys upload failed (${res.status}) for ${schemaName}: ${errText.slice(0, 180)}`,
+        `[arweave-da] Upload error on ${uploadUrl} for ${schemaName}:`,
+        err instanceof Error ? err.message : String(err),
       );
-      return null;
     }
-
-    const resJson = (await res.json().catch(() => null)) as { id?: string } | null;
-    const arweaveTxId =
-      resJson?.id && isValidArweaveTxId(resJson.id) ? resJson.id : id;
-
-    return {
-      arweaveTxId,
-      url: arweaveTxUrl(arweaveTxId),
-      byteLength: jsonBytes.byteLength,
-    };
-  } catch (err) {
-    console.warn(
-      `[arweave-da] Irys upload error for ${schemaName}:`,
-      err instanceof Error ? err.message : String(err),
-    );
-    return null;
   }
+  return null;
 }
 
 /**
