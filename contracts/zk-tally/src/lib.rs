@@ -99,6 +99,12 @@ pub struct TallyWitness {
     pub comments: Vec<SignedCommentV1>,
     pub votes: Vec<SignedVoteV1>,
     pub deletes: Vec<SignedDeleteV1>,
+    /// Optional permissionless Solana Force-Include comments (`t: "fc"`) read directly from L1.
+    #[serde(default)]
+    pub forced_comments: Vec<SignedCommentV1>,
+    /// Optional permissionless Solana Force-Include votes (`t: "fv"`) read directly from L1.
+    #[serde(default)]
+    pub forced_votes: Vec<SignedVoteV1>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,6 +237,12 @@ fn verify_ed25519(message: &str, sig_b58: &str, pubkey_b58: &str) -> Result<[u8;
     vk.verify_strict(message.as_bytes(), &sig)
         .map_err(|_| TallyError::InvalidSignature(sig_b58.to_string()))?;
     Ok(pk_bytes)
+}
+
+/// Returns true when `comment_id` uses the Phase 1 deterministic 64-char lowercase hex
+/// content-addressed format (`sha256(canonicalJson(signedComment))`).
+pub fn is_content_addressed_comment_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 pub fn verify_comment(c: &SignedCommentV1) -> Result<[u8; 32], TallyError> {
@@ -367,6 +379,23 @@ pub fn compute_verified_top30(witness: &TallyWitness) -> Result<TallyPublicValue
         ));
     }
 
+    // Fold permissionless Solana Force-Include comments (`t: "fc"`) deterministically.
+    // If a forced comment was also indexed normally (identical comment_id + cid_hash + author),
+    // deduplicate cleanly without failing the epoch; if a conflicting ID collides, reject.
+    for c in &witness.forced_comments {
+        let author_bytes = verify_comment(c)?;
+        if let Some((existing, _)) = comments_by_id.get(c.comment_id.as_str()) {
+            if existing.cid_hash == c.cid_hash && existing.author == c.author {
+                continue;
+            }
+            return Err(TallyError::DuplicateCommentId(c.comment_id.clone()));
+        }
+        comments_by_id.insert(c.comment_id.as_str(), (c, author_bytes));
+        commitment_leaves.push(leaf_hash_prefixed(
+            format!("fc:{}:{}:{}:{}", c.comment_id, c.target_hash, c.cid_hash, c.author).as_bytes(),
+        ));
+    }
+
     let mut deleted_ids: BTreeSet<&str> = BTreeSet::new();
     for d in &witness.deletes {
         verify_delete(d)?;
@@ -381,13 +410,19 @@ pub fn compute_verified_top30(witness: &TallyWitness) -> Result<TallyPublicValue
     }
 
     // Deduplicate votes by (voter, comment_id): latest `created_at` wins, breaking ties on `nonce`.
+    // Both standard batched votes and permissionless Solana Force-Include votes (`t: "fv"`) are verified.
     let mut latest_votes: BTreeMap<(&str, &str), &SignedVoteV1> = BTreeMap::new();
-    for v in &witness.votes {
+    for (prefix, v) in witness
+        .votes
+        .iter()
+        .map(|v| ("v", v))
+        .chain(witness.forced_votes.iter().map(|v| ("fv", v)))
+    {
         verify_vote(v)?;
         commitment_leaves.push(leaf_hash_prefixed(
             format!(
-                "v:{}:{}:{}:{}:{}",
-                v.voter, v.comment_id, v.comment_cid_hash, v.value, v.nonce
+                "{}:{}:{}:{}:{}:{}",
+                prefix, v.voter, v.comment_id, v.comment_cid_hash, v.value, v.nonce
             )
             .as_bytes(),
         ));
@@ -623,6 +658,8 @@ mod tests {
                 make_vote(&a1, &c1, 1, "2026-12-14T00:04:00.000Z", "v-self"),
             ],
             deletes: vec![make_delete(&a3, &c3)],
+            forced_comments: vec![],
+            forced_votes: vec![],
         };
 
         let out = compute_verified_top30(&witness).expect("tally must verify");
@@ -655,6 +692,8 @@ mod tests {
             comments: vec![c1.clone()],
             votes: vec![],
             deletes: vec![],
+            forced_comments: vec![],
+            forced_votes: vec![],
         };
         assert!(matches!(
             compute_verified_top30(&bad_epoch),
@@ -669,6 +708,8 @@ mod tests {
             comments: vec![c1.clone(), c1.clone()],
             votes: vec![],
             deletes: vec![],
+            forced_comments: vec![],
+            forced_votes: vec![],
         };
         assert!(matches!(
             compute_verified_top30(&dup_comment),
@@ -685,6 +726,8 @@ mod tests {
             comments: vec![c1],
             votes: vec![],
             deletes: vec![],
+            forced_comments: vec![],
+            forced_votes: vec![],
         };
         assert!(matches!(
             compute_verified_top30(&bad_bind),
@@ -707,10 +750,47 @@ mod tests {
             comments: vec![c1],
             votes: vec![bad_vote],
             deletes: vec![],
+            forced_comments: vec![],
+            forced_votes: vec![],
         };
         assert!(matches!(
             compute_verified_top30(&witness),
             Err(TallyError::InvalidSignature(_))
         ));
+    }
+
+    #[test]
+    fn forced_solana_comments_and_votes_fold_into_tally_and_deduplicate() {
+        let a1 = kp(1);
+        let a2 = kp(2);
+        let v1 = kp(10);
+        let v2 = kp(11);
+
+        let c1 = make_comment(&a1, &sha256_hex("canonical-c1"), "normal comment");
+        let c_forced = make_comment(&a2, &sha256_hex("canonical-forced"), "censored comment forced on L1");
+        assert!(is_content_addressed_comment_id(&c1.comment_id));
+        assert!(is_content_addressed_comment_id(&c_forced.comment_id));
+
+        let witness = TallyWitness {
+            epoch_date: "2026-12-21".to_string(),
+            pool_topic_hash: [0x55u8; 32],
+            evm_bindings: vec![],
+            comments: vec![c1.clone()],
+            votes: vec![],
+            deletes: vec![],
+            // Include duplicate of c1 + brand-new forced comment c_forced
+            forced_comments: vec![c1.clone(), c_forced.clone()],
+            forced_votes: vec![
+                make_vote(&v1, &c_forced, 1, "2026-12-21T01:00:00.000Z", "fv1"),
+                make_vote(&v2, &c_forced, 1, "2026-12-21T01:05:00.000Z", "fv2"),
+            ],
+        };
+
+        let out = compute_verified_top30(&witness).expect("forced tally must succeed");
+        assert_eq!(out.winners.len(), 2);
+        assert_eq!(out.winners[0].wallet, pk_b58(&a2));
+        assert_eq!(out.winners[0].score, 3); // 1 base + 2 forced upvotes
+        assert_eq!(out.winners[1].wallet, pk_b58(&a1));
+        assert_eq!(out.winners[1].score, 1);
     }
 }

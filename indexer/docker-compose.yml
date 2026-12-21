@@ -1,0 +1,19 @@
+services:
+  comment-protocol-indexer:
+    build: .
+    ports:
+      - "8787:8787"
+    environment:
+      PORT: "8787"
+      DATA_DIR: "/data"
+      SOLANA_RPC_URL: "${SOLANA_RPC_URL:-https://api.mainnet-beta.solana.com}"
+      ARWEAVE_GATEWAY_URL: "${ARWEAVE_GATEWAY_URL:-https://arweave.net}"
+      IPFS_GATEWAY_URL: "${IPFS_GATEWAY_URL:-https://gateway.pinata.cloud/ipfs}"
+      SOLANA_WATCH_ADDRESSES: "${SOLANA_WATCH_ADDRESSES:-4gABtW8PD8chWvGgW32KxHMPF3L4rv2qqSRUFY96XSet}"
+      SYNC_INTERVAL_MS: "${SYNC_INTERVAL_MS:-60000}"
+    volumes:
+      - indexer_data:/data
+    restart: unless-stopped
+
+volumes:
+  indexer_data:

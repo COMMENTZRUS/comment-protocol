@@ -3,6 +3,13 @@ use anchor_lang::system_program::{self, CreateAccount};
 use anchor_spl::associated_token::AssociatedToken;
 use anchor_spl::token::{self, Mint, Token, TokenAccount, Transfer};
 
+pub mod risc0_groth16;
+use crate::risc0_groth16::{
+    build_risc0_public_inputs, decode_journal_strict, is_valid_epoch_yyyymmdd,
+    risc0_receipt_claim_digest, verify_risc0_groth16_seal, DecodedJournalOnChain,
+    Groth16VerifyingKeyData, MAX_TOP_WINNERS, RISC0_GROTH16_SEAL_LEN,
+};
+
 declare_id!("DtrDjzhjvxR3kRj5b9ss8xZ5YGSJxvzUBuQ7ffQBRJhB");
 
 /// TN-L1: Compile-time authorized deployer/factory wallet allowed to invoke `initialize_config`
@@ -503,6 +510,276 @@ pub mod usdc_prize_splitter {
     pub fn accept_ownership(ctx: Context<AcceptOwnership>) -> Result<()> {
         finalize_pool_owner(&mut ctx.accounts.pool, &ctx.accounts.pending_owner.key())
     }
+
+    /// Phase 3: Configure or update the pinned RISC Zero Groth16 verifier parameters & BN254
+    /// verifying key for this prize pool (companion PDAs preserve existing mainnet layouts).
+    /// Blocked once `zk_config.zk_enforced == true` so verifier params become immutable.
+    pub fn configure_zk_verifier(
+        ctx: Context<ConfigureZkVerifier>,
+        guest_image_id: [u8; 32],
+        groth16_selector: [u8; 4],
+        control_root: [u8; 32],
+        bn254_control_id: [u8; 32],
+        require_recorded_root: bool,
+        vk: Groth16VerifyingKeyData,
+    ) -> Result<()> {
+        let cfg = &mut ctx.accounts.zk_config;
+        require!(!cfg.zk_enforced, PrizeSplitterError::ZkAlreadyEnforced);
+        require!(
+            guest_image_id != [0u8; 32] && control_root != [0u8; 32],
+            PrizeSplitterError::InvalidZkConfig
+        );
+        cfg.pool = ctx.accounts.pool.key();
+        cfg.guest_image_id = guest_image_id;
+        cfg.groth16_selector = groth16_selector;
+        cfg.control_root = control_root;
+        cfg.bn254_control_id = bn254_control_id;
+        cfg.require_recorded_root = require_recorded_root;
+        cfg.bump = ctx.bumps.zk_config;
+
+        let vk_acct = &mut ctx.accounts.zk_vk;
+        vk_acct.pool = ctx.accounts.pool.key();
+        vk_acct.vk = vk;
+        vk_acct.bump = ctx.bumps.zk_vk;
+        Ok(())
+    }
+
+    /// Phase 3: Irreversibly enables ZK-only share settlement for a pool.
+    /// Transfers `pool.owner` to the keyless `PoolZkConfig` PDA so admin `set_user_shares`
+    /// and `set_user_shares_batch` can NEVER be called again; only permissionless RISC Zero
+    /// Groth16 proofs (`submit_risc0_epoch_proof` + `apply_proven_shares_chunk`) can update shares.
+    pub fn set_zk_enforced(ctx: Context<SetZkEnforced>, enforced: bool) -> Result<()> {
+        let zk_cfg_key = ctx.accounts.zk_config.key();
+        activate_zk_enforcement(
+            &mut ctx.accounts.pool,
+            &mut ctx.accounts.zk_config,
+            zk_cfg_key,
+            enforced,
+        )
+    }
+
+    /// Phase 3: Records an epoch's anchored `daily_vote_root` into `EpochBatchRegistry` PDA
+    /// so `submit_risc0_epoch_proof` can bind the ZK proof directly to the Solana/Arweave DA log.
+    pub fn record_epoch_batch_root(
+        ctx: Context<RecordEpochBatchRoot>,
+        epoch_yyyymmdd: u32,
+        daily_vote_root: [u8; 32],
+    ) -> Result<()> {
+        let clock = Clock::get()?;
+        record_epoch_root_state(
+            &mut ctx.accounts.zk_config,
+            &mut ctx.accounts.epoch_registry,
+            ctx.accounts.pool.key(),
+            epoch_yyyymmdd,
+            daily_vote_root,
+            clock.unix_timestamp,
+            ctx.bumps.epoch_registry,
+        )
+    }
+
+    /// Phase 3: Permissionless RISC Zero Groth16 proof submission!
+    /// Anyone can submit a valid 260-byte BN254 Groth16 seal + 1,989-byte dual-chain journal.
+    /// Verifies the proof natively on-chain via Solana `alt_bn128`, enforces monotonic epochs
+    /// and topic hash binding, and writes the proven Top-30 winners into `ProvenEpoch` PDA.
+    pub fn submit_risc0_epoch_proof(
+        ctx: Context<SubmitRisc0EpochProof>,
+        epoch_yyyymmdd: u32,
+        seal: [u8; RISC0_GROTH16_SEAL_LEN],
+        journal: Vec<u8>,
+    ) -> Result<()> {
+        let pool = &ctx.accounts.pool;
+        let zk_config = &mut ctx.accounts.zk_config;
+        let decoded = validate_risc0_epoch_submission(
+            pool,
+            zk_config,
+            epoch_yyyymmdd,
+            &journal,
+        )?;
+
+        let claim_digest = risc0_receipt_claim_digest(&zk_config.guest_image_id, &journal);
+        let public_inputs = build_risc0_public_inputs(
+            &zk_config.control_root,
+            &zk_config.bn254_control_id,
+            &claim_digest,
+        );
+        verify_risc0_groth16_seal(
+            &seal,
+            &zk_config.groth16_selector,
+            &ctx.accounts.zk_vk.vk,
+            &public_inputs,
+        )
+        .map_err(|_| error!(PrizeSplitterError::InvalidGroth16Proof))?;
+
+        let clock = Clock::get()?;
+        let proven = &mut ctx.accounts.proven_epoch;
+        proven.pool = pool.key();
+        proven.epoch_yyyymmdd = decoded.epoch_yyyymmdd;
+        proven.daily_vote_root = decoded.daily_vote_root;
+        proven.claim_digest = claim_digest;
+        proven.winner_count = decoded.winner_count;
+        proven.winners = decoded.winners;
+        proven.applied_mask = 0;
+        proven.submitted_at = clock.unix_timestamp;
+        proven.bump = ctx.bumps.proven_epoch;
+
+        zk_config.last_proven_epoch = decoded.epoch_yyyymmdd;
+        Ok(())
+    }
+
+    /// Phase 3: Permissionless chunked share application from a verified `ProvenEpoch` PDA!
+    /// Anyone can push chunks of proven Top-30 winners (`[start_idx .. start_idx + count]`) into
+    /// `UserShareState` PDAs (1 equal share each) using the constant-time RPS engine without any
+    /// admin signature. `remaining_accounts` holds `[user_i, user_share_pda_i]` pairs.
+    pub fn apply_proven_shares_chunk<'info>(
+        ctx: Context<'_, '_, 'info, 'info, ApplyProvenSharesChunk<'info>>,
+        _epoch_yyyymmdd: u32,
+        start_idx: u8,
+        count: u8,
+    ) -> Result<()> {
+        let proven = &mut ctx.accounts.proven_epoch;
+        let chunk_mask = validate_proven_chunk_application(proven, start_idx, count)?;
+        let n = count as usize;
+        require!(
+            ctx.remaining_accounts.len() == n * 2,
+            PrizeSplitterError::InvalidBatchAccounts
+        );
+
+        let pool_key = ctx.accounts.pool.key();
+        let splitter_bal = ctx.accounts.splitter_vault.amount;
+
+        let mut bumps: Vec<u8> = Vec::with_capacity(n);
+        for offset in 0..n {
+            let winner_key = proven.winners[start_idx as usize + offset];
+            let user_info = &ctx.remaining_accounts[offset * 2];
+            let user_share_info = &ctx.remaining_accounts[offset * 2 + 1];
+            require_keys_eq!(user_info.key(), winner_key, PrizeSplitterError::ProvenWinnerMismatch);
+            require!(
+                user_share_info.is_writable,
+                PrizeSplitterError::AccountNotWritable
+            );
+            let (expected_pda, bump) = Pubkey::find_program_address(
+                &[b"user_share", pool_key.as_ref(), winner_key.as_ref()],
+                ctx.program_id,
+            );
+            require_keys_eq!(
+                user_share_info.key(),
+                expected_pda,
+                PrizeSplitterError::InvalidUserSharePda
+            );
+            bumps.push(bump);
+        }
+
+        // Snapshot RPS once before mutating shares
+        let pool = &mut ctx.accounts.pool;
+        save_rps(pool, splitter_bal)?;
+
+        let rent = Rent::get()?;
+        let lamports_needed = rent.minimum_balance(UserShareState::LEN);
+        let mut states: Vec<UserShareState> = Vec::with_capacity(n);
+
+        for offset in 0..n {
+            let winner_key = proven.winners[start_idx as usize + offset];
+            let user_share_info = &ctx.remaining_accounts[offset * 2 + 1];
+            let bump = bumps[offset];
+
+            if user_share_info.data_is_empty() {
+                let signer_seeds: &[&[u8]] = &[
+                    b"user_share",
+                    pool_key.as_ref(),
+                    winner_key.as_ref(),
+                    &[bump],
+                ];
+                let existing_lamports = user_share_info.lamports();
+                let transfer_lamports = lamports_needed.saturating_sub(existing_lamports);
+                if existing_lamports == 0 {
+                    system_program::create_account(
+                        CpiContext::new_with_signer(
+                            ctx.accounts.system_program.to_account_info(),
+                            CreateAccount {
+                                from: ctx.accounts.payer.to_account_info(),
+                                to: user_share_info.clone(),
+                            },
+                            &[signer_seeds],
+                        ),
+                        lamports_needed,
+                        UserShareState::LEN as u64,
+                        ctx.program_id,
+                    )?;
+                } else {
+                    if transfer_lamports > 0 {
+                        system_program::transfer(
+                            CpiContext::new(
+                                ctx.accounts.system_program.to_account_info(),
+                                system_program::Transfer {
+                                    from: ctx.accounts.payer.to_account_info(),
+                                    to: user_share_info.clone(),
+                                },
+                            ),
+                            transfer_lamports,
+                        )?;
+                    }
+                    system_program::allocate(
+                        CpiContext::new_with_signer(
+                            ctx.accounts.system_program.to_account_info(),
+                            system_program::Allocate {
+                                account_to_allocate: user_share_info.clone(),
+                            },
+                            &[signer_seeds],
+                        ),
+                        UserShareState::LEN as u64,
+                    )?;
+                    system_program::assign(
+                        CpiContext::new_with_signer(
+                            ctx.accounts.system_program.to_account_info(),
+                            system_program::Assign {
+                                account_to_assign: user_share_info.clone(),
+                            },
+                            &[signer_seeds],
+                        ),
+                        ctx.program_id,
+                    )?;
+                }
+                states.push(UserShareState {
+                    initialized: true,
+                    pool: pool_key,
+                    user: winner_key,
+                    shares: 0,
+                    accrual: 0,
+                    withdrawn: 0,
+                    rps_at_last_change: pool.last_recorded_rps,
+                    bump,
+                });
+            } else {
+                require_keys_eq!(
+                    *user_share_info.owner,
+                    *ctx.program_id,
+                    PrizeSplitterError::InvalidUserSharePda
+                );
+                let mut state = {
+                    let data = user_share_info.try_borrow_data()?;
+                    UserShareState::try_deserialize(&mut &data[..])?
+                };
+                require!(
+                    state.initialized && state.pool == pool_key && state.user == winner_key,
+                    PrizeSplitterError::InvalidUserSharePda
+                );
+                save_accrual(pool, splitter_bal, &mut state)?;
+                states.push(state);
+            }
+        }
+
+        // Apply 1 equal share to each proven Top-30 winner and serialize atomically
+        for offset in 0..n {
+            apply_share_delta(pool, &mut states[offset], 1)?;
+            let user_share_info = &ctx.remaining_accounts[offset * 2 + 1];
+            let mut data = user_share_info.try_borrow_mut_data()?;
+            let mut dst: &mut [u8] = &mut data[..];
+            states[offset].try_serialize(&mut dst)?;
+        }
+
+        proven.applied_mask |= chunk_mask;
+        Ok(())
+    }
 }
 
 fn execute_drip_daily<'info>(
@@ -820,6 +1097,117 @@ pub(crate) fn finalize_owner_recovery(
     Ok(())
 }
 
+pub(crate) fn activate_zk_enforcement(
+    pool: &mut PrizePoolState,
+    zk_config: &mut PoolZkConfig,
+    zk_config_key: Pubkey,
+    enforced: bool,
+) -> Result<()> {
+    require!(enforced, PrizeSplitterError::ZkAlreadyEnforced);
+    require!(!zk_config.zk_enforced, PrizeSplitterError::ZkAlreadyEnforced);
+    require!(
+        zk_config.guest_image_id != [0u8; 32] && zk_config.control_root != [0u8; 32],
+        PrizeSplitterError::InvalidZkConfig
+    );
+    zk_config.zk_enforced = true;
+    // Permanently renounce EOA pool ownership to the keyless `PoolZkConfig` PDA so
+    // admin `set_user_shares` / `set_user_shares_batch` can never override proven shares.
+    pool.owner = zk_config_key;
+    pool.pending_owner = Pubkey::default();
+    Ok(())
+}
+
+pub(crate) fn record_epoch_root_state(
+    zk_config: &mut PoolZkConfig,
+    epoch_registry: &mut EpochBatchRegistry,
+    pool_key: Pubkey,
+    epoch_yyyymmdd: u32,
+    daily_vote_root: [u8; 32],
+    now_ts: i64,
+    bump: u8,
+) -> Result<()> {
+    require!(
+        is_valid_epoch_yyyymmdd(epoch_yyyymmdd),
+        PrizeSplitterError::InvalidEpoch
+    );
+    require!(
+        daily_vote_root != [0u8; 32],
+        PrizeSplitterError::InvalidZkConfig
+    );
+    require!(
+        epoch_yyyymmdd > zk_config.last_proven_epoch,
+        PrizeSplitterError::StaleEpoch
+    );
+    epoch_registry.pool = pool_key;
+    epoch_registry.epoch_yyyymmdd = epoch_yyyymmdd;
+    epoch_registry.daily_vote_root = daily_vote_root;
+    epoch_registry.recorded_at = now_ts;
+    epoch_registry.bump = bump;
+
+    zk_config.last_recorded_epoch = epoch_yyyymmdd;
+    zk_config.last_recorded_vote_root = daily_vote_root;
+    Ok(())
+}
+
+pub(crate) fn validate_risc0_epoch_submission(
+    pool: &PrizePoolState,
+    zk_config: &PoolZkConfig,
+    epoch_yyyymmdd: u32,
+    journal: &[u8],
+) -> Result<DecodedJournalOnChain> {
+    require!(
+        zk_config.guest_image_id != [0u8; 32] && zk_config.control_root != [0u8; 32],
+        PrizeSplitterError::InvalidZkConfig
+    );
+    let decoded = decode_journal_strict(journal)
+        .map_err(|_| error!(PrizeSplitterError::InvalidJournal))?;
+    require!(
+        decoded.epoch_yyyymmdd == epoch_yyyymmdd,
+        PrizeSplitterError::InvalidEpoch
+    );
+    require!(
+        decoded.pool_topic_hash == pool.topic_hash,
+        PrizeSplitterError::PoolTopicHashMismatch
+    );
+    require!(
+        decoded.epoch_yyyymmdd > zk_config.last_proven_epoch,
+        PrizeSplitterError::StaleEpoch
+    );
+    if zk_config.require_recorded_root {
+        require!(
+            zk_config.last_recorded_epoch == epoch_yyyymmdd
+                && decoded.daily_vote_root == zk_config.last_recorded_vote_root,
+            PrizeSplitterError::DailyVoteRootMismatch
+        );
+    }
+    Ok(decoded)
+}
+
+pub(crate) fn validate_proven_chunk_application(
+    proven: &ProvenEpoch,
+    start_idx: u8,
+    count: u8,
+) -> Result<u32> {
+    require!(count > 0, PrizeSplitterError::EmptyBatch);
+    let end = (start_idx as usize)
+        .checked_add(count as usize)
+        .ok_or(PrizeSplitterError::MathOverflow)?;
+    require!(
+        end <= proven.winner_count as usize && end <= MAX_TOP_WINNERS,
+        PrizeSplitterError::InvalidChunkRange
+    );
+    let mut mask: u32 = 0;
+    for idx in (start_idx as usize)..end {
+        let bit = 1u32 << idx;
+        require!(
+            (proven.applied_mask & bit) == 0,
+            PrizeSplitterError::ChunkAlreadyApplied
+        );
+        mask |= bit;
+    }
+    Ok(mask)
+}
+
 fn apply_share_delta(
     pool: &mut PrizePoolState,
     user_share: &mut UserShareState,
@@ -1037,6 +1425,76 @@ pub struct PoolGovernance {
 
 impl PoolGovernance {
     pub const LEN: usize = 8 + 32 + 32 + 2 + 8 + 32 + 8 + 1;
+}
+
+/// Phase 3 companion PDA (`seeds = [b"zk_config", pool.key().as_ref()]`) storing pinned
+/// RISC Zero guest image ID, Groth16 selector, control root, monotonic proven epoch, and
+/// irreversible `zk_enforced` switch without altering existing mainnet account layouts.
+#[account]
+pub struct PoolZkConfig {
+    pub pool: Pubkey,
+    pub zk_enforced: bool,
+    pub require_recorded_root: bool,
+    pub guest_image_id: [u8; 32],
+    pub groth16_selector: [u8; 4],
+    pub control_root: [u8; 32],
+    pub bn254_control_id: [u8; 32],
+    pub last_proven_epoch: u32,
+    pub last_recorded_epoch: u32,
+    pub last_recorded_vote_root: [u8; 32],
+    pub bump: u8,
+}
+
+impl PoolZkConfig {
+    pub const LEN: usize = 8 + 32 + 1 + 1 + 32 + 4 + 32 + 32 + 4 + 4 + 32 + 1;
+}
+
+/// Companion PDA (`seeds = [b"zk_vk", pool.key().as_ref()]`) storing the BN254 Groth16
+/// verifying key used by `submit_risc0_epoch_proof`.
+#[account]
+pub struct PoolZkVerifyingKey {
+    pub pool: Pubkey,
+    pub vk: Groth16VerifyingKeyData,
+    pub bump: u8,
+}
+
+impl PoolZkVerifyingKey {
+    pub const LEN: usize = 8 + 32 + Groth16VerifyingKeyData::LEN + 1;
+}
+
+/// Companion PDA (`seeds = [b"epoch_registry", pool.key().as_ref(), &epoch_yyyymmdd.to_le_bytes()]`)
+/// anchoring an epoch's `daily_vote_root` on-chain before permissionless ZK proof verification.
+#[account]
+pub struct EpochBatchRegistry {
+    pub pool: Pubkey,
+    pub epoch_yyyymmdd: u32,
+    pub daily_vote_root: [u8; 32],
+    pub recorded_at: i64,
+    pub bump: u8,
+}
+
+impl EpochBatchRegistry {
+    pub const LEN: usize = 8 + 32 + 4 + 32 + 8 + 1;
+}
+
+/// Companion PDA (`seeds = [b"proven_epoch", pool.key().as_ref(), &epoch_yyyymmdd.to_le_bytes()]`)
+/// holding the verified Top-30 winners from a RISC Zero Groth16 proof, ready for permissionless
+/// chunked share application via `apply_proven_shares_chunk`.
+#[account]
+pub struct ProvenEpoch {
+    pub pool: Pubkey,
+    pub epoch_yyyymmdd: u32,
+    pub daily_vote_root: [u8; 32],
+    pub claim_digest: [u8; 32],
+    pub winner_count: u8,
+    pub winners: [Pubkey; MAX_TOP_WINNERS],
+    pub applied_mask: u32,
+    pub submitted_at: i64,
+    pub bump: u8,
+}
+
+impl ProvenEpoch {
+    pub const LEN: usize = 8 + 32 + 4 + 32 + 32 + 1 + (32 * MAX_TOP_WINNERS) + 4 + 8 + 1;
 }
 
 #[derive(Accounts)]
@@ -1444,6 +1902,151 @@ pub struct AcceptOwnership<'info> {
     pub pool: Account<'info, PrizePoolState>,
 }
 
+#[derive(Accounts)]
+pub struct ConfigureZkVerifier<'info> {
+    #[account(mut)]
+    pub owner: Signer<'info>,
+    #[account(
+        seeds = [b"splitter", pool.topic_hash.as_ref()],
+        bump = pool.bump,
+        has_one = owner @ PrizeSplitterError::Unauthorized
+    )]
+    pub pool: Account<'info, PrizePoolState>,
+    #[account(
+        init_if_needed,
+        payer = owner,
+        seeds = [b"zk_config", pool.key().as_ref()],
+        bump,
+        space = PoolZkConfig::LEN
+    )]
+    pub zk_config: Account<'info, PoolZkConfig>,
+    #[account(
+        init_if_needed,
+        payer = owner,
+        seeds = [b"zk_vk", pool.key().as_ref()],
+        bump,
+        space = PoolZkVerifyingKey::LEN
+    )]
+    pub zk_vk: Account<'info, PoolZkVerifyingKey>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct SetZkEnforced<'info> {
+    pub owner: Signer<'info>,
+    #[account(
+        mut,
+        seeds = [b"splitter", pool.topic_hash.as_ref()],
+        bump = pool.bump,
+        has_one = owner @ PrizeSplitterError::Unauthorized
+    )]
+    pub pool: Account<'info, PrizePoolState>,
+    #[account(
+        mut,
+        seeds = [b"zk_config", pool.key().as_ref()],
+        bump = zk_config.bump,
+        has_one = pool @ PrizeSplitterError::Unauthorized
+    )]
+    pub zk_config: Account<'info, PoolZkConfig>,
+}
+
+#[derive(Accounts)]
+#[instruction(epoch_yyyymmdd: u32)]
+pub struct RecordEpochBatchRoot<'info> {
+    #[account(mut)]
+    pub authority: Signer<'info>,
+    #[account(
+        seeds = [b"splitter", pool.topic_hash.as_ref()],
+        bump = pool.bump
+    )]
+    pub pool: Account<'info, PrizePoolState>,
+    #[account(
+        mut,
+        seeds = [b"zk_config", pool.key().as_ref()],
+        bump = zk_config.bump,
+        has_one = pool @ PrizeSplitterError::Unauthorized,
+        constraint = authority.key() == pool.owner || governance.keeper == authority.key() @ PrizeSplitterError::Unauthorized
+    )]
+    pub zk_config: Account<'info, PoolZkConfig>,
+    #[account(
+        seeds = [b"pool_governance", pool.key().as_ref()],
+        bump = governance.bump,
+        has_one = pool @ PrizeSplitterError::Unauthorized
+    )]
+    pub governance: Account<'info, PoolGovernance>,
+    #[account(
+        init_if_needed,
+        payer = authority,
+        seeds = [b"epoch_registry", pool.key().as_ref(), &epoch_yyyymmdd.to_le_bytes()],
+        bump,
+        space = EpochBatchRegistry::LEN
+    )]
+    pub epoch_registry: Account<'info, EpochBatchRegistry>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+#[instruction(epoch_yyyymmdd: u32)]
+pub struct SubmitRisc0EpochProof<'info> {
+    /// Permissionless relayer / user paying rent for the ProvenEpoch PDA.
+    #[account(mut)]
+    pub submitter: Signer<'info>,
+    #[account(
+        seeds = [b"splitter", pool.topic_hash.as_ref()],
+        bump = pool.bump
+    )]
+    pub pool: Account<'info, PrizePoolState>,
+    #[account(
+        mut,
+        seeds = [b"zk_config", pool.key().as_ref()],
+        bump = zk_config.bump,
+        has_one = pool @ PrizeSplitterError::Unauthorized
+    )]
+    pub zk_config: Account<'info, PoolZkConfig>,
+    #[account(
+        seeds = [b"zk_vk", pool.key().as_ref()],
+        bump = zk_vk.bump,
+        has_one = pool @ PrizeSplitterError::Unauthorized
+    )]
+    pub zk_vk: Account<'info, PoolZkVerifyingKey>,
+    #[account(
+        init,
+        payer = submitter,
+        seeds = [b"proven_epoch", pool.key().as_ref(), &epoch_yyyymmdd.to_le_bytes()],
+        bump,
+        space = ProvenEpoch::LEN
+    )]
+    pub proven_epoch: Account<'info, ProvenEpoch>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+#[instruction(epoch_yyyymmdd: u32)]
+pub struct ApplyProvenSharesChunk<'info> {
+    /// Permissionless relayer / commenter pushing proven shares on-chain.
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    #[account(
+        mut,
+        seeds = [b"splitter", pool.topic_hash.as_ref()],
+        bump = pool.bump
+    )]
+    pub pool: Account<'info, PrizePoolState>,
+    #[account(
+        mut,
+        seeds = [b"proven_epoch", pool.key().as_ref(), &epoch_yyyymmdd.to_le_bytes()],
+        bump = proven_epoch.bump,
+        has_one = pool @ PrizeSplitterError::Unauthorized
+    )]
+    pub proven_epoch: Account<'info, ProvenEpoch>,
+    #[account(
+        associated_token::mint = pool.usdc_mint,
+        associated_token::authority = pool
+    )]
+    pub splitter_vault: Account<'info, TokenAccount>,
+    pub system_program: Program<'info, System>,
+}
+
 #[error_code]
 pub enum PrizeSplitterError {
     #[msg("Daily distribution basis points must be between 1 and 2000 (0.01% - 20%)")]
@@ -1486,6 +2089,28 @@ pub enum PrizeSplitterError {
     NoPendingBpsIncrease,
     #[msg("No pending emergency owner recovery is scheduled")]
     NoPendingRecovery,
+    #[msg("ZK verifier configuration is invalid or uninitialized")]
+    InvalidZkConfig,
+    #[msg("ZK enforcement is already irreversibly enabled for this pool")]
+    ZkAlreadyEnforced,
+    #[msg("Epoch date is invalid or does not match journal")]
+    InvalidEpoch,
+    #[msg("Epoch is older than or equal to the last proven epoch")]
+    StaleEpoch,
+    #[msg("Journal failed strict binary decoding or trailing-zero validation")]
+    InvalidJournal,
+    #[msg("Journal pool_topic_hash does not match this prize pool")]
+    PoolTopicHashMismatch,
+    #[msg("Journal daily_vote_root does not match recorded EpochBatchRegistry root")]
+    DailyVoteRootMismatch,
+    #[msg("RISC Zero BN254 Groth16 proof verification failed")]
+    InvalidGroth16Proof,
+    #[msg("Chunk range out of bounds for ProvenEpoch winners")]
+    InvalidChunkRange,
+    #[msg("One or more winner slots in this chunk were already applied")]
+    ChunkAlreadyApplied,
+    #[msg("Remaining account pubkey does not match proven winner slot")]
+    ProvenWinnerMismatch,
 }
 
 #[cfg(test)]
@@ -1925,6 +2550,163 @@ mod tests {
         assert_eq!(
             compute_withdraw_amount(500_000, 350_000, 0).unwrap(),
             350_000
+        );
+    }
+
+    fn build_sample_journal(
+        epoch: u32,
+        topic_hash: [u8; 32],
+        vote_root: [u8; 32],
+        winners: &[Pubkey],
+    ) -> Vec<u8> {
+        let mut buf = vec![0u8; crate::risc0_groth16::JOURNAL_TOTAL_LEN];
+        buf[0..4].copy_from_slice(&epoch.to_be_bytes());
+        buf[4..36].copy_from_slice(&topic_hash);
+        buf[36..68].copy_from_slice(&vote_root);
+        buf[68] = winners.len() as u8;
+        for (idx, pk) in winners.iter().enumerate() {
+            let off = crate::risc0_groth16::JOURNAL_HEADER_LEN
+                + idx * crate::risc0_groth16::WINNER_SLOT_LEN;
+            buf[off..off + 32].copy_from_slice(pk.as_ref());
+            buf[off + 52..off + 60].copy_from_slice(&10u64.to_be_bytes());
+            buf[off + 60..off + 64].copy_from_slice(&1u32.to_be_bytes());
+        }
+        buf
+    }
+
+    fn sample_zk_config(pool_key: Pubkey) -> PoolZkConfig {
+        PoolZkConfig {
+            pool: pool_key,
+            zk_enforced: false,
+            require_recorded_root: true,
+            guest_image_id: [0xAAu8; 32],
+            groth16_selector: [0xDE, 0xAD, 0xBE, 0xEF],
+            control_root: [0xBBu8; 32],
+            bn254_control_id: [0xCCu8; 32],
+            last_proven_epoch: 20261220,
+            last_recorded_epoch: 0,
+            last_recorded_vote_root: [0u8; 32],
+            bump: 252,
+        }
+    }
+
+    #[test]
+    fn phase3_risc0_epoch_submission_validates_topic_epoch_and_vote_root() {
+        let owner = Pubkey::new_unique();
+        let pool_key = Pubkey::new_unique();
+        let pool = sample_pool(owner, 100);
+        let mut cfg = sample_zk_config(pool_key);
+        let w1 = Pubkey::new_unique();
+        let w2 = Pubkey::new_unique();
+        let vote_root = [0x42u8; 32];
+
+        let mut reg = EpochBatchRegistry {
+            pool: pool_key,
+            epoch_yyyymmdd: 0,
+            daily_vote_root: [0u8; 32],
+            recorded_at: 0,
+            bump: 251,
+        };
+        record_epoch_root_state(&mut cfg, &mut reg, pool_key, 20261221, vote_root, 1_800_000_000, 251)
+            .expect("record root");
+
+        // Valid journal passes validation and produces deterministic claim digest + 5 BN254 inputs
+        let good_journal = build_sample_journal(20261221, pool.topic_hash, vote_root, &[w1, w2]);
+        let decoded = validate_risc0_epoch_submission(&pool, &cfg, 20261221, &good_journal)
+            .expect("valid submission");
+        assert_eq!(decoded.winner_count, 2);
+        assert_eq!(decoded.winners[0], w1);
+        assert_eq!(decoded.winners[1], w2);
+
+        let claim = risc0_receipt_claim_digest(&cfg.guest_image_id, &good_journal);
+        let pub_inputs = build_risc0_public_inputs(&cfg.control_root, &cfg.bn254_control_id, &claim);
+        assert_eq!(pub_inputs.len(), 5);
+        assert_ne!(claim, [0u8; 32]);
+
+        // Wrong topic_hash rejected
+        let wrong_topic = build_sample_journal(20261221, [0x99u8; 32], vote_root, &[w1]);
+        assert_eq!(
+            validate_risc0_epoch_submission(&pool, &cfg, 20261221, &wrong_topic).unwrap_err(),
+            error!(PrizeSplitterError::PoolTopicHashMismatch)
+        );
+
+        // Stale epoch rejected
+        let stale_epoch = build_sample_journal(20261220, pool.topic_hash, vote_root, &[w1]);
+        assert_eq!(
+            validate_risc0_epoch_submission(&pool, &cfg, 20261220, &stale_epoch).unwrap_err(),
+            error!(PrizeSplitterError::StaleEpoch)
+        );
+
+        // Mismatched daily_vote_root rejected when require_recorded_root == true
+        let wrong_root = build_sample_journal(20261221, pool.topic_hash, [0x77u8; 32], &[w1]);
+        assert_eq!(
+            validate_risc0_epoch_submission(&pool, &cfg, 20261221, &wrong_root).unwrap_err(),
+            error!(PrizeSplitterError::DailyVoteRootMismatch)
+        );
+
+        // Non-zero trailing garbage in unused winner slot rejected
+        let mut dirty_journal = good_journal.clone();
+        dirty_journal[crate::risc0_groth16::JOURNAL_TOTAL_LEN - 1] = 1;
+        assert_eq!(
+            validate_risc0_epoch_submission(&pool, &cfg, 20261221, &dirty_journal).unwrap_err(),
+            error!(PrizeSplitterError::InvalidJournal)
+        );
+    }
+
+    #[test]
+    fn phase3_chunked_share_application_and_zk_enforcement_lock() {
+        let owner = Pubkey::new_unique();
+        let pool_key = Pubkey::new_unique();
+        let zk_cfg_key = Pubkey::new_unique();
+        let mut pool = sample_pool(owner, 100);
+        let mut cfg = sample_zk_config(pool_key);
+
+        let mut winners = [Pubkey::default(); MAX_TOP_WINNERS];
+        for i in 0..12 {
+            winners[i] = Pubkey::new_unique();
+        }
+        let mut proven = ProvenEpoch {
+            pool: pool_key,
+            epoch_yyyymmdd: 20261221,
+            daily_vote_root: [0x42u8; 32],
+            claim_digest: [0x11u8; 32],
+            winner_count: 12,
+            winners,
+            applied_mask: 0,
+            submitted_at: 1_800_000_000,
+            bump: 250,
+        };
+
+        // Chunk 1: indices 0..6
+        let m1 = validate_proven_chunk_application(&proven, 0, 6).expect("chunk 1 valid");
+        proven.applied_mask |= m1;
+        // Replaying overlapping chunk 4..8 must fail
+        assert_eq!(
+            validate_proven_chunk_application(&proven, 4, 4).unwrap_err(),
+            error!(PrizeSplitterError::ChunkAlreadyApplied)
+        );
+        // Chunk 2: indices 6..12 succeeds
+        let m2 = validate_proven_chunk_application(&proven, 6, 6).expect("chunk 2 valid");
+        proven.applied_mask |= m2;
+        assert_eq!(proven.applied_mask, (1u32 << 12) - 1);
+        // Out-of-bounds chunk rejected
+        assert_eq!(
+            validate_proven_chunk_application(&proven, 12, 1).unwrap_err(),
+            error!(PrizeSplitterError::InvalidChunkRange)
+        );
+
+        // Activating zk_enforced permanently locks pool.owner to the keyless PoolZkConfig PDA
+        activate_zk_enforcement(&mut pool, &mut cfg, zk_cfg_key, true).expect("lock zk");
+        assert!(cfg.zk_enforced);
+        assert_eq!(pool.owner, zk_cfg_key);
+        // Trying to disable or re-enable fails
+        assert_eq!(
+            activate_zk_enforcement(&mut pool, &mut cfg, zk_cfg_key, false).unwrap_err(),
+            error!(PrizeSplitterError::ZkAlreadyEnforced)
+        );
+        assert_eq!(
+            activate_zk_enforcement(&mut pool, &mut cfg, zk_cfg_key, true).unwrap_err(),
+            error!(PrizeSplitterError::ZkAlreadyEnforced)
         );
     }
 }

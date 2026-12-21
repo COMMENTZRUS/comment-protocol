@@ -5,7 +5,11 @@ import type { CanonicalCommentV1, CommentTargetType } from "./constants";
 
 import { MAX_BODY_LENGTH, MAX_COMMENT_JSON_BYTES } from "./constants";
 
-import { attachSignature } from "./canonical-comment";
+import {
+  attachSignature,
+  computeContentAddressedCommentId,
+  isContentAddressedCommentId,
+} from "./canonical-comment";
 import {
   canonicalActionJson,
   isTimestampWithinWindow,
@@ -51,6 +55,8 @@ export type ProtocolCommentTreeNode = {
 
   targetHash: string;
 
+  targetType: string;
+
   targetId: string;
 
   authorWallet: string;
@@ -64,6 +70,18 @@ export type ProtocolCommentTreeNode = {
   bodyFormat: string;
 
   cid: string;
+
+  cidHash: string;
+
+  signature: string;
+
+  nonce: string;
+
+  client: string;
+
+  signedCreatedAt: string;
+
+  contentAddressed: boolean;
 
   score: number;
 
@@ -84,6 +102,20 @@ export type ProtocolCommentTreeNode = {
   onChainBatchId: string | null;
 
   commitTxSignature: string | null;
+
+  leafIndex: number | null;
+
+  leafHash: string | null;
+
+  merkleRoot: string | null;
+
+  merkleProof: string[] | null;
+
+  arweaveTxId: string | null;
+
+  source: string;
+
+  forceIncludeTxSig: string | null;
 
   commentKind: string;
 
@@ -107,6 +139,8 @@ type CommentRow = {
 
   targetHash: string;
 
+  targetType: string;
+
   targetId: string;
 
   authorWallet: string;
@@ -120,6 +154,14 @@ type CommentRow = {
   bodyFormat: string;
 
   cid: string;
+
+  cidHash: string;
+
+  signature: string;
+
+  nonce: string;
+
+  client: string;
 
   score: number;
 
@@ -139,9 +181,25 @@ type CommentRow = {
 
   commitTxSignature: string | null;
 
+  leafIndex: number | null;
+
+  leafHash: string | null;
+
+  merkleRoot: string | null;
+
+  merkleProof: unknown;
+
+  arweaveTxId: string | null;
+
+  source: string;
+
+  forceIncludeTxSig: string | null;
+
   commentKind: string;
 
   agentDid: string | null;
+
+  protocolBatch?: { arweaveTxId: string | null } | null;
 
   user: { humanityTier: number; protocolReputationScore: number } | null;
 
@@ -153,14 +211,19 @@ function rowToNodeSync(
   row: CommentRow,
   authorMap: Map<string, string>,
   stakedIds?: Set<string>,
+  signedCreatedAtByCid?: Map<string, string>,
 ): ProtocolCommentTreeNode {
   const authorUsername =
     authorMap.get(authorDisplayKey(row.authorWallet, row.userId)) ??
     row.authorWallet.slice(0, 8);
+  const merkleProof = Array.isArray(row.merkleProof)
+    ? (row.merkleProof.filter((x): x is string => typeof x === "string"))
+    : null;
   return {
     id: row.id,
     appId: row.appId,
     targetHash: row.targetHash,
+    targetType: row.targetType,
     targetId: row.targetId,
     authorWallet: row.authorWallet,
     authorUsername,
@@ -168,6 +231,12 @@ function rowToNodeSync(
     body: row.body,
     bodyFormat: row.bodyFormat,
     cid: row.cid,
+    cidHash: row.cidHash,
+    signature: row.signature,
+    nonce: row.nonce,
+    client: row.client,
+    signedCreatedAt: signedCreatedAtByCid?.get(row.cid) ?? row.createdAt.toISOString(),
+    contentAddressed: isContentAddressedCommentId(row.id),
     score: row.score,
     upvotes: row.upvotes,
     downvotes: row.downvotes,
@@ -178,6 +247,13 @@ function rowToNodeSync(
     verifiedOnChain: row.commitmentStatus === "committed",
     onChainBatchId: row.onChainBatchId?.toString() ?? null,
     commitTxSignature: row.commitTxSignature ?? null,
+    leafIndex: row.leafIndex ?? null,
+    leafHash: row.leafHash ?? null,
+    merkleRoot: row.merkleRoot ?? null,
+    merkleProof,
+    arweaveTxId: row.arweaveTxId ?? row.protocolBatch?.arweaveTxId ?? null,
+    source: row.source ?? "api",
+    forceIncludeTxSig: row.forceIncludeTxSig ?? null,
     commentKind: row.commentKind ?? "human",
     agentDid: row.agentDid ?? null,
     hasActiveStake: stakedIds?.has(row.id) ?? false,
@@ -186,12 +262,36 @@ function rowToNodeSync(
   };
 }
 
+async function resolveSignedCreatedAtByCid(rows: CommentRow[]): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  const cids = Array.from(new Set(rows.map((r) => r.cid).filter(Boolean)));
+  if (cids.length === 0) return out;
+  const blobs = await prisma.protocolIpfsBlob.findMany({
+    where: { cid: { in: cids } },
+    select: { cid: true, json: true },
+  });
+  for (const b of blobs) {
+    try {
+      const parsed = JSON.parse(b.json) as { created_at?: unknown };
+      if (typeof parsed.created_at === "string" && parsed.created_at.length > 0) {
+        out.set(b.cid, parsed.created_at);
+      }
+    } catch {
+      /* ignore malformed blob */
+    }
+  }
+  return out;
+}
+
 async function buildTree(rows: CommentRow[], stakedIds?: Set<string>): Promise<ProtocolCommentTreeNode[]> {
-  const authorMap = await resolveAuthorDisplaysBatch(rows);
+  const [authorMap, signedCreatedAtByCid] = await Promise.all([
+    resolveAuthorDisplaysBatch(rows),
+    resolveSignedCreatedAtByCid(rows),
+  ]);
   const map = new Map<string, ProtocolCommentTreeNode>();
 
   for (const row of rows) {
-    map.set(row.id, rowToNodeSync(row, authorMap, stakedIds));
+    map.set(row.id, rowToNodeSync(row, authorMap, stakedIds, signedCreatedAtByCid));
   }
 
   const roots: ProtocolCommentTreeNode[] = [];
@@ -237,6 +337,9 @@ export async function ingestSignedComment(
     verifiedExtPubkey?: string | null;
     parentProtocolId?: string | null;
     maxClockSkewMs?: number;
+    source?: "api" | "solana_force_include";
+    forceIncludeTxSig?: string | null;
+    arweaveTxId?: string | null;
   },
 
 ): Promise<{ id: string; cid: string; targetHash: string }> {
@@ -285,11 +388,15 @@ export async function ingestSignedComment(
 
   }
 
+  const contentAddressedId = computeContentAddressedCommentId(signed);
+
   const duplicate = await prisma.protocolComment.findFirst({
     where: {
       OR: [
+        { id: contentAddressedId },
         { signature: signed.signature },
         { authorWallet: signed.author, nonce: signed.nonce },
+        ...(opts.forceIncludeTxSig ? [{ forceIncludeTxSig: opts.forceIncludeTxSig }] : []),
       ],
     },
     select: { id: true },
@@ -397,6 +504,8 @@ export async function ingestSignedComment(
 
       data: {
 
+        id: contentAddressedId,
+
         appId: opts.appId,
 
         targetHash: expectedTargetHash,
@@ -432,6 +541,12 @@ export async function ingestSignedComment(
         agentDid: commentKind === "agent" ? agentDid : null,
 
         commitmentStatus: "pending",
+
+        arweaveTxId: opts.arweaveTxId ?? null,
+
+        source: opts.source ?? "api",
+
+        forceIncludeTxSig: opts.forceIncludeTxSig ?? null,
 
       },
 
@@ -484,6 +599,8 @@ export async function getThreadByTargetHash(
 
       user: { select: { humanityTier: true, protocolReputationScore: true } },
 
+      protocolBatch: { select: { arweaveTxId: true } },
+
     },
 
   });
@@ -532,7 +649,10 @@ export async function getThreadByTargetHash(
 export async function getCommentById(commentId: string): Promise<ProtocolCommentTreeNode | null> {
   const row = await prisma.protocolComment.findUnique({
     where: { id: commentId },
-    include: { user: { select: { humanityTier: true, protocolReputationScore: true } } },
+    include: {
+      user: { select: { humanityTier: true, protocolReputationScore: true } },
+      protocolBatch: { select: { arweaveTxId: true } },
+    },
   });
 
   if (!row || row.hidden) return null;
@@ -540,13 +660,21 @@ export async function getCommentById(commentId: string): Promise<ProtocolComment
   const children = await prisma.protocolComment.findMany({
     where: { parentId: commentId, hidden: false },
     orderBy: { createdAt: "asc" },
-    include: { user: { select: { humanityTier: true, protocolReputationScore: true } } },
+    include: {
+      user: { select: { humanityTier: true, protocolReputationScore: true } },
+      protocolBatch: { select: { arweaveTxId: true } },
+    },
   });
 
   const allRows = [row as CommentRow, ...(children as CommentRow[])];
-  const authorMap = await resolveAuthorDisplaysBatch(allRows);
-  const node = rowToNodeSync(row as CommentRow, authorMap);
-  node.replies = (children as CommentRow[]).map((c) => rowToNodeSync(c, authorMap));
+  const [authorMap, signedCreatedAtByCid] = await Promise.all([
+    resolveAuthorDisplaysBatch(allRows),
+    resolveSignedCreatedAtByCid(allRows),
+  ]);
+  const node = rowToNodeSync(row as CommentRow, authorMap, undefined, signedCreatedAtByCid);
+  node.replies = (children as CommentRow[]).map((c) =>
+    rowToNodeSync(c, authorMap, undefined, signedCreatedAtByCid),
+  );
 
   return node;
 }

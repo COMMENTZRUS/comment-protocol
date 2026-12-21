@@ -112,6 +112,22 @@ export function canonicalJson(comment: CanonicalCommentV1): string {
   return JSON.stringify(sortKeysDeep(comment));
 }
 
+const CONTENT_ADDRESSED_COMMENT_ID_RE = /^[a-f0-9]{64}$/;
+
+/**
+ * Deterministic content-addressed Comment ID: `sha256(canonicalJson(signedComment))`.
+ * Prevents the server/indexer from assigning arbitrary IDs and lets any light client
+ * or RISC Zero guest verify `commentId === sha256(canonicalJson(comment))` offline.
+ * Legacy CUID comments remain 100% readable alongside new 64-char hex IDs.
+ */
+export function computeContentAddressedCommentId(comment: CanonicalCommentV1): string {
+  return sha256Hex(canonicalJson(comment));
+}
+
+export function isContentAddressedCommentId(id: string): boolean {
+  return CONTENT_ADDRESSED_COMMENT_ID_RE.test(id);
+}
+
 export function cidHashFromCid(cid: string): string {
   return sha256Hex(cid);
 }

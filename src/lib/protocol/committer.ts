@@ -13,6 +13,7 @@ import {
   signAndSendSolanaTxViaPrivy,
 } from "@/lib/privy-server-wallets";
 import { getSolanaRpcUrl } from "@/lib/solana-json-rpc";
+import { uploadJsonToArweave } from "@/lib/protocol/arweave";
 import { isSyntheticCid, pinJsonObject } from "@/lib/protocol/ipfs";
 import {
   leafHashForAction,
@@ -137,6 +138,7 @@ export type CommitBatchResult = {
   onChainBatchId?: string;
   merkleRoot?: string;
   manifestCid?: string;
+  arweaveTxId?: string | null;
   commitTxSignature?: string;
   error?: string;
 };
@@ -214,24 +216,32 @@ async function commitAppBatch(rows: PendingComment[]): Promise<CommitBatchResult
       };
     });
 
-    const { cid: manifestCid, cidHash: manifestCidHash } = await pinJsonObject(
-      "comment-protocol-batch-manifest.v1",
-      {
-        version: 1,
-        schema: "comment-protocol-batch-manifest.v1",
-        anchor: "solana-memo-v2",
-        appId,
-        onChainBatchId: onChainBatchId.toString(),
-        merkleRoot: merkleRootHex,
-        treeIdHash: treeIdHashHex,
-        leafCount: sorted.length,
-        leaves: manifestLeaves,
-      },
-    );
+    const manifestObj = {
+      version: 1,
+      schema: "comment-protocol-batch-manifest.v1",
+      anchor: "solana-memo-v2",
+      appId,
+      onChainBatchId: onChainBatchId.toString(),
+      merkleRoot: merkleRootHex,
+      treeIdHash: treeIdHashHex,
+      leafCount: sorted.length,
+      leaves: manifestLeaves,
+    };
+
+    const [{ cid: manifestCid, cidHash: manifestCidHash }, arweaveUpload] =
+      await Promise.all([
+        pinJsonObject("comment-protocol-batch-manifest.v1", manifestObj),
+        uploadJsonToArweave("comment-protocol-batch-manifest.v1", manifestObj, [
+          { name: "Protocol-App", value: appId },
+          { name: "Batch-Id", value: onChainBatchId.toString() },
+          { name: "Merkle-Root", value: merkleRootHex },
+        ]),
+      ]);
 
     assertNonSyntheticInProd(manifestCid, "manifest");
+    const arweaveTxId = arweaveUpload?.arweaveTxId ?? null;
 
-    // Compact UTF-8 Memo payload (~175 bytes, well within Solana's 566-byte Memo limit).
+    // Compact UTF-8 Memo payload (~230 bytes with Arweave TX ID, well within Solana's 566-byte limit).
     const memoPayload = JSON.stringify({
       p: "comment-protocol",
       v: 1,
@@ -240,6 +250,7 @@ async function commitAppBatch(rows: PendingComment[]): Promise<CommitBatchResult
       n: sorted.length,
       r: merkleRootHex,
       m: manifestCid,
+      ...(arweaveTxId ? { ar: arweaveTxId } : {}),
     });
 
     const anchored = await anchorSolanaMemo(memoPayload);
@@ -257,6 +268,7 @@ async function commitAppBatch(rows: PendingComment[]): Promise<CommitBatchResult
         treeIdHash: treeIdHashHex,
         manifestCid,
         manifestCidHash,
+        arweaveTxId,
         leafCount: sorted.length,
         commitTxSignature: sig,
         solanaBatchPubkey: SOLANA_MEMO_PROGRAM_ID,
@@ -266,6 +278,7 @@ async function commitAppBatch(rows: PendingComment[]): Promise<CommitBatchResult
         commitTxSignature: sig,
         solanaBatchPubkey: SOLANA_MEMO_PROGRAM_ID,
         onChainSlot: BigInt(slot),
+        ...(arweaveTxId ? { arweaveTxId } : {}),
       },
     });
 
@@ -283,6 +296,7 @@ async function commitAppBatch(rows: PendingComment[]): Promise<CommitBatchResult
           leafHash: leafBuffers[i].toString("hex"),
           merkleRoot: merkleRootHex,
           merkleProof: merkleProofForLeaf(layers, i),
+          ...(arweaveTxId ? { arweaveTxId } : {}),
         },
       });
     }
@@ -294,6 +308,7 @@ async function commitAppBatch(rows: PendingComment[]): Promise<CommitBatchResult
       onChainBatchId: onChainBatchId.toString(),
       merkleRoot: merkleRootHex,
       manifestCid,
+      arweaveTxId,
       commitTxSignature: sig,
     };
   } catch (err) {
@@ -326,6 +341,7 @@ export type ActionBatchResult = {
   onChainBatchId?: string;
   merkleRoot?: string;
   bundleCid?: string;
+  arweaveTxId?: string | null;
   commitTxSignature?: string;
   error?: string;
 };
@@ -553,20 +569,28 @@ export async function processPendingActionBatches(limit = 2000): Promise<{
         action: item.payload,
       }));
 
-      const { cid: bundleCid, cidHash: bundleCidHash } = await pinJsonObject(
-        "comment-protocol-action-batch.v1",
-        {
-          version: 1,
-          schema: "comment-protocol-action-batch.v1",
-          anchor: "solana-memo-v2",
-          appId,
-          onChainBatchId: onChainBatchId.toString(),
-          merkleRoot: merkleRootHex,
-          actionCount: sorted.length,
-          leaves: bundleLeaves,
-        },
-      );
+      const actionBundleObj = {
+        version: 1,
+        schema: "comment-protocol-action-batch.v1",
+        anchor: "solana-memo-v2",
+        appId,
+        onChainBatchId: onChainBatchId.toString(),
+        merkleRoot: merkleRootHex,
+        actionCount: sorted.length,
+        leaves: bundleLeaves,
+      };
+
+      const [{ cid: bundleCid, cidHash: bundleCidHash }, actionArweave] =
+        await Promise.all([
+          pinJsonObject("comment-protocol-action-batch.v1", actionBundleObj),
+          uploadJsonToArweave("comment-protocol-action-batch.v1", actionBundleObj, [
+            { name: "Protocol-App", value: appId },
+            { name: "Batch-Id", value: onChainBatchId.toString() },
+            { name: "Merkle-Root", value: merkleRootHex },
+          ]),
+        ]);
       assertNonSyntheticInProd(bundleCid, "action-batch");
+      const actionArweaveTxId = actionArweave?.arweaveTxId ?? null;
 
       const memoPayload = JSON.stringify({
         p: "comment-protocol",
@@ -577,6 +601,7 @@ export async function processPendingActionBatches(limit = 2000): Promise<{
         n: sorted.length,
         r: merkleRootHex,
         m: bundleCid,
+        ...(actionArweaveTxId ? { ar: actionArweaveTxId } : {}),
       });
 
       const anchored = await anchorSolanaMemo(memoPayload);
@@ -592,6 +617,7 @@ export async function processPendingActionBatches(limit = 2000): Promise<{
           merkleRoot: merkleRootHex,
           bundleCid,
           bundleCidHash,
+          arweaveTxId: actionArweaveTxId,
           actionCount: sorted.length,
           commitTxSignature: anchored.sig,
           solanaBatchPubkey: SOLANA_MEMO_PROGRAM_ID,
@@ -601,6 +627,7 @@ export async function processPendingActionBatches(limit = 2000): Promise<{
           commitTxSignature: anchored.sig,
           solanaBatchPubkey: SOLANA_MEMO_PROGRAM_ID,
           onChainSlot: BigInt(anchored.slot),
+          ...(actionArweaveTxId ? { arweaveTxId: actionArweaveTxId } : {}),
         },
       });
 
@@ -656,6 +683,7 @@ export async function processPendingActionBatches(limit = 2000): Promise<{
         onChainBatchId: onChainBatchId.toString(),
         merkleRoot: merkleRootHex,
         bundleCid,
+        arweaveTxId: actionArweaveTxId,
         commitTxSignature: anchored.sig,
       });
       processed += sorted.length;
@@ -721,6 +749,7 @@ export type DailyTallyReceiptInput = {
   }>;
   zkProof?: {
     proofCid: string;
+    proofArweaveTxId?: string | null;
     imageId: string;
     proofMode: string;
     journalHash: string;
@@ -730,12 +759,13 @@ export type DailyTallyReceiptInput = {
 
 /**
  * Computes a deterministic `dailyVoteRoot` over the epoch's anchored comment & action
- * batch Merkle roots, pins a `comment-protocol-tally-receipt.v1` JSON to IPFS, and
- * anchors it via SPL Memo v2 so any verifier (or Option 2A ZK prover) can audit Top-30 payouts.
+ * batch Merkle roots, dual-pins a `comment-protocol-tally-receipt.v1` JSON to IPFS + Arweave,
+ * and anchors it via SPL Memo v2 so any verifier (or Option 2A ZK prover) can audit Top-30 payouts.
  */
 export async function anchorDailyTallyReceipt(input: DailyTallyReceiptInput): Promise<{
   dailyVoteRoot: string;
   receiptCid: string;
+  receiptArweaveTxId: string | null;
   txSignature: string | null;
 }> {
   const rootInputs = [
@@ -772,6 +802,9 @@ export async function anchorDailyTallyReceipt(input: DailyTallyReceiptInput): Pr
           zkProof: {
             system: "risc0",
             proofCid: input.zkProof.proofCid,
+            ...(input.zkProof.proofArweaveTxId
+              ? { proofArweaveTxId: input.zkProof.proofArweaveTxId }
+              : {}),
             imageId: input.zkProof.imageId,
             proofMode: input.zkProof.proofMode,
             journalHash: input.zkProof.journalHash,
@@ -781,13 +814,18 @@ export async function anchorDailyTallyReceipt(input: DailyTallyReceiptInput): Pr
       : {}),
   };
 
-  const { cid: receiptCid } = await pinJsonObject(
-    "comment-protocol-tally-receipt.v1",
-    receiptObj,
-  );
+  const [{ cid: receiptCid }, arweaveUpload] = await Promise.all([
+    pinJsonObject("comment-protocol-tally-receipt.v1", receiptObj),
+    uploadJsonToArweave("comment-protocol-tally-receipt.v1", receiptObj, [
+      { name: "Epoch-Date", value: input.epochDate },
+      { name: "Pool-Hash", value: poolHash },
+      { name: "Daily-Vote-Root", value: dailyVoteRoot },
+    ]),
+  ]);
   assertNonSyntheticInProd(receiptCid, "tally-receipt");
+  const receiptArweaveTxId = arweaveUpload?.arweaveTxId ?? null;
 
-  const memoPayload = JSON.stringify({
+  const memoObj: Record<string, unknown> = {
     p: "comment-protocol",
     v: 1,
     t: "tally",
@@ -796,13 +834,25 @@ export async function anchorDailyTallyReceipt(input: DailyTallyReceiptInput): Pr
     vr: dailyVoteRoot,
     n: input.top30.length,
     m: receiptCid,
+    ...(receiptArweaveTxId ? { ar: receiptArweaveTxId } : {}),
     ...(input.zkProof ? { zk: input.zkProof.proofCid } : {}),
-  });
+  };
+  let memoPayload = JSON.stringify(memoObj);
+  if (
+    input.zkProof?.proofArweaveTxId &&
+    Buffer.byteLength(
+      JSON.stringify({ ...memoObj, zkar: input.zkProof.proofArweaveTxId }),
+      "utf8",
+    ) <= 566
+  ) {
+    memoPayload = JSON.stringify({ ...memoObj, zkar: input.zkProof.proofArweaveTxId });
+  }
 
   const anchored = await anchorSolanaMemo(memoPayload);
   return {
     dailyVoteRoot,
     receiptCid,
+    receiptArweaveTxId,
     txSignature: anchored?.sig ?? null,
   };
 }
@@ -816,7 +866,25 @@ export async function processPendingCommitsWithDetails(limit = 1000): Promise<{
   batches: CommitBatchResult[];
   actionsProcessed: number;
   actionBatches: ActionBatchResult[];
+  forceIncluded?: {
+    scanned: number;
+    ingestedComments: number;
+    ingestedVotes: number;
+  };
 }> {
+  // Phase 2 Escape Hatch: scan recent Solana SPL Memo v2 Force-Include txs before batching
+  // so any censorship-bypassed comment or vote lands in the very next batch automatically.
+  let forceIncluded = { scanned: 0, ingestedComments: 0, ingestedVotes: 0 };
+  try {
+    const { scanRecentForceIncludeMemos } = await import("@/lib/protocol/force-include");
+    forceIncluded = await scanRecentForceIncludeMemos(25);
+  } catch (err) {
+    console.warn(
+      "[committer] force-include scan skipped:",
+      redactRpcError(err),
+    );
+  }
+
   // Recover any rows stranded in "committing" from an interrupted prior run.
   const staleBefore = new Date(Date.now() - 15 * 60 * 1000);
   await prisma.protocolComment.updateMany({
@@ -873,6 +941,7 @@ export async function processPendingCommitsWithDetails(limit = 1000): Promise<{
     batches,
     actionsProcessed: actionRes.processed,
     actionBatches: actionRes.batches,
+    forceIncluded,
   };
 }
 

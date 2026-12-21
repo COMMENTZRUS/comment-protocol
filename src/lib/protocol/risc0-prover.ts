@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import { prisma } from "@/lib/prisma";
 import { apexHostCandidates, stripWww, targetUrlMatchesHost } from "@/lib/hostname";
 import { computeTopicHash, type PrizePoolTopicType } from "@/lib/prize-pools/config";
+import { uploadJsonToArweave } from "@/lib/protocol/arweave";
 import { pinJsonObject } from "@/lib/protocol/ipfs";
 
 export type Risc0SignedCommentWitness = {
@@ -61,6 +62,7 @@ export type Risc0TallyWitness = {
 
 export type Risc0AnchoredProofSummary = {
   proofCid: string;
+  proofArweaveTxId: string | null;
   imageId: string;
   proofMode: string;
   journalHash: string;
@@ -412,13 +414,18 @@ export async function proveDailyTallyViaRailway(
         provingMs: data.provingMs ?? 0,
       };
 
-      const { cid: proofCid } = await pinJsonObject(
-        "comment-protocol-risc0-proof.v1",
-        proofArtifact,
-      );
+      const [{ cid: proofCid }, proofArweave] = await Promise.all([
+        pinJsonObject("comment-protocol-risc0-proof.v1", proofArtifact),
+        uploadJsonToArweave("comment-protocol-risc0-proof.v1", proofArtifact, [
+          { name: "Epoch-Date", value: proofArtifact.epochDate },
+          { name: "Image-Id", value: proofArtifact.imageId },
+          { name: "Journal-Hash", value: proofArtifact.journalHash },
+        ]),
+      ]);
 
       return {
         proofCid,
+        proofArweaveTxId: proofArweave?.arweaveTxId ?? null,
         imageId: r.imageId,
         proofMode: r.proofMode || "stark",
         journalHash: r.journalHash,

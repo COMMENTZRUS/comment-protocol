@@ -824,7 +824,10 @@ export async function distributePoolForEpoch(
   // (and Phase 2 Option 2A's ZK prover) can independently verify the Top-30 winners.
   let dailyVoteRoot: string | null = null;
   let tallyReceiptCid: string | null = null;
+  let tallyArweaveTxId: string | null = null;
   let tallyTxSignature: string | null = null;
+  let proofCid: string | null = null;
+  let proofArweaveTxId: string | null = null;
   try {
     const [commentBatches, actionBatches] = await Promise.all([
       prisma.protocolBatch.findMany({
@@ -855,9 +858,10 @@ export async function distributePoolForEpoch(
 
     // Optional Option 2A: if self-hosted Railway RISC Zero prover (`RISC0_PROVER_URL`) is configured,
     // generate a real cryptographic RISC Zero receipt (STARK on CPU today, Groth16 later) and attach
-    // its IPFS proof CID directly to the Daily Tally Receipt & Solana Memo v2 anchor.
+    // its IPFS + Arweave proof pointers directly to the Daily Tally Receipt & Solana Memo v2 anchor.
     let zkProof: {
       proofCid: string;
+      proofArweaveTxId: string | null;
       imageId: string;
       proofMode: string;
       journalHash: string;
@@ -877,11 +881,14 @@ export async function distributePoolForEpoch(
           if (proven) {
             zkProof = {
               proofCid: proven.proofCid,
+              proofArweaveTxId: proven.proofArweaveTxId,
               imageId: proven.imageId,
               proofMode: proven.proofMode,
               journalHash: proven.journalHash,
               claimDigest: proven.claimDigest,
             };
+            proofCid = proven.proofCid;
+            proofArweaveTxId = proven.proofArweaveTxId;
           }
         }
       } catch (zkErr) {
@@ -910,6 +917,7 @@ export async function distributePoolForEpoch(
     });
     dailyVoteRoot = tallyRes.dailyVoteRoot;
     tallyReceiptCid = tallyRes.receiptCid;
+    tallyArweaveTxId = tallyRes.receiptArweaveTxId;
     tallyTxSignature = tallyRes.txSignature;
   } catch (err) {
     console.error("[prize-pools] daily tally receipt anchor error:", err);
@@ -928,7 +936,10 @@ export async function distributePoolForEpoch(
         solanaTxSig: solanaOnChainTxSig,
         dailyVoteRoot,
         tallyReceiptCid,
+        tallyArweaveTxId,
         tallyTxSignature,
+        proofCid,
+        proofArweaveTxId,
         status: "completed",
       },
     });

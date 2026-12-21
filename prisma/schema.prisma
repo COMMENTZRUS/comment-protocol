@@ -292,6 +292,10 @@ model ProtocolComment {
   leafHash           String?
   merkleRoot         String?
   merkleProof        Json?
+  arweaveTxId        String?
+  /// `"api"` | `"solana_force_include"`
+  source             String                @default("api")
+  forceIncludeTxSig  String?               @unique
   hidden                 Boolean              @default(false)
   authorDeletedAt        DateTime?
   deletePayloadJson      String?              @db.Text
@@ -379,6 +383,7 @@ model ProtocolBatch {
   treeIdHash         String
   manifestCid        String
   manifestCidHash    String
+  arweaveTxId        String?
   leafCount          Int
   commitTxSignature  String?
   solanaBatchPubkey  String?
@@ -399,6 +404,7 @@ model ProtocolActionBatch {
   merkleRoot        String
   bundleCid         String
   bundleCidHash     String
+  arweaveTxId       String?
   actionCount       Int
   commitTxSignature String?
   solanaBatchPubkey String?
@@ -556,6 +562,9 @@ model ProtocolCommentVote {
   actionBatch       ProtocolActionBatch? @relation(fields: [actionBatchId], references: [id], onDelete: SetNull)
   leafIndex         Int?
   leafHash          String?
+  /// `"api"` | `"solana_force_include"`
+  source            String               @default("api")
+  forceIncludeTxSig String?              @unique
   user              User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
   comment           ProtocolComment      @relation(fields: [commentId], references: [id], onDelete: Cascade)
   createdAt         DateTime             @default(now())
@@ -660,7 +669,10 @@ model PrizePoolDistribution {
   ethTxHash            String?
   dailyVoteRoot        String?
   tallyReceiptCid      String?
+  tallyArweaveTxId     String?
   tallyTxSignature     String?
+  proofCid             String?
+  proofArweaveTxId     String?
   status               String             @default("completed")
   createdAt            DateTime           @default(now())
   earnings             PrizePoolEarning[]
@@ -761,4 +773,13 @@ model ProtocolRevenueEvent {
   @@index([chain, createdAt])
   @@index([topicType, topicKey])
   @@index([userId])
+}
+
+/// Cursor tracking the most recent Solana transaction signature scanned for
+/// permissionless SPL Memo v2 Force-Include comments & votes.
+model ProtocolForceIncludeCursor {
+  id               String   @id
+  lastScannedTxSig String?
+  lastScannedAt    DateTime @default(now())
+  updatedAt        DateTime @updatedAt
 }

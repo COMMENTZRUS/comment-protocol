@@ -1,0 +1,15 @@
+{
+  "name": "comment-protocol-community-indexer",
+  "version": "1.0.0",
+  "description": "Zero-dependency open-source Comment Protocol community indexer that syncs purely from Solana Memo v2 + Arweave + IPFS without relying on commentprotocol.com.",
+  "type": "module",
+  "main": "src/index.mjs",
+  "scripts": {
+    "start": "node src/index.mjs",
+    "test": "node src/index.mjs --self-test"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "license": "MIT"
+}

@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { arweaveTxUrl } from "@/lib/protocol/arweave";
+import { isContentAddressedCommentId } from "@/lib/protocol/canonical-comment";
 import { fetchCommentObjectByCid } from "@/lib/protocol/ipfs";
 import { v1CorsHeaders, v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
@@ -35,12 +37,18 @@ export async function GET(
     ? (row.merkleProof as string[])
     : [];
 
+  const arweaveTxId = row.arweaveTxId ?? row.protocolBatch?.arweaveTxId ?? null;
+
   return withV1Cors(
     NextResponse.json({
       commentId: row.id,
+      contentAddressed: isContentAddressedCommentId(row.id),
       cid: row.cid,
+      cidHash: row.cidHash,
       verified: isCommitted && Boolean(row.merkleRoot),
       origin: isCommitted ? "direct" : "indexed",
+      source: row.source,
+      forceIncludeTxSig: row.forceIncludeTxSig ?? null,
       batchId: row.onChainBatchId?.toString() ?? null,
       batchDbId: row.protocolBatchId,
       treeId: row.protocolBatch?.treeIdHash ?? null,
@@ -51,7 +59,12 @@ export async function GET(
       solanaTx: row.commitTxSignature ?? row.protocolBatch?.commitTxSignature ?? null,
       solanaRecord: row.solanaRecordPubkey,
       manifestCid: row.protocolBatch?.manifestCid ?? null,
+      arweaveTxId,
+      arweaveUrl: arweaveTxId ? arweaveTxUrl(arweaveTxId) : null,
       commitmentStatus: row.commitmentStatus,
+      signature: row.signature,
+      nonce: row.nonce,
+      client: row.client,
       object,
     }),
     origin,
