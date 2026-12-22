@@ -34,7 +34,7 @@ pub struct DecodedJournalOnChain {
     pub pool_topic_hash: [u8; 32],
     pub daily_vote_root: [u8; 32],
     pub winner_count: u8,
-    pub winners: [Pubkey; MAX_TOP_WINNERS],
+    pub winners: Vec<Pubkey>,
 }
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,6 +133,7 @@ pub fn validate_verifying_key(vk: &Groth16VerifyingKeyData) -> std::result::Resu
 }
 
 /// Strictly decodes and validates the 1,989-byte dual-chain RISC Zero tally journal.
+#[inline(never)]
 pub fn decode_journal_strict(bytes: &[u8]) -> std::result::Result<DecodedJournalOnChain, &'static str> {
     if bytes.len() != JOURNAL_TOTAL_LEN {
         return Err("invalid journal length");
@@ -155,8 +156,8 @@ pub fn decode_journal_strict(bytes: &[u8]) -> std::result::Result<DecodedJournal
         return Err("non-zero trailing bytes in unused winner slots");
     }
 
-    let mut winners = [Pubkey::default(); MAX_TOP_WINNERS];
-    let mut seen_evm = [[0u8; 20]; MAX_TOP_WINNERS];
+    let mut winners: Vec<Pubkey> = Vec::with_capacity(count);
+    let mut seen_evm: Vec<[u8; 20]> = Vec::with_capacity(count);
     for idx in 0..count {
         let off = JOURNAL_HEADER_LEN + idx * WINNER_SLOT_LEN;
         let mut pk_bytes = [0u8; 32];
@@ -165,21 +166,15 @@ pub fn decode_journal_strict(bytes: &[u8]) -> std::result::Result<DecodedJournal
             return Err("zero solana pubkey in winners");
         }
         let pk = Pubkey::new_from_array(pk_bytes);
-        for prev in &winners[..idx] {
-            if *prev == pk {
-                return Err("duplicate solana pubkey in winners");
-            }
+        if winners.iter().any(|prev| *prev == pk) {
+            return Err("duplicate solana pubkey in winners");
         }
         let mut evm_addr = [0u8; 20];
         evm_addr.copy_from_slice(&bytes[off + 32..off + 52]);
-        if evm_addr != [0u8; 20] {
-            for prev_evm in &seen_evm[..idx] {
-                if *prev_evm == evm_addr {
-                    return Err("duplicate evm address in winners");
-                }
-            }
+        if evm_addr != [0u8; 20] && seen_evm.iter().any(|prev_evm| *prev_evm == evm_addr) {
+            return Err("duplicate evm address in winners");
         }
-        seen_evm[idx] = evm_addr;
+        seen_evm.push(evm_addr);
 
         let score = u64::from_be_bytes([
             bytes[off + 52],
@@ -200,7 +195,7 @@ pub fn decode_journal_strict(bytes: &[u8]) -> std::result::Result<DecodedJournal
         if score == 0 || comment_count == 0 {
             return Err("winner must have strictly positive score and comment_count");
         }
-        winners[idx] = pk;
+        winners.push(pk);
     }
 
     Ok(DecodedJournalOnChain {
@@ -286,6 +281,7 @@ pub fn negate_g1_point(point: &[u8; 64]) -> std::result::Result<[u8; 64], &'stat
 
 /// Verifies a 260-byte RISC Zero BN254 Groth16 seal on Solana using native `alt_bn128` syscalls:
 /// `e(-A, B) * e(alpha, beta) * e(vk_x, gamma) * e(C, delta) == 1`.
+#[inline(never)]
 pub fn verify_risc0_groth16_seal(
     seal: &[u8; RISC0_GROTH16_SEAL_LEN],
     expected_selector: &[u8; 4],
@@ -332,7 +328,7 @@ pub fn verify_risc0_groth16_seal(
 
     // 2. Compute pairing check: e(-A, B) * e(alpha, beta) * e(vk_x, gamma) * e(C, delta) == 1
     let neg_a = negate_g1_point(&proof_a)?;
-    let mut pairing_input = [0u8; 4 * 192];
+    let mut pairing_input = vec![0u8; 4 * 192];
     pairing_input[0..64].copy_from_slice(&neg_a);
     pairing_input[64..192].copy_from_slice(&proof_b);
     pairing_input[192..256].copy_from_slice(&vk.alpha_g1);

@@ -646,7 +646,7 @@ pub mod usdc_prize_splitter {
         buf.submitter = ctx.accounts.submitter.key();
         buf.epoch_yyyymmdd = epoch_yyyymmdd;
         buf.bytes_written = 0;
-        buf.journal.fill(0);
+        buf.journal = vec![0u8; JOURNAL_TOTAL_LEN];
         buf.bump = ctx.bumps.proof_buffer;
         Ok(())
     }
@@ -682,10 +682,11 @@ pub mod usdc_prize_splitter {
     ) -> Result<()> {
         let proof_buffer = &ctx.accounts.proof_buffer;
         require!(
-            proof_buffer.bytes_written as usize == JOURNAL_TOTAL_LEN,
+            proof_buffer.bytes_written as usize == JOURNAL_TOTAL_LEN
+                && proof_buffer.journal.len() == JOURNAL_TOTAL_LEN,
             PrizeSplitterError::IncompleteProofBuffer
         );
-        let journal = &proof_buffer.journal;
+        let journal = proof_buffer.journal.as_slice();
 
         let pool = &ctx.accounts.pool;
         let pool_key = pool.key();
@@ -1481,6 +1482,10 @@ pub(crate) fn write_proof_buffer_chunk(
     data: &[u8],
 ) -> Result<()> {
     require!(
+        buf.journal.len() == JOURNAL_TOTAL_LEN,
+        PrizeSplitterError::InvalidProofBufferChunk
+    );
+    require!(
         !data.is_empty() && data.len() <= MAX_JOURNAL_CHUNK_LEN,
         PrizeSplitterError::InvalidProofBufferChunk
     );
@@ -1562,6 +1567,7 @@ pub(crate) fn load_required_prev_proven_epoch(
     Ok(prev)
 }
 
+#[inline(never)]
 pub(crate) fn validate_risc0_epoch_submission(
     pool: &PrizePoolState,
     pool_key: Pubkey,
@@ -1998,7 +2004,7 @@ pub struct ProvenEpoch {
     pub daily_vote_root: [u8; 32],
     pub claim_digest: [u8; 32],
     pub winner_count: u8,
-    pub winners: [Pubkey; MAX_TOP_WINNERS],
+    pub winners: Vec<Pubkey>,
     pub applied_mask: u32,
     pub cleared_mask: u32,
     pub submitted_at: i64,
@@ -2007,7 +2013,7 @@ pub struct ProvenEpoch {
 
 impl ProvenEpoch {
     pub const LEN: usize =
-        8 + 32 + 4 + 4 + 32 + 32 + 1 + (32 * MAX_TOP_WINNERS) + 4 + 4 + 8 + 1;
+        8 + 32 + 4 + 4 + 32 + 32 + 1 + (4 + 32 * MAX_TOP_WINNERS) + 4 + 4 + 8 + 1;
 }
 
 /// Companion staging PDA
@@ -2020,12 +2026,12 @@ pub struct ProofBuffer {
     pub submitter: Pubkey,
     pub epoch_yyyymmdd: u32,
     pub bytes_written: u16,
-    pub journal: [u8; JOURNAL_TOTAL_LEN],
+    pub journal: Vec<u8>,
     pub bump: u8,
 }
 
 impl ProofBuffer {
-    pub const LEN: usize = 8 + 32 + 32 + 4 + 2 + JOURNAL_TOTAL_LEN + 1;
+    pub const LEN: usize = 8 + 32 + 32 + 4 + 2 + (4 + JOURNAL_TOTAL_LEN) + 1;
 }
 
 #[derive(Accounts)]
@@ -3494,7 +3500,7 @@ mod tests {
             submitter,
             epoch_yyyymmdd: 20261221,
             bytes_written: 0,
-            journal: [0u8; JOURNAL_TOTAL_LEN],
+            journal: vec![0u8; JOURNAL_TOTAL_LEN],
             bump: 249,
         };
 
@@ -3615,9 +3621,7 @@ mod tests {
         );
 
         // Permissionless drip_daily_zk requires zk_enforced, latest epoch, and full applied_mask
-        let mut winners = [Pubkey::default(); MAX_TOP_WINNERS];
-        winners[0] = Pubkey::new_unique();
-        winners[1] = Pubkey::new_unique();
+        let winners = vec![Pubkey::new_unique(), Pubkey::new_unique()];
         let mut proven = ProvenEpoch {
             pool: pool_key,
             epoch_yyyymmdd: 20261221,
@@ -3658,10 +3662,7 @@ mod tests {
         let mut cfg = sample_zk_config(pool_key);
         cfg.last_proven_epoch = 20261221;
 
-        let mut winners1 = [Pubkey::default(); MAX_TOP_WINNERS];
-        for i in 0..4 {
-            winners1[i] = Pubkey::new_unique();
-        }
+        let winners1: Vec<Pubkey> = (0..4).map(|_| Pubkey::new_unique()).collect();
         let mut proven1 = ProvenEpoch {
             pool: pool_key,
             epoch_yyyymmdd: 20261221,
@@ -3669,7 +3670,7 @@ mod tests {
             daily_vote_root: [0x41u8; 32],
             claim_digest: [0x11u8; 32],
             winner_count: 4,
-            winners: winners1,
+            winners: winners1.clone(),
             applied_mask: 0,
             cleared_mask: 0,
             submitted_at: 1_800_000_000,
@@ -3715,9 +3716,7 @@ mod tests {
 
         // Advance to Epoch 2 (20261222) referencing prev_epoch_yyyymmdd = 20261221
         cfg.last_proven_epoch = 20261222;
-        let mut winners2 = [Pubkey::default(); MAX_TOP_WINNERS];
-        winners2[0] = Pubkey::new_unique();
-        winners2[1] = Pubkey::new_unique();
+        let winners2 = vec![Pubkey::new_unique(), Pubkey::new_unique()];
         let proven2 = ProvenEpoch {
             pool: pool_key,
             epoch_yyyymmdd: 20261222,
