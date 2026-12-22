@@ -14,35 +14,38 @@ export default function PrivacyPage() {
       <div className="privacy-page__bg" aria-hidden />
       <article className="privacy-page__inner">
         <p className="privacy-page__meta">
-          <strong>Comment Protocol</strong>
+          <strong>Comment Protocol — Unstoppable Code LLC</strong>
           <br />
           Site: <a href="https://commentprotocol.com">https://commentprotocol.com</a>
           <br />
-          Last updated: <time dateTime="2026-02-02">2 February 2026</time>
+          Last updated: <time dateTime="2026-12-15">15 December 2026</time>
         </p>
 
         <h1>Privacy Policy</h1>
         <p>
-          This Privacy Policy describes how Comment Protocol (“<strong>we</strong>,” “
-          <strong>us</strong>,” or “<strong>our</strong>”) handles information when you use our
-          website at <a href="https://commentprotocol.com">commentprotocol.com</a> (the “
-          <strong>Site</strong>”) and our open-source browser extension that connects to the same
-          services (the “<strong>Extension</strong>”). Together, the Site and Extension are the “
+          This Privacy Policy describes how <strong>Unstoppable Code LLC</strong>, a Wyoming limited
+          liability company operating Comment Protocol (“<strong>we</strong>,” “<strong>us</strong>,”
+          or “<strong>our</strong>”), handles information when you use our website at{" "}
+          <a href="https://commentprotocol.com">commentprotocol.com</a> (the “<strong>Site</strong>
+          ”) and our open-source browser extension that connects to the same services (the “
+          <strong>Extension</strong>”). Together, the Site and Extension are the “
           <strong>Services</strong>.”
         </p>
         <p>
-          If you do not agree with this policy, please do not use the Services. We may update this
-          page from time to time; the “Last updated” date above will change when we do.
+          If you do not agree with this policy or our <Link href="/terms">Terms of Service</Link>,
+          please do not use the Services. We may update this page from time to time; the “Last
+          updated” date above will change when we do.
         </p>
 
         <h2>1. Who is responsible</h2>
         <p>
-          The Services are operated by the project team behind the{" "}
+          The Services are operated by <strong>Unstoppable Code LLC</strong>, a Wyoming limited
+          liability company (publishing open-source repositories under the{" "}
           <a href="https://github.com/COMMENTZRUS" rel="noopener noreferrer">
             COMMENTZRUS
           </a>{" "}
-          GitHub organization. For privacy requests, use the contact section at the end of this
-          policy.
+          GitHub organization). For privacy requests, contact us using the details at the end of
+          this policy.
         </p>
 
         <h2>2. What the Services do</h2>
@@ -91,6 +94,15 @@ export default function PrivacyPage() {
             <code>imageUrl</code>), and may store an optional <strong>wallet address</strong> you
             associate with the submission. Images may be hosted by us or by third-party URLs you
             supply, depending on the link you provide.
+          </li>
+          <li>
+            <strong>Prize Pools, on-chain anchoring &amp; tax compliance.</strong> When you fund a
+            Prize Pool, mint a domain, tip, or claim USDC rewards, we record public Solana and/or
+            Ethereum wallet addresses, transaction hashes, and payout history. Comments, signed
+            actions, and daily Top-30 tally receipts may be anchored to <strong>IPFS</strong> and
+            public blockchains (such as Solana). Where required for legal, sanctions (OFAC), or tax
+            compliance (such as IRS Form W-9 / W-8BEN and Form 1099-MISC reporting), we may request
+            and retain identity and tax documentation.
           </li>
         </ul>
 
@@ -172,13 +184,19 @@ export default function PrivacyPage() {
           legally required opt-outs.
         </p>
 
-        <h2>7. Retention</h2>
+        <h2>7. Retention &amp; On-Chain Immutability</h2>
         <p>
-          We retain account and content data for as long as needed to provide the Services and for
-          legitimate operational purposes (for example backups and dispute resolution). Server logs
-          are kept for limited periods according to provider defaults and our configuration. You may
-          request deletion where applicable law gives you that right, subject to exceptions (for
-          example information we must keep for legal compliance).
+          We retain account, payout, and content data for as long as needed to provide the Services
+          and for legitimate operational, tax, and legal compliance purposes (for example backups,
+          IRS recordkeeping, and dispute resolution). Server logs are kept for limited periods
+          according to provider defaults and our configuration. You may request deletion of
+          off-chain personal data where applicable law gives you that right, subject to legal
+          exceptions.{" "}
+          <strong>
+            Please note that public blockchain transactions, wallet addresses, Merkle roots, and
+            IPFS-pinned records are permanent by design and cannot be erased or modified
+          </strong>{" "}
+          even if content is hidden in our interface.
         </p>
 
         <h2>8. Security</h2>
@@ -227,8 +245,10 @@ export default function PrivacyPage() {
 
         <h2>13. Contact</h2>
         <p>
-          For privacy questions or requests (including data subject rights where applicable), open
-          an issue or discussion on our public repositories, or contact maintainers through GitHub:
+          For privacy, data-subject, or legal requests, contact{" "}
+          <strong>Unstoppable Code LLC</strong> at{" "}
+          <a href="mailto:hello@unstoppablecode.com">hello@unstoppablecode.com</a>, or open an issue
+          on our public repositories:
         </p>
         <ul>
           <li>
@@ -245,20 +265,21 @@ export default function PrivacyPage() {
             </a>
           </li>
         </ul>
-        <p>
-          If you later publish a dedicated support email, we will add it here so store listings and
-          regulators have a single, stable contact channel.
-        </p>
 
-        <p className="privacy-page__disclaimer">
-          This policy is provided for transparency and store-review purposes. It is{" "}
-          <strong>not</strong> individualized legal advice; consult qualified counsel for your
-          entity and jurisdictions.
+        <h2>14. Third-party trademarks</h2>
+        <p>
+          Chrome and the Chrome logo are trademarks of Google LLC. Firefox and the Firefox logo are
+          trademarks of the Mozilla Foundation. Brave and the Brave logo are trademarks of Brave
+          Software, Inc. Use does not imply endorsement.
         </p>
 
         <footer className="privacy-page__footer">
           <p style={{ margin: 0 }}>
             <Link href="/">← Home</Link>
+            {" · "}
+            <Link href="/terms">Terms of Service</Link>
+            {" · "}
+            <Link href="/terms#prize-pools">Prize Pool Rules</Link>
             {" · "}
             <Link href="/download">Extension download</Link>
           </p>

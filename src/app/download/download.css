@@ -209,14 +209,6 @@
   color: rgba(254, 252, 232, 0.55);
 }
 
-.download-page__tm {
-  margin: 0;
-  max-width: 36rem;
-  font-size: 0.62rem;
-  line-height: 1.4;
-  color: rgba(254, 252, 232, 0.38);
-}
-
 .download-page__hint-link {
   color: #fde68a;
   text-decoration: underline;

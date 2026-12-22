@@ -129,12 +129,6 @@ export default function DownloadPage() {
           </Link>
           .
         </p>
-
-        <p className="download-page__tm">
-          Chrome and the Chrome logo are trademarks of Google LLC. Firefox and the Firefox logo are
-          trademarks of the Mozilla Foundation. Brave and the Brave logo are trademarks of Brave
-          Software, Inc. Use does not imply endorsement.
-        </p>
       </div>
 
       <div className="download-page__back">
