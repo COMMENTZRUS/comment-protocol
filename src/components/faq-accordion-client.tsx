@@ -3,9 +3,15 @@
 import { useState } from "react";
 import Image from "next/image";
 
-type FaqSectionId = "journey" | "clocks" | "treasure-map" | "verify";
+type FaqSectionId = "journey" | "clocks" | "treasure-map" | "verify" | "zk-rollup";
 
-const ALL_IDS: FaqSectionId[] = ["journey", "clocks", "treasure-map", "verify"];
+const ALL_IDS: FaqSectionId[] = [
+  "journey",
+  "clocks",
+  "treasure-map",
+  "verify",
+  "zk-rollup",
+];
 
 export function FaqAccordionClient() {
   // Every section starts collapsed showing ONLY the question bar.
@@ -74,25 +80,26 @@ export function FaqAccordionClient() {
           <div id="faq-panel-journey" className="faq-panel-body">
             <div className="faq-speech-bubble">
               <strong>
-                The Big Idea (Think &ldquo;Magic Post Office + Cosmic Notary&rdquo;):
+                The Big Idea (Think &ldquo;ZK Rollup Post Office + Cosmic Notary&rdquo;):
               </strong>{" "}
-              Writing every single word directly onto a blockchain would feel slow
-              and cost a fortune. Instead, your browser stamps your comment with an
-              unforgeable signature, our speedy app shows it immediately,{" "}
-              <strong>IPFS</strong> saves the permanent public file, and every{" "}
-              <strong>10 minutes</strong> a tiny proof seal is stamped onto{" "}
-              <strong>Solana</strong> forever!
+              Writing every word directly onto a blockchain would feel slow and cost
+              a fortune. Instead, your browser stamps your comment with an unforgeable
+              signature in 1 click, our speedy app shows it immediately,{" "}
+              <strong>Arweave</strong> saves the permanent public batch forever, every{" "}
+              <strong>10 minutes</strong> a Merkle fingerprint seals onto{" "}
+              <strong>Solana</strong>, and every day our{" "}
+              <strong>RISC Zero ZK Prover</strong> proves the vote tally mathematically!
             </div>
 
             <div className="faq-comic-panel">
               <div className="faq-comic-panel-top">
                 <span>EPISODE 1: THE 4-STEP GALAXY TRIP OF YOUR COMMENT</span>
-                <span>From 1 Click → Permanent Solana Proof</span>
+                <span>From 1 Click → Permanent Arweave + Solana ZK Proof</span>
               </div>
               <div className="faq-comic-art-wrap">
                 <Image
                   src="/images/faq/episode-1-journey.jpg"
-                  alt="4-Step Galaxy Trip of Your Comment: Your Device, Speed Cloud, IPFS Island, Solana Planet"
+                  alt="4-Step Galaxy Trip of Your Comment: Your Device, Speed Cloud, Permanent Storage Island, Solana Planet"
                   width={1376}
                   height={768}
                   className="faq-comic-img"
@@ -104,36 +111,40 @@ export function FaqAccordionClient() {
                   <div className="faq-step-badge faq-sb-gold">1 · YOUR DEVICE</div>
                   <div className="faq-step-title">Signed in 1 Click!</div>
                   <div className="faq-step-desc">
-                    Your browser stamps your comment or upvote with your secret key
-                    (Ed25519). Zero wallet popups, zero gas fees!
+                    Your browser silently stamps every comment and upvote with a
+                    delegated Ed25519 session key. Zero wallet popups, zero gas fees!
                   </div>
                 </div>
                 <div className="faq-step-cell">
                   <div className="faq-step-badge faq-sb-blue">2 · SPEED CLOUD</div>
                   <div className="faq-step-title">Shows Instantly!</div>
                   <div className="faq-step-desc">
-                    Our fast database checks your stamp and puts your comment live
-                    on the webpage in milliseconds — just like a regular app.
+                    Our fast indexer checks your signature, gives your comment a
+                    content-addressed ID, and shows it live in milliseconds across
+                    Comment Protocol &amp; Top News.
                   </div>
                 </div>
                 <div className="faq-step-cell">
-                  <div className="faq-step-badge faq-sb-green">3 · IPFS ISLAND</div>
-                  <div className="faq-step-title">Saved Forever!</div>
+                  <div className="faq-step-badge faq-sb-green">
+                    3 · ARWEAVE + IPFS
+                  </div>
+                  <div className="faq-step-title">Saved Permanently!</div>
                   <div className="faq-step-desc">
-                    Your signed comment gets a unique fingerprint ID (called a{" "}
-                    <strong>CID</strong>) and lives openly on IPFS where anyone can
-                    download it.
+                    Every signed comment and vote batch is archived permanently on{" "}
+                    <strong>Arweave</strong> (with IPFS CIDs) so nobody ever has to
+                    pay monthly hosting to keep history alive.
                   </div>
                 </div>
                 <div className="faq-step-cell">
                   <div className="faq-step-badge faq-sb-purple">
-                    4 · SOLANA PLANET
+                    4 · SOLANA + ZK PROOF
                   </div>
-                  <div className="faq-step-title">Notary Sealed!</div>
+                  <div className="faq-step-title">Notary &amp; ZK Sealed!</div>
                   <div className="faq-step-desc">
-                    Every <strong>10 minutes</strong>, all new comments &amp; votes
-                    are rolled into one tiny fingerprint and stamped onto Solana
-                    (~$0.0007)!
+                    Every <strong>10 minutes</strong>, a Merkle root stamps onto{" "}
+                    <strong>Solana</strong> (~$0.0007), and every day{" "}
+                    <strong>RISC Zero</strong> seals a cryptographic proof of the Top
+                    30 winners!
                   </div>
                 </div>
               </div>
@@ -141,7 +152,7 @@ export function FaqAccordionClient() {
 
             <div className="faq-cards-3">
               <div className="faq-story-card faq-story-card--blue">
-                <h3>⚡ Why Keep a Fast Database?</h3>
+                <h3>⚡ Why Keep a Fast Indexer?</h3>
                 <p>
                   So pages load in a blink, sorting by <strong>Top</strong> or{" "}
                   <strong>Newest</strong> feels instant, and nobody ever waits 15
@@ -149,27 +160,28 @@ export function FaqAccordionClient() {
                 </p>
                 <p>
                   <strong>Remember:</strong> It&apos;s just the fast display shelf —
-                  not the lockbox!
+                  never the source of truth!
                 </p>
               </div>
               <div className="faq-story-card faq-story-card--green">
-                <h3>📦 Why Use IPFS?</h3>
+                <h3>📦 Why Permanent Arweave + IPFS?</h3>
                 <p>
-                  IPFS is a public file network where every file&apos;s address is
-                  made from its exact text. Change even one comma and the address
-                  changes completely!
+                  <strong>Arweave</strong> stores full signed comment &amp; vote
+                  batches permanently with zero recurring pinning fees, while every
+                  comment&apos;s ID is hashed straight from its exact text.
                 </p>
                 <p>
-                  <strong>No lock-in:</strong> Anyone can copy and keep the files.
+                  <strong>Zero lock-in:</strong> Anyone can rebuild the entire
+                  network from Arweave + Solana anytime.
                 </p>
               </div>
               <div className="faq-story-card faq-story-card--purple">
-                <h3>⛓️ Why Use Solana?</h3>
+                <h3>⛓️ Why Solana + RISC Zero?</h3>
                 <p>
-                  Solana acts as the world&apos;s unstoppable{" "}
-                  <strong>public clock &amp; notary</strong> — AND runs the live{" "}
-                  <strong>USDC Prize Pool Vault</strong> that pays top commenters
-                  every day!
+                  Solana is our unstoppable <strong>public clock, Force-Include
+                  escape hatch &amp; USDC Prize Pool Vault</strong> — while{" "}
+                  <strong>RISC Zero</strong> proves off-chain vote counts without
+                  paying gas per vote!
                 </p>
               </div>
             </div>
@@ -223,31 +235,37 @@ export function FaqAccordionClient() {
                   </div>
                   <div className="faq-step-title">Post, Upvote &amp; Reply</div>
                   <div className="faq-step-desc">
-                    Click once and your comment or upvote is signed locally, appears
-                    live right away, gets its IPFS file ID, and hops into the next
-                    10-minute rocket!
+                    Click once and your comment or upvote is signed locally with a
+                    session key, appears live right away, gets a permanent hash ID,
+                    and hops into the next 10-minute rollup batch!
                   </div>
                 </div>
                 <div className="faq-step-cell">
                   <div className="faq-step-badge faq-sb-green">
                     🚀 EVERY 10 MINUTES
                   </div>
-                  <div className="faq-step-title">The Solana Batch Rocket</div>
+                  <div className="faq-step-title">
+                    Arweave + Solana Batch Rocket
+                  </div>
                   <div className="faq-step-desc">
-                    144 times a day, our mail-captain bundles all new comments,
-                    signed upvotes &amp; deletes into one tiny Merkle fingerprint
-                    and stamps it on Solana (~$0.0007).
+                    144 times a day, new comments, signed upvotes, deletes &amp; any
+                    Solana Force-Include memos are uploaded permanently to{" "}
+                    <strong>Arweave</strong> and sealed with one Merkle root on{" "}
+                    <strong>Solana</strong> (~$0.0007).
                   </div>
                 </div>
                 <div className="faq-step-cell">
                   <div className="faq-step-badge faq-sb-purple">
                     🏆 EVERY 24 HOURS
                   </div>
-                  <div className="faq-step-title">Daily 1% Prize Pool Drip!</div>
+                  <div className="faq-step-title">
+                    RISC Zero Proof + 1% USDC Drip!
+                  </div>
                   <div className="faq-step-desc">
-                    Once a day, Solana&apos;s smart-contract vault automatically
-                    splits <strong>1% of each USDC prize pool</strong> across the
-                    Top 30 commenters — and stamps a public receipt!
+                    Once a day, our <strong>RISC Zero ZK Prover</strong> verifies the
+                    daily vote tally into a cryptographic STARK proof, seals the
+                    receipt on Arweave + Solana, and splits{" "}
+                    <strong>1% of each USDC prize pool</strong> across the Top 30!
                   </div>
                 </div>
               </div>
@@ -288,9 +306,11 @@ export function FaqAccordionClient() {
                   <thead>
                     <tr>
                       <th style={{ width: "22%" }}>Item</th>
-                      <th style={{ width: "24%" }}>Fast App (Postgres)</th>
-                      <th style={{ width: "27%" }}>Public Files (IPFS)</th>
-                      <th style={{ width: "27%" }}>Solana Blockchain</th>
+                      <th style={{ width: "24%" }}>Fast Indexer (Postgres)</th>
+                      <th style={{ width: "27%" }}>
+                        Permanent DA (Arweave + IPFS)
+                      </th>
+                      <th style={{ width: "27%" }}>Solana + RISC Zero ZK</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -300,12 +320,12 @@ export function FaqAccordionClient() {
                       </td>
                       <td>Shows on the page immediately</td>
                       <td>
-                        <span className="faq-ok">✓</span> Permanent signed file
-                        (CID) listed in every batch
+                        <span className="faq-ok">✓</span> Full signed comment
+                        archived permanently on Arweave
                       </td>
                       <td>
-                        <span className="faq-ok">✓</span> Fingerprint &amp; IPFS
-                        link sealed every 10 minutes
+                        <span className="faq-ok">✓</span> Merkle root &amp; Arweave
+                        TX sealed every 10 minutes
                       </td>
                     </tr>
                     <tr>
@@ -315,21 +335,35 @@ export function FaqAccordionClient() {
                       <td>Updates scores &amp; threads instantly</td>
                       <td>
                         <span className="faq-ok">✓</span> Bundled every 10 min into
-                        one public Action File
+                        a permanent Arweave Action Batch
                       </td>
                       <td>
-                        <span className="faq-ok">✓</span> Bundle fingerprint sealed
-                        every 10 minutes
+                        <span className="faq-ok">✓</span> Batch root sealed on
+                        Solana every 10 minutes
                       </td>
                     </tr>
                     <tr>
                       <td>
-                        <strong>Daily Top 30 Winners</strong>
+                        <strong>Force-Include Escape Hatch</strong>
+                      </td>
+                      <td>Auto-ingested by scanner cron</td>
+                      <td>
+                        <span className="faq-ok">✓</span> Included in the next
+                        Arweave rollup batch
+                      </td>
+                      <td>
+                        <span className="faq-ok">✓</span> Sent directly to Solana
+                        L1 inbox — impossible to censor!
+                      </td>
+                    </tr>
+                    <tr>
+                      <td>
+                        <strong>Daily Top 30 &amp; ZK Proof</strong>
                       </td>
                       <td>Shown on pool leaderboards</td>
                       <td>
                         <span className="faq-ok">✓</span> Full Daily Tally Receipt
-                        (winners, scores, proofs)
+                        + RISC Zero STARK proof archived
                       </td>
                       <td>
                         <span className="faq-ok">✓</span> Receipt sealed + 1% USDC
@@ -357,27 +391,34 @@ export function FaqAccordionClient() {
                 <h3>🛡️ What Nobody Can EVER Fake</h3>
                 <p>
                   • <strong>Your voice:</strong> Nobody — not even Comment Protocol
-                  — can post or vote as you without your key.
+                  — can post or vote as you without your cryptographic key.
                 </p>
                 <p>
-                  • <strong>History:</strong> Once sealed on Solana, secretly
-                  changing a word breaks the proof instantly.
+                  • <strong>History:</strong> Once sealed on Arweave + Solana,
+                  tweaking even a single letter breaks the Merkle proof immediately.
                 </p>
                 <p>
-                  • <strong>Your deletes:</strong> If you delete your own comment,
-                  admins can never un-delete it back into view.
+                  • <strong>Vote math:</strong> Our RISC Zero zkVM checks every
+                  signature, blocks self-votes, and deduplicates votes into a
+                  verifiable mathematical proof.
+                </p>
+                <p>
+                  • <strong>Censorship resistance:</strong> If a relay ever drops
+                  your post, 1-click <strong>Force-Include</strong> writes it
+                  straight to Solana L1!
                 </p>
               </div>
               <div className="faq-story-card faq-story-card--gold">
                 <h3>🤝 Honest Everyday Controls</h3>
                 <p>
-                  • <strong>Keeping feeds clean:</strong> Admins can hide spam from
-                  the website view, and every moderation label is logged openly.
+                  • <strong>Keeping feeds clean:</strong> Website admins can filter
+                  spam from the default feed view, while every moderation label stays
+                  logged openly.
                 </p>
                 <p>
-                  • <strong>Zero lock-in:</strong> Because every batch links
-                  straight to real IPFS files, anyone can mirror the entire
-                  conversation history anytime.
+                  • <strong>Zero lock-in:</strong> Because every 10-minute batch
+                  lives permanently on Arweave and anchors on Solana, anyone can run
+                  our open-source Community Indexer to mirror the whole network!
                 </p>
               </div>
             </div>
@@ -456,46 +497,129 @@ export function FaqAccordionClient() {
 
             <div className="faq-cards-2">
               <div className="faq-story-card faq-story-card--blue">
-                <h3>🔍 Way 1: 1-Click Check Inside the App</h3>
+                <h3>🛰️ Way 1: Automatic Browser Light Node</h3>
                 <p>
-                  Click <strong>&ldquo;Verified Signature ✓&rdquo;</strong> right
-                  under any comment on the website or browser extension sidebar to
-                  see:
+                  Install the <strong>Comment Protocol Browser Extension (v0.6.0)</strong>{" "}
+                  and your browser becomes a real Light Node — automatically checking
+                  every comment&apos;s Ed25519 signature, recomputing its Merkle
+                  proof locally against Solana, and checking Arweave storage!
                 </p>
                 <p>
-                  • Its permanent <strong>IPFS CID</strong> (digital file
-                  fingerprint)
-                  <br />• A live <strong>Solscan.io</strong> link to the exact
-                  Solana batch transaction
-                  <br />• The author&apos;s public <strong>Passport</strong>
+                  • Green shield = locally verified against Solana L1
+                  <br />• Built-in <strong>Censorship Watchdog</strong> alerts you if
+                  any post is ever dropped
+                  <br />• 1-click <strong>Solscan</strong> &amp;{" "}
+                  <strong>Arweave</strong> proof links on every comment
                 </p>
               </div>
               <div className="faq-story-card faq-story-card--green">
-                <h3>🚀 Way 2: Check Without Our Servers At All!</h3>
+                <h3>🚀 Way 2: Rebuild Everything Yourself (Zero Servers!)</h3>
                 <p>
-                  Even if Comment Protocol vanished tomorrow, anyone can start from
-                  a single Solana transaction ID and run our free open-source
-                  checker:
+                  Even if Comment Protocol vanished tomorrow, anyone can sync the
+                  entire protocol directly from Solana + Arweave using our free
+                  open-source Community Indexer:
                 </p>
                 <div className="faq-code-strip">
-                  $ node scripts/verify-from-solana.mjs --tx &lt;SOLANA_TX&gt;
+                  $ npx tsx scripts/community-indexer.ts
                 </div>
                 <p>
-                  It downloads the IPFS files, verifies every signature, and
-                  recounts the Top 30 prize winners from scratch!
+                  It fetches every Solana anchor &amp; Force-Include memo, downloads
+                  every Arweave batch, checks every signature, and verifies RISC Zero
+                  tally proofs from scratch!
                 </p>
               </div>
             </div>
 
             <div className="faq-speech-bubble faq-speech-bubble--purple">
-              <strong>🌟 Today &amp; What&apos;s Coming Next:</strong>{" "}
-              <strong>Today (Live on Solana Mainnet)</strong>, every comment,
-              upvote, delete, and daily Top 30 payout receipt is signed, saved on
-              IPFS, and stamped on Solana every 10 minutes so anyone can audit the
-              math for <strong>$0</strong>.{" "}
-              <strong>Next Up (for big $500+ prize pools)</strong>, we&apos;ve
-              already built optional <strong>RISC Zero ZK Proofs</strong> so the
-              Solana vault itself checks the math before sending a single cent!
+              <strong>🌟 Live Right Now &amp; Phase 3 Roadmap:</strong>{" "}
+              <strong>Live Today on Mainnet</strong>, every comment, upvote, delete,
+              and daily Top 30 receipt is cryptographically signed, permanently
+              archived on <strong>Arweave</strong>, anchored on{" "}
+              <strong>Solana</strong> every 10 minutes, verified locally by the{" "}
+              <strong>v0.6.0 Light Node extension</strong>, and proven by our live{" "}
+              <strong>RISC Zero STARK Prover</strong> (verifiable anytime via{" "}
+              <code>POST /api/v1/pools/verify-proof</code>).{" "}
+              <strong>Next Up (Phase 3 On-Chain Enforcement)</strong>, our audited
+              Solana <code>usdc-prize-splitter</code> with native{" "}
+              <code>alt_bn128</code> Groth16 verification has passed full SBF testing
+              and is queued for external audit sign-off before upgrading mainnet
+              vaults!
+            </div>
+          </div>
+        ) : null}
+      </section>
+
+      {/* Q5 — ZK Rollup & Light Node Plain-English Explainer */}
+      <section className="faq-item">
+        <button
+          type="button"
+          className={
+            openIds.has("zk-rollup")
+              ? "faq-trigger faq-trigger--open"
+              : "faq-trigger"
+          }
+          aria-expanded={openIds.has("zk-rollup")}
+          aria-controls="faq-panel-zk-rollup"
+          onClick={() => toggle("zk-rollup")}
+        >
+          <span className="faq-trigger-q">
+            How do RISC Zero ZK proofs, the Light Node extension, and Force-Include work?
+          </span>
+          <span className="faq-trigger-chevron" aria-hidden="true">
+            ▾
+          </span>
+        </button>
+
+        {openIds.has("zk-rollup") ? (
+          <div id="faq-panel-zk-rollup" className="faq-panel-body">
+            <div className="faq-speech-bubble">
+              <strong>Think of Comment Protocol as a Sovereign Social Rollup:</strong>{" "}
+              You get Web2 speed with <strong>1-click session keys</strong> (no
+              wallet popups!), while <strong>Arweave</strong> holds the permanent
+              data, <strong>Solana</strong> provides unstoppable ordering &amp; USDC
+              vaults, <strong>RISC Zero</strong> proves the vote math, and your{" "}
+              <strong>browser extension</strong> verifies it all independently!
+            </div>
+
+            <div className="faq-cards-3">
+              <div className="faq-story-card faq-story-card--purple">
+                <h3>🧮 RISC Zero ZK Proofs</h3>
+                <p>
+                  Instead of paying blockchain fees for every single upvote, our{" "}
+                  <strong>RISC Zero zkVM</strong> replays the whole day&apos;s signed
+                  comments and votes off-chain — checking every Ed25519 signature,
+                  blocking self-votes, and deduplicating votes.
+                </p>
+                <p>
+                  It produces one compact cryptographic <strong>STARK/Groth16
+                  receipt</strong> that proves the Top 30 leaderboard is 100% honest!
+                </p>
+              </div>
+              <div className="faq-story-card faq-story-card--blue">
+                <h3>🛰️ Extension Light Node</h3>
+                <p>
+                  Every user running our Chrome/Firefox{" "}
+                  <strong>v0.6.0 extension</strong> automatically acts as a light
+                  verifier — recomputing Merkle proofs locally in the sidebar instead
+                  of blindly trusting our website.
+                </p>
+                <p>
+                  <strong>Zero setup:</strong> It runs quietly in the background and
+                  works with 1-click session keys!
+                </p>
+              </div>
+              <div className="faq-story-card faq-story-card--green">
+                <h3>🚨 1-Click Force-Include</h3>
+                <p>
+                  Worried a server could ever shadow-ban or drop your comment? Click{" "}
+                  <strong>Force-Include</strong> to send your signed comment or
+                  vote straight to Solana L1&apos;s public inbox.
+                </p>
+                <p>
+                  Every indexer and the RISC Zero prover must include it — making
+                  censorship impossible!
+                </p>
+              </div>
             </div>
           </div>
         ) : null}

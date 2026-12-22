@@ -8,7 +8,7 @@ import "./faq.css";
 export const metadata: Metadata = {
   title: "FAQ — Comment Protocol",
   description:
-    "Illustrated plain-English FAQ explaining where Comment Protocol comments go, how often they seal on Solana & IPFS, daily 1% USDC prize pools, and how anyone can verify them.",
+    "Illustrated plain-English FAQ explaining Comment Protocol's ZK rollup stack: permanent Arweave storage, 10-minute Solana anchors, RISC Zero ZK proofs, the Light Node browser extension, and daily 1% USDC prize pools.",
 };
 
 export default function FaqPage() {
