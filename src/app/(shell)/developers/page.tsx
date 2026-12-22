@@ -7,9 +7,9 @@ import { prisma } from "@/lib/prisma";
 export const dynamic = "force-dynamic";
 
 export const metadata = {
-  title: "Developers & Embeddable Comments · Comment Protocol",
+  title: "Developers, Embeds & Community Indexer · Comment Protocol",
   description:
-    "Drop-in embeddable comment widgets (<script> and <iframe>) with live USDC prize pools, Domain Sponsor banners, and CORS-enabled REST APIs.",
+    "Drop-in embeddable comment widgets, permanent Arweave + Solana Merkle proof APIs, censorship-resistant Force-Include endpoints, and the 1-command Community Indexer.",
 };
 
 export default async function DevelopersPage({

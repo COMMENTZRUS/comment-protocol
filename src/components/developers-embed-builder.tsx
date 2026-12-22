@@ -132,17 +132,33 @@ export function DevelopersEmbedBuilder({
         id: "protocol-thread",
         method: "GET",
         path: "/api/v1/thread/{targetHash}?sort=reputation&filter=all",
-        title: "Signed Protocol v1 Thread by Target Hash",
-        desc: "Read signed, content-addressed comments for any URL hash (`sha256('url:' + canonicalUrl)`) with human-verified filtering.",
+        title: "Signed Thread + Light-Client Verification Data",
+        desc: "Read signed comments by URL hash (`sha256('url:' + canonicalUrl)`). Returns 64-char content-addressed comment IDs, Ed25519 signatures, Merkle proofs, and Arweave TX IDs so your client can verify every post locally.",
         curl: `curl -s "${PROD_ORIGIN}/api/v1/thread/<targetHash>?sort=reputation&filter=all"`,
       },
       {
         id: "merkle-proof",
         method: "GET",
         path: "/api/v1/comment/{commentId}/proof",
-        title: "On-Chain Solana Merkle Inclusion Proof",
-        desc: "Verify any comment's SHA-256 Merkle sibling path against its 10-minute Solana Mainnet-Beta SPL Memo anchor transaction.",
+        title: "Solana Merkle Proof + Permanent Arweave Link",
+        desc: "Verify any comment's RFC-6962 SHA-256 Merkle path against its 10-minute Solana SPL Memo anchor and fetch its permanent Arweave archive URL.",
         curl: `curl -s "${PROD_ORIGIN}/api/v1/comment/<commentId>/proof"`,
+      },
+      {
+        id: "force-include-prepare",
+        method: "POST",
+        path: "/api/v1/force-include/prepare",
+        title: "Censorship Escape Hatch — Prepare Solana Force-Include",
+        desc: "Turns any signed comment or vote into a compact (<566B) Solana SPL Memo v2 payload so users can bypass any offline or censoring server directly on Solana L1.",
+        curl: `curl -s -X POST "${PROD_ORIGIN}/api/v1/force-include/prepare" -H "Content-Type: application/json" -d '{"kind":"comment","appId":"extension","comment":{...}}'`,
+      },
+      {
+        id: "force-include-ingest",
+        method: "POST",
+        path: "/api/v1/force-include/ingest",
+        title: "Verify & Ingest a Solana L1 Force-Include TX",
+        desc: "Pass any confirmed Solana Force-Include transaction signature to verify its Ed25519 signature on-chain and immediately ingest the comment or vote.",
+        curl: `curl -s -X POST "${PROD_ORIGIN}/api/v1/force-include/ingest" -H "Content-Type: application/json" -d '{"txSignature":"<solanaTxSig>"}'`,
       },
     ],
     [normalizedDomain]
@@ -548,7 +564,7 @@ export function DevelopersEmbedBuilder({
             </p>
           </div>
           <span className="rounded border border-emerald-700/40 bg-emerald-50 px-2.5 py-1 text-[11px] font-bold text-emerald-900">
-            Solana SPL Memo Anchoring · Every 10 min
+            Arweave DA + Solana Memo Anchoring · Every 10 min
           </span>
         </div>
 
@@ -584,6 +600,91 @@ export function DevelopersEmbedBuilder({
               </div>
             </div>
           ))}
+        </div>
+      </section>
+
+      {/* Decentralized Infrastructure: Permanent Arweave DA, Community Indexer & Light Client */}
+      <section className="card w-full min-w-0 !bg-white">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b-2 border-zinc-900 pb-3">
+          <div>
+            <h2 className="text-base font-black uppercase tracking-wide text-zinc-900">
+              Decentralized Verification &amp; 1-Command Community Indexer
+            </h2>
+            <p className="text-xs text-zinc-600">
+              Zero lock-in in plain English: run your own indexer with no Postgres and no dependency on commentprotocol.com.
+            </p>
+          </div>
+          <Link
+            href="/whitepaper"
+            className="rounded border-2 border-zinc-900 bg-amber-200 px-3 py-1 text-[11px] font-bold text-zinc-900 hover:bg-amber-100"
+          >
+            Read Plain-English Whitepaper ↗
+          </Link>
+        </div>
+
+        <div className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-3">
+          <div className="rounded border-2 border-zinc-900 bg-[#f6f6ef] p-3.5">
+            <div className="text-xs font-black uppercase tracking-wide text-zinc-900">
+              1. Permanent Arweave + Solana DA
+            </div>
+            <p className="mt-1.5 text-xs leading-relaxed text-zinc-700">
+              Every 10 minutes, full signed comments and vote bundles are archived permanently on{" "}
+              <strong>Arweave</strong> (alongside IPFS) and stamped onto{" "}
+              <strong>Solana SPL Memo v2</strong>. New comment IDs are the SHA-256 fingerprint of
+              the signed post itself — nobody can quietly swap or alter history.
+            </p>
+          </div>
+
+          <div className="rounded border-2 border-zinc-900 bg-[#f6f6ef] p-3.5">
+            <div className="text-xs font-black uppercase tracking-wide text-zinc-900">
+              2. Browser Light Client (v0.6.0)
+            </div>
+            <p className="mt-1.5 text-xs leading-relaxed text-zinc-700">
+              Our browser extension checks Ed25519 signatures, active-page target hashes, and
+              RFC-6962 Merkle proofs right on the user&apos;s device (showing{" "}
+              <strong>✓ Verified Locally</strong>). Users can point <strong>⚙ Settings</strong> at
+              any custom Community Indexer without ever leaking their login token.
+            </p>
+          </div>
+
+          <div className="rounded border-2 border-zinc-900 bg-[#f6f6ef] p-3.5">
+            <div className="text-xs font-black uppercase tracking-wide text-zinc-900">
+              3. Solana Escape Hatch &amp; ZK Tally
+            </div>
+            <p className="mt-1.5 text-xs leading-relaxed text-zinc-700">
+              If any server omits a signed post or vote, users can stamp a ~200-byte{" "}
+              <strong>Force-Include</strong> memo directly onto Solana L1. Daily 1% USDC prize pool
+              winners are audited via permanent tally receipts and our open-source{" "}
+              <strong>RISC Zero</strong> Rust prover (<code>contracts/zk-tally</code>).
+            </p>
+          </div>
+        </div>
+
+        <div className="mt-4 rounded border-2 border-zinc-900 bg-zinc-950 text-zinc-100 overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 bg-zinc-900 px-3 py-2">
+            <span className="text-[11px] font-bold text-amber-300">
+              Run Your Own Community Indexer (Zero Dependencies · Node 20+ or Docker)
+            </span>
+            <button
+              type="button"
+              onClick={() =>
+                copyText(
+                  "indexer-cmd",
+                  "git clone https://github.com/COMMENTZRUS/comment-protocol.git\ncd comment-protocol/indexer\nnpm test && npm start\n# Or with Docker:\ndocker compose up -d"
+                )
+              }
+              className="rounded border border-zinc-600 bg-zinc-800 px-2.5 py-0.5 text-[10px] font-bold text-white hover:bg-zinc-700 cursor-pointer"
+            >
+              {copiedKey === "indexer-cmd" ? "Copied ✓" : "Copy Commands"}
+            </button>
+          </div>
+          <pre className="overflow-x-auto p-3.5 font-mono text-xs leading-relaxed text-emerald-300">
+            <code>{`git clone https://github.com/COMMENTZRUS/comment-protocol.git
+cd comment-protocol/indexer
+npm test && npm start        # Zero-Postgres HTTP API on http://localhost:8787
+# Or run via Docker:
+docker compose up -d`}</code>
+          </pre>
         </div>
       </section>
     </div>
