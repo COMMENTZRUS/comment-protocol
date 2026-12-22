@@ -1,0 +1,84 @@
+name: Solana Devnet E2E (usdc-prize-splitter Phase 3)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  devnet-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Rust + Agave Solana CLI (x86_64)
+        run: |
+          curl -sSfL https://release.anza.xyz/v2.1.21/install | sh
+          echo "$HOME/.local/share/solana/install/active_release/bin" >> $GITHUB_PATH
+
+      - name: Run Rust unit tests (usdc-prize-splitter & zk-tally)
+        run: |
+          cd contracts/zk-tally && cargo test
+          cd ../multisplitter/solana && cargo test
+
+      - name: Generate ephemeral Devnet keypairs & patch temporary CI program ID
+        id: devnet_keys
+        run: |
+          mkdir -p /tmp/devnet-keys
+          solana-keygen new --no-bip39-passphrase -o /tmp/devnet-keys/deployer.json --force
+          solana-keygen new --no-bip39-passphrase -o /tmp/devnet-keys/program.json --force
+          DEPLOYER=$(solana-keygen pubkey /tmp/devnet-keys/deployer.json)
+          PROG_ID=$(solana-keygen pubkey /tmp/devnet-keys/program.json)
+          echo "deployer=$DEPLOYER" >> $GITHUB_OUTPUT
+          echo "program_id=$PROG_ID" >> $GITHUB_OUTPUT
+          echo "Ephemeral Devnet Deployer: $DEPLOYER"
+          echo "Ephemeral Devnet Program:  $PROG_ID"
+          # Patch ONLY in ephemeral CI workspace so live mainnet DtrDjzhj... is never touched
+          sed -i "s|DtrDjzhjvxR3kRj5b9ss8xZ5YGSJxvzUBuQ7ffQBRJhB|$PROG_ID|g" contracts/multisplitter/solana/programs/usdc-prize-splitter/src/lib.rs
+          sed -i "s|4gABtW8PD8chWvGgW32KxHMPF3L4rv2qqSRUFY96XSet|$DEPLOYER|g" contracts/multisplitter/solana/programs/usdc-prize-splitter/src/lib.rs
+
+      - name: Build Solana SBF binary (cargo-build-sbf)
+        run: |
+          cd contracts/multisplitter/solana/programs/usdc-prize-splitter
+          cargo-build-sbf --sbf-out-dir /tmp/sbf-out
+          ls -lh /tmp/sbf-out/usdc_prize_splitter.so
+
+      - name: Fund ephemeral Devnet deployer & deploy to Solana Devnet
+        run: |
+          solana config set --url https://api.devnet.solana.com --keypair /tmp/devnet-keys/deployer.json
+          for attempt in 1 2 3 4 5; do
+            BAL=$(solana balance --lamports | awk '{print $1}')
+            echo "Attempt $attempt — balance=$BAL lamports"
+            if [ "$BAL" -ge 3500000000 ]; then
+              break
+            fi
+            solana airdrop 2 || true
+            sleep 6
+          done
+          solana balance
+          solana program deploy /tmp/sbf-out/usdc_prize_splitter.so \
+            --program-id /tmp/devnet-keys/program.json \
+            --url https://api.devnet.solana.com \
+            --keypair /tmp/devnet-keys/deployer.json
+
+      - name: Install web3 deps & run live Solana Devnet E2E test suite
+        env:
+          DEVNET_PROGRAM_ID: ${{ steps.devnet_keys.outputs.program_id }}
+          DEVNET_KEYPAIR_PATH: /tmp/devnet-keys/deployer.json
+          SOLANA_DEVNET_RPC: https://api.devnet.solana.com
+        run: |
+          npm install --no-save @solana/web3.js @solana/spl-token
+          node contracts/multisplitter/solana/scripts/devnet-e2e.mjs
+
+      - name: Reclaim Devnet program SOL (clean up ephemeral deploy)
+        if: always()
+        run: |
+          solana program close ${{ steps.devnet_keys.outputs.program_id }} \
+            --bypass-warning \
+            --url https://api.devnet.solana.com \
+            --keypair /tmp/devnet-keys/deployer.json || true

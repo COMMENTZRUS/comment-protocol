@@ -6,8 +6,6 @@ license = "MIT"
 description = "RISC Zero host prover binary for Comment Protocol daily Top-30 tally receipts."
 
 [workspace]
-members = [".", "../methods"]
-resolver = "2"
 
 [[bin]]
 name = "comment-protocol-host-prover"
