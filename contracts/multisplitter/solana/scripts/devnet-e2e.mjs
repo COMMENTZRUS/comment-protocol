@@ -260,7 +260,7 @@ async function main() {
     }),
   );
 
-  // 5. configure_zk_verifier (valid non-zero BN254 G1/G2 generator points)
+  // 5a. configure_zk_verifier (header params, ~400B total tx)
   const guestImageId = crypto.createHash("sha256").update("devnet-guest-image").digest();
   const selector = Buffer.from([0xde, 0xad, 0xbe, 0xef]);
   const controlRoot = crypto.createHash("sha256").update("devnet-control-root").digest();
@@ -268,9 +268,6 @@ async function main() {
   const bn254ControlId = Buffer.alloc(32, 0x05);
   bn254ControlId[31] = 0x01;
 
-  const g1 = bn254G1Generator();
-  const g2 = bn254G2Generator();
-  const vkBytes = Buffer.concat([g1, g2, g2, g2, g1, g1, g1, g1, g1, g1]); // 832 bytes
   await sendIx(
     "configure_zk_verifier",
     new TransactionInstruction({
@@ -279,7 +276,6 @@ async function main() {
         { pubkey: payer.publicKey, isSigner: true, isWritable: true },
         { pubkey: poolPda, isSigner: false, isWritable: false },
         { pubkey: zkConfigPda, isSigner: false, isWritable: true },
-        { pubkey: zkVkPda, isSigner: false, isWritable: true },
         { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
       ],
       data: Buffer.concat([
@@ -289,8 +285,26 @@ async function main() {
         controlRoot,
         bn254ControlId,
         Buffer.from([1]), // require_recorded_root = true
-        vkBytes,
       ]),
+    }),
+  );
+
+  // 5b. set_zk_verifying_key (832B BN254 VK in its own tx, ~1,135B < 1,232B MTU)
+  const g1 = bn254G1Generator();
+  const g2 = bn254G2Generator();
+  const vkBytes = Buffer.concat([g1, g2, g2, g2, g1, g1, g1, g1, g1, g1]); // 832 bytes
+  await sendIx(
+    "set_zk_verifying_key",
+    new TransactionInstruction({
+      programId: PROGRAM_ID,
+      keys: [
+        { pubkey: payer.publicKey, isSigner: true, isWritable: true },
+        { pubkey: poolPda, isSigner: false, isWritable: false },
+        { pubkey: zkConfigPda, isSigner: false, isWritable: false },
+        { pubkey: zkVkPda, isSigner: false, isWritable: true },
+        { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+      ],
+      data: Buffer.concat([ixDiscriminator("set_zk_verifying_key"), vkBytes]),
     }),
   );
 
@@ -414,6 +428,7 @@ async function main() {
         { pubkey: payer.publicKey, isSigner: true, isWritable: false },
         { pubkey: poolPda, isSigner: false, isWritable: false },
         { pubkey: zkConfigPda, isSigner: false, isWritable: true },
+        { pubkey: zkVkPda, isSigner: false, isWritable: false },
       ],
       data: Buffer.concat([ixDiscriminator("set_zk_enforced"), Buffer.from([1])]),
     }),

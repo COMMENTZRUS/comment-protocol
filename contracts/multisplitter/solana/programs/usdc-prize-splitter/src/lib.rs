@@ -552,8 +552,9 @@ pub mod usdc_prize_splitter {
         finalize_pool_owner(&mut ctx.accounts.pool, &ctx.accounts.pending_owner.key())
     }
 
-    /// Phase 3: Configure or update the pinned RISC Zero Groth16 verifier parameters & BN254
-    /// verifying key for this prize pool (companion PDAs preserve existing mainnet layouts).
+    /// Phase 3: Configure or update the pinned RISC Zero Groth16 verifier parameters for this
+    /// prize pool (companion PDA preserves existing mainnet layouts).
+    /// Split from `set_zk_verifying_key` so both transactions stay well under Solana's 1,232B MTU.
     /// Blocked once `zk_config.zk_enforced == true` so verifier params become immutable.
     pub fn configure_zk_verifier(
         ctx: Context<ConfigureZkVerifier>,
@@ -562,16 +563,10 @@ pub mod usdc_prize_splitter {
         control_root: [u8; 32],
         bn254_control_id: [u8; 32],
         require_recorded_root: bool,
-        vk: Groth16VerifyingKeyData,
     ) -> Result<()> {
         let cfg = &mut ctx.accounts.zk_config;
         require!(!cfg.zk_enforced, PrizeSplitterError::ZkAlreadyEnforced);
-        validate_zk_verifier_params(
-            &guest_image_id,
-            &control_root,
-            &bn254_control_id,
-            &vk,
-        )?;
+        validate_zk_verifier_header(&guest_image_id, &control_root, &bn254_control_id)?;
         cfg.pool = ctx.accounts.pool.key();
         cfg.guest_image_id = guest_image_id;
         cfg.groth16_selector = groth16_selector;
@@ -579,7 +574,21 @@ pub mod usdc_prize_splitter {
         cfg.bn254_control_id = bn254_control_id;
         cfg.require_recorded_root = require_recorded_root;
         cfg.bump = ctx.bumps.zk_config;
+        Ok(())
+    }
 
+    /// Phase 3: Upload or update the 832-byte BN254 Groth16 verifying key in its own transaction
+    /// (~1,135 bytes total, well under Solana's 1,232-byte packet MTU).
+    /// Blocked once `zk_config.zk_enforced == true` so the VK becomes immutable.
+    pub fn set_zk_verifying_key(
+        ctx: Context<SetZkVerifyingKey>,
+        vk: Groth16VerifyingKeyData,
+    ) -> Result<()> {
+        require!(
+            !ctx.accounts.zk_config.zk_enforced,
+            PrizeSplitterError::ZkAlreadyEnforced
+        );
+        validate_verifying_key(&vk).map_err(|_| error!(PrizeSplitterError::InvalidZkConfig))?;
         let vk_acct = &mut ctx.accounts.zk_vk;
         vk_acct.pool = ctx.accounts.pool.key();
         vk_acct.vk = vk;
@@ -588,10 +597,13 @@ pub mod usdc_prize_splitter {
     }
 
     /// Phase 3: Irreversibly enables ZK-only share settlement for a pool.
+    /// Requires a valid `PoolZkVerifyingKey` PDA to already exist on-chain.
     /// Keeps `pool.owner` (multisig) intact for keeper rotation & timelocked `daily_bps`,
     /// while hard-blocking `set_user_shares`, `set_user_shares_batch`, `admin_propose_pool_owner`,
     /// and `execute_admin_owner_recovery` via `assert_not_zk_enforced`.
     pub fn set_zk_enforced(ctx: Context<SetZkEnforced>, enforced: bool) -> Result<()> {
+        validate_verifying_key(&ctx.accounts.zk_vk.vk)
+            .map_err(|_| error!(PrizeSplitterError::InvalidZkConfig))?;
         activate_zk_enforcement(&mut ctx.accounts.zk_config, enforced)
     }
 
@@ -1348,11 +1360,10 @@ pub(crate) fn assert_not_zk_enforced(
     assert_zk_config_not_enforced(Some(&cfg))
 }
 
-pub(crate) fn validate_zk_verifier_params(
+pub(crate) fn validate_zk_verifier_header(
     guest_image_id: &[u8; 32],
     control_root: &[u8; 32],
     bn254_control_id: &[u8; 32],
-    vk: &Groth16VerifyingKeyData,
 ) -> Result<()> {
     require!(
         *guest_image_id != [0u8; 32]
@@ -1363,6 +1374,16 @@ pub(crate) fn validate_zk_verifier_params(
     let mut id_bn = *bn254_control_id;
     id_bn.reverse();
     require!(id_bn < BN254_FR_MODULUS, PrizeSplitterError::InvalidZkConfig);
+    Ok(())
+}
+
+pub(crate) fn validate_zk_verifier_params(
+    guest_image_id: &[u8; 32],
+    control_root: &[u8; 32],
+    bn254_control_id: &[u8; 32],
+    vk: &Groth16VerifyingKeyData,
+) -> Result<()> {
+    validate_zk_verifier_header(guest_image_id, control_root, bn254_control_id)?;
     validate_verifying_key(vk).map_err(|_| error!(PrizeSplitterError::InvalidZkConfig))?;
     Ok(())
 }
@@ -2481,6 +2502,25 @@ pub struct ConfigureZkVerifier<'info> {
         space = PoolZkConfig::LEN
     )]
     pub zk_config: Account<'info, PoolZkConfig>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct SetZkVerifyingKey<'info> {
+    #[account(mut)]
+    pub owner: Signer<'info>,
+    #[account(
+        seeds = [b"splitter", pool.topic_hash.as_ref()],
+        bump = pool.bump,
+        has_one = owner @ PrizeSplitterError::Unauthorized
+    )]
+    pub pool: Account<'info, PrizePoolState>,
+    #[account(
+        seeds = [b"zk_config", pool.key().as_ref()],
+        bump = zk_config.bump,
+        has_one = pool @ PrizeSplitterError::Unauthorized
+    )]
+    pub zk_config: Account<'info, PoolZkConfig>,
     #[account(
         init_if_needed,
         payer = owner,
@@ -2508,6 +2548,12 @@ pub struct SetZkEnforced<'info> {
         has_one = pool @ PrizeSplitterError::Unauthorized
     )]
     pub zk_config: Account<'info, PoolZkConfig>,
+    #[account(
+        seeds = [b"zk_vk", pool.key().as_ref()],
+        bump = zk_vk.bump,
+        has_one = pool @ PrizeSplitterError::Unauthorized
+    )]
+    pub zk_vk: Box<Account<'info, PoolZkVerifyingKey>>,
 }
 
 #[derive(Accounts)]
