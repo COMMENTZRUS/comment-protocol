@@ -14,6 +14,8 @@ export async function OPTIONS(req: NextRequest) {
  * Permissionlessly verifies a confirmed Solana Force-Include SPL Memo v2 transaction
  * and ingests its signed comment(s) or vote(s) directly from L1.
  */
+const MAX_INGEST_BODY_BYTES = 4096;
+
 export async function POST(req: NextRequest) {
   const origin = req.headers.get("origin");
   const rl = await checkRateLimit(`v1:force-include:ingest:${getClientIp(req)}`, 30, 60);
@@ -21,9 +23,28 @@ export async function POST(req: NextRequest) {
     return rateLimitResponse(rl.retryAfterSeconds, v1CorsHeaders(origin));
   }
 
-  let body: { txSignature?: string };
+  const contentLength = Number(req.headers.get("content-length") || "0");
+  if (Number.isFinite(contentLength) && contentLength > MAX_INGEST_BODY_BYTES) {
+    return withV1Cors(
+      NextResponse.json({ error: "Request body too large" }, { status: 413 }),
+      origin,
+    );
+  }
+
+  let body: { txSignature?: unknown };
   try {
-    body = (await req.json()) as { txSignature?: string };
+    const rawText = await req.text();
+    if (Buffer.byteLength(rawText, "utf8") > MAX_INGEST_BODY_BYTES) {
+      return withV1Cors(
+        NextResponse.json({ error: "Request body too large" }, { status: 413 }),
+        origin,
+      );
+    }
+    const parsed = JSON.parse(rawText) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return withV1Cors(NextResponse.json({ error: "Invalid JSON" }, { status: 400 }), origin);
+    }
+    body = parsed as { txSignature?: unknown };
   } catch {
     return withV1Cors(NextResponse.json({ error: "Invalid JSON" }, { status: 400 }), origin);
   }

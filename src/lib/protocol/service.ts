@@ -195,6 +195,8 @@ type CommentRow = {
 
   forceIncludeTxSig: string | null;
 
+  signedCreatedAt?: string | null;
+
   commentKind: string;
 
   agentDid: string | null;
@@ -235,7 +237,8 @@ function rowToNodeSync(
     signature: row.signature,
     nonce: row.nonce,
     client: row.client,
-    signedCreatedAt: signedCreatedAtByCid?.get(row.cid) ?? row.createdAt.toISOString(),
+    signedCreatedAt:
+      row.signedCreatedAt ?? signedCreatedAtByCid?.get(row.cid) ?? row.createdAt.toISOString(),
     contentAddressed: isContentAddressedCommentId(row.id),
     score: row.score,
     upvotes: row.upvotes,
@@ -264,7 +267,9 @@ function rowToNodeSync(
 
 async function resolveSignedCreatedAtByCid(rows: CommentRow[]): Promise<Map<string, string>> {
   const out = new Map<string, string>();
-  const cids = Array.from(new Set(rows.map((r) => r.cid).filter(Boolean)));
+  const cids = Array.from(
+    new Set(rows.filter((r) => !r.signedCreatedAt && r.cid).map((r) => r.cid)),
+  );
   if (cids.length === 0) return out;
   const blobs = await prisma.protocolIpfsBlob.findMany({
     where: { cid: { in: cids } },
@@ -396,7 +401,6 @@ export async function ingestSignedComment(
         { id: contentAddressedId },
         { signature: signed.signature },
         { authorWallet: signed.author, nonce: signed.nonce },
-        ...(opts.forceIncludeTxSig ? [{ forceIncludeTxSig: opts.forceIncludeTxSig }] : []),
       ],
     },
     select: { id: true },
@@ -547,6 +551,8 @@ export async function ingestSignedComment(
         source: opts.source ?? "api",
 
         forceIncludeTxSig: opts.forceIncludeTxSig ?? null,
+
+        signedCreatedAt: signed.created_at,
 
       },
 
@@ -732,6 +738,7 @@ export async function voteProtocolComment(
     let signedFields: {
       voterWallet: string | null;
       signedPayloadJson: string | null;
+      signedCreatedAt: string | null;
       signature: string | null;
       nonce: string | null;
       commitmentStatus: string;
@@ -741,6 +748,7 @@ export async function voteProtocolComment(
     } = {
       voterWallet: null,
       signedPayloadJson: null,
+      signedCreatedAt: null,
       signature: null,
       nonce: null,
       commitmentStatus: "legacy",
@@ -791,6 +799,7 @@ export async function voteProtocolComment(
       signedFields = {
         voterWallet: sv.voter,
         signedPayloadJson: canonicalActionJson(sv),
+        signedCreatedAt: sv.created_at,
         signature: sv.signature,
         nonce: sv.nonce,
         commitmentStatus: "pending",
@@ -805,35 +814,61 @@ export async function voteProtocolComment(
     });
 
     if (existing) {
-      if (existing.voteType === voteType) {
+      if (signed && signedCtx?.signedVote) {
+        const sv = signedCtx.signedVote;
+        let prevCreatedAt = existing.signedCreatedAt;
+        if (!prevCreatedAt && existing.signedPayloadJson) {
+          try {
+            const parsedPrev = JSON.parse(existing.signedPayloadJson) as {
+              created_at?: unknown;
+            };
+            if (typeof parsedPrev.created_at === "string") {
+              prevCreatedAt = parsedPrev.created_at;
+            }
+          } catch {
+            /* ignore malformed legacy payload */
+          }
+        }
+        if (prevCreatedAt) {
+          const nextTs = Date.parse(sv.created_at);
+          const prevTs = Date.parse(prevCreatedAt);
+          if (Number.isFinite(nextTs) && Number.isFinite(prevTs)) {
+            const prevNonce = existing.nonce ?? "";
+            if (nextTs < prevTs || (nextTs === prevTs && sv.nonce <= prevNonce)) {
+              throw new Error("Stale vote timestamp or nonce");
+            }
+          }
+        }
+      }
+
+      const prevVal = existing.voteType === "retract" ? 0 : existing.value;
+      if (prevVal === value) {
         // Allow upgrading a previously unsigned ("legacy") vote to a cryptographically signed vote
         if (signed && existing.commitmentStatus === "legacy") {
           await tx.protocolCommentVote.update({
             where: { id: existing.id },
-            data: { value, ...signedFields },
+            data: { voteType, value, source: "api", forceIncludeTxSig: null, ...signedFields },
           });
         }
         return;
       }
 
+      const scoreDelta = value - prevVal;
+      const upDelta = (value === 1 ? 1 : 0) - (prevVal === 1 ? 1 : 0);
+      const downDelta = (value === -1 ? 1 : 0) - (prevVal === -1 ? 1 : 0);
+
       const updated = await tx.protocolCommentVote.updateMany({
-        where: { id: existing.id, voteType: existing.voteType },
-        data: { voteType, value, ...signedFields },
+        where: { id: existing.id, value: existing.value, voteType: existing.voteType },
+        data: { voteType, value, source: "api", forceIncludeTxSig: null, ...signedFields },
       });
 
-      if (updated.count === 1) {
+      if (updated.count === 1 && (scoreDelta !== 0 || upDelta !== 0 || downDelta !== 0)) {
         await tx.protocolComment.update({
           where: { id: commentId },
           data: {
-            upvotes: {
-              increment: voteType === "up" ? 1 : -1,
-            },
-            downvotes: {
-              increment: voteType === "down" ? 1 : -1,
-            },
-            score: {
-              increment: voteType === "up" ? 2 : -2,
-            },
+            upvotes: { increment: upDelta },
+            downvotes: { increment: downDelta },
+            score: { increment: scoreDelta },
           },
         });
       }
@@ -1339,7 +1374,50 @@ export function parseCanonicalComment(body: unknown): CanonicalCommentV1 | null 
     return null;
   }
 
-  return c as CanonicalCommentV1;
+  if (
+    c.language !== undefined &&
+    (typeof c.language !== "string" ||
+      c.language.length === 0 ||
+      c.language.length > 32 ||
+      CONTROL_CHAR_RE.test(c.language))
+  ) {
+    return null;
+  }
+
+  if (
+    c.app_context !== undefined &&
+    (typeof c.app_context !== "object" ||
+      c.app_context === null ||
+      Array.isArray(c.app_context))
+  ) {
+    return null;
+  }
+
+  const normalized: CanonicalCommentV1 = {
+    protocol: "comment-protocol",
+    schema: "comment.v1",
+    author: c.author,
+    target: {
+      type: c.target.type as CommentTargetType,
+      id: c.target.id,
+    },
+    target_hash: c.target_hash,
+    parent: c.parent ?? null,
+    body: c.body,
+    body_format: c.body_format as CanonicalCommentV1["body_format"],
+    created_at: c.created_at,
+    nonce: c.nonce,
+    client: c.client,
+    signature: c.signature,
+    ...(c.language !== undefined ? { language: c.language } : {}),
+    ...(c.app_context !== undefined
+      ? { app_context: c.app_context as Record<string, unknown> }
+      : {}),
+    ...(c.comment_kind !== undefined ? { comment_kind: c.comment_kind } : {}),
+    ...(c.agent_did !== undefined ? { agent_did: c.agent_did } : {}),
+  };
+
+  return normalized;
 
 }
 

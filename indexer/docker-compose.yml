@@ -3,6 +3,7 @@ services:
     build: .
     ports:
       - "8787:8787"
+    mem_limit: 512m
     environment:
       PORT: "8787"
       DATA_DIR: "/data"
@@ -10,6 +11,7 @@ services:
       ARWEAVE_GATEWAY_URL: "${ARWEAVE_GATEWAY_URL:-https://arweave.net}"
       IPFS_GATEWAY_URL: "${IPFS_GATEWAY_URL:-https://gateway.pinata.cloud/ipfs}"
       SOLANA_WATCH_ADDRESSES: "${SOLANA_WATCH_ADDRESSES:-4gABtW8PD8chWvGgW32KxHMPF3L4rv2qqSRUFY96XSet}"
+      SOLANA_COMMITTER_ADDRESSES: "${SOLANA_COMMITTER_ADDRESSES:-}"
       SYNC_INTERVAL_MS: "${SYNC_INTERVAL_MS:-60000}"
     volumes:
       - indexer_data:/data

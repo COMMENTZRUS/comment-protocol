@@ -295,7 +295,8 @@ model ProtocolComment {
   arweaveTxId        String?
   /// `"api"` | `"solana_force_include"`
   source             String                @default("api")
-  forceIncludeTxSig  String?               @unique
+  forceIncludeTxSig  String?
+  signedCreatedAt    String?
   hidden                 Boolean              @default(false)
   authorDeletedAt        DateTime?
   deletePayloadJson      String?              @db.Text
@@ -319,6 +320,7 @@ model ProtocolComment {
   @@index([parentId])
   @@index([commitmentStatus])
   @@index([protocolBatchId])
+  @@index([forceIncludeTxSig])
 }
 
 /// Reputation / token gates for threads — enforced server-side, no mod UI.
@@ -555,6 +557,7 @@ model ProtocolCommentVote {
   value             Int                  @default(1)
   voterWallet       String?
   signedPayloadJson String?              @db.Text
+  signedCreatedAt   String?
   signature         String?
   nonce             String?
   commitmentStatus  String               @default("legacy")
@@ -564,7 +567,7 @@ model ProtocolCommentVote {
   leafHash          String?
   /// `"api"` | `"solana_force_include"`
   source            String               @default("api")
-  forceIncludeTxSig String?              @unique
+  forceIncludeTxSig String?
   user              User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
   comment           ProtocolComment      @relation(fields: [commentId], references: [id], onDelete: Cascade)
   createdAt         DateTime             @default(now())
@@ -574,6 +577,9 @@ model ProtocolCommentVote {
   @@index([commentId])
   @@index([commitmentStatus])
   @@index([actionBatchId])
+  @@index([forceIncludeTxSig])
+  @@index([signature])
+  @@index([voterWallet, nonce])
 }
 
 /// Dev / fallback IPFS blob store when no external pin service is configured.

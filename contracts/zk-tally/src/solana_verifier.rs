@@ -14,6 +14,12 @@ use sha2::{Digest, Sha256};
 /// RISC Zero Groth16 seal is 4-byte selector + 256-byte BN254 Groth16 proof (A, B, C).
 pub const RISC0_GROTH16_SEAL_LEN: usize = 4 + 256;
 
+/// BN254 scalar field order r = 21888242871839275222246405745257275088548364400416034343698204186575808495617
+pub const BN254_FR_MODULUS: [u8; 32] = [
+    0x30, 0x64, 0x4e, 0x72, 0xe1, 0x31, 0xa0, 0x29, 0xb8, 0x50, 0x45, 0xb6, 0x81, 0x81, 0x58, 0x5d,
+    0x28, 0x33, 0xe8, 0x48, 0x79, 0xb9, 0x70, 0x91, 0x43, 0xe1, 0xf5, 0x93, 0xf0, 0x00, 0x00, 0x01,
+];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedRisc0Seal {
     pub selector: [u8; 4],
@@ -27,6 +33,8 @@ pub enum Risc0SolanaVerifyError {
     InvalidSealLength,
     SelectorMismatch,
     InvalidJournal(&'static str),
+    InvalidVerifierParams,
+    InvalidPublicInputScalar,
     PoolTopicHashMismatch,
     StaleEpoch,
 }
@@ -127,6 +135,9 @@ pub fn prepare_solana_risc0_verification(
     expected_pool_topic_hash: &[u8; 32],
     last_proven_epoch: u32,
 ) -> Result<(ParsedRisc0Seal, [[u8; 32]; 5], DecodedJournal), Risc0SolanaVerifyError> {
+    if *control_root == [0u8; 32] || *bn254_control_id == [0u8; 32] || *image_id == [0u8; 32] {
+        return Err(Risc0SolanaVerifyError::InvalidVerifierParams);
+    }
     if journal.len() != JOURNAL_TOTAL_LEN {
         return Err(Risc0SolanaVerifyError::InvalidJournal("invalid journal length"));
     }
@@ -146,7 +157,14 @@ pub fn prepare_solana_risc0_verification(
     let mut id_bn = *bn254_control_id;
     id_bn.reverse();
 
-    Ok((parsed_seal, [a0, a1, c0, c1, id_bn], decoded))
+    let public_inputs = [a0, a1, c0, c1, id_bn];
+    for inp in &public_inputs {
+        if *inp >= BN254_FR_MODULUS {
+            return Err(Risc0SolanaVerifyError::InvalidPublicInputScalar);
+        }
+    }
+
+    Ok((parsed_seal, public_inputs, decoded))
 }
 
 #[cfg(test)]
@@ -202,5 +220,39 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err, Risc0SolanaVerifyError::StaleEpoch);
+
+        // Zero bn254_control_id must be rejected
+        assert_eq!(
+            prepare_solana_risc0_verification(
+                &seal,
+                &journal,
+                &selector,
+                &[0x01u8; 32],
+                &[0u8; 32],
+                &[0x03u8; 32],
+                &[0x11u8; 32],
+                20261213,
+            )
+            .unwrap_err(),
+            Risc0SolanaVerifyError::InvalidVerifierParams
+        );
+
+        // Reversed bn254_control_id >= BN254_FR_MODULUS must be rejected
+        let mut bad_bn254_id = BN254_FR_MODULUS;
+        bad_bn254_id.reverse();
+        assert_eq!(
+            prepare_solana_risc0_verification(
+                &seal,
+                &journal,
+                &selector,
+                &[0x01u8; 32],
+                &bad_bn254_id,
+                &[0x03u8; 32],
+                &[0x11u8; 32],
+                20261213,
+            )
+            .unwrap_err(),
+            Risc0SolanaVerifyError::InvalidPublicInputScalar
+        );
     }
 }

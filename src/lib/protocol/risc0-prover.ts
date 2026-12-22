@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import net from "node:net";
 import { prisma } from "@/lib/prisma";
 import { apexHostCandidates, stripWww, targetUrlMatchesHost } from "@/lib/hostname";
 import { computeTopicHash, type PrizePoolTopicType } from "@/lib/prize-pools/config";
@@ -82,16 +83,58 @@ export type Risc0VerifyResult = {
   winnerCount?: number;
 };
 
+const HEX_EVEN_RE = /^[a-f0-9]+$/i;
+const HEX_64_RE = /^[a-f0-9]{64}$/i;
+
+function isBlockedPrivateOrLoopbackHost(hostname: string): boolean {
+  const clean = hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
+  if (!clean) return true;
+  if (
+    clean === "localhost" ||
+    clean.endsWith(".localhost") ||
+    clean.endsWith(".local") ||
+    clean.endsWith(".internal") ||
+    clean === "metadata.google.internal"
+  ) {
+    return true;
+  }
+
+  const ipVersion = net.isIP(clean);
+  if (ipVersion === 6) {
+    // Block all IPv6 literals (loopback ::1, link-local fe80::/10, ULA fc00::/7, IPv4-mapped ::ffff:*)
+    return true;
+  }
+  if (ipVersion === 4) {
+    const parts = clean.split(".").map((p) => Number(p));
+    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+      return true;
+    }
+    const [a, b] = parts;
+    if (a === 0) return true; // 0.0.0.0/8
+    if (a === 127) return true; // 127.0.0.0/8 loopback
+    if (a === 10) return true; // 10.0.0.0/8 RFC1918
+    if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 RFC1918
+    if (a === 192 && b === 168) return true; // 192.168.0.0/16 RFC1918
+    if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / cloud metadata
+    if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 shared/CGNAT
+    if (a >= 224) return true; // multicast / reserved
+  }
+  return false;
+}
+
 function getProverBaseUrl(): string | null {
   const raw = (process.env.RISC0_PROVER_URL ?? "").trim().replace(/\/+$/, "");
   if (!raw) return null;
   try {
     const parsed = new URL(raw);
-    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
-    if (
-      process.env.NODE_ENV === "production" &&
-      /^(localhost|127\.0\.0\.1|0\.0\.0\.0)$/i.test(parsed.hostname)
-    ) {
+    if (parsed.username || parsed.password) return null;
+    const isProd = process.env.NODE_ENV === "production";
+    if (isProd) {
+      if (parsed.protocol !== "https:") return null;
+    } else if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return null;
+    }
+    if (isBlockedPrivateOrLoopbackHost(parsed.hostname)) {
       return null;
     }
     return parsed.toString().replace(/\/+$/, "");
@@ -104,7 +147,6 @@ function getProverAuthToken(): string {
   return (
     process.env.RISC0_PROVER_API_KEY ||
     process.env.RISC0_PROVER_TOKEN ||
-    process.env.CRON_SECRET ||
     ""
   ).trim();
 }
@@ -146,57 +188,78 @@ export async function buildPoolTallyWitness(params: {
   const normDomain = stripWww(topicKey);
   const domainCandidates = apexHostCandidates(normDomain);
 
-  const rawComments = await prisma.protocolComment.findMany({
-    where:
-      topicType === "topic"
-        ? {
-            createdAt: { gte: since, lt: until },
-            OR: [{ targetHash: topicKey }, { targetId: topicKey }],
-          }
-        : {
-            createdAt: { gte: since, lt: until },
-            OR: [
-              { targetType: "domain", targetId: { in: domainCandidates } },
-              {
-                targetType: "url",
-                targetId: { contains: normDomain, mode: "insensitive" },
-              },
-            ],
-          },
-    orderBy: { createdAt: "asc" },
-    take: 500,
-    select: {
-      id: true,
-      cid: true,
-      cidHash: true,
-      authorWallet: true,
-      targetType: true,
-      targetId: true,
-      targetHash: true,
-      parentId: true,
-      body: true,
-      createdAt: true,
-      nonce: true,
-      client: true,
-      signature: true,
-      deletePayloadJson: true,
-      votes: {
-        where: {
-          signedPayloadJson: { not: null },
-        },
-        select: {
-          signedPayloadJson: true,
-        },
+  const witnessSelect = {
+    id: true,
+    cid: true,
+    cidHash: true,
+    authorWallet: true,
+    targetType: true,
+    targetId: true,
+    targetHash: true,
+    parentId: true,
+    body: true,
+    createdAt: true,
+    signedCreatedAt: true,
+    nonce: true,
+    client: true,
+    signature: true,
+    deletePayloadJson: true,
+    votes: {
+      where: {
+        signedPayloadJson: { not: null },
+      },
+      select: {
+        signedPayloadJson: true,
       },
     },
-  });
+  } as const;
 
-  const matchingComments = rawComments.filter((c) => {
-    if (topicType === "domain" && c.targetType === "url") {
-      return targetUrlMatchesHost(c.targetId, normDomain);
+  const whereClause =
+    topicType === "topic"
+      ? {
+          createdAt: { gte: since, lt: until },
+          OR: [{ targetHash: topicKey }, { targetId: topicKey }],
+        }
+      : {
+          createdAt: { gte: since, lt: until },
+          OR: [
+            { targetType: "domain", targetId: { in: domainCandidates } },
+            ...domainCandidates.map((host) => ({
+              targetType: "url",
+              targetId: { contains: `://${host}`, mode: "insensitive" as const },
+            })),
+          ],
+        };
+
+  const PAGE_SIZE = 500;
+  const MAX_SCANNED = 5000;
+  type WitnessCommentRow = Awaited<
+    ReturnType<typeof prisma.protocolComment.findMany<{ select: typeof witnessSelect }>>
+  >[number];
+
+  const matchingComments: WitnessCommentRow[] = [];
+  let cursorId: string | undefined;
+  let scanned = 0;
+
+  while (scanned < MAX_SCANNED) {
+    const rawBatch = await prisma.protocolComment.findMany({
+      where: whereClause,
+      orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+      take: PAGE_SIZE,
+      ...(cursorId ? { cursor: { id: cursorId }, skip: 1 } : {}),
+      select: witnessSelect,
+    });
+    if (rawBatch.length === 0) break;
+    scanned += rawBatch.length;
+    for (const c of rawBatch) {
+      if (topicType === "domain" && c.targetType === "url") {
+        if (!targetUrlMatchesHost(c.targetId, normDomain)) continue;
+      }
+      matchingComments.push(c);
     }
-    return true;
-  });
+    if (rawBatch.length < PAGE_SIZE) break;
+    cursorId = rawBatch[rawBatch.length - 1].id;
+  }
 
   if (matchingComments.length === 0) {
     return null;
@@ -251,7 +314,7 @@ export async function buildPoolTallyWitness(params: {
       target_hash: parsedCanonical?.target_hash || c.targetHash,
       parent: parsedCanonical?.parent !== undefined ? parsedCanonical.parent : c.parentId,
       body: c.body,
-      created_at: parsedCanonical?.created_at || c.createdAt.toISOString(),
+      created_at: parsedCanonical?.created_at || c.signedCreatedAt || c.createdAt.toISOString(),
       nonce: c.nonce,
       client: c.client,
       signature: c.signature,
@@ -351,6 +414,7 @@ export async function proveDailyTallyViaRailway(
         method: "POST",
         headers: buildProverHeaders(),
         body: JSON.stringify({ witness }),
+        redirect: "error",
         signal: AbortSignal.timeout(timeoutMs),
       });
 
@@ -381,12 +445,38 @@ export async function proveDailyTallyViaRailway(
         !data?.ok ||
         !r ||
         r.system !== "risc0" ||
+        typeof r.seal !== "string" ||
         !r.seal ||
+        typeof r.imageId !== "string" ||
         !r.imageId ||
-        !r.journalHex ||
-        !r.journalHash
+        typeof r.journalHex !== "string" ||
+        typeof r.journalHash !== "string" ||
+        !HEX_64_RE.test(r.journalHash)
       ) {
         throw new Error("Invalid receipt payload returned by comment-protocol-risc0-prover");
+      }
+
+      if (
+        r.journalHex.length === 0 ||
+        r.journalHex.length % 2 !== 0 ||
+        !HEX_EVEN_RE.test(r.journalHex)
+      ) {
+        throw new Error("Invalid journalHex format returned by comment-protocol-risc0-prover");
+      }
+
+      const proofMode = (r.proofMode || "stark").trim().toLowerCase();
+      if (process.env.NODE_ENV === "production" && proofMode === "dev") {
+        throw new Error("Refusing dev-mode RISC Zero proof in production");
+      }
+
+      const expectedImageId = process.env.RISC0_EXPECTED_IMAGE_ID?.trim();
+      if (
+        expectedImageId &&
+        r.imageId.trim().toLowerCase() !== expectedImageId.toLowerCase()
+      ) {
+        throw new Error(
+          `RISC Zero imageId mismatch: expected=${expectedImageId} got=${r.imageId}`,
+        );
       }
 
       // Sanity-check journalHash locally before pinning
@@ -394,7 +484,7 @@ export async function proveDailyTallyViaRailway(
         .createHash("sha256")
         .update(Buffer.from(r.journalHex, "hex"))
         .digest("hex");
-      if (computedHash !== r.journalHash) {
+      if (computedHash !== r.journalHash.toLowerCase()) {
         throw new Error("Prover journalHash mismatch against journalHex");
       }
 
@@ -402,13 +492,13 @@ export async function proveDailyTallyViaRailway(
         version: 1,
         schema: "comment-protocol-risc0-proof.v1",
         system: "risc0",
-        proofMode: r.proofMode || "stark",
+        proofMode,
         imageId: r.imageId,
         epochDate: r.epochDate || witness.epoch_date,
         dailyVoteRoot: r.dailyVoteRoot || "",
         winnerCount: r.winnerCount ?? 0,
-        journalHash: r.journalHash,
-        claimDigest: r.claimDigest || r.journalHash,
+        journalHash: r.journalHash.toLowerCase(),
+        claimDigest: r.claimDigest || r.journalHash.toLowerCase(),
         journalHex: r.journalHex,
         seal: r.seal,
         provingMs: data.provingMs ?? 0,
@@ -427,9 +517,9 @@ export async function proveDailyTallyViaRailway(
         proofCid,
         proofArweaveTxId: proofArweave?.arweaveTxId ?? null,
         imageId: r.imageId,
-        proofMode: r.proofMode || "stark",
-        journalHash: r.journalHash,
-        claimDigest: r.claimDigest || r.journalHash,
+        proofMode,
+        journalHash: r.journalHash.toLowerCase(),
+        claimDigest: r.claimDigest || r.journalHash.toLowerCase(),
         dailyVoteRoot: r.dailyVoteRoot || "",
         winnerCount: r.winnerCount ?? 0,
         provingMs: data.provingMs ?? 0,
@@ -471,6 +561,7 @@ export async function verifyDailyTallyProofViaRailway(params: {
         ...(params.journalHex ? { journalHex: params.journalHex } : {}),
         ...(params.imageId ? { imageId: params.imageId } : {}),
       }),
+      redirect: "error",
       signal: AbortSignal.timeout(30_000),
     });
 

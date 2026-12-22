@@ -64,9 +64,16 @@ export async function anchorSolanaMemo(
     ? new PublicKey(privyWallet.address)
     : fallbackKeypair!.publicKey;
 
+  const { getForceIncludeInboxAddress } = await import("@/lib/protocol/force-include");
+  const inboxPubkey = new PublicKey(getForceIncludeInboxAddress());
+  const keys = [{ pubkey: signerPubkey, isSigner: true, isWritable: false }];
+  if (!inboxPubkey.equals(signerPubkey)) {
+    keys.push({ pubkey: inboxPubkey, isSigner: false, isWritable: false });
+  }
+
   const memoIx = new TransactionInstruction({
     programId: new PublicKey(SOLANA_MEMO_PROGRAM_ID),
-    keys: [{ pubkey: signerPubkey, isSigner: true, isWritable: false }],
+    keys,
     data: Buffer.from(memoPayload, "utf8"),
   });
 
@@ -123,13 +130,57 @@ type PendingComment = {
   id: string;
   appId: string;
   targetType: string;
+  targetId: string;
   targetHash: string;
   parentId: string | null;
   cidHash: string;
   authorWallet: string;
   cid: string;
+  body: string;
+  bodyFormat: string;
+  signature: string;
+  nonce: string;
+  client: string;
+  commentKind: string;
+  agentDid: string | null;
+  signedCreatedAt: string | null;
+  arweaveTxId: string | null;
   createdAt: Date;
 };
+
+function hydrateCanonicalComment(
+  row: PendingComment,
+  blobObj?: Record<string, unknown>,
+): Record<string, unknown> {
+  if (
+    blobObj &&
+    blobObj.protocol === "comment-protocol" &&
+    blobObj.schema === "comment.v1"
+  ) {
+    return blobObj;
+  }
+  return {
+    protocol: "comment-protocol",
+    schema: "comment.v1",
+    author: row.authorWallet,
+    target: {
+      type: row.targetType,
+      id: row.targetId,
+    },
+    target_hash: row.targetHash,
+    parent: row.parentId,
+    body: row.body,
+    body_format: row.bodyFormat,
+    created_at: row.signedCreatedAt ?? row.createdAt.toISOString(),
+    nonce: row.nonce,
+    client: row.client,
+    signature: row.signature,
+    ...(row.commentKind && row.commentKind !== "human"
+      ? { comment_kind: row.commentKind }
+      : {}),
+    ...(row.agentDid ? { agent_did: row.agentDid } : {}),
+  };
+}
 
 export type CommitBatchResult = {
   appId: string;
@@ -196,6 +247,28 @@ async function commitAppBatch(rows: PendingComment[]): Promise<CommitBatchResult
     const merkleRootHex = root.toString("hex");
     const treeIdHashHex = sha256Hex(`batch:${appId}:${onChainBatchId.toString()}`);
 
+    // Hydrate each comment's canonical signed JSON from ProtocolIpfsBlob (or DB fallback)
+    // so the Arweave batch upload is 100% self-contained for Community Indexers.
+    const commentCids = Array.from(new Set(sorted.map((r) => r.cid).filter(Boolean)));
+    const commentBlobs =
+      commentCids.length > 0
+        ? await prisma.protocolIpfsBlob.findMany({
+            where: { cid: { in: commentCids } },
+            select: { cid: true, json: true },
+          })
+        : [];
+    const commentObjByCid = new Map<string, Record<string, unknown>>();
+    for (const blob of commentBlobs) {
+      try {
+        const parsed = JSON.parse(blob.json) as Record<string, unknown>;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          commentObjByCid.set(blob.cid, parsed);
+        }
+      } catch {
+        /* fallback to DB reconstruction */
+      }
+    }
+
     // Include each comment's real IPFS CID (alongside cidHash) so any third party
     // starting from Solana Memo -> manifestCid -> IPFS can independently fetch,
     // verify Ed25519 signatures, and rebuild the full comment log without Postgres.
@@ -212,7 +285,16 @@ async function commitAppBatch(rows: PendingComment[]): Promise<CommitBatchResult
         targetType: row.targetType,
         parentId: row.parentId,
         author: meta.author,
-        createdAt: row.createdAt.toISOString(),
+        ...(row.arweaveTxId ? { arweaveTxId: row.arweaveTxId } : {}),
+        createdAt: row.signedCreatedAt ?? row.createdAt.toISOString(),
+      };
+    });
+
+    const arweaveManifestLeaves = manifestLeaves.map((leaf, leafIndex) => {
+      const row = sorted[leafIndex];
+      return {
+        ...leaf,
+        comment: hydrateCanonicalComment(row, commentObjByCid.get(row.cid)),
       };
     });
 
@@ -228,10 +310,15 @@ async function commitAppBatch(rows: PendingComment[]): Promise<CommitBatchResult
       leaves: manifestLeaves,
     };
 
+    const arweaveManifestObj = {
+      ...manifestObj,
+      leaves: arweaveManifestLeaves,
+    };
+
     const [{ cid: manifestCid, cidHash: manifestCidHash }, arweaveUpload] =
       await Promise.all([
         pinJsonObject("comment-protocol-batch-manifest.v1", manifestObj),
-        uploadJsonToArweave("comment-protocol-batch-manifest.v1", manifestObj, [
+        uploadJsonToArweave("comment-protocol-batch-manifest.v1", arweaveManifestObj, [
           { name: "Protocol-App", value: appId },
           { name: "Batch-Id", value: onChainBatchId.toString() },
           { name: "Merkle-Root", value: merkleRootHex },
@@ -282,24 +369,27 @@ async function commitAppBatch(rows: PendingComment[]): Promise<CommitBatchResult
       },
     });
 
-    for (let i = 0; i < sorted.length; i++) {
-      await prisma.protocolComment.update({
-        where: { id: sorted[i].id },
-        data: {
-          commitmentStatus: "committed",
-          solanaRecordPubkey: SOLANA_MEMO_PROGRAM_ID,
-          commitTxSignature: sig,
-          onChainSlot: BigInt(slot),
-          protocolBatchId: batchRow.id,
-          onChainBatchId,
-          leafIndex: i,
-          leafHash: leafBuffers[i].toString("hex"),
-          merkleRoot: merkleRootHex,
-          merkleProof: merkleProofForLeaf(layers, i),
-          ...(arweaveTxId ? { arweaveTxId } : {}),
-        },
-      });
-    }
+    await prisma.$transaction(
+      sorted.map((row, i) =>
+        prisma.protocolComment.update({
+          where: { id: row.id },
+          data: {
+            commitmentStatus: "committed",
+            solanaRecordPubkey: SOLANA_MEMO_PROGRAM_ID,
+            commitTxSignature: sig,
+            onChainSlot: BigInt(slot),
+            protocolBatchId: batchRow.id,
+            onChainBatchId,
+            leafIndex: i,
+            leafHash: leafBuffers[i].toString("hex"),
+            merkleRoot: merkleRootHex,
+            merkleProof: merkleProofForLeaf(layers, i),
+            // Preserve any existing per-comment Arweave TX ID (e.g. force-included comment)
+            ...(arweaveTxId && !row.arweaveTxId ? { arweaveTxId } : {}),
+          },
+        }),
+      ),
+    );
 
     return {
       appId,
@@ -877,7 +967,7 @@ export async function processPendingCommitsWithDetails(limit = 1000): Promise<{
   let forceIncluded = { scanned: 0, ingestedComments: 0, ingestedVotes: 0 };
   try {
     const { scanRecentForceIncludeMemos } = await import("@/lib/protocol/force-include");
-    forceIncluded = await scanRecentForceIncludeMemos(25);
+    forceIncluded = await scanRecentForceIncludeMemos(500);
   } catch (err) {
     console.warn(
       "[committer] force-include scan skipped:",
@@ -903,11 +993,21 @@ export async function processPendingCommitsWithDetails(limit = 1000): Promise<{
       id: true,
       appId: true,
       targetType: true,
+      targetId: true,
       targetHash: true,
       parentId: true,
       cidHash: true,
       authorWallet: true,
       cid: true,
+      body: true,
+      bodyFormat: true,
+      signature: true,
+      nonce: true,
+      client: true,
+      commentKind: true,
+      agentDid: true,
+      signedCreatedAt: true,
+      arweaveTxId: true,
       createdAt: true,
     },
   });

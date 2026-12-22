@@ -53,7 +53,7 @@ export async function GET(
       batchDbId: row.protocolBatchId,
       treeId: row.protocolBatch?.treeIdHash ?? null,
       leafIndex: row.leafIndex,
-      leafHash: row.leafHash ?? row.cidHash,
+      leafHash: row.leafHash ?? null,
       merkleRoot: row.merkleRoot,
       merkleProof,
       solanaTx: row.commitTxSignature ?? row.protocolBatch?.commitTxSignature ?? null,

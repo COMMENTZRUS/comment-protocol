@@ -2,6 +2,8 @@ import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { verifyPrivyUserOwnsSolanaWallet } from "@/lib/privy";
 
+const FORCE_INCLUDE_PLACEHOLDER_PREFIX = "did:solana:force:";
+
 export async function linkWalletToUser(userId: string, walletAddress: string): Promise<boolean> {
   const wallet = walletAddress.trim();
   if (!wallet) return false;
@@ -19,18 +21,211 @@ export async function linkWalletToUser(userId: string, walletAddress: string): P
   const ownsWallet = await verifyPrivyUserOwnsSolanaWallet(user.privyDid, wallet);
   if (!ownsWallet) return false;
 
-  const existing = await prisma.user.findUnique({
-    where: { walletAddress: wallet },
-    select: { id: true },
-  });
-  if (existing && existing.id !== userId) return false;
+  const expectedPlaceholderDid = `${FORCE_INCLUDE_PLACEHOLDER_PREFIX}${wallet}`;
 
   try {
-    const updated = await prisma.user.updateMany({
-      where: { id: userId, walletAddress: null },
-      data: { walletAddress: wallet },
+    return await prisma.$transaction(async (tx) => {
+      const freshUser = await tx.user.findUnique({
+        where: { id: userId },
+        select: { id: true, walletAddress: true },
+      });
+      if (!freshUser) return false;
+      if (freshUser.walletAddress) {
+        return freshUser.walletAddress === wallet;
+      }
+
+      const existing = await tx.user.findUnique({
+        where: { walletAddress: wallet },
+        select: {
+          id: true,
+          privyDid: true,
+          karma: true,
+          protocolReputationScore: true,
+          agentReputationScore: true,
+          commentEarningsMicroUsdc: true,
+          reputationMicroUsdc: true,
+          tipJarMicroUsdc: true,
+        },
+      });
+
+      if (existing && existing.id !== userId) {
+        if (existing.privyDid !== expectedPlaceholderDid) {
+          return false;
+        }
+
+        const placeholderId = existing.id;
+
+        // 1. Migrate comments authored via force-include
+        await tx.protocolComment.updateMany({
+          where: { userId: placeholderId },
+          data: { userId },
+        });
+
+        // 2. Migrate protocol votes while avoiding (userId, commentId) unique collisions
+        const placeholderVotes = await tx.protocolCommentVote.findMany({
+          where: { userId: placeholderId },
+          select: { id: true, commentId: true, voteType: true, value: true },
+        });
+        if (placeholderVotes.length > 0) {
+          const existingRealVotes = await tx.protocolCommentVote.findMany({
+            where: {
+              userId,
+              commentId: { in: placeholderVotes.map((v) => v.commentId) },
+            },
+            select: { commentId: true },
+          });
+          const realCommentIds = new Set(existingRealVotes.map((v) => v.commentId));
+          for (const pv of placeholderVotes) {
+            if (!realCommentIds.has(pv.commentId)) {
+              await tx.protocolCommentVote.update({
+                where: { id: pv.id },
+                data: { userId },
+              });
+            } else {
+              // Remove colliding placeholder vote and reverse its score contribution
+              const prevVal = pv.voteType === "retract" ? 0 : pv.value;
+              if (prevVal !== 0) {
+                await tx.protocolComment.update({
+                  where: { id: pv.commentId },
+                  data: {
+                    score: { increment: -prevVal },
+                    upvotes: { increment: prevVal === 1 ? -1 : 0 },
+                    downvotes: { increment: prevVal === -1 ? -1 : 0 },
+                  },
+                });
+              }
+              await tx.protocolCommentVote.delete({ where: { id: pv.id } });
+            }
+          }
+        }
+
+        // 3. Migrate prize pool earnings while handling (distributionId, userId) unique collisions
+        const placeholderEarnings = await tx.prizePoolEarning.findMany({
+          where: { userId: placeholderId },
+          select: {
+            id: true,
+            distributionId: true,
+            amountMicroUsdc: true,
+            scoreWeight: true,
+          },
+        });
+        for (const pe of placeholderEarnings) {
+          const realEarning = await tx.prizePoolEarning.findUnique({
+            where: {
+              distributionId_userId: {
+                distributionId: pe.distributionId,
+                userId,
+              },
+            },
+            select: { id: true },
+          });
+          if (!realEarning) {
+            await tx.prizePoolEarning.update({
+              where: { id: pe.id },
+              data: { userId },
+            });
+          } else {
+            await tx.prizePoolEarning.update({
+              where: { id: realEarning.id },
+              data: {
+                amountMicroUsdc: { increment: pe.amountMicroUsdc },
+                scoreWeight: { increment: pe.scoreWeight },
+              },
+            });
+            await tx.prizePoolEarning.delete({ where: { id: pe.id } });
+          }
+        }
+
+        // 4. Migrate protocol reports without colliding on (userId, commentId)
+        const placeholderReports = await tx.protocolReport.findMany({
+          where: { userId: placeholderId },
+          select: { id: true, commentId: true },
+        });
+        if (placeholderReports.length > 0) {
+          const existingReports = await tx.protocolReport.findMany({
+            where: {
+              userId,
+              commentId: { in: placeholderReports.map((r) => r.commentId) },
+            },
+            select: { commentId: true },
+          });
+          const realReportCommentIds = new Set(existingReports.map((r) => r.commentId));
+          for (const pr of placeholderReports) {
+            if (!realReportCommentIds.has(pr.commentId)) {
+              await tx.protocolReport.update({
+                where: { id: pr.id },
+                data: { userId },
+              });
+            } else {
+              await tx.protocolReport.delete({ where: { id: pr.id } });
+            }
+          }
+        }
+
+        // 5. Migrate remaining FK relations (including Restrict FKs on wallet ledger & withdrawals)
+        await Promise.all([
+          tx.protocolCommentTip.updateMany({
+            where: { fromUserId: placeholderId },
+            data: { fromUserId: userId },
+          }),
+          tx.prizePoolDonation.updateMany({
+            where: { userId: placeholderId },
+            data: { userId },
+          }),
+          tx.protocolCommunityNote.updateMany({
+            where: { userId: placeholderId },
+            data: { userId },
+          }),
+          tx.protocolStakedClaim.updateMany({
+            where: { userId: placeholderId },
+            data: { userId },
+          }),
+          tx.protocolRevenueEvent.updateMany({
+            where: { userId: placeholderId },
+            data: { userId },
+          }),
+          tx.userWalletLedger.updateMany({
+            where: { userId: placeholderId },
+            data: { userId },
+          }),
+          tx.userWithdrawalRequest.updateMany({
+            where: { userId: placeholderId },
+            data: { userId },
+          }),
+        ]);
+
+        // 6. Carry over accrued balances / reputation from placeholder user
+        if (
+          existing.karma !== 0 ||
+          existing.protocolReputationScore !== 0 ||
+          existing.agentReputationScore !== 0 ||
+          existing.commentEarningsMicroUsdc !== BigInt(0) ||
+          existing.reputationMicroUsdc !== BigInt(0) ||
+          existing.tipJarMicroUsdc !== BigInt(0)
+        ) {
+          await tx.user.update({
+            where: { id: userId },
+            data: {
+              karma: { increment: existing.karma },
+              protocolReputationScore: { increment: existing.protocolReputationScore },
+              agentReputationScore: { increment: existing.agentReputationScore },
+              commentEarningsMicroUsdc: { increment: existing.commentEarningsMicroUsdc },
+              reputationMicroUsdc: { increment: existing.reputationMicroUsdc },
+              tipJarMicroUsdc: { increment: existing.tipJarMicroUsdc },
+            },
+          });
+        }
+
+        // 7. Delete placeholder row to release unique walletAddress
+        await tx.user.delete({ where: { id: placeholderId } });
+      }
+
+      const updated = await tx.user.updateMany({
+        where: { id: userId, walletAddress: null },
+        data: { walletAddress: wallet },
+      });
+      return updated.count > 0;
     });
-    return updated.count > 0;
   } catch (err) {
     if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
       return false;

@@ -257,13 +257,22 @@ export async function uploadJsonToArweave(
         continue;
       }
 
-      const resJson = (await res.json().catch(() => null)) as { id?: string } | null;
-      const arweaveTxId =
-        resJson?.id && isValidArweaveTxId(resJson.id) ? resJson.id : id;
+      const resJson = (await res.json().catch(() => null)) as { id?: unknown } | null;
+      if (
+        !resJson ||
+        typeof resJson.id !== "string" ||
+        !isValidArweaveTxId(resJson.id) ||
+        resJson.id !== id
+      ) {
+        console.warn(
+          `[arweave-da] Upload response ID mismatch on ${uploadUrl} for ${schemaName}: expected=${id} got=${String(resJson?.id ?? "")}`,
+        );
+        continue;
+      }
 
       return {
-        arweaveTxId,
-        url: arweaveTxUrl(arweaveTxId),
+        arweaveTxId: resJson.id,
+        url: arweaveTxUrl(resJson.id),
         byteLength: jsonBytes.byteLength,
       };
     } catch (err) {
@@ -276,24 +285,79 @@ export async function uploadJsonToArweave(
   return null;
 }
 
+async function readResponseTextWithLimit(
+  res: Response,
+  maxBytes: number,
+  controller?: AbortController,
+): Promise<string | null> {
+  const contentLengthHeader = res.headers.get("content-length");
+  if (contentLengthHeader) {
+    const declared = Number(contentLengthHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      controller?.abort();
+      await res.body?.cancel().catch(() => {});
+      return null;
+    }
+  }
+  if (!res.body) {
+    return null;
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          controller?.abort();
+          await reader.cancel().catch(() => {});
+          return null;
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder("utf-8").decode(combined);
+}
+
 /**
- * Fetches a JSON artifact directly from Arweave gateway with strict ID and size bounds.
+ * Fetches a JSON artifact directly from Arweave gateway with strict ID, redirect, and streaming size bounds.
  */
 export async function fetchJsonFromArweave<T = unknown>(
   txId: string,
   maxBytes = MAX_ARWEAVE_FETCH_BYTES,
 ): Promise<T | null> {
   if (!isValidArweaveTxId(txId)) return null;
+  const safeMaxBytes = Math.max(1, Math.floor(maxBytes));
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12_000);
   try {
     const res = await fetch(arweaveTxUrl(txId), {
       headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(12_000),
+      redirect: "error",
+      signal: controller.signal,
     });
-    if (!res.ok) return null;
-    const text = await res.text();
-    if (Buffer.byteLength(text, "utf8") > maxBytes) return null;
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      return null;
+    }
+    const text = await readResponseTextWithLimit(res, safeMaxBytes, controller);
+    if (!text) return null;
     return JSON.parse(text) as T;
   } catch {
     return null;
+  } finally {
+    clearTimeout(timer);
   }
 }

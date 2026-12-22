@@ -1,11 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
+import { MAX_COMMENT_JSON_BYTES } from "@/lib/protocol/constants";
 import { v1CorsHeaders, v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
 import { prepareForceIncludePayload } from "@/lib/protocol/force-include";
-import type { CanonicalCommentV1 } from "@/lib/protocol/constants";
-import type { CanonicalVoteV1 } from "@/lib/protocol/canonical-action";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 
 export const dynamic = "force-dynamic";
+
+const MAX_PREPARE_BODY_BYTES = MAX_COMMENT_JSON_BYTES + 4096;
 
 export async function OPTIONS(req: NextRequest) {
   return v1CorsPreflight(req);
@@ -23,15 +24,34 @@ export async function POST(req: NextRequest) {
     return rateLimitResponse(rl.retryAfterSeconds, v1CorsHeaders(origin));
   }
 
+  const contentLength = Number(req.headers.get("content-length") || "0");
+  if (Number.isFinite(contentLength) && contentLength > MAX_PREPARE_BODY_BYTES) {
+    return withV1Cors(
+      NextResponse.json({ error: "Request body too large" }, { status: 413 }),
+      origin,
+    );
+  }
+
   let body: {
     kind?: "comment" | "vote";
-    appId?: string;
-    comment?: CanonicalCommentV1;
-    vote?: CanonicalVoteV1;
-    feePayer?: string | null;
+    appId?: unknown;
+    comment?: unknown;
+    vote?: unknown;
+    feePayer?: unknown;
   };
   try {
-    body = (await req.json()) as typeof body;
+    const rawText = await req.text();
+    if (Buffer.byteLength(rawText, "utf8") > MAX_PREPARE_BODY_BYTES) {
+      return withV1Cors(
+        NextResponse.json({ error: "Request body too large" }, { status: 413 }),
+        origin,
+      );
+    }
+    const parsed = JSON.parse(rawText) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return withV1Cors(NextResponse.json({ error: "Invalid JSON" }, { status: 400 }), origin);
+    }
+    body = parsed as typeof body;
   } catch {
     return withV1Cors(NextResponse.json({ error: "Invalid JSON" }, { status: 400 }), origin);
   }
@@ -43,13 +63,16 @@ export async function POST(req: NextRequest) {
     );
   }
 
+  const appId = typeof body.appId === "string" ? body.appId : undefined;
+  const feePayer = typeof body.feePayer === "string" ? body.feePayer : null;
+
   try {
     const prepared = await prepareForceIncludePayload({
       kind: body.kind,
-      appId: body.appId,
+      appId,
       comment: body.comment,
       vote: body.vote,
-      feePayer: body.feePayer,
+      feePayer,
     });
     return withV1Cors(NextResponse.json(prepared), origin);
   } catch (err) {
