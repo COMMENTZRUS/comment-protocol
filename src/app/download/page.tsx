@@ -5,7 +5,7 @@ import "./download.css";
 export const metadata: Metadata = {
   title: "Download — Comment Protocol",
   description:
-    "Get the Comment Protocol browser extension for Chrome, Brave, or Firefox.",
+    "Get the Comment Protocol Light Node browser extension for Chrome, Brave, or Firefox — 1-click commenting, local Solana & Arweave verification, and daily USDC prize pools.",
 };
 
 /** Published store URLs (still overridable via env vars). */
@@ -34,6 +34,19 @@ export default function DownloadPage() {
       <div className="download-page__bg" aria-hidden />
       <div className="download-page__inner">
         <h1 className="download-page__title">Download Comment Protocol 💸</h1>
+
+        <p className="download-page__lightnode">
+          <strong className="download-page__lightnode-lead">
+            🛰️ Built-In Light Node — Your Browser Helps Secure the Network:
+          </strong>{" "}
+          Comment Protocol isn&apos;t just a universal comment sidebar — every install doubles as
+          a lightweight verification node right inside your browser. As you browse, it quietly
+          checks every comment&apos;s cryptographic signature, verifies Merkle proofs locally
+          against <strong>Solana</strong> and permanent <strong>Arweave</strong> storage, and runs
+          a <strong>Censorship Watchdog</strong> so no server can secretly edit or drop a post —
+          all with 1-click commenting, voting, and daily <strong>USDC</strong> rewards with zero
+          wallet popups.
+        </p>
 
         <div className="download-page__browsers">
           <div className="download-page__col">
