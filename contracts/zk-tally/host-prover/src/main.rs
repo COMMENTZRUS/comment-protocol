@@ -6,7 +6,7 @@ use comment_protocol_zk_tally::{
     TallyWitness,
 };
 use methods::{COMMENT_PROTOCOL_RISC0_GUEST_ELF, COMMENT_PROTOCOL_RISC0_GUEST_ID};
-use risc0_zkvm::{default_prover, ExecutorEnv, ProverOpts, Receipt};
+use risc0_zkvm::{default_prover, sha::Digestible, ExecutorEnv, ProverOpts, Receipt};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::{self, Read, Write};
@@ -287,7 +287,12 @@ fn verify_from_input(input: VerifyInput) -> VerifyOutput {
         image_id: Some(expected_image_id),
         journal_hash: Some(sha256_hex(&receipt.journal.bytes)),
         daily_vote_root: Some(hex::encode(decoded.daily_vote_root)),
-        epoch_date: Some(decoded.epoch_date),
+        epoch_date: Some(format!(
+            "{:04}-{:02}-{:02}",
+            decoded.epoch_yyyymmdd / 10000,
+            (decoded.epoch_yyyymmdd / 100) % 100,
+            decoded.epoch_yyyymmdd % 100
+        )),
         winner_count: Some(decoded.winners.len()),
     }
 }

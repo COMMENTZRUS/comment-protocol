@@ -2,6 +2,15 @@ name: Solana Devnet E2E (usdc-prize-splitter Phase 3)
 
 on:
   workflow_dispatch:
+    inputs:
+      cluster:
+        description: "Target cluster: local-validator (Agave SBF validator with live alt_bn128) or devnet (requires DEVNET_DEPLOYER_KEYPAIR secret)"
+        required: false
+        default: "local-validator"
+        type: choice
+        options:
+          - local-validator
+          - devnet
 
 jobs:
   devnet-e2e:
@@ -28,18 +37,25 @@ jobs:
           cd contracts/zk-tally && cargo test
           cd ../multisplitter/solana && cargo test
 
-      - name: Generate ephemeral Devnet keypairs & patch temporary CI program ID
+      - name: Generate ephemeral keypairs & patch temporary CI program ID
         id: devnet_keys
+        env:
+          CLUSTER_MODE: ${{ inputs.cluster || 'local-validator' }}
+          DEVNET_DEPLOYER_KEYPAIR: ${{ secrets.DEVNET_DEPLOYER_KEYPAIR }}
         run: |
           mkdir -p /tmp/devnet-keys
-          solana-keygen new --no-bip39-passphrase -o /tmp/devnet-keys/deployer.json --force
+          if [ "$CLUSTER_MODE" = "devnet" ] && [ -n "$DEVNET_DEPLOYER_KEYPAIR" ]; then
+            printf '%s' "$DEVNET_DEPLOYER_KEYPAIR" > /tmp/devnet-keys/deployer.json
+          else
+            solana-keygen new --no-bip39-passphrase -o /tmp/devnet-keys/deployer.json --force
+          fi
           solana-keygen new --no-bip39-passphrase -o /tmp/devnet-keys/program.json --force
           DEPLOYER=$(solana-keygen pubkey /tmp/devnet-keys/deployer.json)
           PROG_ID=$(solana-keygen pubkey /tmp/devnet-keys/program.json)
           echo "deployer=$DEPLOYER" >> $GITHUB_OUTPUT
           echo "program_id=$PROG_ID" >> $GITHUB_OUTPUT
-          echo "Ephemeral Devnet Deployer: $DEPLOYER"
-          echo "Ephemeral Devnet Program:  $PROG_ID"
+          echo "Ephemeral Deployer: $DEPLOYER"
+          echo "Ephemeral Program:  $PROG_ID"
           # Patch ONLY in ephemeral CI workspace so live mainnet DtrDjzhj... is never touched
           sed -i "s|DtrDjzhjvxR3kRj5b9ss8xZ5YGSJxvzUBuQ7ffQBRJhB|$PROG_ID|g" contracts/multisplitter/solana/programs/usdc-prize-splitter/src/lib.rs
           sed -i "s|4gABtW8PD8chWvGgW32KxHMPF3L4rv2qqSRUFY96XSet|$DEPLOYER|g" contracts/multisplitter/solana/programs/usdc-prize-splitter/src/lib.rs
@@ -50,35 +66,42 @@ jobs:
           cargo-build-sbf --sbf-out-dir /tmp/sbf-out
           ls -lh /tmp/sbf-out/usdc_prize_splitter.so
 
-      - name: Fund ephemeral Devnet deployer & deploy to Solana Devnet
-        run: |
-          solana config set --url https://api.devnet.solana.com --keypair /tmp/devnet-keys/deployer.json
-          for attempt in 1 2 3 4 5; do
-            BAL=$(solana balance --lamports | awk '{print $1}')
-            echo "Attempt $attempt — balance=$BAL lamports"
-            if [ "$BAL" -ge 3500000000 ]; then
-              break
-            fi
-            solana airdrop 2 || true
-            sleep 6
-          done
-          solana balance
-          solana program deploy /tmp/sbf-out/usdc_prize_splitter.so \
-            --program-id /tmp/devnet-keys/program.json \
-            --url https://api.devnet.solana.com \
-            --keypair /tmp/devnet-keys/deployer.json
-
-      - name: Install web3 deps & run live Solana Devnet E2E test suite
+      - name: Deploy SBF program & run live 10-step E2E test suite
         env:
+          CLUSTER_MODE: ${{ inputs.cluster || 'local-validator' }}
           DEVNET_PROGRAM_ID: ${{ steps.devnet_keys.outputs.program_id }}
           DEVNET_KEYPAIR_PATH: /tmp/devnet-keys/deployer.json
-          SOLANA_DEVNET_RPC: https://api.devnet.solana.com
         run: |
           npm install --no-save @solana/web3.js @solana/spl-token
-          node contracts/multisplitter/solana/scripts/devnet-e2e.mjs
+          if [ "$CLUSTER_MODE" = "devnet" ]; then
+            RPC_URL="https://api.devnet.solana.com"
+            solana config set --url "$RPC_URL" --keypair "$DEVNET_KEYPAIR_PATH"
+            solana balance
+          else
+            RPC_URL="http://127.0.0.1:8899"
+            solana-test-validator --reset --quiet --mint "${{ steps.devnet_keys.outputs.deployer }}" > /tmp/validator.log 2>&1 &
+            VAL_PID=$!
+            trap "kill $VAL_PID 2>/dev/null || true" EXIT
+            for i in $(seq 1 30); do
+              if curl -s -X POST "$RPC_URL" -H "Content-Type: application/json" -d '{"jsonrpc":"2.0","id":1,"method":"getHealth"}' | grep -q '"ok"'; then
+                echo "Agave local validator healthy on $RPC_URL (attempt $i)"
+                break
+              fi
+              sleep 1
+            done
+            solana config set --url "$RPC_URL" --keypair "$DEVNET_KEYPAIR_PATH"
+            solana balance
+          fi
 
-      - name: Reclaim Devnet program SOL (clean up ephemeral deploy)
-        if: always()
+          solana program deploy /tmp/sbf-out/usdc_prize_splitter.so \
+            --program-id /tmp/devnet-keys/program.json \
+            --url "$RPC_URL" \
+            --keypair "$DEVNET_KEYPAIR_PATH"
+
+          SOLANA_DEVNET_RPC="$RPC_URL" node contracts/multisplitter/solana/scripts/devnet-e2e.mjs
+
+      - name: Reclaim Devnet program SOL (public devnet cleanup)
+        if: always() && (inputs.cluster == 'devnet')
         run: |
           solana program close ${{ steps.devnet_keys.outputs.program_id }} \
             --bypass-warning \
