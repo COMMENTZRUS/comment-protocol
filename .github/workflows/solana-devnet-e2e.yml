@@ -18,8 +18,10 @@ jobs:
 
       - name: Install Rust + Agave Solana CLI (x86_64)
         run: |
-          curl -sSfL https://release.anza.xyz/v2.1.21/install | sh
+          curl -sSfL https://release.anza.xyz/stable/install | sh
           echo "$HOME/.local/share/solana/install/active_release/bin" >> $GITHUB_PATH
+          "$HOME/.local/share/solana/install/active_release/bin/solana" --version
+          "$HOME/.local/share/solana/install/active_release/bin/cargo-build-sbf" --version
 
       - name: Run Rust unit tests (usdc-prize-splitter & zk-tally)
         run: |
