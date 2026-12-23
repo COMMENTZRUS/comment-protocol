@@ -4,6 +4,7 @@ import { getAuthedDbUserWithMeta } from "@/lib/auth-user";
 import { v1CorsHeaders, v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
 import { parseSignedVote } from "@/lib/protocol/canonical-action";
 import { voteProtocolComment } from "@/lib/protocol/service";
+import { emitFtdpVoteEvent } from "@/lib/ftdp/client";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 
 const SAFE_VOTE_ERRORS = new Set([
@@ -83,8 +84,23 @@ export async function POST(
     );
     const updated = await prisma.protocolComment.findUnique({
       where: { id: commentId },
-      select: { score: true },
+      select: { score: true, appId: true, targetHash: true },
     });
+    // Non-blocking fail-open FTDP L1 dual-write (gated on Consent Bit 4 KARMA_REPUTATION)
+    const consentFlagsHeader =
+      req.headers.get("x-ftdp-consent-flags") ??
+      (typeof record.ftdpConsentFlags === "string" ||
+      typeof record.ftdpConsentFlags === "number"
+        ? record.ftdpConsentFlags
+        : null);
+    if (updated) {
+      await emitFtdpVoteEvent({
+        appId: updated.appId,
+        targetHash: updated.targetHash,
+        voterSubject: authed.user.walletAddress ?? authed.user.id,
+        consentFlags: consentFlagsHeader,
+      }).catch(() => {});
+    }
     return withV1Cors(
       NextResponse.json({ ok: true, score: updated?.score ?? 0, signed: result.signed }),
       origin,

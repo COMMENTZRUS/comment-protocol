@@ -5,5 +5,6 @@ out = "out"
 cache_path = "cache"
 solc_version = "0.8.27"
 remappings = [
-  "@openzeppelin/=node_modules/@openzeppelin/"
+  "@openzeppelin/=node_modules/@openzeppelin/",
+  "@ftdp/eth-splitter/=node_modules/@ftdp/eth-splitter/"
 ]

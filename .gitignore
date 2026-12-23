@@ -18,6 +18,7 @@
 /out/
 
 # foundry & rust
+contracts/multisplitter/eth/node_modules/
 contracts/multisplitter/eth/out/
 contracts/multisplitter/eth/cache/
 contracts/zk-tally/target/

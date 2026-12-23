@@ -3,14 +3,12 @@ pragma solidity ^0.8.27;
 
 import "@openzeppelin/contracts/access/Ownable.sol";
 import "@openzeppelin/contracts/proxy/Clones.sol";
-// TODO(Phase 2): Rewire this import to clean-room MIT `@ftdp/eth-splitter` v2
-// after P0-3 removal of third-party splitter contracts.
-import "./splitter/AdminControlledSplitter.sol";
+import {FtdpAdminSplitter} from "@ftdp/eth-splitter/contracts/FtdpAdminSplitter.sol";
 import "./PrizePoolVault.sol";
 
 /**
  * @title PrizePoolFactory
- * @notice Deploys a deterministic (PrizePoolVault, AdminControlledSplitter) pair for any
+ * @notice Deploys a deterministic (PrizePoolVault, FtdpAdminSplitter) pair for any
  *         Comment Protocol domain or discussion topic, tracked in Ethereum USDC.
  */
 contract PrizePoolFactory is Ownable {
@@ -67,7 +65,7 @@ contract PrizePoolFactory is Ownable {
         address[] memory tokens = new address[](1);
         tokens[0] = usdc;
         // Vault owns the splitter so syncSharesAndDrip can atomically update shares & drip 1% USDC
-        InitializableSplitter(splitter).init(vault, tokens, address(0), 0);
+        FtdpAdminSplitter(payable(splitter)).init(vault, tokens, address(0), 0);
 
         pools[topicHash] = PoolDeployment({ vault: vault, splitter: splitter, exists: true });
         emit PoolCreated(topicHash, topicKey, vault, splitter, defaultDailyBps);

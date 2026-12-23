@@ -4,15 +4,14 @@ pragma solidity ^0.8.27;
 import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import "@openzeppelin/contracts/access/Ownable.sol";
-// TODO(Phase 2): Rewire this import to clean-room MIT `@ftdp/eth-splitter` v2
-// after P0-3 removal of third-party splitter contracts.
-import "./splitter/AdminControlledSplitter.sol";
+import {FtdpAdminSplitter} from "@ftdp/eth-splitter/contracts/FtdpAdminSplitter.sol";
 
 /**
  * @title PrizePoolVault
  * @notice Holds USDC prize pool reserves for a single Comment Protocol domain or topic
  *         and drips `dailyDistributionBps` (default 100 bps = 1% / day) into its paired
- *         AdminControlledSplitter, which splits funds in O(1) across the Top 30 commenters.
+ *         FtdpAdminSplitter (ftdp/eth-splitter v2), which splits funds in O(1) across
+ *         the Top 30 commenters.
  */
 contract PrizePoolVault is Ownable {
     using SafeERC20 for IERC20;
@@ -22,7 +21,7 @@ contract PrizePoolVault is Ownable {
     uint256 public constant MIN_DRIP_INTERVAL = 23 hours;
 
     IERC20 public immutable usdc;
-    AdminControlledSplitter public immutable splitter;
+    FtdpAdminSplitter public immutable splitter;
     string public topicKey;
     uint16 public dailyDistributionBps;
     uint64 public lastDripAt;
@@ -46,7 +45,7 @@ contract PrizePoolVault is Ownable {
     ) Ownable(initialOwner) {
         if (dailyBps_ == 0 || dailyBps_ > 2_000) revert InvalidBps();
         usdc = IERC20(usdcToken);
-        splitter = AdminControlledSplitter(splitterAddress);
+        splitter = FtdpAdminSplitter(splitterAddress);
         topicKey = topicKey_;
         dailyDistributionBps = dailyBps_;
     }
@@ -76,12 +75,12 @@ contract PrizePoolVault is Ownable {
     }
 
     /**
-     * @notice Atomically updates Top 30 commenter shares on the paired AdminControlledSplitter,
+     * @notice Atomically updates Top 30 commenter shares on the paired FtdpAdminSplitter,
      *         releases any pre-funded unallocated USDC once active shareholders exist,
      *         and drips up to `dailyDistributionBps` (1%) of the USDC reserve into the splitter
      *         scaled by the splitter's true `activeShareholders()` count (capped at 30).
      */
-    function syncSharesAndDrip(HolderAndShares[] calldata topCommenters) external onlyOwner {
+    function syncSharesAndDrip(FtdpAdminSplitter.HolderAndShares[] calldata topCommenters) external onlyOwner {
         if (lastDripAt != 0 && block.timestamp < uint256(lastDripAt) + MIN_DRIP_INTERVAL) {
             revert TooSoonToDrip(uint64(uint256(lastDripAt) + MIN_DRIP_INTERVAL));
         }

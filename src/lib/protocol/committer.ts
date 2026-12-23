@@ -1,12 +1,16 @@
 import { Prisma } from "@prisma/client";
 import {
+  SOLANA_MEMO_PROGRAM_ID,
+  assertValidSolanaMemo,
+  parseSolanaEd25519Keypair,
+} from "@ftdp/da-anchor";
+import {
   Connection,
   Keypair,
   PublicKey,
   Transaction,
   TransactionInstruction,
 } from "@solana/web3.js";
-import bs58 from "bs58";
 import { prisma } from "@/lib/prisma";
 import {
   getPrivySolanaServerWallet,
@@ -28,18 +32,18 @@ import {
 } from "@/lib/protocol/merkle";
 import { sha256Hex } from "@/lib/protocol/target";
 
-/** Canonical SPL Memo Program v2 on Solana Mainnet & Devnet (zero PDA rent). */
-export const SOLANA_MEMO_PROGRAM_ID =
-  "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr";
+/** Canonical SPL Memo Program v2 on Solana Mainnet & Devnet (zero PDA rent, from @ftdp/da-anchor). */
+export { SOLANA_MEMO_PROGRAM_ID };
 
 function loadFallbackCommitterKeypair(): Keypair | null {
   const raw = process.env.COMMITTER_KEYPAIR?.trim();
   if (!raw) return null;
   try {
-    if (raw.startsWith("[")) {
-      return Keypair.fromSecretKey(Uint8Array.from(JSON.parse(raw) as number[]));
-    }
-    return Keypair.fromSecretKey(bs58.decode(raw));
+    const parsed = parseSolanaEd25519Keypair(raw);
+    const seed = parsed.privateKey.export({ format: "der", type: "pkcs8" }).subarray(-32);
+    return Keypair.fromSecretKey(
+      new Uint8Array(Buffer.concat([seed, parsed.pubkeyBytes])),
+    );
   } catch {
     return null;
   }
@@ -49,11 +53,7 @@ function loadFallbackCommitterKeypair(): Keypair | null {
 export async function anchorSolanaMemo(
   memoPayload: string,
 ): Promise<{ sig: string; slot: number } | null> {
-  if (Buffer.byteLength(memoPayload, "utf8") > 566) {
-    throw new Error(
-      `Solana SPL Memo payload exceeds 566-byte limit (${Buffer.byteLength(memoPayload, "utf8")} bytes)`,
-    );
-  }
+  const memoBytes = assertValidSolanaMemo(memoPayload);
   const privyWallet = getPrivySolanaServerWallet();
   const fallbackKeypair = privyWallet ? null : loadFallbackCommitterKeypair();
   if (!privyWallet && !fallbackKeypair) {
@@ -74,7 +74,7 @@ export async function anchorSolanaMemo(
   const memoIx = new TransactionInstruction({
     programId: new PublicKey(SOLANA_MEMO_PROGRAM_ID),
     keys,
-    data: Buffer.from(memoPayload, "utf8"),
+    data: memoBytes,
   });
 
   const connection = new Connection(getSolanaRpcUrl(), "confirmed");

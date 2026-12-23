@@ -12,6 +12,7 @@ import {
   parseCanonicalComment,
   WalletOwnershipError,
 } from "@/lib/protocol/service";
+import { emitFtdpCommentEvent } from "@/lib/ftdp/client";
 
 /**
  * Links browser-extension comments (target.type = "url" | "domain") back to the
@@ -183,6 +184,19 @@ export async function POST(req: NextRequest) {
     await syncExtensionCommentToDomainPool(signed.target.type, signed.target.id).catch(
       () => {}
     );
+    // Non-blocking fail-open FTDP L1 dual-write (gated on Consent Bit 4 KARMA_REPUTATION)
+    const consentFlagsHeader =
+      req.headers.get("x-ftdp-consent-flags") ??
+      (typeof (body as { ftdpConsentFlags?: unknown }).ftdpConsentFlags === "string" ||
+      typeof (body as { ftdpConsentFlags?: unknown }).ftdpConsentFlags === "number"
+        ? (body as { ftdpConsentFlags: string | number }).ftdpConsentFlags
+        : null);
+    await emitFtdpCommentEvent({
+      appId,
+      targetHash: result.targetHash,
+      authorWallet: signed.author,
+      consentFlags: consentFlagsHeader,
+    }).catch(() => {});
     return withV1Cors(
       NextResponse.json(
         {
