@@ -26,6 +26,10 @@ export function SiteHeader({
           <Link href="/privacy" className="site-header-privacy-bottom">
             privacy
           </Link>
+          <span className="mx-1.5 opacity-60">·</span>
+          <Link href="/terms" className="site-header-privacy-bottom">
+            terms
+          </Link>
         </div>
       ) : null}
       <ProfileUsernameBanner />

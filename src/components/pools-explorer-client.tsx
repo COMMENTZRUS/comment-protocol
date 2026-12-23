@@ -133,9 +133,20 @@ export function PoolsExplorerClient({
               Every domain name and discussion topic gets a USDC prize pool.{" "}
               <strong className="font-semibold">1% of each pool distributes daily</strong>{" "}
               to the <strong className="font-semibold">Top 30 commenters</strong> via the
-              constant-time Multi-Splitter. Donate or collect rewards in{" "}
+              constant-time Multi-Splitter. Fund or collect rewards in{" "}
               <strong className="font-semibold">USDC (Solana)</strong> or{" "}
               <strong className="font-semibold">USDC (Ethereum)</strong>.
+            </p>
+            <p className="mt-1.5 text-[11px] text-zinc-600">
+              No purchase necessary to compete. Pool contributions are non-refundable and are not
+              tax-deductible charitable donations (Unstoppable Code LLC is a for-profit Wyoming
+              LLC).{" "}
+              <Link
+                href="/terms#prize-pools"
+                className="font-semibold underline underline-offset-2 hover:text-zinc-900"
+              >
+                Read Official Prize Pool Rules &amp; Terms →
+              </Link>
             </p>
           </div>
           {data && (
