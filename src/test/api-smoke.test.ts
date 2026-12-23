@@ -35,24 +35,38 @@ import {
 } from "@/lib/ftdp/client";
 
 const mocks = vi.hoisted(() => ({
+  afterCallbacks: [] as Array<() => unknown>,
   getAuthedDbUser: vi.fn(),
   getAuthedDbUserWithMeta: vi.fn(),
   checkRateLimit: vi.fn(),
   ingestSignedComment: vi.fn(),
+  voteProtocolComment: vi.fn(),
   findDomainAndPoolByApex: vi.fn(),
   fetchScopedComments: vi.fn(),
   ensurePrizePool: vi.fn(),
   emitFtdpCommentEvent: vi.fn(),
+  emitFtdpVoteEvent: vi.fn(),
   prisma: {
     domain: { findFirst: vi.fn(), create: vi.fn(), findUnique: vi.fn() },
     rewardPool: { upsert: vi.fn() },
     prizePool: { findUnique: vi.fn(), findMany: vi.fn() },
     prizePoolEarning: { groupBy: vi.fn(), findMany: vi.fn() },
+    protocolComment: { findUnique: vi.fn() },
     user: { findUnique: vi.fn() },
     userWalletLedger: { findMany: vi.fn() },
     userWithdrawalRequest: { findMany: vi.fn() },
   },
 }));
+
+vi.mock("next/server", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("next/server")>();
+  return {
+    ...actual,
+    after: (cb: () => unknown) => {
+      mocks.afterCallbacks.push(cb);
+    },
+  };
+});
 
 vi.mock("@/lib/prisma", () => ({ prisma: mocks.prisma }));
 vi.mock("@/lib/auth-user", () => ({
@@ -76,6 +90,7 @@ vi.mock("@/lib/protocol/service", async (importOriginal) => {
   return {
     ...actual,
     ingestSignedComment: mocks.ingestSignedComment,
+    voteProtocolComment: mocks.voteProtocolComment,
   };
 });
 vi.mock("@/lib/ftdp/client", async (importOriginal) => {
@@ -86,10 +101,16 @@ vi.mock("@/lib/ftdp/client", async (importOriginal) => {
       mocks.emitFtdpCommentEvent(...args);
       return actual.emitFtdpCommentEvent(...args);
     },
+    emitFtdpVoteEvent: (...args: Parameters<typeof actual.emitFtdpVoteEvent>) => {
+      mocks.emitFtdpVoteEvent(...args);
+      return actual.emitFtdpVoteEvent(...args);
+    },
   };
 });
 
 import { OPTIONS as optionsComments, POST as postComments } from "@/app/api/v1/comments/route";
+import { POST as postVote } from "@/app/api/v1/comment/[commentId]/vote/route";
+import { parseCanonicalComment, safeThreadUrl } from "@/lib/protocol/service";
 import { GET as getDomainSummary } from "@/app/api/v1/domain/[hostname]/summary/route";
 import { GET as getWalletsMe } from "@/app/api/wallets/me/route";
 import { GET as getPools } from "@/app/api/pools/route";
@@ -97,6 +118,7 @@ import { GET as getPools } from "@/app/api/pools/route";
 describe("Comment Protocol Wave 2 API & Crypto Smoke Suite", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.afterCallbacks.length = 0;
     clearFtdpCaches();
     mocks.checkRateLimit.mockResolvedValue({ allowed: true, retryAfterSeconds: 0 });
     mocks.getAuthedDbUserWithMeta.mockResolvedValue(null);
@@ -160,6 +182,11 @@ describe("Comment Protocol Wave 2 API & Crypto Smoke Suite", () => {
       commitmentStatus: "pending",
     });
     expect(mocks.ingestSignedComment).toHaveBeenCalledTimes(1);
+    // H-1: Next.js after() callback MUST return a Promise so Vercel waitUntil stays open
+    expect(mocks.afterCallbacks.length).toBe(1);
+    const afterRet = mocks.afterCallbacks[0]();
+    expect(afterRet).toBeInstanceOf(Promise);
+    await afterRet;
     expect(mocks.emitFtdpCommentEvent).toHaveBeenCalledTimes(1);
     expect(mocks.emitFtdpCommentEvent).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -180,7 +207,7 @@ describe("Comment Protocol Wave 2 API & Crypto Smoke Suite", () => {
     expect(optRes.status).toBe(204);
     expect(optRes.headers.get("access-control-allow-headers")).toContain("x-ftdp-consent-flags");
 
-    // H-5: Oversized request body rejected with 413 before JSON.parse
+    // M-8: Oversized request body rejected with 413 via streaming limit
     const bigRes = await postComments(
       new NextRequest("https://www.commentprotocol.com/api/v1/comments", {
         method: "POST",
@@ -189,6 +216,84 @@ describe("Comment Protocol Wave 2 API & Crypto Smoke Suite", () => {
       }),
     );
     expect(bigRes.status).toBe(413);
+
+    // M-9: javascript: URL target rejected by parseCanonicalComment & sanitized in safeThreadUrl
+    expect(
+      parseCanonicalComment({
+        ...signed,
+        target: { type: "url", id: "javascript:alert(1)" },
+      }),
+    ).toBeNull();
+    expect(safeThreadUrl("javascript:alert(1)")).toBe("");
+    expect(safeThreadUrl("//evil.com/phish")).toBe("");
+    expect(safeThreadUrl("https://topnews.network/crypto/item/123")).toBe("/crypto/item/123");
+    expect(safeThreadUrl("/crypto/item/123")).toBe("/crypto/item/123");
+  });
+
+  it("POST /api/v1/comment/[commentId]/vote enforces streaming 413, returns Promise in after(), and skips FTDP on no-op repeat vote", async () => {
+    mocks.getAuthedDbUserWithMeta.mockResolvedValue({
+      user: { id: "u1", walletAddress: "6T9t151KH4VKSVhPkmDmPp8vbqBe7Wyd8YEXnNkFZXGA" },
+      verifiedExtPubkey: null,
+    });
+    mocks.prisma.protocolComment.findUnique.mockResolvedValue({
+      score: 5,
+      appId: "topnews",
+      targetHash: "a".repeat(64),
+    });
+
+    // Streaming 413 on > 16 KiB vote payload
+    const bigVote = await postVote(
+      new NextRequest("https://www.commentprotocol.com/api/v1/comment/cmt1/vote", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer tok",
+        },
+        body: "x".repeat(20 * 1024),
+      }),
+      { params: Promise.resolve({ commentId: "cmt1" }) },
+    );
+    expect(bigVote.status).toBe(413);
+
+    // Changed vote schedules FTDP via Promise-returning after() callback
+    mocks.voteProtocolComment.mockResolvedValueOnce({ signed: true, changed: true });
+    const okVote = await postVote(
+      new NextRequest("https://www.commentprotocol.com/api/v1/comment/cmt1/vote", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer tok",
+          "x-ftdp-consent-flags": "16",
+        },
+        body: JSON.stringify({ voteType: "up" }),
+      }),
+      { params: Promise.resolve({ commentId: "cmt1" }) },
+    );
+    expect(okVote.status).toBe(200);
+    expect(mocks.afterCallbacks.length).toBe(1);
+    const voteAfterRet = mocks.afterCallbacks[0]();
+    expect(voteAfterRet).toBeInstanceOf(Promise);
+    await voteAfterRet;
+    expect(mocks.emitFtdpVoteEvent).toHaveBeenCalledTimes(1);
+
+    // Idempotent no-op repeat vote (changed: false) does NOT emit duplicate FTDP vote event
+    mocks.afterCallbacks.length = 0;
+    mocks.voteProtocolComment.mockResolvedValueOnce({ signed: true, changed: false });
+    const noopVote = await postVote(
+      new NextRequest("https://www.commentprotocol.com/api/v1/comment/cmt1/vote", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer tok",
+          "x-ftdp-consent-flags": "16",
+        },
+        body: JSON.stringify({ voteType: "up" }),
+      }),
+      { params: Promise.resolve({ commentId: "cmt1" }) },
+    );
+    expect(noopVote.status).toBe(200);
+    expect(mocks.afterCallbacks.length).toBe(0);
+    expect(mocks.emitFtdpVoteEvent).toHaveBeenCalledTimes(1);
   });
 
   it("GET /api/v1/domain/[hostname]/summary returns 400 on invalid host and 200 with pool summary on valid host", async () => {
@@ -409,8 +514,10 @@ describe("Comment Protocol Wave 2 API & Crypto Smoke Suite", () => {
     );
     expect(getFtdpBaseUrl("https://fdroid.org")).toBe("https://fdroid.org");
 
-    // Low #7: Keyed HMAC uidHash (omitted when no secret configured)
+    // Low #7: Dedicated FTDP_UID_HMAC_SECRET required (never falls back to FTDP_AGENT_KEY)
+    process.env.FTDP_AGENT_KEY = "ftdp_agt_only";
     expect(hashPseudonymousContributor("wallet1")).toBeUndefined();
+    delete process.env.FTDP_AGENT_KEY;
     const h1 = hashPseudonymousContributor("wallet1", "secret_a");
     const h2 = hashPseudonymousContributor("wallet1", "secret_b");
     expect(h1).toMatch(/^[a-f0-9]{64}$/);

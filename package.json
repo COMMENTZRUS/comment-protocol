@@ -19,7 +19,7 @@
     "db:studio": "prisma studio"
   },
   "dependencies": {
-    "@commentzrus/protocol-sdk": "https://github.com/COMMENTZRUS/comment-protocol/releases/download/sdk-v2.0.1/commentzrus-protocol-sdk-2.0.1.tgz",
+    "@commentzrus/protocol-sdk": "https://github.com/COMMENTZRUS/comment-protocol/releases/download/sdk-v2.0.2/commentzrus-protocol-sdk-2.0.2.tgz",
     "@ftdp/da-anchor": "https://github.com/COMMENTZRUS/fair-trade-data-protocol/releases/download/wave1-v1.1.0/ftdp-da-anchor-1.0.0.tgz",
     "@prisma/client": "^6.19.0",
     "@privy-io/node": "^0.6.0",

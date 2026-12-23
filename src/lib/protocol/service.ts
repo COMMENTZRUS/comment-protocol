@@ -361,6 +361,10 @@ export async function ingestSignedComment(
 
   }
 
+  if (signed.target.type === "url" && !isValidHttpUrlTarget(signed.target.id)) {
+    throw new Error("Invalid URL target");
+  }
+
   if (signed.body.length === 0 || signed.body.length > MAX_BODY_LENGTH) {
 
     throw new Error(`Body must be 1–${MAX_BODY_LENGTH} characters`);
@@ -697,7 +701,7 @@ export async function voteProtocolComment(
   userId: string,
   voteType: "up" | "down",
   signedCtx?: SignedVoteContext,
-): Promise<{ signed: boolean }> {
+): Promise<{ signed: boolean; changed: boolean }> {
   const requireSigned = process.env.REQUIRE_SIGNED_VOTES === "true";
   if (requireSigned && !signedCtx?.signedVote) {
     throw new Error("Signed vote payload required");
@@ -705,7 +709,7 @@ export async function voteProtocolComment(
 
   let signed = false;
 
-  await prisma.$transaction(async (tx) => {
+  const changed = await prisma.$transaction(async (tx) => {
     const comment = await tx.protocolComment.findUnique({
       where: { id: commentId },
       select: {
@@ -850,7 +854,7 @@ export async function voteProtocolComment(
             data: { voteType, value, source: "api", forceIncludeTxSig: null, ...signedFields },
           });
         }
-        return;
+        return false;
       }
 
       const scoreDelta = value - prevVal;
@@ -872,7 +876,7 @@ export async function voteProtocolComment(
           },
         });
       }
-      return;
+      return updated.count === 1;
     }
 
     await tx.protocolCommentVote.create({
@@ -887,9 +891,10 @@ export async function voteProtocolComment(
         score: { increment: voteType === "up" ? 1 : -1 },
       },
     });
+    return true;
   });
 
-  return { signed };
+  return { signed, changed };
 }
 
 export async function deleteProtocolCommentByAuthor(
@@ -1155,12 +1160,22 @@ export async function getRecentComments(input: {
 
 }
 
-function safeThreadUrl(targetId: string): string {
-  if (!targetId.startsWith("http")) return targetId;
+export function safeThreadUrl(targetId: string): string {
+  const trimmed = targetId.trim();
+  if (!trimmed || /[\x00-\x1f\x7f\\]/.test(trimmed)) return "";
+  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
+    return trimmed;
+  }
   try {
-    return new URL(targetId).pathname;
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return "";
+    }
+    return parsed.pathname.startsWith("/") && !parsed.pathname.startsWith("//")
+      ? parsed.pathname
+      : "";
   } catch {
-    return targetId;
+    return "";
   }
 }
 
@@ -1270,8 +1285,17 @@ const ALLOWED_TARGET_TYPES = new Set<CommentTargetType>([
 ]);
 const ALLOWED_BODY_FORMATS = new Set(["plain_text", "markdown"]);
 const ALLOWED_COMMENT_KINDS = new Set(["human", "agent"]);
-const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f\u2028\u2029]/;
 const ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+
+function isValidHttpUrlTarget(raw: string): boolean {
+  try {
+    const parsed = new URL(raw.trim());
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
 
 export function parseCanonicalComment(body: unknown): CanonicalCommentV1 | null {
 
@@ -1311,7 +1335,8 @@ export function parseCanonicalComment(body: unknown): CanonicalCommentV1 | null 
     typeof c.target.id !== "string" ||
     c.target.id.length === 0 ||
     c.target.id.length > 2048 ||
-    CONTROL_CHAR_RE.test(c.target.id)
+    CONTROL_CHAR_RE.test(c.target.id) ||
+    (c.target.type === "url" && !isValidHttpUrlTarget(c.target.id))
   ) {
     return null;
   }

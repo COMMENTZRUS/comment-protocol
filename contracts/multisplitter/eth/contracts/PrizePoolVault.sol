@@ -5,6 +5,7 @@ import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import "@openzeppelin/contracts/access/Ownable2Step.sol";
 import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import "@openzeppelin/contracts/utils/math/Math.sol";
 import {FtdpAdminSplitter} from "@ftdp/eth-splitter/contracts/FtdpAdminSplitter.sol";
 import {RiscZeroTallyVerifier} from "./RiscZeroTallyVerifier.sol";
 
@@ -18,8 +19,9 @@ import {RiscZeroTallyVerifier} from "./RiscZeroTallyVerifier.sol";
  * Security invariants:
  *  - Ownable2Step governance with renounceOwnership disabled (cannot brick reserves).
  *  - 48-hour timelock on any increase to dailyDistributionBps (decreases remain instant).
- *  - Multiply-before-divide precision in nextDripAmount.
- *  - Optional irreversible zkEnforced mode settling permissionlessly from RiscZeroTallyVerifier.
+ *  - Math.mulDiv precision in nextDripAmount with zero overflow risk.
+ *  - Irreversible zkEnforced mode requires zero legacy activeShareholders before activation,
+ *    disables manual syncShares/dripDaily, and settles permissionlessly from RiscZeroTallyVerifier.
  *  - ReentrancyGuard on all state-mutating token transfer paths.
  */
 contract PrizePoolVault is Ownable2Step, ReentrancyGuard {
@@ -66,9 +68,13 @@ contract PrizePoolVault is Ownable2Step, ReentrancyGuard {
     error TooSoonToDrip(uint64 nextAllowedAt);
     error OwnershipRenounceDisabled();
     error CannotRecoverPrizeToken();
+    error PrizeTokenBalanceDecreased();
     error EthTransferFailed(address to, uint256 amount);
     error ZkVerifierNotConfigured();
+    error InvalidVerifierContract();
     error ZkEnforcedModeActive();
+    error ActiveLegacyShareholdersRemain(uint256 remaining);
+    error NotAuthorizedToSettle();
     error EpochNotProven(uint32 epochYyyymmdd);
     error StaleZkEpoch(uint32 epochYyyymmdd, uint32 lastSettled);
 
@@ -109,13 +115,13 @@ contract PrizePoolVault is Ownable2Step, ReentrancyGuard {
 
     /**
      * @notice Returns the exact USDC amount (in 6-decimal base units) scheduled for the next daily drip.
-     *         Uses a single multiply-before-divide expression to prevent rounding truncation.
+     *         Uses Math.mulDiv for overflow-free multiply-before-divide precision.
      */
     function nextDripAmount(uint256 activeSlots) public view returns (uint256) {
         if (activeSlots == 0) return 0;
         uint256 bal = usdc.balanceOf(address(this));
         uint256 slots = activeSlots >= MAX_TOP_SLOTS ? MAX_TOP_SLOTS : activeSlots;
-        return (bal * dailyDistributionBps * slots) / (BPS_DENOMINATOR * MAX_TOP_SLOTS);
+        return Math.mulDiv(bal, uint256(dailyDistributionBps) * slots, BPS_DENOMINATOR * MAX_TOP_SLOTS);
     }
 
     /**
@@ -159,8 +165,10 @@ contract PrizePoolVault is Ownable2Step, ReentrancyGuard {
     /**
      * @notice Trigger the daily drip without modifying shares, reading the live
      *         `activeShareholders()` count directly from the paired splitter (capped at 30).
+     *         Disabled permanently once `zkEnforced` is active so owner cannot stall ZK epochs.
      */
     function dripDaily() external onlyOwner nonReentrant {
+        if (zkEnforced) revert ZkEnforcedModeActive();
         if (lastDripAt != 0 && block.timestamp < uint256(lastDripAt) + MIN_DRIP_INTERVAL) {
             revert TooSoonToDrip(uint64(uint256(lastDripAt) + MIN_DRIP_INTERVAL));
         }
@@ -169,32 +177,71 @@ contract PrizePoolVault is Ownable2Step, ReentrancyGuard {
 
     /**
      * @notice Configures the paired RiscZeroTallyVerifier contract.
+     *         Verifies the target is a deployed contract matching MAX_TOP_SLOTS so an EOA
+     *         can never permanently brick the vault under zkEnforced mode.
      */
     function setZkVerifier(address verifier_) external onlyOwner {
         if (verifier_ == address(0)) revert ZeroAddress();
         if (zkEnforced) revert ZkEnforcedModeActive();
+        if (verifier_.code.length == 0) revert InvalidVerifierContract();
+        try RiscZeroTallyVerifier(verifier_).MAX_TOP_N() returns (uint256 maxN) {
+            if (maxN != MAX_TOP_SLOTS) revert InvalidVerifierContract();
+        } catch {
+            revert InvalidVerifierContract();
+        }
         address prev = address(zkVerifier);
         zkVerifier = RiscZeroTallyVerifier(verifier_);
         emit ZkVerifierUpdated(prev, verifier_);
     }
 
     /**
-     * @notice Irreversibly enables ZK-enforced settlement mode, disabling owner-driven share edits
-     *         so shares can only be updated via verified RISC Zero proofs in `settleProvenEpoch`.
+     * @notice Irreversibly enables ZK-enforced settlement mode once no untracked legacy
+     *         shareholders remain active on the splitter.
      */
-    function enableZkEnforced() external onlyOwner {
+    function enableZkEnforced() external onlyOwner nonReentrant {
+        _enableZkEnforced();
+    }
+
+    /**
+     * @notice Atomically clears any pre-ZK legacy shareholders and irreversibly enables
+     *         ZK-enforced settlement mode, asserting `splitter.activeShareholders() == 0`.
+     */
+    function enableZkEnforced(address[] calldata legacyShareholders) external onlyOwner nonReentrant {
+        if (zkEnforced) revert ZkEnforcedModeActive();
+        uint256 len = legacyShareholders.length;
+        if (len > 0) {
+            FtdpAdminSplitter.HolderAndShares[] memory clearUpdates =
+                new FtdpAdminSplitter.HolderAndShares[](len);
+            for (uint256 i = 0; i < len; i++) {
+                clearUpdates[i] = FtdpAdminSplitter.HolderAndShares({
+                    shareholder: legacyShareholders[i],
+                    shares: 0
+                });
+            }
+            splitter.setSharesMulti(clearUpdates);
+        }
+        delete _lastZkWinners;
+        _enableZkEnforced();
+    }
+
+    function _enableZkEnforced() internal {
+        if (zkEnforced) revert ZkEnforcedModeActive();
         if (address(zkVerifier) == address(0)) revert ZkVerifierNotConfigured();
+        uint256 remaining = splitter.activeShareholders();
+        if (remaining != 0) revert ActiveLegacyShareholdersRemain(remaining);
+        delete _lastZkWinners;
         zkEnforced = true;
         emit ZkEnforcedEnabled(address(zkVerifier));
     }
 
     /**
-     * @notice Permissionlessly settles a RISC Zero proven daily epoch on the paired FtdpAdminSplitter.
-     *         Zeros any prior Top-30 winners not present in the new proven epoch, assigns shares
-     *         strictly proportional to proven scores (filtering out Solana-only zero addresses),
-     *         and triggers the daily USDC drip.
+     * @notice Settles a RISC Zero proven daily epoch on the paired FtdpAdminSplitter.
+     *         Permissionless once `zkEnforced` is active; restricted to `owner` pre-`zkEnforced`.
+     *         Computes a clean net share diff (zeroing only departed prior winners and setting
+     *         each current EVM winner once) and triggers the daily USDC drip.
      */
     function settleProvenEpoch(uint32 epochYyyymmdd) external nonReentrant returns (uint256 dripAmount) {
+        if (!zkEnforced && msg.sender != owner()) revert NotAuthorizedToSettle();
         RiscZeroTallyVerifier verifier = zkVerifier;
         if (address(verifier) == address(0)) revert ZkVerifierNotConfigured();
         if (epochYyyymmdd <= lastSettledZkEpoch) {
@@ -213,19 +260,37 @@ contract PrizePoolVault is Ownable2Step, ReentrancyGuard {
         uint256 prevLen = _lastZkWinners.length;
         uint256 newLen = winners.length;
 
-        // Build combined diff: zero previous winners, then apply new proven winners
-        uint256 totalUpdates = prevLen + newLen;
+        // Count departed prior winners so overlapping winners are updated once (clean net diff)
+        uint256 clearCount = 0;
+        bool[] memory keepPrev = new bool[](prevLen);
+        for (uint256 i = 0; i < prevLen; i++) {
+            address prevAddr = _lastZkWinners[i];
+            for (uint256 j = 0; j < newLen; j++) {
+                if (winners[j].evmAddress == prevAddr) {
+                    keepPrev[i] = true;
+                    break;
+                }
+            }
+            if (!keepPrev[i]) {
+                clearCount++;
+            }
+        }
+
+        uint256 totalUpdates = clearCount + newLen;
         if (totalUpdates > 0) {
             FtdpAdminSplitter.HolderAndShares[] memory updates =
                 new FtdpAdminSplitter.HolderAndShares[](totalUpdates);
+            uint256 idx = 0;
             for (uint256 i = 0; i < prevLen; i++) {
-                updates[i] = FtdpAdminSplitter.HolderAndShares({
-                    shareholder: _lastZkWinners[i],
-                    shares: 0
-                });
+                if (!keepPrev[i]) {
+                    updates[idx++] = FtdpAdminSplitter.HolderAndShares({
+                        shareholder: _lastZkWinners[i],
+                        shares: 0
+                    });
+                }
             }
             for (uint256 i = 0; i < newLen; i++) {
-                updates[prevLen + i] = FtdpAdminSplitter.HolderAndShares({
+                updates[idx++] = FtdpAdminSplitter.HolderAndShares({
                     shareholder: winners[i].evmAddress,
                     shares: uint256(winners[i].score)
                 });
@@ -311,7 +376,8 @@ contract PrizePoolVault is Ownable2Step, ReentrancyGuard {
 
     /**
      * @notice Recovers non-USDC stray tokens accidentally sent to this vault or its paired splitter.
-     *         USDC prize reserves can NEVER be recovered through this function.
+     *         USDC prize reserves can NEVER be recovered through this function (verified via
+     *         explicit address check AND before/after USDC balance invariant).
      */
     function recoverStrayToken(
         address token,
@@ -323,6 +389,9 @@ contract PrizePoolVault is Ownable2Step, ReentrancyGuard {
         if (token == address(usdc)) revert CannotRecoverPrizeToken();
         if (amount == 0) revert ZeroAmount();
 
+        uint256 vaultUsdcBefore = usdc.balanceOf(address(this));
+        uint256 splitterUsdcBefore = usdc.balanceOf(address(splitter));
+
         if (fromSplitter) {
             splitter.recoverNonSplitToken(token, recipient, amount);
         } else if (token == address(0)) {
@@ -330,6 +399,13 @@ contract PrizePoolVault is Ownable2Step, ReentrancyGuard {
             if (!ok) revert EthTransferFailed(recipient, amount);
         } else {
             IERC20(token).safeTransfer(recipient, amount);
+        }
+
+        if (
+            usdc.balanceOf(address(this)) < vaultUsdcBefore ||
+            usdc.balanceOf(address(splitter)) < splitterUsdcBefore
+        ) {
+            revert PrizeTokenBalanceDecreased();
         }
         emit StrayTokenRecovered(token, recipient, amount, fromSplitter);
     }

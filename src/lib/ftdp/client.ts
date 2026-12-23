@@ -180,21 +180,31 @@ async function readJsonWithLimit(
         // ignore
       }
     }
+    let parsed: unknown;
     try {
-      return JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+      parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
     } catch {
       throw new Error("ftdp_invalid_json");
     }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("ftdp_invalid_json");
+    }
+    return parsed as Record<string, unknown>;
   }
   const text = await resp.text();
   if (Buffer.byteLength(text, "utf8") > maxBytes) {
     throw new Error("ftdp_response_too_large");
   }
+  let parsed: unknown;
   try {
-    return JSON.parse(text) as Record<string, unknown>;
+    parsed = JSON.parse(text);
   } catch {
     throw new Error("ftdp_invalid_json");
   }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("ftdp_invalid_json");
+  }
+  return parsed as Record<string, unknown>;
 }
 
 export function clearFtdpCaches(): void {
@@ -261,21 +271,15 @@ export function resolveEffectiveConsentFlags(
 
 /**
  * Derives a keyed HMAC-SHA256 pseudonymous hash of a contributor identifier (e.g. Solana pubkey)
- * so raw user IDs, wallets, or emails are never sent to `ftdp-node` and public wallets cannot
- * be reversed via rainbow tables. Returns `undefined` if no HMAC secret/key is configured.
+ * strictly using the dedicated `FTDP_UID_HMAC_SECRET` (or explicit `hmacSecret` argument) —
+ * NEVER falling back to outbound API keys shared with `ftdp-node` so neither `ftdp-node` nor
+ * key rotation can reverse or fragment contributor hashes. Returns `undefined` if unconfigured.
  */
 export function hashPseudonymousContributor(
   subject: string,
   hmacSecret?: string,
 ): string | undefined {
-  const secret = String(
-    hmacSecret ??
-      process.env.FTDP_UID_HMAC_SECRET ??
-      process.env.FTDP_AGENT_KEY ??
-      process.env.FTDP_API_KEY ??
-      process.env.FTDP_BRIDGE_TOKEN ??
-      "",
-  ).trim();
+  const secret = String(hmacSecret ?? process.env.FTDP_UID_HMAC_SECRET ?? "").trim();
   const cleanSubject = subject.trim();
   if (!secret || !cleanSubject) return undefined;
   return createHmac("sha256", secret)
@@ -533,10 +537,7 @@ export async function forwardCommentSignalToFtdp(
       return { forwarded: false, reason: "missing_auth_key" };
     }
     const uidHash = input.contributorSubject
-      ? hashPseudonymousContributor(
-          input.contributorSubject,
-          process.env.FTDP_UID_HMAC_SECRET || input.agentKey || input.apiKey,
-        )
+      ? hashPseudonymousContributor(input.contributorSubject)
       : undefined;
     payload = buildStrictFtdpSignalPayload({
       unionId: input.unionId,

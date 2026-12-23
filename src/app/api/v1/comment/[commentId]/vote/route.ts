@@ -3,6 +3,10 @@ import { prisma } from "@/lib/prisma";
 import { getAuthedDbUserWithMeta } from "@/lib/auth-user";
 import { v1CorsHeaders, v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
 import { parseSignedVote } from "@/lib/protocol/canonical-action";
+import {
+  PayloadTooLargeError,
+  readRequestTextWithLimit,
+} from "@/lib/protocol/request-body";
 import { voteProtocolComment } from "@/lib/protocol/service";
 import { emitFtdpVoteEvent } from "@/lib/ftdp/client";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
@@ -24,9 +28,7 @@ const MAX_VOTE_REQUEST_BYTES = 16 * 1024;
 
 function scheduleBackgroundWork(fn: () => Promise<unknown>): void {
   try {
-    after(() => {
-      void fn().catch(() => {});
-    });
+    after(() => fn().catch(() => {}));
   } catch {
     void fn().catch(() => {});
   }
@@ -55,12 +57,12 @@ export async function POST(
 
   let rawText: string;
   try {
-    rawText = await req.text();
-  } catch {
+    rawText = await readRequestTextWithLimit(req, MAX_VOTE_REQUEST_BYTES);
+  } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
+      return withV1Cors(NextResponse.json({ error: "Payload too large" }, { status: 413 }), origin);
+    }
     return withV1Cors(NextResponse.json({ error: "Invalid JSON" }, { status: 400 }), origin);
-  }
-  if (Buffer.byteLength(rawText, "utf8") > MAX_VOTE_REQUEST_BYTES) {
-    return withV1Cors(NextResponse.json({ error: "Payload too large" }, { status: 413 }), origin);
   }
 
   let body: unknown;
@@ -122,7 +124,7 @@ export async function POST(
         : bodyConsent !== "" && bodyConsent !== null
           ? bodyConsent
           : null;
-    if (updated) {
+    if (updated && result.changed !== false) {
       scheduleBackgroundWork(() =>
         emitFtdpVoteEvent({
           appId: updated.appId,

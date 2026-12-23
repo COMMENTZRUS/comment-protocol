@@ -311,4 +311,53 @@ contract RiscZeroTallyVerifierTest {
         );
         require(!ok, "rejected proof must revert");
     }
+
+    function testM6CorrectDailyVoteRootPreProofAndRejectPostProofAndEoaRouter() public {
+        // Low #8: EOA router rejected in constructor
+        bool eoaRouterReverted = false;
+        try new RiscZeroTallyVerifier(address(this), address(0x1234), IMAGE_ID) {
+            eoaRouterReverted = false;
+        } catch {
+            eoaRouterReverted = true;
+        }
+        require(eoaRouterReverted, "EOA riscZeroVerifier must revert");
+
+        bytes32 poolHash = keccak256("domain:correct.test");
+        bytes32 wrongRoot = keccak256("wrong-root");
+        bytes32 rightRoot = keccak256("right-root");
+
+        // Committer accidentally records wrong root
+        verifier.recordDailyVoteRoot(poolHash, 20261213, wrongRoot);
+
+        // Owner can correct before proof is verified
+        verifier.correctDailyVoteRoot(poolHash, 20261213, rightRoot);
+        require(verifier.recordedVoteRoots(poolHash, 20261213) == rightRoot, "root corrected");
+
+        // Proof against corrected root succeeds
+        bytes memory journal = _encodeJournal(
+            20261213,
+            poolHash,
+            rightRoot,
+            bytes32(uint256(1)),
+            address(0x1111),
+            10,
+            1
+        );
+        verifier.verifyAndRecordTally(hex"deadbeef", journal);
+
+        // Once proven, correctDailyVoteRoot MUST revert with EpochAlreadyProven
+        (bool postCorrectOk, bytes memory postRet) = address(verifier).call(
+            abi.encodeWithSelector(
+                RiscZeroTallyVerifier.correctDailyVoteRoot.selector,
+                poolHash,
+                20261213,
+                keccak256("tampered")
+            )
+        );
+        require(!postCorrectOk, "post-proof correction must revert");
+        require(
+            postRet.length >= 4 && bytes4(postRet) == RiscZeroTallyVerifier.EpochAlreadyProven.selector,
+            "expected EpochAlreadyProven"
+        );
+    }
 }

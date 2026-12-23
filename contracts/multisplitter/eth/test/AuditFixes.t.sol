@@ -701,4 +701,73 @@ contract AuditFixesTest {
         _assertEq(splitter.shares(ALICE), 0, "alice auto-zeroed");
         _assertEq(splitter.shares(BOB), 200, "bob has 200 shares");
     }
+
+    function test_PostAudit_H2_M4_M7_ZkTransitionZombieGuardDripDailyBlockAndEoaVerifier() public {
+        vm.warp(1_797_336_000);
+        MockUSDC usdc = new MockUSDC();
+        FtdpAdminSplitter template = new FtdpAdminSplitter(true, "CommentProtocolPrizePool");
+        PrizePoolFactory factory = new PrizePoolFactory(address(this), address(usdc), address(template));
+        (address vaultAddr, address splitterAddr) = factory.createPool("domain:h2m4m7.test", address(this));
+        PrizePoolVault vault = PrizePoolVault(vaultAddr);
+        FtdpAdminSplitter splitter = FtdpAdminSplitter(payable(splitterAddr));
+
+        // M-7: setZkVerifier rejects EOA and non-verifier contracts (like MockUSDC)
+        (bool eoaOk, bytes memory eoaRet) = address(vault).call(
+            abi.encodeWithSelector(PrizePoolVault.setZkVerifier.selector, address(0x1234))
+        );
+        require(!eoaOk && bytes4(eoaRet) == PrizePoolVault.InvalidVerifierContract.selector, "EOA verifier rejected");
+
+        (bool wrongContractOk, ) = address(vault).call(
+            abi.encodeWithSelector(PrizePoolVault.setZkVerifier.selector, address(usdc))
+        );
+        require(!wrongContractOk, "non-verifier contract rejected");
+
+        MockVerifierRouterForVault router = new MockVerifierRouterForVault();
+        RiscZeroTallyVerifier zkVerifier = new RiscZeroTallyVerifier(
+            address(this),
+            address(router),
+            keccak256("guest-v1")
+        );
+        vault.setZkVerifier(address(zkVerifier));
+
+        // Low #8: non-owner cannot call settleProvenEpoch pre-zkEnforced
+        vm.prank(BOB);
+        (bool preSettleOk, bytes memory preSettleRet) = address(vault).call(
+            abi.encodeWithSelector(PrizePoolVault.settleProvenEpoch.selector, uint32(20261213))
+        );
+        require(
+            !preSettleOk && bytes4(preSettleRet) == PrizePoolVault.NotAuthorizedToSettle.selector,
+            "pre-zkEnforced settle restricted to owner"
+        );
+
+        // H-2: Legacy pre-ZK shareholder blocks enableZkEnforced() until cleared
+        FtdpAdminSplitter.HolderAndShares[] memory legacy = new FtdpAdminSplitter.HolderAndShares[](1);
+        legacy[0] = FtdpAdminSplitter.HolderAndShares({shareholder: ALICE, shares: 50});
+        vault.syncSharesOnly(legacy);
+
+        (bool zombieEnforceOk, bytes memory zombieRet) = address(vault).call(
+            abi.encodeWithSignature("enableZkEnforced()")
+        );
+        require(
+            !zombieEnforceOk &&
+                bytes4(zombieRet) == PrizePoolVault.ActiveLegacyShareholdersRemain.selector,
+            "cannot enableZkEnforced while legacy shareholders remain"
+        );
+
+        // H-2: enableZkEnforced(address[]) atomically clears legacy shareholders and enables zkEnforced
+        address[] memory toClear = new address[](1);
+        toClear[0] = ALICE;
+        vault.enableZkEnforced(toClear);
+        _assertEq(splitter.activeShareholders(), 0, "legacy shareholders cleared");
+        require(vault.zkEnforced(), "zkEnforced enabled");
+
+        // M-4: dripDaily() reverts in zkEnforced mode
+        (bool dripOk, bytes memory dripRet) = address(vault).call(
+            abi.encodeWithSelector(PrizePoolVault.dripDaily.selector)
+        );
+        require(
+            !dripOk && bytes4(dripRet) == PrizePoolVault.ZkEnforcedModeActive.selector,
+            "dripDaily disabled in zkEnforced mode"
+        );
+    }
 }

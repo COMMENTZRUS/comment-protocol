@@ -12,6 +12,10 @@ import {
   parseCanonicalComment,
   WalletOwnershipError,
 } from "@/lib/protocol/service";
+import {
+  PayloadTooLargeError,
+  readRequestTextWithLimit,
+} from "@/lib/protocol/request-body";
 import { emitFtdpCommentEvent } from "@/lib/ftdp/client";
 
 /**
@@ -93,6 +97,7 @@ async function syncExtensionCommentToDomainPool(
 const SAFE_INGEST_ERRORS = new Set([
   "Unsupported comment schema",
   "Invalid author wallet",
+  "Invalid URL target",
   "Comment timestamp outside allowed window",
   "parentId mismatch with signed comment",
   "target_hash mismatch",
@@ -117,9 +122,8 @@ const MAX_COMMENT_REQUEST_BYTES = 64 * 1024;
 
 function scheduleBackgroundWork(fn: () => Promise<unknown>): void {
   try {
-    after(() => {
-      void fn().catch(() => {});
-    });
+    // Return the promise so Next.js AfterContext holds waitUntil open until FTDP delivery finishes
+    after(() => fn().catch(() => {}));
   } catch {
     // Fallback when called outside Next.js request scope (e.g., direct unit tests)
     void fn().catch(() => {});
@@ -140,16 +144,16 @@ export async function POST(req: NextRequest) {
 
   let rawText: string;
   try {
-    rawText = await req.text();
-  } catch {
+    rawText = await readRequestTextWithLimit(req, MAX_COMMENT_REQUEST_BYTES);
+  } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
+      return withV1Cors(
+        NextResponse.json({ error: "Payload too large" }, { status: 413 }),
+        origin,
+      );
+    }
     return withV1Cors(
       NextResponse.json({ error: "Invalid JSON" }, { status: 400 }),
-      origin,
-    );
-  }
-  if (Buffer.byteLength(rawText, "utf8") > MAX_COMMENT_REQUEST_BYTES) {
-    return withV1Cors(
-      NextResponse.json({ error: "Payload too large" }, { status: 413 }),
       origin,
     );
   }

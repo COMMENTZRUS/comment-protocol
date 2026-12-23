@@ -62,6 +62,12 @@ contract RiscZeroTallyVerifier {
         uint32 indexed epochYyyymmdd,
         bytes32 dailyVoteRoot
     );
+    event DailyVoteRootCorrected(
+        bytes32 indexed poolTopicHash,
+        uint32 indexed epochYyyymmdd,
+        bytes32 oldDailyVoteRoot,
+        bytes32 newDailyVoteRoot
+    );
     event ImageIdProposed(bytes32 indexed proposedImageId, uint64 executableAt);
     event ImageIdProposalCancelled(bytes32 indexed cancelledImageId);
     event ImageIdUpdated(bytes32 indexed oldImageId, bytes32 indexed newImageId);
@@ -77,9 +83,11 @@ contract RiscZeroTallyVerifier {
     error NotPendingOwner();
     error NotAuthorizedCommitter();
     error InvalidAddress();
+    error InvalidContractAddress();
     error InvalidPoolTopicHash();
     error InvalidVoteRoot();
     error VoteRootAlreadyRecorded(bytes32 poolTopicHash, uint32 epochYyyymmdd);
+    error EpochAlreadyProven(bytes32 poolTopicHash, uint32 epochYyyymmdd);
     error VoteRootMismatch(bytes32 expectedRoot, bytes32 actualRoot);
     error InvalidJournalLength(uint256 actual, uint256 expected);
     error InvalidWinnerCount(uint8 count);
@@ -109,6 +117,7 @@ contract RiscZeroTallyVerifier {
         bytes32 initialImageId_
     ) {
         if (initialOwner == address(0) || riscZeroVerifier_ == address(0)) revert InvalidAddress();
+        if (riscZeroVerifier_.code.length == 0) revert InvalidContractAddress();
         if (initialImageId_ == bytes32(0)) revert InvalidImageId();
         owner = initialOwner;
         daCommitter = initialOwner;
@@ -145,6 +154,28 @@ contract RiscZeroTallyVerifier {
         }
         recordedVoteRoots[poolTopicHash][epochYyyymmdd] = dailyVoteRoot;
         emit DailyVoteRootRecorded(poolTopicHash, epochYyyymmdd, dailyVoteRoot);
+    }
+
+    /// @notice Allows the owner to correct a mis-anchored `dailyVoteRoot` strictly BEFORE a proof
+    ///         has been verified for that epoch (prevents stranding a day on committer bot error).
+    function correctDailyVoteRoot(
+        bytes32 poolTopicHash,
+        uint32 epochYyyymmdd,
+        bytes32 newDailyVoteRoot
+    ) external onlyOwner {
+        if (poolTopicHash == bytes32(0)) revert InvalidPoolTopicHash();
+        if (newDailyVoteRoot == bytes32(0)) revert InvalidVoteRoot();
+        if (provenEpochs[poolTopicHash][epochYyyymmdd].verifiedAt != 0) {
+            revert EpochAlreadyProven(poolTopicHash, epochYyyymmdd);
+        }
+        uint256 epochUnixDay = _validateAndEpochToUnixDay(epochYyyymmdd);
+        uint256 currentUtcDay = block.timestamp / 1 days;
+        if (epochUnixDay >= currentUtcDay) {
+            revert FutureEpochNotAllowed(epochYyyymmdd, currentUtcDay);
+        }
+        bytes32 oldRoot = recordedVoteRoots[poolTopicHash][epochYyyymmdd];
+        recordedVoteRoots[poolTopicHash][epochYyyymmdd] = newDailyVoteRoot;
+        emit DailyVoteRootCorrected(poolTopicHash, epochYyyymmdd, oldRoot, newDailyVoteRoot);
     }
 
     function transferOwnership(address newOwner) external onlyOwner {
