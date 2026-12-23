@@ -24,6 +24,7 @@ contract RiscZeroTallyVerifier {
 
     address public owner;
     address public pendingOwner;
+    address public daCommitter;
     IRiscZeroVerifier public immutable riscZeroVerifier;
     bytes32 public imageId;
 
@@ -48,12 +49,19 @@ contract RiscZeroTallyVerifier {
     }
 
     mapping(bytes32 => uint32) public lastProvenEpoch;
+    mapping(bytes32 => mapping(uint32 => bytes32)) public recordedVoteRoots;
     mapping(bytes32 => mapping(uint32 => ProvenEpoch)) public provenEpochs;
     mapping(bytes32 => mapping(uint32 => EvmWinner[])) private _provenWinners;
 
     event OwnershipTransferStarted(address indexed previousOwner, address indexed newOwner);
     event OwnershipTransferCancelled(address indexed cancelledPendingOwner);
     event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
+    event DaCommitterUpdated(address indexed oldCommitter, address indexed newCommitter);
+    event DailyVoteRootRecorded(
+        bytes32 indexed poolTopicHash,
+        uint32 indexed epochYyyymmdd,
+        bytes32 dailyVoteRoot
+    );
     event ImageIdProposed(bytes32 indexed proposedImageId, uint64 executableAt);
     event ImageIdProposalCancelled(bytes32 indexed cancelledImageId);
     event ImageIdUpdated(bytes32 indexed oldImageId, bytes32 indexed newImageId);
@@ -67,7 +75,12 @@ contract RiscZeroTallyVerifier {
 
     error NotOwner();
     error NotPendingOwner();
+    error NotAuthorizedCommitter();
     error InvalidAddress();
+    error InvalidPoolTopicHash();
+    error InvalidVoteRoot();
+    error VoteRootAlreadyRecorded(bytes32 poolTopicHash, uint32 epochYyyymmdd);
+    error VoteRootMismatch(bytes32 expectedRoot, bytes32 actualRoot);
     error InvalidJournalLength(uint256 actual, uint256 expected);
     error InvalidWinnerCount(uint8 count);
     error InvalidEpochDate(uint32 epochYyyymmdd);
@@ -85,6 +98,11 @@ contract RiscZeroTallyVerifier {
         _;
     }
 
+    modifier onlyCommitterOrOwner() {
+        if (msg.sender != daCommitter && msg.sender != owner) revert NotAuthorizedCommitter();
+        _;
+    }
+
     constructor(
         address initialOwner,
         address riscZeroVerifier_,
@@ -93,9 +111,40 @@ contract RiscZeroTallyVerifier {
         if (initialOwner == address(0) || riscZeroVerifier_ == address(0)) revert InvalidAddress();
         if (initialImageId_ == bytes32(0)) revert InvalidImageId();
         owner = initialOwner;
+        daCommitter = initialOwner;
         riscZeroVerifier = IRiscZeroVerifier(riscZeroVerifier_);
         imageId = initialImageId_;
         emit OwnershipTransferred(address(0), initialOwner);
+        emit DaCommitterUpdated(address(0), initialOwner);
+    }
+
+    /// @notice Updates the authorized DA committer address allowed to anchor daily vote roots.
+    function setDaCommitter(address newCommitter) external onlyOwner {
+        if (newCommitter == address(0)) revert InvalidAddress();
+        address prev = daCommitter;
+        daCommitter = newCommitter;
+        emit DaCommitterUpdated(prev, newCommitter);
+    }
+
+    /// @notice Anchors the canonical Arweave/Solana `dailyVoteRoot` for a completed UTC epoch.
+    ///         Prevents permissionless same-day or cherry-picked witness front-running in `verifyAndRecordTally`.
+    function recordDailyVoteRoot(
+        bytes32 poolTopicHash,
+        uint32 epochYyyymmdd,
+        bytes32 dailyVoteRoot
+    ) external onlyCommitterOrOwner {
+        if (poolTopicHash == bytes32(0)) revert InvalidPoolTopicHash();
+        if (dailyVoteRoot == bytes32(0)) revert InvalidVoteRoot();
+        uint256 epochUnixDay = _validateAndEpochToUnixDay(epochYyyymmdd);
+        uint256 currentUtcDay = block.timestamp / 1 days;
+        if (epochUnixDay >= currentUtcDay) {
+            revert FutureEpochNotAllowed(epochYyyymmdd, currentUtcDay);
+        }
+        if (recordedVoteRoots[poolTopicHash][epochYyyymmdd] != bytes32(0)) {
+            revert VoteRootAlreadyRecorded(poolTopicHash, epochYyyymmdd);
+        }
+        recordedVoteRoots[poolTopicHash][epochYyyymmdd] = dailyVoteRoot;
+        emit DailyVoteRootRecorded(poolTopicHash, epochYyyymmdd, dailyVoteRoot);
     }
 
     function transferOwnership(address newOwner) external onlyOwner {
@@ -237,6 +286,9 @@ contract RiscZeroTallyVerifier {
         dailyVoteRoot = bytes32(journal[36:68]);
         winnerCount = uint8(journal[68]);
 
+        if (poolTopicHash == bytes32(0)) {
+            revert InvalidPoolTopicHash();
+        }
         if (winnerCount > MAX_TOP_N) {
             revert InvalidWinnerCount(winnerCount);
         }
@@ -244,9 +296,15 @@ contract RiscZeroTallyVerifier {
         {
             uint256 epochUnixDay = _validateAndEpochToUnixDay(epochYyyymmdd);
             uint256 currentUtcDay = block.timestamp / 1 days;
-            if (epochUnixDay > currentUtcDay) {
+            // Only completed past UTC days can be settled (prevents same-day front-running at 00:00:01 UTC)
+            if (epochUnixDay >= currentUtcDay) {
                 revert FutureEpochNotAllowed(epochYyyymmdd, currentUtcDay);
             }
+        }
+
+        bytes32 expectedVoteRoot = recordedVoteRoots[poolTopicHash][epochYyyymmdd];
+        if (expectedVoteRoot == bytes32(0) || dailyVoteRoot != expectedVoteRoot) {
+            revert VoteRootMismatch(expectedVoteRoot, dailyVoteRoot);
         }
 
         uint32 prevEpoch = lastProvenEpoch[poolTopicHash];
@@ -284,5 +342,27 @@ contract RiscZeroTallyVerifier {
         uint32 epochYyyymmdd
     ) external view returns (EvmWinner[] memory) {
         return _provenWinners[poolTopicHash][epochYyyymmdd];
+    }
+
+    /// @notice Returns only proven winners with a non-zero EVM payout address (filters out Solana-only slots).
+    function getProvenEvmWinners(
+        bytes32 poolTopicHash,
+        uint32 epochYyyymmdd
+    ) external view returns (EvmWinner[] memory filtered) {
+        EvmWinner[] storage all = _provenWinners[poolTopicHash][epochYyyymmdd];
+        uint256 len = all.length;
+        uint256 evmCount = 0;
+        for (uint256 i = 0; i < len; i++) {
+            if (all[i].evmAddress != address(0)) {
+                evmCount++;
+            }
+        }
+        filtered = new EvmWinner[](evmCount);
+        uint256 idx = 0;
+        for (uint256 i = 0; i < len; i++) {
+            if (all[i].evmAddress != address(0)) {
+                filtered[idx++] = all[i];
+            }
+        }
     }
 }

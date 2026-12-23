@@ -90,25 +90,21 @@ function loadRawArweaveSecret(): string | null {
 export function loadArweaveSignerKeypair(): Keypair | null {
   const raw = loadRawArweaveSecret();
   if (!raw) return null;
+  let der: Buffer | null = null;
+  let seedAndPub: Buffer | null = null;
   try {
     const parsed = parseSolanaEd25519Keypair(raw);
-    const trimmed = raw.trim();
-    if (trimmed.startsWith("[")) {
-      const arr = JSON.parse(trimmed) as number[];
-      if (arr.length === 64) {
-        return Keypair.fromSecretKey(Uint8Array.from(arr));
-      }
-      if (arr.length === 32) {
-        return Keypair.fromSeed(Uint8Array.from(arr));
-      }
+    der = parsed.privateKey.export({ format: "der", type: "pkcs8" }) as Buffer;
+    if (der.length !== 48 || !der.subarray(0, 16).equals(ED25519_PKCS8_PREFIX)) {
+      return null;
     }
-    const seedAndPub = Buffer.concat([
-      parsed.privateKey.export({ format: "der", type: "pkcs8" }).subarray(-32),
-      parsed.pubkeyBytes,
-    ]);
+    seedAndPub = Buffer.concat([der.subarray(16, 48), parsed.pubkeyBytes]);
     return Keypair.fromSecretKey(new Uint8Array(seedAndPub));
   } catch {
     return null;
+  } finally {
+    der?.fill(0);
+    seedAndPub?.fill(0);
   }
 }
 
@@ -118,16 +114,22 @@ export function isArweaveDaConfigured(): boolean {
 
 function keypairToAns104Signer(signer: Keypair): Ans104Signer {
   const seed = Buffer.from(signer.secretKey.subarray(0, 32));
-  const privateKey = createPrivateKey({
-    key: Buffer.concat([ED25519_PKCS8_PREFIX, seed]),
-    format: "der",
-    type: "pkcs8",
-  });
-  return {
-    mode: "local-keypair",
-    ownerPubkeyBytes: Buffer.from(signer.publicKey.toBytes()),
-    privateKey,
-  };
+  const pkcs8 = Buffer.concat([ED25519_PKCS8_PREFIX, seed]);
+  try {
+    const privateKey = createPrivateKey({
+      key: pkcs8,
+      format: "der",
+      type: "pkcs8",
+    });
+    return {
+      mode: "local-keypair",
+      ownerPubkeyBytes: Buffer.from(signer.publicKey.toBytes()),
+      privateKey,
+    };
+  } finally {
+    seed.fill(0);
+    pkcs8.fill(0);
+  }
 }
 
 /**

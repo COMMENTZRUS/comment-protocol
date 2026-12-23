@@ -14,9 +14,15 @@ export type CommentLeafMeta = {
   author: string;
 };
 
-/** RFC 6962 domain-separated leaf hash: SHA-256(0x00 || JSON.stringify(meta)). */
+/** RFC 6962 domain-separated leaf hash: SHA-256(0x00 || JSON.stringify({ id, appId, targetHash, cidHash, author })). */
 export function leafHashForComment(meta: CommentLeafMeta): Buffer {
-  return rfc6962LeafHashJson(meta);
+  return rfc6962LeafHashJson({
+    id: meta.id,
+    appId: meta.appId,
+    targetHash: meta.targetHash,
+    cidHash: meta.cidHash,
+    author: meta.author,
+  });
 }
 
 /** Builds Merkle tree layers (bottom-up). Odd leaf count duplicates the last node. */
@@ -38,6 +44,14 @@ export function verifyMerkleProof(
   proof: string[],
   rootHex: string,
 ): boolean {
+  if (
+    !Number.isSafeInteger(leafIndex) ||
+    leafIndex < 0 ||
+    !Array.isArray(proof) ||
+    proof.length > 64
+  ) {
+    return false;
+  }
   return verifyRfc6962MerkleProof(leafHex, leafIndex, proof, rootHex);
 }
 

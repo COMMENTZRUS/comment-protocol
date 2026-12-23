@@ -1,4 +1,4 @@
-import { NextRequest, NextResponse } from "next/server";
+import { NextRequest, NextResponse, after } from "next/server";
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { getAuthedDbUserWithMeta } from "@/lib/auth-user";
@@ -113,6 +113,19 @@ function isSafeClientErrorMessage(msg: string): boolean {
   return false;
 }
 
+const MAX_COMMENT_REQUEST_BYTES = 64 * 1024;
+
+function scheduleBackgroundWork(fn: () => Promise<unknown>): void {
+  try {
+    after(() => {
+      void fn().catch(() => {});
+    });
+  } catch {
+    // Fallback when called outside Next.js request scope (e.g., direct unit tests)
+    void fn().catch(() => {});
+  }
+}
+
 export async function OPTIONS(req: NextRequest) {
   return v1CorsPreflight(req);
 }
@@ -125,9 +138,25 @@ export async function POST(req: NextRequest) {
     return rateLimitResponse(rl.retryAfterSeconds, v1CorsHeaders(origin));
   }
 
+  let rawText: string;
+  try {
+    rawText = await req.text();
+  } catch {
+    return withV1Cors(
+      NextResponse.json({ error: "Invalid JSON" }, { status: 400 }),
+      origin,
+    );
+  }
+  if (Buffer.byteLength(rawText, "utf8") > MAX_COMMENT_REQUEST_BYTES) {
+    return withV1Cors(
+      NextResponse.json({ error: "Payload too large" }, { status: 413 }),
+      origin,
+    );
+  }
+
   let body: unknown;
   try {
-    body = await req.json();
+    body = JSON.parse(rawText);
   } catch {
     return withV1Cors(
       NextResponse.json({ error: "Invalid JSON" }, { status: 400 }),
@@ -184,19 +213,28 @@ export async function POST(req: NextRequest) {
     await syncExtensionCommentToDomainPool(signed.target.type, signed.target.id).catch(
       () => {}
     );
-    // Non-blocking fail-open FTDP L1 dual-write (gated on Consent Bit 4 KARMA_REPUTATION)
+    // Non-blocking fail-open FTDP L1 dual-write via Next.js after() (gated on Consent Bit 4)
+    const rawHeaderConsent = req.headers.get("x-ftdp-consent-flags")?.trim();
+    const bodyConsent =
+      typeof (body as { ftdpConsentFlags?: unknown }).ftdpConsentFlags === "string"
+        ? (body as { ftdpConsentFlags: string }).ftdpConsentFlags.trim()
+        : typeof (body as { ftdpConsentFlags?: unknown }).ftdpConsentFlags === "number"
+          ? (body as { ftdpConsentFlags: number }).ftdpConsentFlags
+          : null;
     const consentFlagsHeader =
-      req.headers.get("x-ftdp-consent-flags") ??
-      (typeof (body as { ftdpConsentFlags?: unknown }).ftdpConsentFlags === "string" ||
-      typeof (body as { ftdpConsentFlags?: unknown }).ftdpConsentFlags === "number"
-        ? (body as { ftdpConsentFlags: string | number }).ftdpConsentFlags
-        : null);
-    await emitFtdpCommentEvent({
-      appId,
-      targetHash: result.targetHash,
-      authorWallet: signed.author,
-      consentFlags: consentFlagsHeader,
-    }).catch(() => {});
+      rawHeaderConsent && rawHeaderConsent.length > 0
+        ? rawHeaderConsent
+        : bodyConsent !== "" && bodyConsent !== null
+          ? bodyConsent
+          : null;
+    scheduleBackgroundWork(() =>
+      emitFtdpCommentEvent({
+        appId,
+        targetHash: result.targetHash,
+        authorWallet: signed.author,
+        consentFlags: consentFlagsHeader,
+      }),
+    );
     return withV1Cors(
       NextResponse.json(
         {

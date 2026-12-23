@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.27;
 
-import "@openzeppelin/contracts/access/Ownable.sol";
+import "@openzeppelin/contracts/access/Ownable2Step.sol";
 import "@openzeppelin/contracts/proxy/Clones.sol";
 import {FtdpAdminSplitter} from "@ftdp/eth-splitter/contracts/FtdpAdminSplitter.sol";
 import "./PrizePoolVault.sol";
@@ -11,7 +11,7 @@ import "./PrizePoolVault.sol";
  * @notice Deploys a deterministic (PrizePoolVault, FtdpAdminSplitter) pair for any
  *         Comment Protocol domain or discussion topic, tracked in Ethereum USDC.
  */
-contract PrizePoolFactory is Ownable {
+contract PrizePoolFactory is Ownable2Step {
     address public immutable usdc;
     address public immutable splitterTemplate;
     uint16 public defaultDailyBps = 100; // 1% per day
@@ -32,11 +32,30 @@ contract PrizePoolFactory is Ownable {
         uint16 dailyBps
     );
 
+    error ZeroAddress();
+    error InvalidContractAddress(address target);
+    error SplitterTemplateNotLocked();
+    error EmptyTopicKey();
     error PoolAlreadyExists(bytes32 topicHash);
+    error OwnershipRenounceDisabled();
 
-    constructor(address initialOwner, address usdcToken, address splitterTemplate_) Ownable(initialOwner) {
+    constructor(
+        address initialOwner,
+        address usdcToken,
+        address splitterTemplate_
+    ) Ownable(initialOwner) {
+        if (usdcToken == address(0) || splitterTemplate_ == address(0)) revert ZeroAddress();
+        if (usdcToken.code.length == 0) revert InvalidContractAddress(usdcToken);
+        if (splitterTemplate_.code.length == 0) revert InvalidContractAddress(splitterTemplate_);
+        if (!FtdpAdminSplitter(payable(splitterTemplate_)).initialized()) {
+            revert SplitterTemplateNotLocked();
+        }
         usdc = usdcToken;
         splitterTemplate = splitterTemplate_;
+    }
+
+    function renounceOwnership() public pure override {
+        revert OwnershipRenounceDisabled();
     }
 
     function computeTopicHash(string memory topicKey) public pure returns (bytes32) {
@@ -48,7 +67,13 @@ contract PrizePoolFactory is Ownable {
         return (p.vault, p.splitter, p.exists);
     }
 
-    function createPool(string memory topicKey, address operator) external onlyOwner returns (address vault, address splitter) {
+    function createPool(string memory topicKey, address operator)
+        external
+        onlyOwner
+        returns (address vault, address splitter)
+    {
+        if (bytes(topicKey).length == 0) revert EmptyTopicKey();
+        if (operator == address(0)) revert ZeroAddress();
         bytes32 topicHash = computeTopicHash(topicKey);
         if (pools[topicHash].exists) revert PoolAlreadyExists(topicHash);
 
@@ -64,7 +89,7 @@ contract PrizePoolFactory is Ownable {
 
         address[] memory tokens = new address[](1);
         tokens[0] = usdc;
-        // Vault owns the splitter so syncSharesAndDrip can atomically update shares & drip 1% USDC
+        // Vault owns the splitter so syncSharesAndDrip / settleProvenEpoch can atomically update shares & drip USDC
         FtdpAdminSplitter(payable(splitter)).init(vault, tokens, address(0), 0);
 
         pools[topicHash] = PoolDeployment({ vault: vault, splitter: splitter, exists: true });

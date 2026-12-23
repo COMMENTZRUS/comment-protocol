@@ -10,8 +10,10 @@ import {
   buildUnsignedComment,
   computeCommentLeafHash,
   encodeBase58,
+  normalizeUrlTarget as sdkNormalizeUrlTarget,
   verifyMerkleProofLocally,
 } from "@commentzrus/protocol-sdk";
+import { normalizeUrlTarget as backendNormalizeUrlTarget } from "@/lib/protocol/target";
 import { buildSignedAns104DataItem, isValidArweaveTxId } from "@/lib/protocol/arweave";
 import {
   buildMerkleTree,
@@ -28,6 +30,8 @@ import {
   fetchFtdpZkReceipt,
   getFtdpBaseUrl,
   hasKarmaReputationConsent,
+  hashPseudonymousContributor,
+  parseFtdpConsentFlags,
 } from "@/lib/ftdp/client";
 
 const mocks = vi.hoisted(() => ({
@@ -74,8 +78,18 @@ vi.mock("@/lib/protocol/service", async (importOriginal) => {
     ingestSignedComment: mocks.ingestSignedComment,
   };
 });
+vi.mock("@/lib/ftdp/client", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/ftdp/client")>();
+  return {
+    ...actual,
+    emitFtdpCommentEvent: (...args: Parameters<typeof actual.emitFtdpCommentEvent>) => {
+      mocks.emitFtdpCommentEvent(...args);
+      return actual.emitFtdpCommentEvent(...args);
+    },
+  };
+});
 
-import { POST as postComments } from "@/app/api/v1/comments/route";
+import { OPTIONS as optionsComments, POST as postComments } from "@/app/api/v1/comments/route";
 import { GET as getDomainSummary } from "@/app/api/v1/domain/[hostname]/summary/route";
 import { GET as getWalletsMe } from "@/app/api/wallets/me/route";
 import { GET as getPools } from "@/app/api/pools/route";
@@ -146,6 +160,35 @@ describe("Comment Protocol Wave 2 API & Crypto Smoke Suite", () => {
       commitmentStatus: "pending",
     });
     expect(mocks.ingestSignedComment).toHaveBeenCalledTimes(1);
+    expect(mocks.emitFtdpCommentEvent).toHaveBeenCalledTimes(1);
+    expect(mocks.emitFtdpCommentEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        appId: "topnews",
+        targetHash: signed.target_hash,
+        authorWallet: signed.author,
+        consentFlags: String(FTDP_CONSENT_BIT_KARMA_REPUTATION),
+      }),
+    );
+
+    // M-7: OPTIONS preflight allows x-ftdp-consent-flags
+    const optRes = await optionsComments(
+      new NextRequest("https://www.commentprotocol.com/api/v1/comments", {
+        method: "OPTIONS",
+        headers: { origin: "https://topnews.network" },
+      }),
+    );
+    expect(optRes.status).toBe(204);
+    expect(optRes.headers.get("access-control-allow-headers")).toContain("x-ftdp-consent-flags");
+
+    // H-5: Oversized request body rejected with 413 before JSON.parse
+    const bigRes = await postComments(
+      new NextRequest("https://www.commentprotocol.com/api/v1/comments", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "x".repeat(70 * 1024),
+      }),
+    );
+    expect(bigRes.status).toBe(413);
   });
 
   it("GET /api/v1/domain/[hostname]/summary returns 400 on invalid host and 200 with pool summary on valid host", async () => {
@@ -332,12 +375,55 @@ describe("Comment Protocol Wave 2 API & Crypto Smoke Suite", () => {
       authorWallet: "6T9t151KH4VKSVhPkmDmPp8vbqBe7Wyd8YEXnNkFZXGA",
       consentFlags: BigInt(16),
       baseUrl: "https://ftdp-node-production.up.railway.app",
+      agentKey: "ftdp_agt_smoke",
       fetchImpl: async () => {
         throw new Error("ECONNREFUSED");
       },
     });
     expect(offline.forwarded).toBe(false);
     expect(offline.error).toBe("ftdp_forward_error");
+
+    // Missing auth key MUST skip outbound POST cleanly
+    const noAuth = await emitFtdpCommentEvent({
+      appId: "topnews",
+      targetHash: "a".repeat(64),
+      authorWallet: "6T9t151KH4VKSVhPkmDmPp8vbqBe7Wyd8YEXnNkFZXGA",
+      consentFlags: BigInt(16),
+      baseUrl: "https://ftdp-node-production.up.railway.app",
+      fetchImpl: async () => new Response("{}", { status: 202 }),
+    });
+    expect(noAuth).toEqual({ forwarded: false, reason: "missing_auth_key" });
+
+    // H-5: Unbounded BigInt DoS rejected (> 64-bit returns 0n)
+    expect(parseFtdpConsentFlags(`0x${"f".repeat(17)}`)).toBe(BigInt(0));
+    expect(parseFtdpConsentFlags(`0x${"f".repeat(20_000)}`)).toBe(BigInt(0));
+    expect(parseFtdpConsentFlags("18446744073709551616")).toBe(BigInt(0));
+    expect(parseFtdpConsentFlags("0xffffffffffffffff")).toBe(
+      (BigInt(1) << BigInt(64)) - BigInt(1),
+    );
+
+    // H-2: Trailing-dot SSRF blocked & public fc/fd domains allowed
+    expect(() => getFtdpBaseUrl("https://localhost.")).toThrow(/blocked_ftdp_base_url/);
+    expect(() => getFtdpBaseUrl("https://metadata.google.internal.")).toThrow(
+      /blocked_ftdp_base_url/,
+    );
+    expect(getFtdpBaseUrl("https://fdroid.org")).toBe("https://fdroid.org");
+
+    // Low #7: Keyed HMAC uidHash (omitted when no secret configured)
+    expect(hashPseudonymousContributor("wallet1")).toBeUndefined();
+    const h1 = hashPseudonymousContributor("wallet1", "secret_a");
+    const h2 = hashPseudonymousContributor("wallet1", "secret_b");
+    expect(h1).toMatch(/^[a-f0-9]{64}$/);
+    expect(h1).not.toBe(h2);
+
+    // C-1: SDK v2.0.1 normalizeUrlTarget matches backend target.ts 100%
+    for (const u of [
+      "https://Example.COM/path/?a=2&B=1&a=1",
+      "https://youtube.com/watch?v=1&ab_channel=test&List=PL123",
+      "https://example.com/doc/?id=42&token=secret&x-amz-signature=abc&foo_bar=1&foo-bar=2",
+    ]) {
+      expect(sdkNormalizeUrlTarget(u)).toBe(backendNormalizeUrlTarget(u));
+    }
 
     // Compliance reader sanitizes Arweave / Solscan URLs
     const receipt = await fetchFtdpZkReceipt("comment-protocol-union", {

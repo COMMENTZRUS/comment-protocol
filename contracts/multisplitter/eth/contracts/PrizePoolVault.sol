@@ -3,8 +3,10 @@ pragma solidity ^0.8.27;
 
 import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
-import "@openzeppelin/contracts/access/Ownable.sol";
+import "@openzeppelin/contracts/access/Ownable2Step.sol";
+import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {FtdpAdminSplitter} from "@ftdp/eth-splitter/contracts/FtdpAdminSplitter.sol";
+import {RiscZeroTallyVerifier} from "./RiscZeroTallyVerifier.sol";
 
 /**
  * @title PrizePoolVault
@@ -12,29 +14,63 @@ import {FtdpAdminSplitter} from "@ftdp/eth-splitter/contracts/FtdpAdminSplitter.
  *         and drips `dailyDistributionBps` (default 100 bps = 1% / day) into its paired
  *         FtdpAdminSplitter (ftdp/eth-splitter v2), which splits funds in O(1) across
  *         the Top 30 commenters.
+ *
+ * Security invariants:
+ *  - Ownable2Step governance with renounceOwnership disabled (cannot brick reserves).
+ *  - 48-hour timelock on any increase to dailyDistributionBps (decreases remain instant).
+ *  - Multiply-before-divide precision in nextDripAmount.
+ *  - Optional irreversible zkEnforced mode settling permissionlessly from RiscZeroTallyVerifier.
+ *  - ReentrancyGuard on all state-mutating token transfer paths.
  */
-contract PrizePoolVault is Ownable {
+contract PrizePoolVault is Ownable2Step, ReentrancyGuard {
     using SafeERC20 for IERC20;
 
     uint256 public constant BPS_DENOMINATOR = 10_000;
     uint256 public constant MAX_TOP_SLOTS = 30;
     uint256 public constant MIN_DRIP_INTERVAL = 23 hours;
+    uint64 public constant BPS_INCREASE_TIMELOCK = 48 hours;
 
     IERC20 public immutable usdc;
     FtdpAdminSplitter public immutable splitter;
+    bytes32 public immutable topicHash;
     string public topicKey;
     uint16 public dailyDistributionBps;
     uint64 public lastDripAt;
     uint256 public totalDonated;
     uint256 public totalDistributed;
 
+    uint16 public pendingDailyBps;
+    uint64 public pendingBpsExecutableAt;
+
+    RiscZeroTallyVerifier public zkVerifier;
+    bool public zkEnforced;
+    uint32 public lastSettledZkEpoch;
+    address[] private _lastZkWinners;
+
     event Deposited(address indexed donor, uint256 amount, uint256 newReserveBalance);
     event DailyDrip(uint256 amount, uint256 remainingReserve, uint64 timestamp);
+    event DailyBpsProposed(uint16 proposedBps, uint64 executableAt);
+    event DailyBpsProposalCancelled(uint16 cancelledBps);
     event DailyBpsUpdated(uint16 oldBps, uint16 newBps);
+    event ZkVerifierUpdated(address indexed oldVerifier, address indexed newVerifier);
+    event ZkEnforcedEnabled(address indexed verifier);
+    event ProvenEpochSettled(uint32 indexed epochYyyymmdd, uint256 evmWinnerCount, uint256 dripAmount);
+    event StrayTokenRecovered(address indexed token, address indexed recipient, uint256 amount, bool fromSplitter);
 
+    error ZeroAddress();
     error ZeroAmount();
     error InvalidBps();
+    error BpsIncreaseRequiresTimelock();
+    error NoPendingBpsProposal();
+    error TimelockNotElapsed(uint64 executableAt);
     error TooSoonToDrip(uint64 nextAllowedAt);
+    error OwnershipRenounceDisabled();
+    error CannotRecoverPrizeToken();
+    error EthTransferFailed(address to, uint256 amount);
+    error ZkVerifierNotConfigured();
+    error ZkEnforcedModeActive();
+    error EpochNotProven(uint32 epochYyyymmdd);
+    error StaleZkEpoch(uint32 epochYyyymmdd, uint32 lastSettled);
 
     constructor(
         address initialOwner,
@@ -43,44 +79,57 @@ contract PrizePoolVault is Ownable {
         string memory topicKey_,
         uint16 dailyBps_
     ) Ownable(initialOwner) {
+        if (usdcToken == address(0) || splitterAddress == address(0)) revert ZeroAddress();
         if (dailyBps_ == 0 || dailyBps_ > 2_000) revert InvalidBps();
         usdc = IERC20(usdcToken);
         splitter = FtdpAdminSplitter(splitterAddress);
         topicKey = topicKey_;
+        topicHash = keccak256(abi.encodePacked(topicKey_));
         dailyDistributionBps = dailyBps_;
+    }
+
+    function renounceOwnership() public pure override {
+        revert OwnershipRenounceDisabled();
     }
 
     /**
      * @notice Donate USDC into this domain/topic's prize pool reserve.
-     *         Anyone can also transfer USDC directly to this vault address.
+     *         Measures actual balance delta to stay accurate even with non-standard ERC20s.
      */
-    function deposit(uint256 amount) external {
+    function deposit(uint256 amount) external nonReentrant {
         if (amount == 0) revert ZeroAmount();
+        uint256 balBefore = usdc.balanceOf(address(this));
         usdc.safeTransferFrom(msg.sender, address(this), amount);
-        totalDonated += amount;
-        emit Deposited(msg.sender, amount, usdc.balanceOf(address(this)));
+        uint256 balAfter = usdc.balanceOf(address(this));
+        uint256 received = balAfter > balBefore ? balAfter - balBefore : 0;
+        if (received == 0) revert ZeroAmount();
+        totalDonated += received;
+        emit Deposited(msg.sender, received, balAfter);
     }
 
     /**
      * @notice Returns the exact USDC amount (in 6-decimal base units) scheduled for the next daily drip.
-     *         If activeSlots < 30, scales proportionally by (fullDaily * activeSlots) / 30 so
-     *         unused slots remain permanently in the reserve vault without divide-before-multiply drift.
+     *         Uses a single multiply-before-divide expression to prevent rounding truncation.
      */
     function nextDripAmount(uint256 activeSlots) public view returns (uint256) {
         if (activeSlots == 0) return 0;
         uint256 bal = usdc.balanceOf(address(this));
-        uint256 fullDaily = (bal * dailyDistributionBps) / BPS_DENOMINATOR;
-        if (activeSlots >= MAX_TOP_SLOTS) return fullDaily;
-        return (fullDaily * activeSlots) / MAX_TOP_SLOTS;
+        uint256 slots = activeSlots >= MAX_TOP_SLOTS ? MAX_TOP_SLOTS : activeSlots;
+        return (bal * dailyDistributionBps * slots) / (BPS_DENOMINATOR * MAX_TOP_SLOTS);
     }
 
     /**
      * @notice Atomically updates Top 30 commenter shares on the paired FtdpAdminSplitter,
      *         releases any pre-funded unallocated USDC once active shareholders exist,
-     *         and drips up to `dailyDistributionBps` (1%) of the USDC reserve into the splitter
+     *         and drips up to `dailyDistributionBps` of the USDC reserve into the splitter
      *         scaled by the splitter's true `activeShareholders()` count (capped at 30).
      */
-    function syncSharesAndDrip(FtdpAdminSplitter.HolderAndShares[] calldata topCommenters) external onlyOwner {
+    function syncSharesAndDrip(FtdpAdminSplitter.HolderAndShares[] calldata topCommenters)
+        external
+        onlyOwner
+        nonReentrant
+    {
+        if (zkEnforced) revert ZkEnforcedModeActive();
         if (lastDripAt != 0 && block.timestamp < uint256(lastDripAt) + MIN_DRIP_INTERVAL) {
             revert TooSoonToDrip(uint64(uint256(lastDripAt) + MIN_DRIP_INTERVAL));
         }
@@ -93,23 +142,114 @@ contract PrizePoolVault is Ownable {
     }
 
     /**
+     * @notice Updates commenter shares without dripping (e.g. removing stale/zombie shareholders
+     *         without waiting 23 hours). Disabled permanently once `zkEnforced` is active.
+     */
+    function syncSharesOnly(FtdpAdminSplitter.HolderAndShares[] calldata updates)
+        external
+        onlyOwner
+        nonReentrant
+    {
+        if (zkEnforced) revert ZkEnforcedModeActive();
+        if (updates.length > 0) {
+            splitter.setSharesMulti(updates);
+        }
+    }
+
+    /**
      * @notice Trigger the daily drip without modifying shares, reading the live
      *         `activeShareholders()` count directly from the paired splitter (capped at 30).
      */
-    function dripDaily() external onlyOwner {
+    function dripDaily() external onlyOwner nonReentrant {
         if (lastDripAt != 0 && block.timestamp < uint256(lastDripAt) + MIN_DRIP_INTERVAL) {
             revert TooSoonToDrip(uint64(uint256(lastDripAt) + MIN_DRIP_INTERVAL));
         }
         _drip();
     }
 
-    function _drip() internal {
+    /**
+     * @notice Configures the paired RiscZeroTallyVerifier contract.
+     */
+    function setZkVerifier(address verifier_) external onlyOwner {
+        if (verifier_ == address(0)) revert ZeroAddress();
+        if (zkEnforced) revert ZkEnforcedModeActive();
+        address prev = address(zkVerifier);
+        zkVerifier = RiscZeroTallyVerifier(verifier_);
+        emit ZkVerifierUpdated(prev, verifier_);
+    }
+
+    /**
+     * @notice Irreversibly enables ZK-enforced settlement mode, disabling owner-driven share edits
+     *         so shares can only be updated via verified RISC Zero proofs in `settleProvenEpoch`.
+     */
+    function enableZkEnforced() external onlyOwner {
+        if (address(zkVerifier) == address(0)) revert ZkVerifierNotConfigured();
+        zkEnforced = true;
+        emit ZkEnforcedEnabled(address(zkVerifier));
+    }
+
+    /**
+     * @notice Permissionlessly settles a RISC Zero proven daily epoch on the paired FtdpAdminSplitter.
+     *         Zeros any prior Top-30 winners not present in the new proven epoch, assigns shares
+     *         strictly proportional to proven scores (filtering out Solana-only zero addresses),
+     *         and triggers the daily USDC drip.
+     */
+    function settleProvenEpoch(uint32 epochYyyymmdd) external nonReentrant returns (uint256 dripAmount) {
+        RiscZeroTallyVerifier verifier = zkVerifier;
+        if (address(verifier) == address(0)) revert ZkVerifierNotConfigured();
+        if (epochYyyymmdd <= lastSettledZkEpoch) {
+            revert StaleZkEpoch(epochYyyymmdd, lastSettledZkEpoch);
+        }
+        if (lastDripAt != 0 && block.timestamp < uint256(lastDripAt) + MIN_DRIP_INTERVAL) {
+            revert TooSoonToDrip(uint64(uint256(lastDripAt) + MIN_DRIP_INTERVAL));
+        }
+
+        (, , , , uint64 verifiedAt) = verifier.provenEpochs(topicHash, epochYyyymmdd);
+        if (verifiedAt == 0) revert EpochNotProven(epochYyyymmdd);
+
+        RiscZeroTallyVerifier.EvmWinner[] memory winners =
+            verifier.getProvenEvmWinners(topicHash, epochYyyymmdd);
+
+        uint256 prevLen = _lastZkWinners.length;
+        uint256 newLen = winners.length;
+
+        // Build combined diff: zero previous winners, then apply new proven winners
+        uint256 totalUpdates = prevLen + newLen;
+        if (totalUpdates > 0) {
+            FtdpAdminSplitter.HolderAndShares[] memory updates =
+                new FtdpAdminSplitter.HolderAndShares[](totalUpdates);
+            for (uint256 i = 0; i < prevLen; i++) {
+                updates[i] = FtdpAdminSplitter.HolderAndShares({
+                    shareholder: _lastZkWinners[i],
+                    shares: 0
+                });
+            }
+            for (uint256 i = 0; i < newLen; i++) {
+                updates[prevLen + i] = FtdpAdminSplitter.HolderAndShares({
+                    shareholder: winners[i].evmAddress,
+                    shares: uint256(winners[i].score)
+                });
+            }
+            splitter.setSharesMulti(updates);
+        }
+
+        delete _lastZkWinners;
+        for (uint256 i = 0; i < newLen; i++) {
+            _lastZkWinners.push(winners[i].evmAddress);
+        }
+        lastSettledZkEpoch = epochYyyymmdd;
+
+        dripAmount = _drip();
+        emit ProvenEpochSettled(epochYyyymmdd, newLen, dripAmount);
+    }
+
+    function _drip() internal returns (uint256 drip) {
         uint256 activeSlots = splitter.activeShareholders();
         if (activeSlots > 0 && splitter.unallocated(address(usdc)) > 0) {
             splitter.releaseUnallocated(address(usdc));
         }
 
-        uint256 drip = nextDripAmount(activeSlots);
+        drip = nextDripAmount(activeSlots);
         if (drip > 0) {
             lastDripAt = uint64(block.timestamp);
             usdc.safeTransfer(address(splitter), drip);
@@ -120,10 +260,77 @@ contract PrizePoolVault is Ownable {
         }
     }
 
+    /**
+     * @notice Immediately lowers `dailyDistributionBps` (safe downward adjustment).
+     *         Any increase requires the 48-hour timelock via `proposeDailyDistributionBps`.
+     */
     function setDailyDistributionBps(uint16 newBps) external onlyOwner {
         if (newBps == 0 || newBps > 2_000) revert InvalidBps();
+        if (newBps > dailyDistributionBps) revert BpsIncreaseRequiresTimelock();
         uint16 old = dailyDistributionBps;
         dailyDistributionBps = newBps;
+        if (pendingDailyBps != 0) {
+            uint16 cancelled = pendingDailyBps;
+            pendingDailyBps = 0;
+            pendingBpsExecutableAt = 0;
+            emit DailyBpsProposalCancelled(cancelled);
+        }
         emit DailyBpsUpdated(old, newBps);
+    }
+
+    /**
+     * @notice Proposes an increase to `dailyDistributionBps`, subject to a 48-hour timelock.
+     */
+    function proposeDailyDistributionBps(uint16 newBps) external onlyOwner {
+        if (newBps <= dailyDistributionBps || newBps > 2_000) revert InvalidBps();
+        pendingDailyBps = newBps;
+        pendingBpsExecutableAt = uint64(block.timestamp) + BPS_INCREASE_TIMELOCK;
+        emit DailyBpsProposed(newBps, pendingBpsExecutableAt);
+    }
+
+    function cancelDailyDistributionBps() external onlyOwner {
+        uint16 cancelled = pendingDailyBps;
+        if (cancelled == 0) revert NoPendingBpsProposal();
+        pendingDailyBps = 0;
+        pendingBpsExecutableAt = 0;
+        emit DailyBpsProposalCancelled(cancelled);
+    }
+
+    function executeDailyDistributionBps() external onlyOwner {
+        uint16 nextBps = pendingDailyBps;
+        if (nextBps == 0) revert NoPendingBpsProposal();
+        if (block.timestamp < pendingBpsExecutableAt) {
+            revert TimelockNotElapsed(pendingBpsExecutableAt);
+        }
+        uint16 old = dailyDistributionBps;
+        dailyDistributionBps = nextBps;
+        pendingDailyBps = 0;
+        pendingBpsExecutableAt = 0;
+        emit DailyBpsUpdated(old, nextBps);
+    }
+
+    /**
+     * @notice Recovers non-USDC stray tokens accidentally sent to this vault or its paired splitter.
+     *         USDC prize reserves can NEVER be recovered through this function.
+     */
+    function recoverStrayToken(
+        address token,
+        address recipient,
+        uint256 amount,
+        bool fromSplitter
+    ) external onlyOwner nonReentrant {
+        if (recipient == address(0)) revert ZeroAddress();
+        if (token == address(usdc)) revert CannotRecoverPrizeToken();
+        if (amount == 0) revert ZeroAmount();
+
+        if (fromSplitter) {
+            splitter.recoverNonSplitToken(token, recipient, amount);
+        } else if (token == address(0)) {
+            (bool ok, ) = payable(recipient).call{value: amount}("");
+            if (!ok) revert EthTransferFailed(recipient, amount);
+        } else {
+            IERC20(token).safeTransfer(recipient, amount);
+        }
+        emit StrayTokenRecovered(token, recipient, amount, fromSplitter);
     }
 }

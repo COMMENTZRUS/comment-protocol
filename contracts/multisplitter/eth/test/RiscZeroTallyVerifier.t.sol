@@ -5,6 +5,7 @@ import "../contracts/RiscZeroTallyVerifier.sol";
 
 interface Vm {
     function warp(uint256 newTimestamp) external;
+    function prank(address msgSender) external;
 }
 
 contract MockRiscZeroRouter is IRiscZeroVerifier {
@@ -31,7 +32,7 @@ contract RiscZeroTallyVerifierTest {
     bytes32 internal constant IMAGE_ID = keccak256("comment-protocol-risc0-guest-v1");
 
     function setUp() public {
-        // 2026-12-14T12:00:00Z = 1797249600
+        // 2026-12-14T12:00:00Z = 1797249600 (completed past day = 20261213)
         vm.warp(1_797_249_600);
         router = new MockRiscZeroRouter();
         verifier = new RiscZeroTallyVerifier(address(this), address(router), IMAGE_ID);
@@ -73,25 +74,115 @@ contract RiscZeroTallyVerifierTest {
         return buf;
     }
 
+    function _encodeJournalTwoWinners(
+        uint32 epoch,
+        bytes32 poolHash,
+        bytes32 voteRoot,
+        bytes32 solPk0,
+        address evmAddr0,
+        uint64 score0,
+        bytes32 solPk1,
+        address evmAddr1,
+        uint64 score1
+    ) internal pure returns (bytes memory) {
+        bytes memory buf = _encodeJournal(epoch, poolHash, voteRoot, solPk0, evmAddr0, score0, 3);
+        buf[68] = bytes1(uint8(2));
+        uint256 off = 69 + 64;
+        for (uint256 i = 0; i < 32; i++) {
+            buf[off + i] = solPk1[i];
+        }
+        bytes20 addrBytes = bytes20(evmAddr1);
+        for (uint256 i = 0; i < 20; i++) {
+            buf[off + 32 + i] = addrBytes[i];
+        }
+        for (uint256 i = 0; i < 8; i++) {
+            buf[off + 52 + i] = bytes1(uint8(score1 >> (56 - i * 8)));
+        }
+        buf[off + 63] = bytes1(uint8(2));
+        return buf;
+    }
+
     function testVerifyAndRecordDualChainJournal() public {
         bytes32 poolHash = keccak256("domain:example.com");
-        bytes32 voteRoot = keccak256("daily-vote-root-2026-12-14");
+        bytes32 voteRoot = keccak256("daily-vote-root-2026-12-13");
         bytes32 solPk = bytes32(uint256(0x123456));
         address evmWinner = address(0xABcdEFABcdEFabcdEfAbCdefabcdeFABcDEFabCD);
-
-        bytes memory journal = _encodeJournal(20261214, poolHash, voteRoot, solPk, evmWinner, 42, 3);
+        bytes memory journal = _encodeJournal(20261213, poolHash, voteRoot, solPk, evmWinner, 42, 3);
         bytes memory seal = hex"deadbeef";
 
-        (bytes32 outPool, uint32 outEpoch, bytes32 outRoot, uint8 outCount) =
-            verifier.verifyAndRecordTally(seal, journal);
+        // H-4: DA vote root must be anchored before settlement
+        {
+            (bool unanchoredOk, bytes memory unanchoredRet) = address(verifier).call(
+                abi.encodeWithSelector(RiscZeroTallyVerifier.verifyAndRecordTally.selector, seal, journal)
+            );
+            require(!unanchoredOk, "unanchored voteRoot must revert");
+            require(
+                unanchoredRet.length >= 4 &&
+                    bytes4(unanchoredRet) == RiscZeroTallyVerifier.VoteRootMismatch.selector,
+                "expected VoteRootMismatch"
+            );
+        }
 
-        require(outPool == poolHash, "pool mismatch");
-        require(outEpoch == 20261214, "epoch mismatch");
-        require(outRoot == voteRoot, "root mismatch");
-        require(outCount == 1, "winner count mismatch");
-        require(verifier.lastProvenEpoch(poolHash) == 20261214, "lastProvenEpoch mismatch");
+        // Unauthorized account cannot anchor vote root
+        {
+            vm.prank(address(0xBAD));
+            (bool badCommitOk, ) = address(verifier).call(
+                abi.encodeWithSelector(
+                    RiscZeroTallyVerifier.recordDailyVoteRoot.selector,
+                    poolHash,
+                    20261213,
+                    voteRoot
+                )
+            );
+            require(!badCommitOk, "non-committer must revert");
+        }
 
-        RiscZeroTallyVerifier.EvmWinner[] memory winners = verifier.getProvenWinners(poolHash, 20261214);
+        // Authorized committer anchors completed day root (2026-12-13)
+        verifier.recordDailyVoteRoot(poolHash, 20261213, voteRoot);
+
+        // Duplicate root anchoring must revert
+        {
+            (bool dupRootOk, ) = address(verifier).call(
+                abi.encodeWithSelector(
+                    RiscZeroTallyVerifier.recordDailyVoteRoot.selector,
+                    poolHash,
+                    20261213,
+                    keccak256("other")
+                )
+            );
+            require(!dupRootOk, "duplicate vote root must revert");
+        }
+
+        // Forged journal with mismatched voteRoot must revert
+        {
+            bytes memory forgedJournal = _encodeJournal(
+                20261213,
+                poolHash,
+                keccak256("cherry-picked-root"),
+                solPk,
+                evmWinner,
+                42,
+                3
+            );
+            (bool forgedOk, ) = address(verifier).call(
+                abi.encodeWithSelector(RiscZeroTallyVerifier.verifyAndRecordTally.selector, seal, forgedJournal)
+            );
+            require(!forgedOk, "mismatched voteRoot must revert");
+        }
+
+        // Honest proof succeeds
+        {
+            (bytes32 outPool, uint32 outEpoch, bytes32 outRoot, uint8 outCount) =
+                verifier.verifyAndRecordTally(seal, journal);
+            require(outPool == poolHash, "pool mismatch");
+            require(outEpoch == 20261213, "epoch mismatch");
+            require(outRoot == voteRoot, "root mismatch");
+            require(outCount == 1, "winner count mismatch");
+        }
+
+        require(verifier.lastProvenEpoch(poolHash) == 20261213, "lastProvenEpoch mismatch");
+
+        RiscZeroTallyVerifier.EvmWinner[] memory winners = verifier.getProvenWinners(poolHash, 20261213);
         require(winners.length == 1, "stored winners len");
         require(winners[0].evmAddress == evmWinner, "evm addr mismatch");
         require(winners[0].score == 42, "score mismatch");
@@ -104,11 +195,36 @@ contract RiscZeroTallyVerifierTest {
         require(!replayOk, "duplicate epoch must revert");
     }
 
-    function testRejectsFutureEpochAndNonZeroTrailingBytes() public {
+    function testH4RejectsSameDayAndFutureEpochAndFiltersZeroEvmWinners() public {
         bytes32 poolHash = keccak256("domain:example.com");
         bytes32 voteRoot = keccak256("root");
 
-        // Future epoch 2099-12-31 must revert (blocks permanent pool lockout)
+        // H-4: Same-day epoch (2026-12-14 while UTC day is 2026-12-14) MUST revert
+        (bool sameDayRootOk, ) = address(verifier).call(
+            abi.encodeWithSelector(
+                RiscZeroTallyVerifier.recordDailyVoteRoot.selector,
+                poolHash,
+                20261214,
+                voteRoot
+            )
+        );
+        require(!sameDayRootOk, "same-day vote root must revert");
+
+        bytes memory sameDayJournal = _encodeJournal(
+            20261214,
+            poolHash,
+            voteRoot,
+            bytes32(uint256(1)),
+            address(0x1111),
+            10,
+            1
+        );
+        (bool sameDayOk, ) = address(verifier).call(
+            abi.encodeWithSelector(RiscZeroTallyVerifier.verifyAndRecordTally.selector, hex"deadbeef", sameDayJournal)
+        );
+        require(!sameDayOk, "same-day tally must revert");
+
+        // Future epoch 2099-12-31 must revert
         bytes memory futureJournal = _encodeJournal(
             20991231,
             poolHash,
@@ -124,8 +240,9 @@ contract RiscZeroTallyVerifierTest {
         require(!futureOk, "future epoch must revert");
 
         // Non-zero byte in unused trailing slot must revert
+        verifier.recordDailyVoteRoot(poolHash, 20261213, voteRoot);
         bytes memory dirtyJournal = _encodeJournal(
-            20261214,
+            20261213,
             poolHash,
             voteRoot,
             bytes32(uint256(1)),
@@ -138,6 +255,25 @@ contract RiscZeroTallyVerifierTest {
             abi.encodeWithSelector(RiscZeroTallyVerifier.verifyAndRecordTally.selector, hex"deadbeef", dirtyJournal)
         );
         require(!dirtyOk, "dirty trailing byte must revert");
+
+        // Mixed Solana-only (evmAddress == 0) + EVM winner: getProvenEvmWinners returns ONLY non-zero EVM winners
+        bytes memory mixedJournal = _encodeJournalTwoWinners(
+            20261213,
+            poolHash,
+            voteRoot,
+            bytes32(uint256(1)),
+            address(0),
+            99,
+            bytes32(uint256(2)),
+            address(0x2222),
+            55
+        );
+        verifier.verifyAndRecordTally(hex"deadbeef", mixedJournal);
+        require(verifier.getProvenWinners(poolHash, 20261213).length == 2, "all winners has 2");
+        RiscZeroTallyVerifier.EvmWinner[] memory evmOnly = verifier.getProvenEvmWinners(poolHash, 20261213);
+        require(evmOnly.length == 1, "evmOnly filtered out address(0)");
+        require(evmOnly[0].evmAddress == address(0x2222), "kept valid evm winner");
+        require(evmOnly[0].score == 55, "kept valid score");
     }
 
     function testImageIdTimelock() public {
@@ -157,11 +293,14 @@ contract RiscZeroTallyVerifierTest {
     }
 
     function testRejectedProofReverts() public {
+        bytes32 poolHash = keccak256("domain:example.com");
+        bytes32 voteRoot = keccak256("root");
+        verifier.recordDailyVoteRoot(poolHash, 20261213, voteRoot);
         router.setReject(true);
         bytes memory journal = _encodeJournal(
-            20261214,
-            keccak256("domain:example.com"),
-            keccak256("root"),
+            20261213,
+            poolHash,
+            voteRoot,
             bytes32(uint256(1)),
             address(0x1111),
             10,

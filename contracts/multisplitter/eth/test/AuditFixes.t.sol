@@ -7,6 +7,11 @@ import {FtdpAdminSplitter} from "@ftdp/eth-splitter/contracts/FtdpAdminSplitter.
 import {FtdpBaseSplitter} from "@ftdp/eth-splitter/contracts/FtdpBaseSplitter.sol";
 import "../contracts/PrizePoolVault.sol";
 import "../contracts/PrizePoolFactory.sol";
+import "../contracts/RiscZeroTallyVerifier.sol";
+
+contract MockVerifierRouterForVault is IRiscZeroVerifier {
+    function verify(bytes calldata, bytes32, bytes32) external pure override {}
+}
 
 interface Vm {
     function warp(uint256 newTimestamp) external;
@@ -497,5 +502,203 @@ contract AuditFixesTest {
             ret.length >= 4 && bytes4(ret) == FtdpBaseSplitter.NoActiveShares.selector,
             "reverted with NoActiveShares"
         );
+    }
+
+    // -------------------------------------------------------------------------
+    // M-5 & M-6 & Low: Factory template checks, Ownable2Step + disabled
+    //                  renounceOwnership, 48h bps timelock, stray token recovery,
+    //                  syncSharesOnly, and permissionless ZK-enforced settlement.
+    // -------------------------------------------------------------------------
+
+    function test_M6_FactoryRejectsEoaAndUnlockedSplitterTemplate() public {
+        MockUSDC usdc = new MockUSDC();
+        // EOA template must revert
+        bool eoaReverted = false;
+        try new PrizePoolFactory(address(this), address(usdc), address(0x1234)) {
+            eoaReverted = false;
+        } catch {
+            eoaReverted = true;
+        }
+        require(eoaReverted, "EOA splitterTemplate must revert");
+
+        // Unlocked template (lockImplementation = false) must revert
+        FtdpAdminSplitter unlocked = new FtdpAdminSplitter(false, "CommentProtocolPrizePool");
+        bool unlockedReverted = false;
+        try new PrizePoolFactory(address(this), address(usdc), address(unlocked)) {
+            unlockedReverted = false;
+        } catch {
+            unlockedReverted = true;
+        }
+        require(unlockedReverted, "unlocked splitterTemplate must revert");
+    }
+
+    function test_M5_VaultGovernanceTimelockAndOwnable2Step() public {
+        vm.warp(1_797_249_600);
+        MockUSDC usdc = new MockUSDC();
+        FtdpAdminSplitter template = new FtdpAdminSplitter(true, "CommentProtocolPrizePool");
+        PrizePoolFactory factory = new PrizePoolFactory(address(this), address(usdc), address(template));
+        (address vaultAddr, ) = factory.createPool("gov.test", address(this));
+        PrizePoolVault vault = PrizePoolVault(vaultAddr);
+
+        // renounceOwnership disabled on both Factory and Vault
+        (bool renFactoryOk, ) = address(factory).call(abi.encodeWithSignature("renounceOwnership()"));
+        require(!renFactoryOk, "factory renounceOwnership disabled");
+        (bool renVaultOk, ) = address(vault).call(abi.encodeWithSignature("renounceOwnership()"));
+        require(!renVaultOk, "vault renounceOwnership disabled");
+
+        // Instant increase of dailyDistributionBps MUST revert
+        (bool instantIncOk, bytes memory incRet) = address(vault).call(
+            abi.encodeWithSelector(PrizePoolVault.setDailyDistributionBps.selector, uint16(500))
+        );
+        require(!instantIncOk, "instant bps increase must revert");
+        require(
+            incRet.length >= 4 && bytes4(incRet) == PrizePoolVault.BpsIncreaseRequiresTimelock.selector,
+            "expected BpsIncreaseRequiresTimelock"
+        );
+
+        // 48h timelock works for increases
+        vault.proposeDailyDistributionBps(500);
+        (bool earlyExecOk, ) = address(vault).call(
+            abi.encodeWithSelector(PrizePoolVault.executeDailyDistributionBps.selector)
+        );
+        require(!earlyExecOk, "early executeDailyDistributionBps must revert");
+        vm.warp(block.timestamp + 48 hours);
+        vault.executeDailyDistributionBps();
+        _assertEq(vault.dailyDistributionBps(), 500, "bps updated after 48h");
+
+        // Decreases are immediate
+        vault.setDailyDistributionBps(100);
+        _assertEq(vault.dailyDistributionBps(), 100, "bps decreased immediately");
+
+        // Ownable2Step transfer
+        vault.transferOwnership(ALICE);
+        require(vault.owner() == address(this), "still current owner until accepted");
+        vm.prank(ALICE);
+        vault.acceptOwnership();
+        require(vault.owner() == ALICE, "ownership transferred in 2 steps");
+    }
+
+    function test_M5_VaultSyncSharesOnlyAndStrayRecovery() public {
+        MockUSDC usdc = new MockUSDC();
+        NonStandardERC20 stray = new NonStandardERC20();
+        FtdpAdminSplitter template = new FtdpAdminSplitter(true, "CommentProtocolPrizePool");
+        PrizePoolFactory factory = new PrizePoolFactory(address(this), address(usdc), address(template));
+        (address vaultAddr, address splitterAddr) = factory.createPool("stray.test", address(this));
+        PrizePoolVault vault = PrizePoolVault(vaultAddr);
+        FtdpAdminSplitter splitter = FtdpAdminSplitter(payable(splitterAddr));
+
+        // syncSharesOnly updates shares without waiting 23h
+        FtdpAdminSplitter.HolderAndShares[] memory one = new FtdpAdminSplitter.HolderAndShares[](1);
+        one[0] = FtdpAdminSplitter.HolderAndShares({shareholder: ALICE, shares: 100});
+        vault.syncSharesOnly(one);
+        _assertEq(splitter.activeShareholders(), 1, "syncSharesOnly updated splitter");
+
+        // Stray non-USDC token recovery from both vault and cloned splitter; USDC blocked
+        usdc.mint(vaultAddr, 100e6);
+        (bool recoverUsdcOk, ) = address(vault).call(
+            abi.encodeWithSelector(PrizePoolVault.recoverStrayToken.selector, address(usdc), ALICE, 1e6, false)
+        );
+        require(!recoverUsdcOk, "cannot recover prize USDC");
+
+        stray.mint(vaultAddr, 50e6);
+        stray.mint(splitterAddr, 75e6);
+        vault.recoverStrayToken(address(stray), ALICE, 50e6, false);
+        vault.recoverStrayToken(address(stray), BOB, 75e6, true);
+        _assertEq(stray.balanceOf(ALICE), 50e6, "recovered stray from vault");
+        _assertEq(stray.balanceOf(BOB), 75e6, "recovered stray from splitter");
+    }
+
+    function _buildSingleEvmJournal(
+        uint32 epoch,
+        bytes32 poolHash,
+        bytes32 voteRoot,
+        bytes32 solPk,
+        address evmAddr,
+        uint64 score
+    ) internal pure returns (bytes memory buf) {
+        buf = new bytes(1989);
+        buf[0] = bytes1(uint8(epoch >> 24));
+        buf[1] = bytes1(uint8(epoch >> 16));
+        buf[2] = bytes1(uint8(epoch >> 8));
+        buf[3] = bytes1(uint8(epoch));
+        for (uint256 i = 0; i < 32; i++) {
+            buf[4 + i] = poolHash[i];
+            buf[36 + i] = voteRoot[i];
+        }
+        buf[68] = bytes1(uint8(1));
+        uint256 off = 69;
+        for (uint256 i = 0; i < 32; i++) buf[off + i] = solPk[i];
+        bytes20 ab = bytes20(evmAddr);
+        for (uint256 i = 0; i < 20; i++) buf[off + 32 + i] = ab[i];
+        for (uint256 i = 0; i < 8; i++) buf[off + 52 + i] = bytes1(uint8(score >> (56 - i * 8)));
+        buf[off + 63] = bytes1(uint8(1));
+    }
+
+    function test_M5_ZkEnforcedPermissionlessSettlementAndPriorWinnerZeroing() public {
+        // 2026-12-15T12:00:00Z
+        vm.warp(1_797_336_000);
+        MockUSDC usdc = new MockUSDC();
+        FtdpAdminSplitter template = new FtdpAdminSplitter(true, "CommentProtocolPrizePool");
+        PrizePoolFactory factory = new PrizePoolFactory(address(this), address(usdc), address(template));
+        (address vaultAddr, address splitterAddr) = factory.createPool("domain:zk.test", address(this));
+        PrizePoolVault vault = PrizePoolVault(vaultAddr);
+        FtdpAdminSplitter splitter = FtdpAdminSplitter(payable(splitterAddr));
+
+        MockVerifierRouterForVault router = new MockVerifierRouterForVault();
+        RiscZeroTallyVerifier zkVerifier = new RiscZeroTallyVerifier(
+            address(this),
+            address(router),
+            keccak256("guest-v1")
+        );
+
+        vault.setZkVerifier(address(zkVerifier));
+        vault.enableZkEnforced();
+
+        // Owner-driven syncSharesAndDrip MUST revert once zkEnforced is enabled
+        FtdpAdminSplitter.HolderAndShares[] memory empty = new FtdpAdminSplitter.HolderAndShares[](0);
+        (bool adminSyncOk, bytes memory syncRet) = address(vault).call(
+            abi.encodeWithSelector(PrizePoolVault.syncSharesAndDrip.selector, empty)
+        );
+        require(!adminSyncOk, "syncSharesAndDrip must revert in zkEnforced mode");
+        require(
+            syncRet.length >= 4 && bytes4(syncRet) == PrizePoolVault.ZkEnforcedModeActive.selector,
+            "expected ZkEnforcedModeActive"
+        );
+
+        // Fund vault with 30,000 USDC
+        usdc.mint(address(this), 30_000e6);
+        usdc.approve(vaultAddr, 30_000e6);
+        vault.deposit(30_000e6);
+
+        // Day 1 (2026-12-13): ALICE wins
+        bytes32 pHash = vault.topicHash();
+        bytes32 root1 = keccak256("root-1");
+        zkVerifier.recordDailyVoteRoot(pHash, 20261213, root1);
+        zkVerifier.verifyAndRecordTally(
+            hex"deadbeef",
+            _buildSingleEvmJournal(20261213, pHash, root1, bytes32(uint256(1)), ALICE, 100)
+        );
+
+        // Anyone (BOB) can permissionlessly settle proven epoch!
+        vm.prank(BOB);
+        uint256 drip1 = vault.settleProvenEpoch(20261213);
+        _assertEq(splitter.activeShareholders(), 1, "day 1 has 1 winner (ALICE)");
+        _assertEq(splitter.shares(ALICE), 100, "alice has 100 shares");
+        _assertEq(drip1, 10e6, "1/30 of 300 USDC = 10 USDC");
+
+        // Day 2 (+24h, 2026-12-14): BOB replaces ALICE; ALICE must be auto-zeroed!
+        vm.warp(block.timestamp + 24 hours);
+        bytes32 root2 = keccak256("root-2");
+        zkVerifier.recordDailyVoteRoot(pHash, 20261214, root2);
+        zkVerifier.verifyAndRecordTally(
+            hex"deadbeef",
+            _buildSingleEvmJournal(20261214, pHash, root2, bytes32(uint256(2)), BOB, 200)
+        );
+
+        vm.prank(ALICE);
+        vault.settleProvenEpoch(20261214);
+        _assertEq(splitter.activeShareholders(), 1, "day 2 has 1 winner (BOB)");
+        _assertEq(splitter.shares(ALICE), 0, "alice auto-zeroed");
+        _assertEq(splitter.shares(BOB), 200, "bob has 200 shares");
     }
 }

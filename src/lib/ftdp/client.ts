@@ -1,4 +1,5 @@
-import { createHash } from "node:crypto";
+import { createHmac } from "node:crypto";
+import { isValidArweaveTxId } from "@ftdp/da-anchor";
 import { isPrivateHostname } from "@commentzrus/protocol-sdk";
 
 /**
@@ -203,9 +204,11 @@ export function clearFtdpCaches(): void {
   revocationsInFlight.clear();
 }
 
+const MAX_CONSENT_FLAGS = (BigInt(1) << BigInt(64)) - BigInt(1);
+
 /**
- * Parses an FTDP consent bitmask (decimal or `0x` hex) into a non-negative `bigint`.
- * Returns `0n` for missing or malformed values (strict fail-closed).
+ * Parses an FTDP consent bitmask (decimal or `0x` hex, bounded to unsigned 64-bit)
+ * into a non-negative `bigint`. Returns `0n` for missing, oversized, or malformed values.
  */
 export function parseFtdpConsentFlags(
   raw: bigint | number | string | null | undefined,
@@ -213,13 +216,16 @@ export function parseFtdpConsentFlags(
   const zero = BigInt(0);
   if (raw === null || raw === undefined || raw === "") return zero;
   try {
-    if (typeof raw === "bigint") return raw >= zero ? raw : zero;
+    if (typeof raw === "bigint") {
+      return raw >= zero && raw <= MAX_CONSENT_FLAGS ? raw : zero;
+    }
     if (typeof raw === "number") {
       return Number.isSafeInteger(raw) && raw >= 0 ? BigInt(raw) : zero;
     }
     const trimmed = raw.trim();
-    if (!/^(?:0x[0-9a-fA-F]+|\d+)$/.test(trimmed)) return zero;
-    return BigInt(trimmed);
+    if (!/^(?:0x[0-9a-fA-F]{1,16}|\d{1,20})$/.test(trimmed)) return zero;
+    const parsed = BigInt(trimmed);
+    return parsed <= MAX_CONSENT_FLAGS ? parsed : zero;
   } catch {
     return zero;
   }
@@ -242,20 +248,56 @@ export function hasKarmaReputationConsent(
 export function resolveEffectiveConsentFlags(
   explicitFlags?: bigint | number | string | null,
 ): bigint {
-  if (explicitFlags !== undefined && explicitFlags !== null && explicitFlags !== "") {
-    return parseFtdpConsentFlags(explicitFlags);
+  if (explicitFlags !== undefined && explicitFlags !== null) {
+    if (typeof explicitFlags === "string") {
+      const trimmed = explicitFlags.trim();
+      if (trimmed.length > 0) return parseFtdpConsentFlags(trimmed);
+    } else {
+      return parseFtdpConsentFlags(explicitFlags);
+    }
   }
   return parseFtdpConsentFlags(process.env.FTDP_DEFAULT_CONSENT_FLAGS);
 }
 
 /**
- * Derives a pseudonymous, zero-PII SHA-256 hash of a contributor identifier (e.g. Solana pubkey)
- * so raw user IDs, wallets, or emails are never sent to `ftdp-node`.
+ * Derives a keyed HMAC-SHA256 pseudonymous hash of a contributor identifier (e.g. Solana pubkey)
+ * so raw user IDs, wallets, or emails are never sent to `ftdp-node` and public wallets cannot
+ * be reversed via rainbow tables. Returns `undefined` if no HMAC secret/key is configured.
  */
-export function hashPseudonymousContributor(subject: string): string {
-  return createHash("sha256")
-    .update(`ftdp:comment-protocol:uid:${subject.trim()}`, "utf8")
+export function hashPseudonymousContributor(
+  subject: string,
+  hmacSecret?: string,
+): string | undefined {
+  const secret = String(
+    hmacSecret ??
+      process.env.FTDP_UID_HMAC_SECRET ??
+      process.env.FTDP_AGENT_KEY ??
+      process.env.FTDP_API_KEY ??
+      process.env.FTDP_BRIDGE_TOKEN ??
+      "",
+  ).trim();
+  const cleanSubject = subject.trim();
+  if (!secret || !cleanSubject) return undefined;
+  return createHmac("sha256", secret)
+    .update(`ftdp:comment-protocol:uid:${cleanSubject}`, "utf8")
     .digest("hex");
+}
+
+function sanitizeHex32(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim().toLowerCase();
+  return HEX_32_RE.test(trimmed) ? trimmed : null;
+}
+
+function sanitizeArweaveTxId(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return isValidArweaveTxId(trimmed) ? trimmed : null;
+}
+
+function sanitizeNonNegativeInt(raw: unknown): number {
+  const n = Number(raw);
+  return Number.isSafeInteger(n) && n >= 0 ? n : 0;
 }
 
 export function getFtdpBaseUrl(overrideUrl?: string): string {
@@ -295,7 +337,7 @@ export function getFtdpBaseUrl(overrideUrl?: string): string {
   if (parsed.protocol !== "https:") {
     throw new Error(`FTDP_API_BASE_URL must use https:// (got ${parsed.protocol})`);
   }
-  if (isPrivateHostname(parsed.hostname)) {
+  if (isPrivateHostname(host)) {
     throw new Error("blocked_ftdp_base_url");
   }
   return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, "");
@@ -483,6 +525,19 @@ export async function forwardCommentSignalToFtdp(
   let targetBase: string;
   let authHeaders: Record<string, string>;
   try {
+    authHeaders = buildFtdpAuthHeaders({
+      agentKey: input.agentKey,
+      apiKey: input.apiKey,
+    });
+    if (Object.keys(authHeaders).length === 0) {
+      return { forwarded: false, reason: "missing_auth_key" };
+    }
+    const uidHash = input.contributorSubject
+      ? hashPseudonymousContributor(
+          input.contributorSubject,
+          process.env.FTDP_UID_HMAC_SECRET || input.agentKey || input.apiKey,
+        )
+      : undefined;
     payload = buildStrictFtdpSignalPayload({
       unionId: input.unionId,
       publisherId: input.appId,
@@ -490,15 +545,9 @@ export async function forwardCommentSignalToFtdp(
       engagementBucket: input.engagementBucket,
       consentFlags: effectiveFlags,
       targetHash: input.targetHash,
-      uidHash: input.contributorSubject
-        ? hashPseudonymousContributor(input.contributorSubject)
-        : undefined,
+      uidHash,
     });
     targetBase = getFtdpBaseUrl(input.baseUrl);
-    authHeaders = buildFtdpAuthHeaders({
-      agentKey: input.agentKey,
-      apiKey: input.apiKey,
-    });
   } catch (err) {
     return {
       forwarded: false,
@@ -510,7 +559,7 @@ export async function forwardCommentSignalToFtdp(
   const controller = new AbortController();
   const timer = setTimeout(
     () => controller.abort(),
-    resolveTimeoutMs(input.timeoutMs, 5_000),
+    resolveTimeoutMs(input.timeoutMs, 2_000),
   );
   let resp: Response | null = null;
   try {
@@ -707,24 +756,26 @@ export async function fetchFtdpZkReceipt(
       const value: FtdpZkReceiptResponse = {
         ok: true,
         cached: false,
-        unionId: String(raw.unionId || safeUnionId),
-        name: String(raw.name || ""),
-        piiFields: Number(raw.piiFields ?? 0),
-        consentRoot: raw.consentRoot ? String(raw.consentRoot) : null,
-        schemaHash: raw.schemaHash ? String(raw.schemaHash) : null,
-        consentRevocationRoot: raw.consentRevocationRoot
-          ? String(raw.consentRevocationRoot)
-          : null,
-        revokedCount: Number(raw.revokedCount ?? 0),
-        proverMode: raw.proverMode ? String(raw.proverMode) : null,
-        arweaveTxId: raw.arweaveTxId ? String(raw.arweaveTxId) : null,
+        unionId:
+          typeof raw.unionId === "string" && SAFE_UNION_ID_RE.test(raw.unionId.trim())
+            ? raw.unionId.trim()
+            : safeUnionId,
+        name: typeof raw.name === "string" ? raw.name.slice(0, 128) : "",
+        piiFields: sanitizeNonNegativeInt(raw.piiFields),
+        consentRoot: sanitizeHex32(raw.consentRoot),
+        schemaHash: sanitizeHex32(raw.schemaHash),
+        consentRevocationRoot: sanitizeHex32(raw.consentRevocationRoot),
+        revokedCount: sanitizeNonNegativeInt(raw.revokedCount),
+        proverMode:
+          typeof raw.proverMode === "string" ? raw.proverMode.slice(0, 64) : null,
+        arweaveTxId: sanitizeArweaveTxId(raw.arweaveTxId),
         arweaveUrl: sanitizeArweaveUrl(raw.arweaveUrl),
         solanaExplorerUrl: sanitizeSolscanUrl(raw.solanaExplorerUrl),
         zkClaim: {
-          spec: zk.spec ? String(zk.spec) : null,
-          imageId: zk.imageId ? String(zk.imageId) : null,
-          claimDigest: zk.claimDigest ? String(zk.claimDigest) : null,
-          proofMode: zk.proofMode ? String(zk.proofMode) : null,
+          spec: typeof zk.spec === "string" ? zk.spec.slice(0, 64) : null,
+          imageId: sanitizeHex32(zk.imageId),
+          claimDigest: sanitizeHex32(zk.claimDigest),
+          proofMode: typeof zk.proofMode === "string" ? zk.proofMode.slice(0, 64) : null,
           groth16Verified: Boolean(zk.groth16Verified),
         },
         fetchedAt: new Date(nowMs).toISOString(),
@@ -844,12 +895,10 @@ export async function fetchFtdpConsentRevocations(
       const value: FtdpConsentRevocationsResponse = {
         ok: true,
         cached: false,
-        piiFields: Number(raw.piiFields ?? 0),
-        consentRevocationRoot: raw.consentRevocationRoot
-          ? String(raw.consentRevocationRoot)
-          : null,
-        revokedCount: Number(raw.revokedCount ?? 0),
-        arweaveTxId: raw.arweaveTxId ? String(raw.arweaveTxId) : null,
+        piiFields: sanitizeNonNegativeInt(raw.piiFields),
+        consentRevocationRoot: sanitizeHex32(raw.consentRevocationRoot),
+        revokedCount: sanitizeNonNegativeInt(raw.revokedCount),
+        arweaveTxId: sanitizeArweaveTxId(raw.arweaveTxId),
         arweaveUrl: sanitizeArweaveUrl(raw.arweaveUrl),
         fetchedAt: new Date(nowMs).toISOString(),
       };

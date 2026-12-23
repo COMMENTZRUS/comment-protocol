@@ -31,6 +31,8 @@ jobs:
         run: npm run lint
       - name: Build
         run: npm run build
-      - name: Audit high+ (production deps)
+      - name: Audit critical (blocking, production deps)
+        run: npm audit --omit=dev --audit-level=critical
+      - name: Audit high (advisory for upstream Privy/Solana transitives)
         continue-on-error: true
         run: npm audit --omit=dev --audit-level=high

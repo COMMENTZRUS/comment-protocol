@@ -35,17 +35,26 @@ import { sha256Hex } from "@/lib/protocol/target";
 /** Canonical SPL Memo Program v2 on Solana Mainnet & Devnet (zero PDA rent, from @ftdp/da-anchor). */
 export { SOLANA_MEMO_PROGRAM_ID };
 
+const ED25519_PKCS8_PREFIX = Buffer.from("302e020100300506032b657004220420", "hex");
+
 function loadFallbackCommitterKeypair(): Keypair | null {
   const raw = process.env.COMMITTER_KEYPAIR?.trim();
   if (!raw) return null;
+  let der: Buffer | null = null;
+  let secret: Buffer | null = null;
   try {
     const parsed = parseSolanaEd25519Keypair(raw);
-    const seed = parsed.privateKey.export({ format: "der", type: "pkcs8" }).subarray(-32);
-    return Keypair.fromSecretKey(
-      new Uint8Array(Buffer.concat([seed, parsed.pubkeyBytes])),
-    );
+    der = parsed.privateKey.export({ format: "der", type: "pkcs8" }) as Buffer;
+    if (der.length !== 48 || !der.subarray(0, 16).equals(ED25519_PKCS8_PREFIX)) {
+      return null;
+    }
+    secret = Buffer.concat([der.subarray(16, 48), parsed.pubkeyBytes]);
+    return Keypair.fromSecretKey(new Uint8Array(secret));
   } catch {
     return null;
+  } finally {
+    der?.fill(0);
+    secret?.fill(0);
   }
 }
 

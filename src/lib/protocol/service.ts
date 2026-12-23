@@ -1293,9 +1293,11 @@ export function parseCanonicalComment(body: unknown): CanonicalCommentV1 | null 
     c.schema !== "comment.v1" ||
     typeof c.author !== "string" ||
     !c.author ||
+    c.author.length > 48 ||
     CONTROL_CHAR_RE.test(c.author) ||
     typeof c.signature !== "string" ||
     !c.signature ||
+    c.signature.length > 96 ||
     CONTROL_CHAR_RE.test(c.signature)
   ) {
     return null;

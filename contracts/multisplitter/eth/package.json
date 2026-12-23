@@ -8,7 +8,7 @@
     "test:forge": "forge test -vv"
   },
   "dependencies": {
-    "@ftdp/eth-splitter": "https://github.com/COMMENTZRUS/ftdp-eth-splitter/releases/download/v2.0.0/ftdp-eth-splitter-2.0.0.tgz",
+    "@ftdp/eth-splitter": "https://github.com/COMMENTZRUS/ftdp-eth-splitter/releases/download/v2.0.1/ftdp-eth-splitter-2.0.1.tgz",
     "@openzeppelin/contracts": "^5.1.0"
   }
 }
