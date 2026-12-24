@@ -2,7 +2,14 @@ import { NextRequest, NextResponse } from "next/server";
 import { getAuthedDbUser } from "@/lib/auth-user";
 import { prisma } from "@/lib/prisma";
 import { isValidUsername, normalizeUsername } from "@/lib/username";
-import { getEarnedBadges } from "@/lib/badges";
+import {
+  computeUserBadges,
+  getEarnedBadges,
+  invalidateUserBadgeCache,
+  microUsdcToUsdc,
+  toEarnedEmojiBadges,
+} from "@/lib/badges";
+import { getHumanVerificationStatus } from "@/lib/poh/human-verification";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 import { v1CorsHeaders, v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
 import { parseJsonObject } from "@/lib/api-helpers";
@@ -13,29 +20,43 @@ export async function OPTIONS(req: NextRequest) {
   return v1CorsPreflight(req);
 }
 
-async function buildMePayload(userId: string) {
-  const [user, commentCount, protocolCommentCount] = await Promise.all([
-    prisma.user.findUnique({
-      where: { id: userId },
-      select: {
-        id: true,
-        username: true,
-        about: true,
-        email: true,
-        emailNotifications: true,
-        karma: true,
-        createdAt: true,
-        walletAddress: true,
-        ethWalletAddress: true,
-        preferredPayoutChain: true,
-        reputationMicroUsdc: true,
-      },
-    }),
-    prisma.comment.count({ where: { userId } }),
-    prisma.protocolComment.count({ where: { userId } }),
-  ]);
+async function buildMePayload(userId: string, opts?: { bypassCache?: boolean }) {
+  const [user, commentCount, protocolCommentCount, badgeCatalog, humanVerification] =
+    await Promise.all([
+      prisma.user.findUnique({
+        where: { id: userId },
+        select: {
+          id: true,
+          username: true,
+          about: true,
+          email: true,
+          emailNotifications: true,
+          karma: true,
+          createdAt: true,
+          walletAddress: true,
+          ethWalletAddress: true,
+          preferredPayoutChain: true,
+          reputationMicroUsdc: true,
+          humanityVerified: true,
+          humanityVerifiedAt: true,
+          gitcoinVerified: true,
+          gitcoinScore: true,
+          gitcoinVerifiedAt: true,
+          og69Verified: true,
+        },
+      }),
+      prisma.comment.count({ where: { userId } }),
+      prisma.protocolComment.count({ where: { userId } }),
+      computeUserBadges(userId, {
+        includePrivy: true,
+        bypassCache: opts?.bypassCache,
+      }),
+      getHumanVerificationStatus(userId),
+    ]);
 
   if (!user) return null;
+
+  const earnedBadges = toEarnedEmojiBadges(badgeCatalog.badges);
 
   return {
     id: user.id,
@@ -50,7 +71,20 @@ async function buildMePayload(userId: string) {
     ethWalletAddress: user.ethWalletAddress,
     preferredPayoutChain: user.preferredPayoutChain,
     reputationMicroUsdc: user.reputationMicroUsdc.toString(),
+    reputationUsdc: microUsdcToUsdc(user.reputationMicroUsdc),
     badges: getEarnedBadges(user.karma ?? 0),
+    badgeCatalog,
+    earnedBadges,
+    streakDays: badgeCatalog.streakDays,
+    humanityVerified: badgeCatalog.humanityVerified,
+    humanityVerifiedAt: badgeCatalog.humanityVerifiedAt,
+    gitcoinVerified: badgeCatalog.gitcoinVerified,
+    gitcoinScore: badgeCatalog.gitcoinScore,
+    gitcoinVerifiedAt: badgeCatalog.gitcoinVerifiedAt,
+    og69Verified: badgeCatalog.og69Verified,
+    twitterConnected: badgeCatalog.twitterConnected,
+    twitterUsername: badgeCatalog.twitterUsername,
+    humanVerification,
   };
 }
 
@@ -173,7 +207,8 @@ export async function PATCH(req: NextRequest) {
       where: { id: user.id },
       data,
     });
-    const payload = await buildMePayload(user.id);
+    invalidateUserBadgeCache(user.id);
+    const payload = await buildMePayload(user.id, { bypassCache: true });
     return withV1Cors(NextResponse.json(payload), origin);
   } catch (e: unknown) {
     const code = e && typeof e === "object" && "code" in e ? (e as { code: string }).code : "";

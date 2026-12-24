@@ -1,5 +1,11 @@
 import { prisma } from "@/lib/prisma";
 import { verifyPrivyUserOwnsSolanaWallet } from "@/lib/privy";
+import {
+  computeAuthorBadgeSummariesBatch,
+  type CommenterBadgeSummary,
+  type EarnedEmojiBadge,
+} from "@/lib/badges";
+import { HUMANITY_TIER_VERIFIED_HUMAN } from "./humanity";
 
 import type { CanonicalCommentV1, CommentTargetType } from "./constants";
 
@@ -96,6 +102,18 @@ export type ProtocolCommentTreeNode = {
   authorHumanityTier: number;
 
   authorReputation: number;
+
+  authorBadges?: EarnedEmojiBadge[];
+
+  authorStreakDays?: number;
+
+  authorHumanityVerified?: boolean;
+
+  authorGitcoinVerified?: boolean;
+
+  authorOg69Verified?: boolean;
+
+  authorReputationUsdc?: number;
 
   verifiedOnChain: boolean;
 
@@ -209,15 +227,42 @@ type CommentRow = {
 
 
 
+function resolveBadgeSummary(
+  badgeMap: Map<string, CommenterBadgeSummary> | undefined,
+  userId: string | null | undefined,
+  authorWallet: string,
+  authorUsername: string,
+): CommenterBadgeSummary | undefined {
+  if (!badgeMap || badgeMap.size === 0) return undefined;
+  return (
+    (userId ? badgeMap.get(userId) : undefined) ??
+    badgeMap.get(authorWallet) ??
+    badgeMap.get(authorWallet.toLowerCase()) ??
+    badgeMap.get(authorUsername.toLowerCase())
+  );
+}
+
 function rowToNodeSync(
   row: CommentRow,
   authorMap: Map<string, string>,
   stakedIds?: Set<string>,
   signedCreatedAtByCid?: Map<string, string>,
+  badgeMap?: Map<string, CommenterBadgeSummary>,
 ): ProtocolCommentTreeNode {
   const authorUsername =
     authorMap.get(authorDisplayKey(row.authorWallet, row.userId)) ??
     row.authorWallet.slice(0, 8);
+  const badgeSummary = resolveBadgeSummary(
+    badgeMap,
+    row.userId,
+    row.authorWallet,
+    authorUsername,
+  );
+  const baseTier = row.user?.humanityTier ?? 0;
+  const authorHumanityTier =
+    badgeSummary?.humanityVerified || badgeSummary?.gitcoinVerified
+      ? Math.max(baseTier, HUMANITY_TIER_VERIFIED_HUMAN)
+      : baseTier;
   const merkleProof = Array.isArray(row.merkleProof)
     ? (row.merkleProof.filter((x): x is string => typeof x === "string"))
     : null;
@@ -245,8 +290,14 @@ function rowToNodeSync(
     downvotes: row.downvotes,
     commitmentStatus: row.commitmentStatus,
     categoryTag: row.categoryTag,
-    authorHumanityTier: row.user?.humanityTier ?? 0,
+    authorHumanityTier,
     authorReputation: row.user?.protocolReputationScore ?? 0,
+    authorBadges: badgeSummary?.badges ?? [],
+    authorStreakDays: badgeSummary?.streakDays ?? 0,
+    authorHumanityVerified: badgeSummary?.humanityVerified ?? false,
+    authorGitcoinVerified: badgeSummary?.gitcoinVerified ?? false,
+    authorOg69Verified: badgeSummary?.og69Verified ?? false,
+    authorReputationUsdc: badgeSummary?.reputationUsdc ?? 0,
     verifiedOnChain: row.commitmentStatus === "committed",
     onChainBatchId: row.onChainBatchId?.toString() ?? null,
     commitTxSignature: row.commitTxSignature ?? null,
@@ -289,14 +340,17 @@ async function resolveSignedCreatedAtByCid(rows: CommentRow[]): Promise<Map<stri
 }
 
 async function buildTree(rows: CommentRow[], stakedIds?: Set<string>): Promise<ProtocolCommentTreeNode[]> {
-  const [authorMap, signedCreatedAtByCid] = await Promise.all([
+  const [authorMap, signedCreatedAtByCid, badgeMap] = await Promise.all([
     resolveAuthorDisplaysBatch(rows),
     resolveSignedCreatedAtByCid(rows),
+    computeAuthorBadgeSummariesBatch(
+      rows.map((r) => ({ userId: r.userId, walletAddress: r.authorWallet })),
+    ),
   ]);
   const map = new Map<string, ProtocolCommentTreeNode>();
 
   for (const row of rows) {
-    map.set(row.id, rowToNodeSync(row, authorMap, stakedIds, signedCreatedAtByCid));
+    map.set(row.id, rowToNodeSync(row, authorMap, stakedIds, signedCreatedAtByCid, badgeMap));
   }
 
   const roots: ProtocolCommentTreeNode[] = [];
@@ -677,13 +731,16 @@ export async function getCommentById(commentId: string): Promise<ProtocolComment
   });
 
   const allRows = [row as CommentRow, ...(children as CommentRow[])];
-  const [authorMap, signedCreatedAtByCid] = await Promise.all([
+  const [authorMap, signedCreatedAtByCid, badgeMap] = await Promise.all([
     resolveAuthorDisplaysBatch(allRows),
     resolveSignedCreatedAtByCid(allRows),
+    computeAuthorBadgeSummariesBatch(
+      allRows.map((r) => ({ userId: r.userId, walletAddress: r.authorWallet })),
+    ),
   ]);
-  const node = rowToNodeSync(row as CommentRow, authorMap, undefined, signedCreatedAtByCid);
+  const node = rowToNodeSync(row as CommentRow, authorMap, undefined, signedCreatedAtByCid, badgeMap);
   node.replies = (children as CommentRow[]).map((c) =>
-    rowToNodeSync(c, authorMap, undefined, signedCreatedAtByCid),
+    rowToNodeSync(c, authorMap, undefined, signedCreatedAtByCid, badgeMap),
   );
 
   return node;
@@ -1099,7 +1156,7 @@ export async function getRecentComments(input: {
 
 
   const rowIds = rows.map((r) => r.id);
-  const [authorMap, replyRows] = await Promise.all([
+  const [authorMap, replyRows, badgeMap] = await Promise.all([
     resolveAuthorDisplaysBatch(rows),
     rowIds.length > 0
       ? prisma.protocolComment.findMany({
@@ -1107,6 +1164,9 @@ export async function getRecentComments(input: {
           select: { id: true, parentId: true },
         })
       : Promise.resolve([]),
+    computeAuthorBadgeSummariesBatch(
+      rows.map((r) => ({ userId: r.userId, walletAddress: r.authorWallet })),
+    ),
   ]);
 
   const repliesByParent = new Map<string, string[]>();
@@ -1117,24 +1177,44 @@ export async function getRecentComments(input: {
     repliesByParent.set(r.parentId, list);
   }
 
-  const mapped = rows.map((row) => ({
-    _id: row.id,
-    author:
+  const mapped = rows.map((row) => {
+    const author =
       authorMap.get(authorDisplayKey(row.authorWallet, row.userId)) ??
-      row.authorWallet.slice(0, 8),
-    comment: row.body,
-    createdAt: row.createdAt.toISOString(),
-    points: row.score,
-    replies: repliesByParent.get(row.id) ?? [],
-    item: extractItemId(row.targetId),
-    category: row.categoryTag ?? "Crypto",
-    commitmentStatus: row.commitmentStatus,
-    verifiedOnChain: row.commitmentStatus === "committed",
-    humanityTier: row.user?.humanityTier ?? 0,
-    authorReputation: row.user?.protocolReputationScore ?? 0,
-    onChainBatchId: row.onChainBatchId?.toString() ?? null,
-    commitTxSignature: row.commitTxSignature ?? null,
-  }));
+      row.authorWallet.slice(0, 8);
+    const badgeSummary = resolveBadgeSummary(
+      badgeMap,
+      row.userId,
+      row.authorWallet,
+      author,
+    );
+    const baseTier = row.user?.humanityTier ?? 0;
+    const humanityTier =
+      badgeSummary?.humanityVerified || badgeSummary?.gitcoinVerified
+        ? Math.max(baseTier, HUMANITY_TIER_VERIFIED_HUMAN)
+        : baseTier;
+    return {
+      _id: row.id,
+      author,
+      comment: row.body,
+      createdAt: row.createdAt.toISOString(),
+      points: row.score,
+      replies: repliesByParent.get(row.id) ?? [],
+      item: extractItemId(row.targetId),
+      category: row.categoryTag ?? "Crypto",
+      commitmentStatus: row.commitmentStatus,
+      verifiedOnChain: row.commitmentStatus === "committed",
+      humanityTier,
+      authorReputation: row.user?.protocolReputationScore ?? 0,
+      authorBadges: badgeSummary?.badges ?? [],
+      authorStreakDays: badgeSummary?.streakDays ?? 0,
+      authorHumanityVerified: badgeSummary?.humanityVerified ?? false,
+      authorGitcoinVerified: badgeSummary?.gitcoinVerified ?? false,
+      authorOg69Verified: badgeSummary?.og69Verified ?? false,
+      authorReputationUsdc: badgeSummary?.reputationUsdc ?? 0,
+      onChainBatchId: row.onChainBatchId?.toString() ?? null,
+      commitTxSignature: row.commitTxSignature ?? null,
+    };
+  });
 
 
 

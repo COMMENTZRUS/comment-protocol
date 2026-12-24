@@ -3,6 +3,10 @@
 import { useEffect, useState } from "react";
 import { CommentTrustBadge } from "@/components/protocol-embed/CommentTrustBadge";
 import { EmbedHeightReporter } from "@/components/embed-height-reporter";
+import {
+  CommenterBadgesInline,
+  type EarnedEmojiBadge,
+} from "@/components/commenter-badges-inline";
 import { formatCompactRelative } from "@/lib/relative-time";
 
 type ProtocolCommentNode = {
@@ -13,6 +17,12 @@ type ProtocolCommentNode = {
   score: number;
   commitmentStatus: string;
   authorHumanityTier?: number;
+  authorBadges?: EarnedEmojiBadge[];
+  authorStreakDays?: number;
+  authorHumanityVerified?: boolean;
+  authorGitcoinVerified?: boolean;
+  authorOg69Verified?: boolean;
+  authorReputationUsdc?: number;
   verifiedOnChain?: boolean;
   onChainBatchId?: string | null;
   commitTxSignature?: string | null;
@@ -37,14 +47,32 @@ function CommentRow({
           fontSize: 11,
           color: dark ? "#a1a1aa" : "#828282",
           marginBottom: 2,
+          display: "flex",
+          flexWrap: "wrap",
+          alignItems: "center",
+          gap: "4px",
         }}
       >
-        <strong style={{ color: dark ? "#fafafa" : "#000" }}>{author}</strong> ·{" "}
-        {formatCompactRelative(node.createdAt)} · {node.score} pts
+        <strong style={{ color: dark ? "#fafafa" : "#000" }}>{author}</strong>
+        <CommenterBadgesInline
+          username={node.authorUsername}
+          badges={node.authorBadges}
+          streakDays={node.authorStreakDays}
+          og69Verified={node.authorOg69Verified}
+          humanityVerified={node.authorHumanityVerified}
+          gitcoinVerified={node.authorGitcoinVerified}
+          variant={dark ? "dark" : "light"}
+          embedMode
+        />
+        <span>
+          · {formatCompactRelative(node.createdAt)} · {node.score} pts
+        </span>
         <CommentTrustBadge
           commitmentStatus={node.commitmentStatus}
           verifiedOnChain={node.verifiedOnChain}
           humanityTier={node.authorHumanityTier}
+          humanityVerified={node.authorHumanityVerified}
+          gitcoinVerified={node.authorGitcoinVerified}
           onChainBatchId={node.onChainBatchId}
           commitTxSignature={node.commitTxSignature}
           commentId={node.id}

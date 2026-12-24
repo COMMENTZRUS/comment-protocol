@@ -1,0 +1,79 @@
+import { NextRequest, NextResponse } from "next/server";
+import { getAuthedDbUser } from "@/lib/auth-user";
+import { getHumanVerificationStatus } from "@/lib/poh/human-verification";
+import {
+  completeHumanityVerification,
+  HumanityError,
+} from "@/lib/poh/humanity-protocol";
+import { v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
+import {
+  checkRateLimit,
+  getClientIp,
+  rateLimitResponse,
+} from "@/lib/rate-limit";
+
+export async function OPTIONS(req: NextRequest) {
+  return v1CorsPreflight(req);
+}
+
+export async function POST(req: NextRequest) {
+  const origin = req.headers.get("origin");
+  const ip = getClientIp(req);
+  const rl = await checkRateLimit(`humanity-complete:${ip}`, 15, 60);
+  if (!rl.allowed) {
+    return withV1Cors(rateLimitResponse(rl.retryAfterSeconds), origin);
+  }
+
+  const user = await getAuthedDbUser(req.headers.get("authorization"));
+  if (!user) {
+    return withV1Cors(
+      NextResponse.json({ error: "Unauthorized" }, { status: 401 }),
+      origin
+    );
+  }
+
+  const body = (await req.json().catch(() => null)) as {
+    code?: unknown;
+    state?: unknown;
+  } | null;
+
+  const code = typeof body?.code === "string" ? body.code.trim() : "";
+  const state = typeof body?.state === "string" ? body.state.trim() : "";
+  if (!code || !state) {
+    return withV1Cors(
+      NextResponse.json(
+        { error: "Missing authorization code or state." },
+        { status: 400 }
+      ),
+      origin
+    );
+  }
+
+  try {
+    const result = await completeHumanityVerification(user.id, { code, state });
+    const humanVerification = await getHumanVerificationStatus(user.id);
+    return withV1Cors(
+      NextResponse.json({
+        ...result,
+        ok: true,
+        humanVerification,
+      }),
+      origin
+    );
+  } catch (err) {
+    if (err instanceof HumanityError) {
+      return withV1Cors(
+        NextResponse.json(
+          {
+            error: err.message,
+            ...(err.code ? { code: err.code } : {}),
+            ...(err.details ?? {}),
+          },
+          { status: err.statusCode }
+        ),
+        origin
+      );
+    }
+    throw err;
+  }
+}

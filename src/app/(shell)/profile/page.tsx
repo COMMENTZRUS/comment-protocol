@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { AppShell } from "@/components/app-shell";
 import { SiteHeader } from "@/components/site-header";
@@ -8,9 +8,18 @@ import { NavPills } from "@/components/nav-pills";
 import { useAppAuth } from "@/components/app-auth-context";
 import { UsdcWalletsPanel } from "@/components/usdc-wallets-panel";
 import { ConnectedWalletsPanel } from "@/components/connected-wallets-panel";
+import {
+  HumanityVerifyWidget,
+  type HumanityStatusPayload,
+} from "@/components/humanity-verify-widget";
+import { UserBadgesPanel } from "@/components/user-badges-panel";
+import type {
+  EarnedEmojiBadge,
+  UserBadgesResponse,
+} from "@/components/commenter-badges-inline";
 import { formatMicroUsdc } from "@/lib/format";
 
-type Badge = {
+type LegacyBadge = {
   key: string;
   label: string;
   emoji: string;
@@ -29,7 +38,18 @@ type MeResponse = {
   ethWalletAddress: string | null;
   preferredPayoutChain: string;
   reputationMicroUsdc: string;
-  badges: Badge[];
+  badges?: LegacyBadge[];
+  // Stage 2 fields from cp-badges-apis (optional defensively)
+  badgeCatalog?: UserBadgesResponse;
+  earnedBadges?: EarnedEmojiBadge[];
+  streakDays?: number;
+  humanityVerified?: boolean;
+  gitcoinVerified?: boolean;
+  gitcoinScore?: number | null;
+  og69Verified?: boolean;
+  twitterConnected?: boolean;
+  twitterUsername?: string | null;
+  humanVerification?: HumanityStatusPayload;
 };
 
 export default function ProfilePage() {
@@ -44,8 +64,13 @@ export default function ProfilePage() {
   } = useAppAuth();
 
   const [me, setMe] = useState<MeResponse | null>(null);
+  const [liveHumanity, setLiveHumanity] =
+    useState<HumanityStatusPayload | null>(null);
+  const [liveBadges, setLiveBadges] = useState<UserBadgesResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const aboutTextareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   // Account details form states (matching Top News profileContent)
   const [editingUsername, setEditingUsername] = useState(false);
@@ -85,6 +110,12 @@ export default function ProfilePage() {
       }
       const data = (await res.json()) as MeResponse;
       setMe(data);
+      if (data.humanVerification) {
+        setLiveHumanity(data.humanVerification);
+      }
+      if (data.badgeCatalog) {
+        setLiveBadges(data.badgeCatalog);
+      }
       setAboutInput(data.about || "");
       setUsernameInput(data.username || "");
       setEmailInput(data.email || "");
@@ -100,7 +131,9 @@ export default function ProfilePage() {
     void loadProfile();
   }, [loadProfile]);
 
-  async function patchMe(payload: Record<string, unknown>): Promise<MeResponse | null> {
+  async function patchMe(
+    payload: Record<string, unknown>
+  ): Promise<MeResponse | null> {
     const token = await getAccessToken();
     if (!token) {
       login();
@@ -135,7 +168,9 @@ export default function ProfilePage() {
         setEditingUsername(false);
       }
     } catch (err) {
-      setUsernameError(err instanceof Error ? err.message : "Could not update username.");
+      setUsernameError(
+        err instanceof Error ? err.message : "Could not update username."
+      );
     } finally {
       setUsernameSaving(false);
     }
@@ -171,7 +206,9 @@ export default function ProfilePage() {
         setChangeEmail(false);
       }
     } catch (err) {
-      setEmailError(err instanceof Error ? err.message : "Could not update email.");
+      setEmailError(
+        err instanceof Error ? err.message : "Could not update email."
+      );
     } finally {
       setEmailSaving(false);
     }
@@ -189,7 +226,46 @@ export default function ProfilePage() {
     }
   }
 
+  const handleNavigateSection = useCallback(
+    (
+      sectionId: "usdc-wallets" | "connected-wallets" | "account-bio-section"
+    ) => {
+      const el = document.getElementById(sectionId);
+      if (el) {
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+      if (sectionId === "account-bio-section") {
+        window.setTimeout(() => {
+          aboutTextareaRef.current?.focus();
+        }, 250);
+      }
+    },
+    []
+  );
+
   const displaySolWallet = me?.walletAddress || solanaWalletAddress;
+  const effectiveHumanityVerified = Boolean(
+    liveHumanity?.humanityVerified ??
+      liveBadges?.humanityVerified ??
+      me?.humanityVerified
+  );
+  const effectiveGitcoinVerified = Boolean(
+    liveHumanity?.gitcoinVerified ??
+      liveBadges?.gitcoinVerified ??
+      me?.gitcoinVerified
+  );
+  const effectiveGitcoinScore =
+    liveHumanity?.gitcoinScore ??
+    liveBadges?.gitcoinScore ??
+    me?.gitcoinScore ??
+    null;
+  const effectiveStreakDays =
+    liveBadges?.streakDays ?? me?.streakDays ?? 0;
+  const effectiveOg69 = Boolean(
+    liveBadges?.og69Verified ?? me?.og69Verified
+  );
+  const effectiveTwitterUsername =
+    liveBadges?.twitterUsername ?? me?.twitterUsername ?? null;
 
   return (
     <AppShell wide>
@@ -204,8 +280,9 @@ export default function ProfilePage() {
         <section className="card space-y-3">
           <h2 className="section-heading">Your Profile</h2>
           <p className="info-text">
-            Sign in to access your Comment Protocol profile dashboard, 3 USDC wallets (Comment
-            Earnings + Collect Rewards, Reputation Wallet, and Tip Jar), and account settings.
+            Sign in to access your Comment Protocol profile dashboard, Proof of
+            Humanity verification, collectible commenter badges, 3 USDC wallets,
+            and account settings.
           </p>
           <button
             type="button"
@@ -232,7 +309,7 @@ export default function ProfilePage() {
         </section>
       ) : (
         <div className="space-y-4">
-          {/* 1. Profile Header & Quick Navigation Bar (mimicking Top News) */}
+          {/* 1. Profile Header & Quick Navigation Bar (TopNews parity) */}
           <section className="card">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
@@ -240,21 +317,56 @@ export default function ProfilePage() {
                   <h2 className="text-xl font-black text-zinc-900">
                     {me.username || "No username yet"}
                   </h2>
+                  {effectiveOg69 ? (
+                    <span className="inline-flex items-center gap-1 rounded-full border border-amber-400 bg-amber-50 px-2 py-0.5 text-[11px] font-bold text-amber-900">
+                      👑 OG69
+                    </span>
+                  ) : null}
+                  {effectiveStreakDays >= 2 ? (
+                    <span className="inline-flex items-center gap-1 rounded-full border border-orange-300 bg-orange-50 px-2 py-0.5 text-[11px] font-bold text-orange-800">
+                      🔥 {effectiveStreakDays}-day streak
+                    </span>
+                  ) : null}
+                  {effectiveHumanityVerified ? (
+                    <span className="inline-flex items-center gap-1 rounded-full border border-emerald-400 bg-emerald-50 px-2 py-0.5 text-[11px] font-bold text-emerald-800">
+                      ✓ 🖐️ Humanity Verified
+                    </span>
+                  ) : null}
+                  {effectiveGitcoinVerified ? (
+                    <span className="inline-flex items-center gap-1 rounded-full border border-blue-300 bg-blue-50 px-2 py-0.5 text-[11px] font-bold text-blue-800">
+                      ✓ 🪪 Gitcoin Passport
+                      {typeof effectiveGitcoinScore === "number"
+                        ? ` (${effectiveGitcoinScore.toFixed(1)})`
+                        : ""}
+                    </span>
+                  ) : null}
+                  {effectiveTwitterUsername ? (
+                    <a
+                      href={`https://x.com/${encodeURIComponent(effectiveTwitterUsername)}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 rounded-full border border-sky-300 bg-sky-50 px-2 py-0.5 text-[11px] font-bold text-sky-800 hover:underline"
+                    >
+                      🐦 @{effectiveTwitterUsername}
+                    </a>
+                  ) : null}
                   {BigInt(me.reputationMicroUsdc || "0") > BigInt(0) && (
                     <span className="rounded-full border border-blue-700 bg-blue-50 px-2 py-0.5 font-mono text-[11px] font-bold text-blue-800">
                       {formatMicroUsdc(me.reputationMicroUsdc)} Rep
                     </span>
                   )}
-                  {me.badges.map((badge) => (
-                    <span
-                      key={badge.key}
-                      title={badge.label}
-                      className="inline-flex items-center gap-1 rounded-full border border-zinc-300 bg-zinc-50 px-2 py-0.5 text-[11px] font-semibold text-zinc-800"
-                    >
-                      <span>{badge.emoji}</span>
-                      <span>{badge.label}</span>
-                    </span>
-                  ))}
+                  {!liveBadges &&
+                    Array.isArray(me.badges) &&
+                    me.badges.map((badge) => (
+                      <span
+                        key={badge.key}
+                        title={badge.label}
+                        className="inline-flex items-center gap-1 rounded-full border border-zinc-300 bg-zinc-50 px-2 py-0.5 text-[11px] font-semibold text-zinc-800"
+                      >
+                        <span>{badge.emoji}</span>
+                        <span>{badge.label}</span>
+                      </span>
+                    ))}
                 </div>
                 <p className="mt-1 text-xs text-zinc-600">
                   Joined{" "}
@@ -263,7 +375,8 @@ export default function ProfilePage() {
                     month: "short",
                     day: "numeric",
                   })}{" "}
-                  · <strong className="text-zinc-900">{me.karma}</strong> karma ·{" "}
+                  · <strong className="text-zinc-900">{me.karma}</strong> karma
+                  ·{" "}
                   <strong className="text-zinc-900">{me.commentCount}</strong>{" "}
                   {me.commentCount === 1 ? "comment" : "comments"}
                 </p>
@@ -303,17 +416,37 @@ export default function ProfilePage() {
             </div>
           </section>
 
-          {/* 2. Three USDC Wallets + Collect Button next to Comment Earnings */}
-          <UsdcWalletsPanel />
-
-          {/* 3. Multi-Wallet Connected Wallets Section (OpenSea-style) */}
-          <ConnectedWalletsPanel
-            primarySolanaWallet={me.walletAddress}
-            primaryEthWallet={me.ethWalletAddress}
-            onPrimaryUpdated={loadProfile}
+          {/* 2. Proof of Humanity Verification (Humanity Protocol + Mobile QR + Gitcoin Passport) */}
+          <HumanityVerifyWidget
+            id="humanity-verification"
+            returnTo="/profile#humanity-verification"
+            onStatusChange={setLiveHumanity}
           />
 
-          {/* 4. Account Details (Username, About, Email & Alerts) */}
+          {/* 3. Interactive Commenter Badges Showcase */}
+          <UserBadgesPanel
+            isOwner
+            username={me.username}
+            initialData={me.badgeCatalog ?? null}
+            onBadgesLoaded={setLiveBadges}
+            onNavigateSection={handleNavigateSection}
+          />
+
+          {/* 4. Three USDC Wallets + Collect Button next to Comment Earnings */}
+          <div id="usdc-wallets">
+            <UsdcWalletsPanel />
+          </div>
+
+          {/* 5. Multi-Wallet Connected Wallets Section (OpenSea-style) */}
+          <div id="connected-wallets">
+            <ConnectedWalletsPanel
+              primarySolanaWallet={me.walletAddress}
+              primaryEthWallet={me.ethWalletAddress}
+              onPrimaryUpdated={loadProfile}
+            />
+          </div>
+
+          {/* 6. Account Details (Username, About, Email & Alerts) */}
           <section className="card space-y-4">
             <h3 className="text-sm font-black uppercase tracking-wider text-zinc-900">
               Account Details
@@ -373,7 +506,10 @@ export default function ProfilePage() {
             </div>
 
             {/* About */}
-            <div className="space-y-1.5 border-t border-zinc-200 pt-3">
+            <div
+              id="account-bio-section"
+              className="space-y-1.5 border-t border-zinc-200 pt-3"
+            >
               <p className="text-xs font-bold text-zinc-700">
                 About{" "}
                 {aboutSavedMsg ? (
@@ -383,6 +519,7 @@ export default function ProfilePage() {
                 ) : null}
               </p>
               <textarea
+                ref={aboutTextareaRef}
                 value={aboutInput}
                 onChange={(e) => setAboutInput(e.target.value)}
                 rows={4}
@@ -397,7 +534,11 @@ export default function ProfilePage() {
                   onClick={() => void handleSaveAbout()}
                   className="cursor-pointer border-2 border-zinc-900 bg-white px-3 py-1 text-xs font-bold text-zinc-900 hover:bg-zinc-100 disabled:opacity-50"
                 >
-                  {aboutSaving ? "Saving…" : me.about ? "Update About" : "Save About"}
+                  {aboutSaving
+                    ? "Saving…"
+                    : me.about
+                      ? "Update About"
+                      : "Save About"}
                 </button>
               </div>
             </div>
@@ -458,7 +599,9 @@ export default function ProfilePage() {
                 <input
                   type="checkbox"
                   checked={emailNotifications}
-                  onChange={(e) => void handleToggleEmailNotifications(e.target.checked)}
+                  onChange={(e) =>
+                    void handleToggleEmailNotifications(e.target.checked)
+                  }
                 />
                 Email me for USDC tips, daily prize pool awards, and replies
                 {notifSavedMsg ? (

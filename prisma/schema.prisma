@@ -48,12 +48,29 @@ model User {
   protocolRevenueEvents ProtocolRevenueEvent[]
   domainSponsors     DomainSponsor[]
   worldIdNullifier String? @unique
+  /// Proof of Humanity — Humanity Protocol hand scan OAuth2+PKCE
+  humanityVerified        Boolean   @default(false)
+  humanityVerifiedAt      DateTime?
+  humanityExpiresAt       DateTime?
+  humanityAppScopedUserId String?   @unique
+  humanityHumanId         String?
+  /// Proof of Humanity — Gitcoin Human Passport v2
+  gitcoinVerified         Boolean   @default(false)
+  gitcoinScore            Float?
+  gitcoinVerifiedAt       DateTime?
+  gitcoinExpiresAt        DateTime?
+  gitcoinPassportAddress  String?   @unique
+  /// OG 69 founding member badge
+  og69Verified            Boolean   @default(false)
+  og69VerifiedAt          DateTime?
+  humanityOAuthStates     HumanityOAuthState[]
   /// Separate reputation track for agent identities (Phase 3).
   agentReputationScore Int @default(0)
 
   @@index([username])
   @@index([walletAddress])
   @@index([ethWalletAddress])
+  @@index([og69Verified, og69VerifiedAt])
 }
 
 model Domain {
@@ -788,4 +805,19 @@ model ProtocolForceIncludeCursor {
   lastScannedTxSig String?
   lastScannedAt    DateTime @default(now())
   updatedAt        DateTime @updatedAt
+}
+
+/// Short-lived OAuth 2.1 PKCE state rows for Humanity Protocol hand scan verification.
+model HumanityOAuthState {
+  state        String   @id
+  userId       String
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  codeVerifier String
+  nonce        String
+  returnTo     String?
+  expiresAt    DateTime
+  createdAt    DateTime @default(now())
+
+  @@index([userId])
+  @@index([expiresAt])
 }

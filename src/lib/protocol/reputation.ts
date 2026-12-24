@@ -1,5 +1,15 @@
+import {
+  computeUserBadges,
+  microUsdcToUsdc,
+  toEarnedEmojiBadges,
+  type EarnedEmojiBadge,
+  type UserBadgesResponse,
+} from "@/lib/badges";
+import { hasActiveGitcoinVerification } from "@/lib/poh/gitcoin-passport";
+import { hasActiveHumanityVerification } from "@/lib/poh/humanity-protocol";
 import { prisma } from "@/lib/prisma";
 import { isAllowedCategoryTag } from "./category";
+import { HUMANITY_TIER_VERIFIED_HUMAN } from "./humanity";
 
 function sanitizeCategoryReputation(raw: unknown): Record<string, number> {
   const out: Record<string, number> = {};
@@ -47,7 +57,7 @@ export async function bumpReputationOnComment(
 /** Minimum humanity tier for any Privy-authenticated user. */
 export const HUMANITY_TIER_PRIVY_AUTH = 1;
 
-export { HUMANITY_TIER_WORLD_ID } from "./humanity";
+export { HUMANITY_TIER_VERIFIED_HUMAN, HUMANITY_TIER_WORLD_ID } from "./humanity";
 
 export async function ensureHumanityTierForAuthedUser(userId: string): Promise<void> {
   await prisma.user.updateMany({
@@ -58,10 +68,21 @@ export async function ensureHumanityTierForAuthedUser(userId: string): Promise<v
 
 export type ReputationPassport = {
   wallet: string;
+  username: string | null;
   protocolReputationScore: number;
+  reputationUsdc: number;
   humanityTier: number;
   agentReputationScore: number;
   verifiedHuman: boolean;
+  humanityVerified: boolean;
+  humanityVerifiedAt: string | null;
+  gitcoinVerified: boolean;
+  gitcoinScore: number | null;
+  gitcoinVerifiedAt: string | null;
+  og69Verified: boolean;
+  streakDays: number;
+  badges: EarnedEmojiBadge[];
+  badgeCatalog: UserBadgesResponse | null;
   categoryReputation: Record<string, number>;
   commentCount: number;
   appsUsed: string[];
@@ -74,13 +95,29 @@ export type ReputationPassport = {
 
 export async function getReputationPassport(wallet: string): Promise<ReputationPassport | null> {
   const user = await prisma.user.findFirst({
-    where: { walletAddress: wallet },
+    where: {
+      OR: [
+        { walletAddress: wallet },
+        { ethWalletAddress: { equals: wallet, mode: "insensitive" } },
+      ],
+    },
     select: {
+      id: true,
+      username: true,
+      reputationMicroUsdc: true,
       protocolReputationScore: true,
       agentReputationScore: true,
       humanityTier: true,
       categoryReputation: true,
       onChainProfilePda: true,
+      humanityVerified: true,
+      humanityVerifiedAt: true,
+      humanityExpiresAt: true,
+      gitcoinVerified: true,
+      gitcoinScore: true,
+      gitcoinVerifiedAt: true,
+      gitcoinExpiresAt: true,
+      og69Verified: true,
     },
   });
 
@@ -95,7 +132,7 @@ export async function getReputationPassport(wallet: string): Promise<ReputationP
   const appsUsed = [...new Set(comments.map((c) => c.appId))];
   const categoryReputation = sanitizeCategoryReputation(user?.categoryReputation);
 
-  const [tips, helpfulNotes, reportsUpheld] = await Promise.all([
+  const [tips, helpfulNotes, reportsUpheld, badgeCatalog] = await Promise.all([
     prisma.protocolCommentTip.findMany({
       where: { toWallet: wallet },
       select: { amountLamports: true },
@@ -116,6 +153,7 @@ export async function getReputationPassport(wallet: string): Promise<ReputationP
           },
         })
       : Promise.resolve(0),
+    user ? computeUserBadges(user.id, { includePrivy: true }) : Promise.resolve(null),
   ]);
 
   let totalSol = BigInt(0);
@@ -123,14 +161,41 @@ export async function getReputationPassport(wallet: string): Promise<ReputationP
     if (t.amountLamports) totalSol += t.amountLamports;
   }
 
-  const humanityTier = user?.humanityTier ?? 0;
+  const humanityVerified = hasActiveHumanityVerification(user);
+  const gitcoinVerified = hasActiveGitcoinVerification(user);
+  const rawTier = user?.humanityTier ?? 0;
+  const humanityTier =
+    humanityVerified || gitcoinVerified
+      ? Math.max(rawTier, HUMANITY_TIER_VERIFIED_HUMAN)
+      : rawTier;
+  const verifiedHuman =
+    humanityVerified ||
+    gitcoinVerified ||
+    humanityTier >= HUMANITY_TIER_VERIFIED_HUMAN;
+  const badges = badgeCatalog ? toEarnedEmojiBadges(badgeCatalog.badges) : [];
 
   return {
     wallet,
+    username: user?.username ?? null,
     protocolReputationScore: user?.protocolReputationScore ?? 0,
+    reputationUsdc: microUsdcToUsdc(user?.reputationMicroUsdc),
     agentReputationScore: user?.agentReputationScore ?? 0,
     humanityTier,
-    verifiedHuman: humanityTier >= 1,
+    verifiedHuman,
+    humanityVerified,
+    humanityVerifiedAt: user?.humanityVerifiedAt
+      ? user.humanityVerifiedAt.toISOString()
+      : null,
+    gitcoinVerified,
+    gitcoinScore:
+      typeof user?.gitcoinScore === "number" ? user.gitcoinScore : null,
+    gitcoinVerifiedAt: user?.gitcoinVerifiedAt
+      ? user.gitcoinVerifiedAt.toISOString()
+      : null,
+    og69Verified: Boolean(user?.og69Verified),
+    streakDays: badgeCatalog?.streakDays ?? 0,
+    badges,
+    badgeCatalog,
     categoryReputation,
     commentCount: comments.length,
     appsUsed,

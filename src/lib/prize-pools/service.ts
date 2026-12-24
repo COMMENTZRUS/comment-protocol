@@ -12,6 +12,7 @@ import {
   getAssociatedTokenAddressSync,
 } from "@solana/spl-token";
 import { prisma } from "@/lib/prisma";
+import { filterPrizePoolEligibleUserIds } from "@/lib/poh/human-verification";
 import { anchorDailyTallyReceipt } from "@/lib/protocol/committer";
 import {
   buildPoolTallyWitness,
@@ -758,12 +759,27 @@ export async function distributePoolForEpoch(
 
   const dayWindow =
     getDailyWindowForEpochDate(epochDate) ?? getCompletedDailyWindow();
-  const ranked = await getTopCommentersForPool(
+  const candidateLimit = Math.min(100, Math.max(pool.topN * 3, pool.topN + 20));
+  const candidates = await getTopCommentersForPool(
     pool.topicType as PrizePoolTopicType,
     pool.topicKey,
-    pool.topN,
+    candidateLimit,
     { since: dayWindow.since, until: dayWindow.until }
   );
+  // Enforce the 100-comment Proof of Humanity payout gate:
+  // users with < 100 total comments OR active Humanity Protocol / Gitcoin Passport stay eligible.
+  const eligibleUserIds = await filterPrizePoolEligibleUserIds(
+    candidates.map((c) => c.userId)
+  );
+  const perSlotBps = Math.round(10_000 / Math.max(1, pool.topN));
+  const ranked = candidates
+    .filter((c) => eligibleUserIds.has(c.userId))
+    .slice(0, pool.topN)
+    .map((c, idx) => ({
+      ...c,
+      rank: idx + 1,
+      shareBps: perSlotBps,
+    }));
   // Each Top-30 commenter receives 1/30th of 1% daily; if < 30 commenters, unused slots stay in reserve
   const allocations = computeTopNPoolSplit(ranked, fullDailyBudget, pool.topN);
   const actualDailyDistribution = allocations.reduce(

@@ -1,13 +1,17 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import Link from "next/link";
 import type { ThreadContext } from "@/lib/comment-navigation";
 import { threadBaseUrl } from "@/lib/comment-navigation";
 import { useAppAuth } from "@/components/app-auth-context";
 import { PrivyConfigPlaceholder } from "@/components/privy-config-placeholder";
 import { getPrivyStatus, PRIVY_SERVER_SECRET_MISSING } from "@/lib/privy-status-client";
+import {
+  HUMANITY_STATUS_UPDATED_EVENT,
+  type HumanityStatusPayload,
+} from "@/components/humanity-verify-widget";
 
 export function CommentForm({
   context,
@@ -28,6 +32,49 @@ export function CommentForm({
   const [body, setBody] = useState("");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [humanityStatus, setHumanityStatus] =
+    useState<HumanityStatusPayload | null>(null);
+  const [pohBannerDismissed, setPohBannerDismissed] = useState(false);
+
+  useEffect(() => {
+    if (!ready || !authenticated) {
+      return;
+    }
+
+    const controller = new AbortController();
+    void (async () => {
+      try {
+        const token = await getAccessToken();
+        if (!token || controller.signal.aborted) return;
+        const res = await fetch("/api/v1/humanity/status", {
+          method: "GET",
+          headers: { Authorization: `Bearer ${token}` },
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (!res.ok || controller.signal.aborted) return;
+        const data = (await res.json()) as HumanityStatusPayload;
+        if (!controller.signal.aborted) {
+          setHumanityStatus(data);
+        }
+      } catch {
+        /* ignore transient fetch failure in comment form */
+      }
+    })();
+
+    const onUpdate = (ev: Event) => {
+      const next = (ev as CustomEvent<HumanityStatusPayload>).detail;
+      if (next && typeof next.verified === "boolean") {
+        setHumanityStatus(next);
+      }
+    };
+    window.addEventListener(HUMANITY_STATUS_UPDATED_EVENT, onUpdate);
+
+    return () => {
+      controller.abort();
+      window.removeEventListener(HUMANITY_STATUS_UPDATED_EVENT, onUpdate);
+    };
+  }, [ready, authenticated, getAccessToken]);
 
   const base = threadBaseUrl(
     context,
@@ -151,6 +198,17 @@ export function CommentForm({
         return;
       }
       setBody("");
+      setHumanityStatus((prev) => {
+        if (!prev) return prev;
+        const nextCount = prev.commentCount + 1;
+        const threshold = prev.threshold || 100;
+        return {
+          ...prev,
+          commentCount: nextCount,
+          remainingFreeComments: Math.max(0, threshold - nextCount),
+          required: prev.required || (!prev.verified && nextCount >= threshold),
+        };
+      });
       router.push(base);
       router.refresh();
     } finally {
@@ -248,8 +306,90 @@ export function CommentForm({
     );
   }
 
+  const activeHumanityStatus = authenticated ? humanityStatus : null;
+  const pohThreshold = activeHumanityStatus?.threshold || 100;
+  const pohRequiresVerification = Boolean(
+    activeHumanityStatus &&
+      !activeHumanityStatus.verified &&
+      (activeHumanityStatus.required ||
+        activeHumanityStatus.requiresVerification ||
+        activeHumanityStatus.commentCount >= pohThreshold)
+  );
+  const pohApproachingLimit = Boolean(
+    activeHumanityStatus &&
+      !activeHumanityStatus.verified &&
+      activeHumanityStatus.commentCount >= Math.max(0, pohThreshold - 15)
+  );
+  const showPohBanner =
+    !pohBannerDismissed && (pohRequiresVerification || pohApproachingLimit);
+
+  const pohBannerCls =
+    visualStyle === "hn"
+      ? isDarkHn
+        ? "flex items-start justify-between gap-2 rounded border border-amber-500/50 bg-amber-950/60 px-2.5 py-2 text-[11px] text-amber-100"
+        : "flex items-start justify-between gap-2 rounded border border-amber-400 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-950"
+      : "flex items-start justify-between gap-2 rounded border border-amber-400/40 bg-amber-950/50 px-3 py-2 text-xs text-amber-100";
+
   return (
     <form onSubmit={onSubmit} className={shell}>
+      {showPohBanner && activeHumanityStatus ? (
+        <div className={pohBannerCls} role="status">
+          <div className="leading-snug">
+            <strong className="font-bold">
+              {pohRequiresVerification
+                ? "🖐️ Proof of Humanity needed for Prize Pool payouts: "
+                : `🖐️ ${activeHumanityStatus.commentCount}/${pohThreshold} comments — `}
+            </strong>
+            {pohRequiresVerification ? (
+              <span>
+                You&apos;ve posted {activeHumanityStatus.commentCount} comments (past{" "}
+                {pohThreshold}). Keep commenting, and verify with Humanity
+                Protocol or Gitcoin Passport to stay eligible for daily USDC
+                Prize Pools.{" "}
+              </span>
+            ) : (
+              <span>
+                {activeHumanityStatus.remainingFreeComments} left before Proof of
+                Humanity is required for daily USDC Prize Pool payouts.{" "}
+              </span>
+            )}
+            {embedMode ? (
+              <a
+                href="https://www.commentprotocol.com/humanity"
+                target="_blank"
+                rel="noopener noreferrer"
+                className={
+                  isDarkHn || visualStyle !== "hn"
+                    ? "font-bold text-amber-300 underline hover:text-amber-200"
+                    : "font-bold text-blue-700 underline hover:text-blue-900"
+                }
+              >
+                Verify now ↗
+              </a>
+            ) : (
+              <Link
+                href="/humanity"
+                className={
+                  isDarkHn || visualStyle !== "hn"
+                    ? "font-bold text-amber-300 underline hover:text-amber-200"
+                    : "font-bold text-blue-700 underline hover:text-blue-900"
+                }
+              >
+                Verify now →
+              </Link>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={() => setPohBannerDismissed(true)}
+            aria-label="Dismiss Proof of Humanity reminder"
+            title="Dismiss"
+            className="shrink-0 cursor-pointer px-1 text-xs font-bold opacity-70 hover:opacity-100"
+          >
+            ✕
+          </button>
+        </div>
+      ) : null}
       {parentId ? (
         <div
           className={

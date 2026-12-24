@@ -9,6 +9,10 @@ import { commentVotesUrl, threadBaseUrl, threadReplyUrl } from "@/lib/comment-na
 import { formatShortRelative } from "@/lib/relative-time";
 import { CommentTipButton } from "@/components/comment-tip-button";
 import {
+  CommenterBadgesInline,
+  type CommentAuthorBadgeFields,
+} from "@/components/commenter-badges-inline";
+import {
   getOrCreateWebDelegatedSession,
   signWebVotePayload,
 } from "@/lib/web-session-key";
@@ -285,6 +289,7 @@ function CommentBranch({
     node.parentId != null ? `${base}#c-${node.parentId}` : null;
   const clickablePageUrl = isSafeHttpUrl(node.pageUrl) ? node.pageUrl : null;
   const isDarkHn = visualStyle === "hn" && embedTheme === "dark";
+  const badgeNode = node as CommentNode & CommentAuthorBadgeFields;
 
   if (visualStyle === "hn") {
     return (
@@ -308,6 +313,16 @@ function CommentBranch({
                 visualStyle="hn"
                 embedMode={embedMode}
                 isDarkHn={isDarkHn}
+              />
+              <CommenterBadgesInline
+                username={node.authorUsername}
+                badges={badgeNode.authorBadges}
+                streakDays={badgeNode.authorStreakDays}
+                og69Verified={badgeNode.authorOg69Verified}
+                humanityVerified={badgeNode.authorHumanityVerified}
+                gitcoinVerified={badgeNode.authorGitcoinVerified}
+                variant={isDarkHn ? "dark" : "light"}
+                embedMode={embedMode}
               />
               <span
                 suppressHydrationWarning
@@ -448,6 +463,16 @@ function CommentBranch({
     <li id={`c-${node.id}`} className="min-w-0 max-w-full border-l-2 border-white/15 pl-3 text-sm sm:pl-4">
       <div className="flex flex-wrap items-baseline gap-2 text-white/90">
         <CommentAuthorLink node={node} visualStyle="galaxy" embedMode={embedMode} />
+        <CommenterBadgesInline
+          username={node.authorUsername}
+          badges={badgeNode.authorBadges}
+          streakDays={badgeNode.authorStreakDays}
+          og69Verified={badgeNode.authorOg69Verified}
+          humanityVerified={badgeNode.authorHumanityVerified}
+          gitcoinVerified={badgeNode.authorGitcoinVerified}
+          variant="dark"
+          embedMode={embedMode}
+        />
         <span suppressHydrationWarning className="text-white/40">
           {time ? `· ${time}` : ""}
         </span>

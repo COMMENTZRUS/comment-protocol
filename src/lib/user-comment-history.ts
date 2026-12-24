@@ -8,6 +8,13 @@ import type {
   Podcast,
   StarObject,
 } from "@prisma/client";
+import {
+  computeUserBadges,
+  microUsdcToUsdc,
+  toEarnedEmojiBadges,
+  type EarnedEmojiBadge,
+  type UserBadgesResponse,
+} from "@/lib/badges";
 import { prisma } from "@/lib/prisma";
 import { isValidUsername, normalizeUsername } from "@/lib/username";
 
@@ -107,6 +114,14 @@ export type UserPublicProfile = {
   about: string | null;
   karma: number;
   reputationMicroUsdc: string;
+  reputationUsdc: number;
+  humanityVerified: boolean;
+  gitcoinVerified: boolean;
+  gitcoinScore: number | null;
+  og69Verified: boolean;
+  streakDays: number;
+  earnedBadges: EarnedEmojiBadge[];
+  badgeCatalog: UserBadgesResponse;
   createdAt: string;
   comments: UserCommentHistoryItem[];
 };
@@ -134,20 +149,23 @@ export async function getUserPublicProfile(
   });
   if (!user || !user.username) return null;
 
-  const rows = await prisma.comment.findMany({
-    where: { userId: user.id },
-    include: {
-      domain: true,
-      meme: true,
-      podcast: true,
-      mapPlace: true,
-      starObject: true,
-      kalshiMarket: true,
-      chainTransaction: true,
-    },
-    orderBy: { createdAt: "desc" },
-    take: 500,
-  });
+  const [rows, badgeCatalog] = await Promise.all([
+    prisma.comment.findMany({
+      where: { userId: user.id },
+      include: {
+        domain: true,
+        meme: true,
+        podcast: true,
+        mapPlace: true,
+        starObject: true,
+        kalshiMarket: true,
+        chainTransaction: true,
+      },
+      orderBy: { createdAt: "desc" },
+      take: 500,
+    }),
+    computeUserBadges(user.id, { includePrivy: true }),
+  ]);
 
   const comments: UserCommentHistoryItem[] = [];
   for (const row of rows) {
@@ -170,6 +188,14 @@ export async function getUserPublicProfile(
     about: user.about ?? null,
     karma: user.karma,
     reputationMicroUsdc: user.reputationMicroUsdc.toString(),
+    reputationUsdc: microUsdcToUsdc(user.reputationMicroUsdc),
+    humanityVerified: badgeCatalog.humanityVerified,
+    gitcoinVerified: badgeCatalog.gitcoinVerified,
+    gitcoinScore: badgeCatalog.gitcoinScore,
+    og69Verified: badgeCatalog.og69Verified,
+    streakDays: badgeCatalog.streakDays,
+    earnedBadges: toEarnedEmojiBadges(badgeCatalog.badges),
+    badgeCatalog,
     createdAt: user.createdAt.toISOString(),
     comments,
   };

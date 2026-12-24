@@ -2,9 +2,11 @@ import { NextRequest, NextResponse } from "next/server";
 import type { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { getAuthedDbUser } from "@/lib/auth-user";
+import { computeAuthorBadgeSummariesBatch } from "@/lib/badges";
 import {
   buildCommentTree,
   buildUnifiedDomainCommentTree,
+  enrichCommentTreeWithBadges,
 } from "@/lib/comments";
 import {
   apexHostCandidates,
@@ -184,9 +186,21 @@ export async function fetchScopedComments(
     take: opts?.take ?? 500,
   });
 
+  const tree = buildCommentTree(rows);
+  if (rows.length > 0) {
+    const summaryMap = await computeAuthorBadgeSummariesBatch(
+      rows.map((r) => ({
+        userId: r.userId,
+        walletAddress: r.user?.walletAddress ?? null,
+        username: r.user?.username ?? null,
+      })),
+    );
+    enrichCommentTreeWithBadges(tree, summaryMap);
+  }
+
   return {
     rows,
-    tree: buildCommentTree(rows),
+    tree,
   };
 }
 
@@ -319,6 +333,25 @@ export async function loadDomainThreadData(
   });
 
   const tree = buildUnifiedDomainCommentTree(rows, protocolComments);
+  if (rows.length > 0 || protocolComments.length > 0) {
+    const walletByCommentId = new Map<string, string>();
+    for (const pc of protocolComments) {
+      if (pc.authorWallet) walletByCommentId.set(pc.id, pc.authorWallet);
+    }
+    const summaryMap = await computeAuthorBadgeSummariesBatch([
+      ...rows.map((r) => ({
+        userId: r.userId,
+        walletAddress: r.user?.walletAddress ?? null,
+        username: r.user?.username ?? null,
+      })),
+      ...protocolComments.map((pc) => ({
+        userId: pc.userId,
+        walletAddress: pc.authorWallet,
+        username: pc.user?.username ?? null,
+      })),
+    ]);
+    enrichCommentTreeWithBadges(tree, summaryMap, walletByCommentId);
+  }
 
   const parentId =
     replyId &&

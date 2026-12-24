@@ -1,5 +1,7 @@
 import type { Comment } from "@prisma/client";
+import type { CommenterBadgeSummary, EarnedEmojiBadge } from "@/lib/badges";
 import { hnFrontpageRank } from "@/lib/hn-rank";
+import { HUMANITY_TIER_VERIFIED_HUMAN } from "@/lib/protocol/humanity";
 
 const MAX_REPLY_DEPTH = 20;
 
@@ -21,6 +23,12 @@ export type CommentNode = {
   cidHash?: string | null;
   humanityTier?: number;
   authorReputation?: number;
+  authorBadges?: EarnedEmojiBadge[];
+  authorStreakDays?: number;
+  authorHumanityVerified?: boolean;
+  authorGitcoinVerified?: boolean;
+  authorOg69Verified?: boolean;
+  authorReputationUsdc?: number;
   commitmentStatus?: string;
   verifiedOnChain?: boolean;
   onChainBatchId?: string | null;
@@ -197,5 +205,58 @@ export function buildUnifiedDomainCommentTree(
     }
   }
   sortChildrenIterative(roots, now);
+  return roots;
+}
+
+/**
+ * Iteratively attaches batched commenter badge summaries (`authorBadges`,
+ * `authorStreakDays`, `authorHumanityVerified`, `authorGitcoinVerified`,
+ * `authorOg69Verified`, `authorReputationUsdc`) to every node in a comment tree.
+ */
+export function enrichCommentTreeWithBadges(
+  roots: CommentNode[],
+  summaryMap: Map<string, CommenterBadgeSummary>,
+  walletByCommentId?: Map<string, string>,
+): CommentNode[] {
+  if (roots.length === 0) return roots;
+  const visited = new Set<string>();
+  const stack: CommentNode[] = [...roots];
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (visited.has(node.id)) continue;
+    visited.add(node.id);
+
+    const wallet = walletByCommentId?.get(node.id);
+    const summary =
+      (node.authorUserId ? summaryMap.get(node.authorUserId) : undefined) ??
+      (wallet ? summaryMap.get(wallet) ?? summaryMap.get(wallet.toLowerCase()) : undefined) ??
+      (node.authorUsername ? summaryMap.get(node.authorUsername.toLowerCase()) : undefined);
+
+    if (summary) {
+      node.authorBadges = summary.badges;
+      node.authorStreakDays = summary.streakDays;
+      node.authorHumanityVerified = summary.humanityVerified;
+      node.authorGitcoinVerified = summary.gitcoinVerified;
+      node.authorOg69Verified = summary.og69Verified;
+      node.authorReputationUsdc = summary.reputationUsdc;
+      if (summary.humanityVerified || summary.gitcoinVerified) {
+        node.humanityTier = Math.max(
+          node.humanityTier ?? 0,
+          HUMANITY_TIER_VERIFIED_HUMAN,
+        );
+      }
+    } else {
+      node.authorBadges = node.authorBadges ?? [];
+      node.authorStreakDays = node.authorStreakDays ?? 0;
+      node.authorHumanityVerified = node.authorHumanityVerified ?? false;
+      node.authorGitcoinVerified = node.authorGitcoinVerified ?? false;
+      node.authorOg69Verified = node.authorOg69Verified ?? false;
+      node.authorReputationUsdc = node.authorReputationUsdc ?? 0;
+    }
+
+    for (const child of node.children) {
+      if (!visited.has(child.id)) stack.push(child);
+    }
+  }
   return roots;
 }
