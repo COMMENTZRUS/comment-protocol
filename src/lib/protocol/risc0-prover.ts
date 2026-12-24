@@ -4,6 +4,7 @@ import { prisma } from "@/lib/prisma";
 import { apexHostCandidates, stripWww, targetUrlMatchesHost } from "@/lib/hostname";
 import { computeTopicHash, type PrizePoolTopicType } from "@/lib/prize-pools/config";
 import { uploadJsonToArweave } from "@/lib/protocol/arweave";
+import { categoryTagFromTargetId, resolveTopNewsBoardInfo } from "@/lib/protocol/category";
 import { pinJsonObject } from "@/lib/protocol/ipfs";
 
 export type Risc0SignedCommentWitness = {
@@ -181,8 +182,20 @@ export async function buildPoolTallyWitness(params: {
   until: Date;
 }): Promise<Risc0TallyWitness | null> {
   const { epochDate, topicType, topicKey, since, until } = params;
-  if (topicType !== "domain" && topicType !== "topic") {
+  if (topicType !== "domain" && topicType !== "topic" && topicType !== "board") {
     return null;
+  }
+
+  let boardInfo: ReturnType<typeof resolveTopNewsBoardInfo> = null;
+  if (topicType === "board") {
+    const lowerKey = topicKey.trim().toLowerCase();
+    if (!lowerKey.startsWith("topnews:")) {
+      return null;
+    }
+    boardInfo = resolveTopNewsBoardInfo(lowerKey.slice("topnews:".length));
+    if (!boardInfo) {
+      return null;
+    }
   }
 
   const normDomain = stripWww(topicKey);
@@ -197,6 +210,7 @@ export async function buildPoolTallyWitness(params: {
     targetId: true,
     targetHash: true,
     parentId: true,
+    categoryTag: true,
     body: true,
     createdAt: true,
     signedCreatedAt: true,
@@ -215,21 +229,30 @@ export async function buildPoolTallyWitness(params: {
   } as const;
 
   const whereClause =
-    topicType === "topic"
+    topicType === "board" && boardInfo
       ? {
-          createdAt: { gte: since, lt: until },
-          OR: [{ targetHash: topicKey }, { targetId: topicKey }],
-        }
-      : {
+          appId: "topnews",
           createdAt: { gte: since, lt: until },
           OR: [
-            { targetType: "domain", targetId: { in: domainCandidates } },
-            ...domainCandidates.map((host) => ({
-              targetType: "url",
-              targetId: { contains: `://${host}`, mode: "insensitive" as const },
-            })),
+            { categoryTag: { equals: boardInfo.categoryTag, mode: "insensitive" as const } },
+            { targetId: { contains: `${boardInfo.pathPrefix}/`, mode: "insensitive" as const } },
           ],
-        };
+        }
+      : topicType === "topic"
+        ? {
+            createdAt: { gte: since, lt: until },
+            OR: [{ targetHash: topicKey }, { targetId: topicKey }],
+          }
+        : {
+            createdAt: { gte: since, lt: until },
+            OR: [
+              { targetType: "domain", targetId: { in: domainCandidates } },
+              ...domainCandidates.map((host) => ({
+                targetType: "url",
+                targetId: { contains: `://${host}`, mode: "insensitive" as const },
+              })),
+            ],
+          };
 
   const PAGE_SIZE = 500;
   const MAX_SCANNED = 5000;
@@ -254,6 +277,12 @@ export async function buildPoolTallyWitness(params: {
     for (const c of rawBatch) {
       if (topicType === "domain" && c.targetType === "url") {
         if (!targetUrlMatchesHost(c.targetId, normDomain)) continue;
+      }
+      if (topicType === "board" && boardInfo) {
+        const expected = boardInfo.categoryTag.toLowerCase();
+        const tagMatch = c.categoryTag?.toLowerCase() === expected;
+        const urlMatch = categoryTagFromTargetId(c.targetId)?.toLowerCase() === expected;
+        if (!tagMatch && !urlMatch) continue;
       }
       matchingComments.push(c);
     }

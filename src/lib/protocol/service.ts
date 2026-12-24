@@ -1068,6 +1068,8 @@ export async function getRecentComments(input: {
 
     parentId: null,
 
+    client: { not: "topnews-headline" },
+
     ...(input.category ? { categoryTag: input.category } : {}),
 
   };
