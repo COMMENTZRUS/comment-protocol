@@ -8,18 +8,21 @@ import {
 import { hasActiveGitcoinVerification } from "@/lib/poh/gitcoin-passport";
 import { hasActiveHumanityVerification } from "@/lib/poh/humanity-protocol";
 import { prisma } from "@/lib/prisma";
-import { isAllowedCategoryTag } from "./category";
+import { canonicalizeCategoryTag, isAllowedCategoryTag } from "./category";
 import { HUMANITY_TIER_VERIFIED_HUMAN } from "./humanity";
 
 function sanitizeCategoryReputation(raw: unknown): Record<string, number> {
-  const out: Record<string, number> = {};
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  const out: Record<string, number> = Object.create(null);
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
   for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
-    if (isAllowedCategoryTag(key) && typeof value === "number" && Number.isFinite(value)) {
-      out[key] = value;
+    if (typeof value !== "number" || !Number.isFinite(value)) continue;
+    // Preserve & migrate legacy keys (e.g. "Degen" -> "degen", "DePIN" -> "Podcasts")
+    const canonical = isAllowedCategoryTag(key) ? key : canonicalizeCategoryTag(key);
+    if (canonical) {
+      out[canonical] = (out[canonical] ?? 0) + value;
     }
   }
-  return out;
+  return { ...out };
 }
 
 /** Bump global protocol reputation after a signed comment is indexed. */

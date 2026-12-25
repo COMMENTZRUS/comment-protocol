@@ -2,10 +2,23 @@ import crypto from "node:crypto";
 import net from "node:net";
 import { prisma } from "@/lib/prisma";
 import { apexHostCandidates, stripWww, targetUrlMatchesHost } from "@/lib/hostname";
-import { computeTopicHash, type PrizePoolTopicType } from "@/lib/prize-pools/config";
+import {
+  computeTopicHash,
+  normalizeTopicKey,
+  type PrizePoolTopicType,
+} from "@/lib/prize-pools/config";
 import { uploadJsonToArweave } from "@/lib/protocol/arweave";
+import {
+  parseStrictRfc3339Utc,
+  verifySignedDelete,
+  verifySignedVote,
+  type CanonicalDeleteV1,
+  type CanonicalVoteV1,
+} from "@/lib/protocol/canonical-action";
 import { categoryTagFromTargetId, resolveTopNewsBoardInfo } from "@/lib/protocol/category";
 import { pinJsonObject } from "@/lib/protocol/ipfs";
+import { verifyCommentSignature } from "@/lib/protocol/signature";
+import { sha256Hex } from "@/lib/protocol/target";
 
 export type Risc0SignedCommentWitness = {
   comment_id: string;
@@ -51,10 +64,18 @@ export type Risc0SignedDeleteWitness = {
 
 export type Risc0TallyWitness = {
   epoch_date: string;
+  pool_topic_type: "domain" | "topic" | "board";
+  pool_topic_key: string;
   pool_topic_hash: number[];
   evm_bindings: Array<{
     solana_wallet: string;
     evm_address: number[];
+    signature: string;
+  }>;
+  session_delegations: Array<{
+    owner_wallet: string;
+    session_pubkey: string;
+    expires_at: string;
     signature: string;
   }>;
   comments: Risc0SignedCommentWitness[];
@@ -186,19 +207,24 @@ export async function buildPoolTallyWitness(params: {
     return null;
   }
 
+  let normalizedScopeKey = normalizeTopicKey(topicType, topicKey);
+  if (!normalizedScopeKey) return null;
+
   let boardInfo: ReturnType<typeof resolveTopNewsBoardInfo> = null;
   if (topicType === "board") {
-    const lowerKey = topicKey.trim().toLowerCase();
-    if (!lowerKey.startsWith("topnews:")) {
+    if (!normalizedScopeKey.startsWith("topnews:")) {
       return null;
     }
-    boardInfo = resolveTopNewsBoardInfo(lowerKey.slice("topnews:".length));
+    boardInfo = resolveTopNewsBoardInfo(normalizedScopeKey.slice("topnews:".length));
     if (!boardInfo) {
       return null;
     }
+    normalizedScopeKey = `topnews:${boardInfo.slug}`;
+  } else if (topicType === "domain") {
+    normalizedScopeKey = stripWww(normalizedScopeKey);
   }
 
-  const normDomain = stripWww(topicKey);
+  const normDomain = stripWww(normalizedScopeKey);
   const domainCandidates = apexHostCandidates(normDomain);
 
   const witnessSelect = {
@@ -212,6 +238,7 @@ export async function buildPoolTallyWitness(params: {
     parentId: true,
     categoryTag: true,
     body: true,
+    bodyFormat: true,
     createdAt: true,
     signedCreatedAt: true,
     nonce: true,
@@ -228,34 +255,64 @@ export async function buildPoolTallyWitness(params: {
     },
   } as const;
 
+  // Exclude admin-hidden spam while retaining author-deleted comments with signed delete tombstones
+  // so the ZK guest can still verify tombstones deterministically (M-5).
+  const visibilityWhere = {
+    OR: [{ hidden: false }, { deletePayloadJson: { not: null } }],
+  };
+
+  const boardPathFilters = boardInfo
+    ? [
+        { targetId: { contains: `${boardInfo.pathPrefix}/`, mode: "insensitive" as const } },
+        ...(boardInfo.legacyPathPrefixes ?? []).map((p) => ({
+          targetId: { contains: `${p}/`, mode: "insensitive" as const },
+        })),
+      ]
+    : [];
+
   const whereClause =
     topicType === "board" && boardInfo
       ? {
-          appId: "topnews",
-          createdAt: { gte: since, lt: until },
-          OR: [
-            { categoryTag: { equals: boardInfo.categoryTag, mode: "insensitive" as const } },
-            { targetId: { contains: `${boardInfo.pathPrefix}/`, mode: "insensitive" as const } },
+          AND: [
+            visibilityWhere,
+            {
+              appId: "topnews",
+              createdAt: { gte: since, lt: until },
+              OR: [
+                { categoryTag: { equals: boardInfo.categoryTag, mode: "insensitive" as const } },
+                ...boardPathFilters,
+              ],
+            },
           ],
         }
       : topicType === "topic"
         ? {
-            createdAt: { gte: since, lt: until },
-            OR: [{ targetHash: topicKey }, { targetId: topicKey }],
+            AND: [
+              visibilityWhere,
+              {
+                createdAt: { gte: since, lt: until },
+                OR: [{ targetHash: normalizedScopeKey }, { targetId: normalizedScopeKey }],
+              },
+            ],
           }
         : {
-            createdAt: { gte: since, lt: until },
-            OR: [
-              { targetType: "domain", targetId: { in: domainCandidates } },
-              ...domainCandidates.map((host) => ({
-                targetType: "url",
-                targetId: { contains: `://${host}`, mode: "insensitive" as const },
-              })),
+            AND: [
+              visibilityWhere,
+              {
+                createdAt: { gte: since, lt: until },
+                OR: [
+                  { targetType: "domain", targetId: { in: domainCandidates } },
+                  ...domainCandidates.map((host) => ({
+                    targetType: "url",
+                    targetId: { contains: `://${host}`, mode: "insensitive" as const },
+                  })),
+                ],
+              },
             ],
           };
 
   const PAGE_SIZE = 500;
-  const MAX_SCANNED = 5000;
+  const MAX_SCANNED = 10_000;
   type WitnessCommentRow = Awaited<
     ReturnType<typeof prisma.protocolComment.findMany<{ select: typeof witnessSelect }>>
   >[number];
@@ -279,15 +336,22 @@ export async function buildPoolTallyWitness(params: {
         if (!targetUrlMatchesHost(c.targetId, normDomain)) continue;
       }
       if (topicType === "board" && boardInfo) {
-        const expected = boardInfo.categoryTag.toLowerCase();
-        const tagMatch = c.categoryTag?.toLowerCase() === expected;
-        const urlMatch = categoryTagFromTargetId(c.targetId)?.toLowerCase() === expected;
-        if (!tagMatch && !urlMatch) continue;
+        if (c.targetType !== "url") continue;
+        const urlCategory = categoryTagFromTargetId(c.targetId);
+        if (!urlCategory || urlCategory.toLowerCase() !== boardInfo.categoryTag.toLowerCase()) {
+          continue;
+        }
       }
       matchingComments.push(c);
     }
     if (rawBatch.length < PAGE_SIZE) break;
     cursorId = rawBatch[rawBatch.length - 1].id;
+  }
+
+  if (scanned >= MAX_SCANNED) {
+    console.warn(
+      `[risc0-prover] Witness scan hit MAX_SCANNED=${MAX_SCANNED} for ${topicType}:${normalizedScopeKey} (${epochDate}); epoch may be truncated.`,
+    );
   }
 
   if (matchingComments.length === 0) {
@@ -318,6 +382,9 @@ export async function buildPoolTallyWitness(params: {
     target_hash?: string;
   };
 
+  const sinceMs = since.getTime();
+  const untilMs = until.getTime();
+
   for (const c of matchingComments) {
     let parsedCanonical: ParsedCanonicalBlob | null = null;
     const rawBlob = blobByCid.get(c.cid);
@@ -329,25 +396,67 @@ export async function buildPoolTallyWitness(params: {
       }
     }
 
-    comments.push({
+    const signedCreatedAt =
+      parsedCanonical?.created_at || c.signedCreatedAt || c.createdAt.toISOString();
+    const parsedCommentTs = parseStrictRfc3339Utc(signedCreatedAt);
+    if (
+      !parsedCommentTs ||
+      parsedCommentTs.epochMs < sinceMs ||
+      parsedCommentTs.epochMs >= untilMs
+    ) {
+      continue;
+    }
+
+    const witnessTarget = {
+      type: parsedCanonical?.target?.type || c.targetType,
+      id: parsedCanonical?.target?.id || c.targetId,
+    };
+    const witnessTargetHash = parsedCanonical?.target_hash || c.targetHash;
+    // Defensively skip legacy rows whose target_hash, cid_hash, or Ed25519 signature would fail guest verify_strict
+    if (
+      sha256Hex(`${witnessTarget.type}:${witnessTarget.id}`) !== witnessTargetHash ||
+      sha256Hex(c.cid) !== c.cidHash
+    ) {
+      continue;
+    }
+
+    const witnessComment: Risc0SignedCommentWitness = {
       comment_id: c.id,
       cid: c.cid,
       cid_hash: c.cidHash,
       protocol: parsedCanonical?.protocol || "comment-protocol",
       schema: parsedCanonical?.schema || "comment.v1",
       author: c.authorWallet,
-      target: {
-        type: parsedCanonical?.target?.type || c.targetType,
-        id: parsedCanonical?.target?.id || c.targetId,
-      },
-      target_hash: parsedCanonical?.target_hash || c.targetHash,
+      target: witnessTarget,
+      target_hash: witnessTargetHash,
       parent: parsedCanonical?.parent !== undefined ? parsedCanonical.parent : c.parentId,
       body: c.body,
-      created_at: parsedCanonical?.created_at || c.signedCreatedAt || c.createdAt.toISOString(),
+      created_at: signedCreatedAt,
       nonce: c.nonce,
       client: c.client,
       signature: c.signature,
-    });
+    };
+
+    if (
+      !verifyCommentSignature({
+        protocol: "comment-protocol",
+        schema: "comment.v1",
+        author: witnessComment.author,
+        target: witnessComment.target as { type: "url"; id: string },
+        target_hash: witnessComment.target_hash,
+        parent: witnessComment.parent,
+        body: witnessComment.body,
+        body_format: (c.bodyFormat as "plain_text" | "markdown" | "limited_markdown") || "plain_text",
+        created_at: witnessComment.created_at,
+        nonce: witnessComment.nonce,
+        client: witnessComment.client,
+        signature: witnessComment.signature,
+      })
+    ) {
+      continue;
+    }
+
+    comments.push(witnessComment);
 
     for (const v of c.votes) {
       if (!v.signedPayloadJson) continue;
@@ -357,21 +466,27 @@ export async function buildPoolTallyWitness(params: {
           parsed.voter &&
           parsed.comment_id &&
           parsed.comment_cid_hash &&
-          typeof parsed.value === "number" &&
+          (parsed.value === 1 || parsed.value === -1 || parsed.value === 0) &&
+          typeof parsed.created_at === "string" &&
           parsed.signature
         ) {
-          votes.push({
+          const parsedVoteTs = parseStrictRfc3339Utc(parsed.created_at);
+          if (!parsedVoteTs || parsedVoteTs.epochMs >= untilMs) continue;
+          const voteWitness: Risc0SignedVoteWitness = {
             protocol: parsed.protocol || "comment-protocol",
             schema: parsed.schema || "vote.v1",
             voter: parsed.voter,
             comment_id: parsed.comment_id,
             comment_cid_hash: parsed.comment_cid_hash,
             value: parsed.value,
-            created_at: parsed.created_at || c.createdAt.toISOString(),
+            created_at: parsed.created_at,
             nonce: parsed.nonce || "",
             client: parsed.client || "web",
             signature: parsed.signature,
-          });
+          };
+          if (verifySignedVote(voteWitness as CanonicalVoteV1)) {
+            votes.push(voteWitness);
+          }
         }
       } catch {
         /* skip malformed legacy vote payload */
@@ -385,19 +500,25 @@ export async function buildPoolTallyWitness(params: {
           parsed.author &&
           parsed.comment_id &&
           parsed.comment_cid_hash &&
+          typeof parsed.created_at === "string" &&
           parsed.signature
         ) {
-          deletes.push({
+          const parsedDelTs = parseStrictRfc3339Utc(parsed.created_at);
+          if (!parsedDelTs || parsedDelTs.epochMs >= untilMs) continue;
+          const deleteWitness: Risc0SignedDeleteWitness = {
             protocol: parsed.protocol || "comment-protocol",
             schema: parsed.schema || "delete.v1",
             author: parsed.author,
             comment_id: parsed.comment_id,
             comment_cid_hash: parsed.comment_cid_hash,
-            created_at: parsed.created_at || c.createdAt.toISOString(),
+            created_at: parsed.created_at,
             nonce: parsed.nonce || "",
             client: parsed.client || "web",
             signature: parsed.signature,
-          });
+          };
+          if (verifySignedDelete(deleteWitness as CanonicalDeleteV1)) {
+            deletes.push(deleteWitness);
+          }
         }
       } catch {
         /* skip malformed delete payload */
@@ -405,11 +526,18 @@ export async function buildPoolTallyWitness(params: {
     }
   }
 
-  const topicHashBuf = computeTopicHash(topicType, topicKey);
+  if (comments.length === 0) {
+    return null;
+  }
+
+  const topicHashBuf = computeTopicHash(topicType, normalizedScopeKey);
   return {
     epoch_date: epochDate,
+    pool_topic_type: topicType,
+    pool_topic_key: normalizedScopeKey,
     pool_topic_hash: Array.from(topicHashBuf),
     evm_bindings: [],
+    session_delegations: [],
     comments,
     votes,
     deletes,

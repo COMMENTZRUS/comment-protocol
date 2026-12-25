@@ -5,6 +5,7 @@ import {
   targetUrlMatchesHost,
 } from "@/lib/hostname";
 import { normalizePageUrl } from "@/lib/page-url";
+import { categoryTagFromTargetId, isTopNewsHost } from "@/lib/protocol/category";
 import { normalizeUrlTarget } from "@/lib/protocol/target";
 import {
   getCurrentDailyWindow,
@@ -116,17 +117,11 @@ export async function getTopCommentersForPool(
         const wallets = Array.from(
           new Set(rawEntries.map((e) => e.walletAddress?.trim()).filter((v): v is string => Boolean(v)))
         );
-        const usernames = Array.from(
-          new Set(rawEntries.map((e) => e.username?.trim()).filter((v): v is string => Boolean(v)))
-        );
 
         const orFilters: Array<Record<string, unknown>> = [];
         if (userIds.length > 0) orFilters.push({ id: { in: userIds } });
         if (privyDids.length > 0) orFilters.push({ privyDid: { in: privyDids } });
         if (wallets.length > 0) orFilters.push({ walletAddress: { in: wallets } });
-        for (const uname of usernames) {
-          orFilters.push({ username: { equals: uname, mode: "insensitive" } });
-        }
 
         const matchedUsers =
           orFilters.length > 0
@@ -150,40 +145,41 @@ export async function getTopCommentersForPool(
             .filter((u) => Boolean(u.walletAddress))
             .map((u) => [u.walletAddress as string, u])
         );
-        const byUsername = new Map(
-          matchedUsers
-            .filter((u) => Boolean(u.username))
-            .map((u) => [(u.username as string).toLowerCase(), u])
-        );
 
         for (const entry of rawEntries) {
           const score = Number(entry.score);
           if (!Number.isFinite(score) || score <= 0) continue;
 
+          // Resolve payouts strictly by verified identity (userId, privyDid, or walletAddress);
+          // never fall back to mutable cross-app username matching (M-2).
           const resolvedUser =
             (entry.userId ? byId.get(entry.userId.trim()) : undefined) ??
             (entry.privyDid ? byPrivy.get(entry.privyDid.trim()) : undefined) ??
-            (entry.walletAddress ? byWallet.get(entry.walletAddress.trim()) : undefined) ??
-            (entry.username ? byUsername.get(entry.username.trim().toLowerCase()) : undefined);
+            (entry.walletAddress ? byWallet.get(entry.walletAddress.trim()) : undefined);
 
           if (!resolvedUser) continue;
 
+          const clampedScore = Math.min(1_000_000_000, Math.round(score));
+          if (clampedScore <= 0) continue;
           const prev = scoresByUser.get(resolvedUser.id);
           const commentCount = Math.max(0, Math.floor(Number(entry.commentCount) || 0));
           const postCount = Math.max(0, Math.floor(Number(entry.postCount) || 0));
+          // Deduplicate repeated snapshot rows for the same user instead of summing duplicates (M-2).
           if (prev) {
-            prev.score += score;
-            prev.commentCount += commentCount;
-            prev.postCount = (prev.postCount ?? 0) + postCount;
+            if (clampedScore > prev.score) {
+              prev.score = clampedScore;
+              prev.commentCount = commentCount;
+              prev.postCount = postCount;
+            }
           } else {
             scoresByUser.set(resolvedUser.id, {
               userId: resolvedUser.id,
               username: entry.username?.trim() || resolvedUser.username,
-              walletAddress: resolvedUser.walletAddress ?? entry.walletAddress?.trim() ?? null,
-              ethWalletAddress: resolvedUser.ethWalletAddress ?? entry.ethWalletAddress?.trim() ?? null,
+              walletAddress: resolvedUser.walletAddress ?? null,
+              ethWalletAddress: resolvedUser.ethWalletAddress ?? null,
               preferredPayoutChain:
                 resolvedUser.preferredPayoutChain === "ethereum" ? "ethereum" : "solana",
-              score,
+              score: clampedScore,
               postCount,
               commentCount,
               og69Verified: Boolean(entry.og69Verified),
@@ -372,6 +368,15 @@ export async function getTopCommentersForPool(
         topicType === "domain" &&
         pc.targetType === "url" &&
         !targetUrlMatchesHost(pc.targetId, normDomain)
+      ) {
+        continue;
+      }
+      // Prevent TopNews board comments/headlines from double-counting inside `domain:topnews.network` (M-3)
+      if (
+        topicType === "domain" &&
+        isTopNewsHost(normDomain) &&
+        pc.targetType === "url" &&
+        categoryTagFromTargetId(pc.targetId) !== null
       ) {
         continue;
       }

@@ -1,7 +1,8 @@
 import { randomBytes } from "node:crypto";
+import { canonicalJson as sdkCanonicalJson } from "@commentzrus/protocol-sdk";
 import type { BodyFormat, CanonicalCommentV1, CommentTarget } from "./constants";
 import { COMMENT_SCHEMA, PROTOCOL_NAME, SIGNATURE_DOMAIN } from "./constants";
-import { sha256Hex, targetHash } from "./target";
+import { normalizeTargetId, sha256Hex, targetHash } from "./target";
 
 export function generateNonce(): string {
   return randomBytes(16).toString("base64url");
@@ -16,6 +17,7 @@ export type BuildCommentInput = {
   nonce?: string;
   client: string;
   created_at?: string;
+  title?: string | null;
   language?: string;
   app_context?: Record<string, unknown>;
 };
@@ -24,14 +26,15 @@ export function buildUnsignedComment(input: BuildCommentInput): Omit<CanonicalCo
   const body = input.body.trim();
   const created_at = input.created_at ?? new Date().toISOString();
   const nonce = input.nonce ?? generateNonce();
-  const target_hash = targetHash(input.target.type, input.target.id);
+  const normalizedTargetId = normalizeTargetId(input.target.type, input.target.id);
+  const target_hash = targetHash(input.target.type, normalizedTargetId);
   return {
     protocol: PROTOCOL_NAME,
     schema: COMMENT_SCHEMA,
     author: input.author,
     target: {
       type: input.target.type,
-      id: input.target.type === "url" ? input.target.id : input.target.id.trim(),
+      id: normalizedTargetId,
     },
     target_hash,
     parent: input.parent ?? null,
@@ -40,15 +43,17 @@ export function buildUnsignedComment(input: BuildCommentInput): Omit<CanonicalCo
     created_at,
     nonce,
     client: input.client,
+    ...(input.title !== undefined ? { title: input.title } : {}),
     ...(input.language ? { language: input.language } : {}),
     ...(input.app_context ? { app_context: input.app_context } : {}),
   };
 }
 
-const SINGLE_LINE_CONTROL_RE = /[\r\n\0]/;
+export const UNSAFE_SINGLE_LINE_RE =
+  /[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]/;
 
 function assertSingleLineSignedField(name: string, value: string): void {
-  if (SINGLE_LINE_CONTROL_RE.test(value)) {
+  if (UNSAFE_SINGLE_LINE_RE.test(value)) {
     throw new Error(`Invalid control character in signed field: ${name}`);
   }
 }
@@ -86,30 +91,8 @@ export function attachSignature(
   return { ...comment, signature };
 }
 
-function sortKeysDeep(value: unknown): unknown {
-  if (value !== null && typeof value === "object") {
-    const maybeToJson = (value as { toJSON?: unknown }).toJSON;
-    if (typeof maybeToJson === "function") {
-      return sortKeysDeep((maybeToJson as () => unknown).call(value));
-    }
-    if (Array.isArray(value)) {
-      return value.map(sortKeysDeep);
-    }
-    const record = value as Record<string, unknown>;
-    const sorted: Record<string, unknown> = {};
-    for (const key of Object.keys(record).sort()) {
-      const entry = record[key];
-      if (entry !== undefined) {
-        sorted[key] = sortKeysDeep(entry);
-      }
-    }
-    return sorted;
-  }
-  return value;
-}
-
 export function canonicalJson(comment: CanonicalCommentV1): string {
-  return JSON.stringify(sortKeysDeep(comment));
+  return sdkCanonicalJson(comment);
 }
 
 const CONTENT_ADDRESSED_COMMENT_ID_RE = /^[a-f0-9]{64}$/;

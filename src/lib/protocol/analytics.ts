@@ -1,4 +1,5 @@
 import { prisma } from "@/lib/prisma";
+import { EXCLUDE_HEADLINE_MIRROR_WHERE } from "@/lib/protocol/category";
 import { getTopCommenters } from "@/lib/protocol/top-commenters";
 
 export type AppAnalytics = {
@@ -19,6 +20,7 @@ export async function getAppAnalytics(appId: string, periodDays = 30): Promise<A
   const baseWhere = {
     appId,
     hidden: false,
+    ...EXCLUDE_HEADLINE_MIRROR_WHERE,
     createdAt: { gte: since },
   };
 

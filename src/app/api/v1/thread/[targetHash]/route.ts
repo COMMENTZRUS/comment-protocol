@@ -14,7 +14,7 @@ function collectCommentIds(nodes: ProtocolCommentTreeNode[], out: string[] = [])
   return out;
 }
 
-const VALID_SORT = new Set(["newest", "reputation", "verified_human_first", "controversial"]);
+const VALID_SORT = new Set(["newest", "oldest", "reputation", "verified_human_first", "controversial"]);
 const VALID_FILTER = new Set(["all", "verified_human", "high_reputation", "staked_claims"]);
 
 export async function OPTIONS(req: NextRequest) {

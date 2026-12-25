@@ -98,6 +98,12 @@ const SAFE_INGEST_ERRORS = new Set([
   "Unsupported comment schema",
   "Invalid author wallet",
   "Invalid URL target",
+  "Target ID must be normalized",
+  "Invalid TopNews target URL",
+  "Private board comments are not permitted on public protocol",
+  "Authentication required for TopNews headline root",
+  "Headline root cannot be a reply",
+  "Invalid headline attestation",
   "Comment timestamp outside allowed window",
   "parentId mismatch with signed comment",
   "target_hash mismatch",
@@ -212,11 +218,15 @@ export async function POST(req: NextRequest) {
       userId: authed?.user.id ?? null,
       verifiedExtPubkey: authed?.verifiedExtPubkey ?? null,
       parentProtocolId,
+      headlineAttestation: req.headers.get("x-topnews-headline-attestation"),
     });
-    // Sync browser extension URL/domain comments into any matching domain's prize pool
-    await syncExtensionCommentToDomainPool(signed.target.type, signed.target.id).catch(
-      () => {}
-    );
+    // Sync browser extension URL/domain comments into any matching domain's prize pool.
+    // Skip TopNews board comments/headlines so they don't double-count into `domain:topnews.network`.
+    if (appId !== "topnews") {
+      await syncExtensionCommentToDomainPool(signed.target.type, signed.target.id).catch(
+        () => {}
+      );
+    }
     // Non-blocking fail-open FTDP L1 dual-write via Next.js after() (gated on Consent Bit 4)
     const rawHeaderConsent = req.headers.get("x-ftdp-consent-flags")?.trim();
     const bodyConsent =

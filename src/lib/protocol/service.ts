@@ -1,3 +1,5 @@
+import crypto from "node:crypto";
+import { stableStringifyAppContext } from "@commentzrus/protocol-sdk";
 import { prisma } from "@/lib/prisma";
 import { verifyPrivyUserOwnsSolanaWallet } from "@/lib/privy";
 import {
@@ -15,17 +17,27 @@ import {
   attachSignature,
   computeContentAddressedCommentId,
   isContentAddressedCommentId,
+  UNSAFE_SINGLE_LINE_RE,
 } from "./canonical-comment";
 import {
   canonicalActionJson,
+  compareRfc3339Utc,
   isTimestampWithinWindow,
+  parseStrictRfc3339Utc,
   verifySignedDelete,
   verifySignedVote,
   type CanonicalDeleteV1,
   type CanonicalVoteV1,
 } from "./canonical-action";
 
-import { categoryTagFromTargetId } from "./category";
+import {
+  canonicalizeCategoryTag,
+  categoryTagFromTargetId,
+  EXCLUDE_HEADLINE_MIRROR_WHERE,
+  isTopNewsHeadlineTarget,
+  parseTopNewsTargetUrl,
+  PRIVATE_TOPNEWS_BOARDS,
+} from "./category";
 
 import { bumpReputationOnComment } from "./reputation";
 import { maybeBumpWalletAgedTier } from "./wallet-aged-tier";
@@ -49,7 +61,7 @@ import { pinCommentObject, verifyCidHash } from "./ipfs";
 
 import { isValidSolanaPubkey, verifyCommentSignature } from "./signature";
 
-import { targetHash } from "./target";
+import { normalizeTargetId, targetHash } from "./target";
 
 
 
@@ -386,6 +398,22 @@ export class WalletOwnershipError extends Error {
 
 const DEFAULT_CLOCK_SKEW_MS = 10 * 60 * 1000;
 
+function verifyOptionalHeadlineAttestation(
+  attestation: string | null | undefined,
+  targetId: string,
+  authorWallet: string,
+): boolean {
+  const secret = process.env.TOPNEWS_HEADLINE_ATTESTATION_SECRET?.trim();
+  if (!secret) return true;
+  if (!attestation || !/^[a-f0-9]{64}$/i.test(attestation.trim())) return false;
+  const expected = crypto
+    .createHmac("sha256", secret)
+    .update(`topnews-headline-v1:${targetId}:${authorWallet}`, "utf8")
+    .digest();
+  const actual = Buffer.from(attestation.trim(), "hex");
+  return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
+}
+
 export async function ingestSignedComment(
 
   signed: CanonicalCommentV1,
@@ -395,6 +423,7 @@ export async function ingestSignedComment(
     userId?: string | null;
     verifiedExtPubkey?: string | null;
     parentProtocolId?: string | null;
+    headlineAttestation?: string | null;
     maxClockSkewMs?: number;
     source?: "api" | "solana_force_include";
     forceIncludeTxSig?: string | null;
@@ -419,6 +448,12 @@ export async function ingestSignedComment(
     throw new Error("Invalid URL target");
   }
 
+  // Enforce normalized target.id so DB targetId matches Rust guest `sha256("{type}:{id}")` verbatim.
+  const normalizedTarget = normalizeTargetId(signed.target.type, signed.target.id);
+  if (signed.target.id !== normalizedTarget) {
+    throw new Error("Target ID must be normalized");
+  }
+
   if (signed.body.length === 0 || signed.body.length > MAX_BODY_LENGTH) {
 
     throw new Error(`Body must be 1–${MAX_BODY_LENGTH} characters`);
@@ -426,8 +461,8 @@ export async function ingestSignedComment(
   }
 
   const maxSkewMs = opts.maxClockSkewMs ?? DEFAULT_CLOCK_SKEW_MS;
-  const createdMs = Date.parse(signed.created_at);
-  if (!Number.isFinite(createdMs) || Math.abs(Date.now() - createdMs) > maxSkewMs) {
+  const parsedCreated = parseStrictRfc3339Utc(signed.created_at);
+  if (!parsedCreated || Math.abs(Date.now() - parsedCreated.epochMs) > maxSkewMs) {
     throw new Error("Comment timestamp outside allowed window");
   }
 
@@ -449,6 +484,53 @@ export async function ingestSignedComment(
 
     throw new Error("Invalid signature");
 
+  }
+
+  // Enforce TopNews app target structure, private-board block (C-1), and headline anti-spoofing (C-2).
+  const isHeadlineMirror = isTopNewsHeadlineTarget(signed.target.id, signed.client);
+  if (opts.appId === "topnews" || isHeadlineMirror) {
+    if (signed.target.type !== "url") {
+      throw new Error("Invalid TopNews target URL");
+    }
+    const parsedTopNews = parseTopNewsTargetUrl(signed.target.id);
+    if (!parsedTopNews) {
+      throw new Error("Invalid TopNews target URL");
+    }
+    if (PRIVATE_TOPNEWS_BOARDS.has(parsedTopNews.boardSlug)) {
+      throw new Error("Private board comments are not permitted on public protocol");
+    }
+    if (isHeadlineMirror) {
+      if (opts.appId !== "topnews" || parsedTopNews.kind !== "headline") {
+        throw new Error("Invalid TopNews target URL");
+      }
+      if (signed.client.trim().toLowerCase() !== "topnews-headline") {
+        throw new Error("Invalid TopNews target URL");
+      }
+      if (signedParent !== null) {
+        throw new Error("Headline root cannot be a reply");
+      }
+      if (!opts.userId && opts.source !== "solana_force_include") {
+        throw new Error("Authentication required for TopNews headline root");
+      }
+      if (
+        opts.source !== "solana_force_include" &&
+        !verifyOptionalHeadlineAttestation(opts.headlineAttestation, signed.target.id, signed.author)
+      ) {
+        throw new Error("Invalid headline attestation");
+      }
+      const existingHeadlineRoot = await prisma.protocolComment.findFirst({
+        where: {
+          appId: "topnews",
+          targetHash: expectedTargetHash,
+          hidden: false,
+          authorDeletedAt: null,
+        },
+        select: { id: true },
+      });
+      if (existingHeadlineRoot) {
+        throw new DuplicateCommentError("Headline root comment already exists");
+      }
+    }
   }
 
   const contentAddressedId = computeContentAddressedCommentId(signed);
@@ -749,14 +831,14 @@ export async function getCommentById(commentId: string): Promise<ProtocolComment
 
 
 export type SignedVoteContext = {
-  signedVote: CanonicalVoteV1;
+  signedVote?: CanonicalVoteV1;
   verifiedExtPubkey?: string | null;
 };
 
 export async function voteProtocolComment(
   commentId: string,
   userId: string,
-  voteType: "up" | "down",
+  voteType: "up" | "down" | "retract",
   signedCtx?: SignedVoteContext,
 ): Promise<{ signed: boolean; changed: boolean }> {
   const requireSigned = process.env.REQUIRE_SIGNED_VOTES === "true";
@@ -764,192 +846,254 @@ export async function voteProtocolComment(
     throw new Error("Signed vote payload required");
   }
 
+  // Pre-fetch comment + voter so we can check Privy-linked wallets outside the DB transaction if needed
+  const preComment = await prisma.protocolComment.findUnique({
+    where: { id: commentId },
+    select: {
+      id: true,
+      hidden: true,
+      authorDeletedAt: true,
+      userId: true,
+      authorWallet: true,
+      cidHash: true,
+    },
+  });
+  if (!preComment || preComment.hidden || preComment.authorDeletedAt) {
+    throw new Error("Comment not found");
+  }
+
+  const preVoter = await prisma.user.findUnique({
+    where: { id: userId },
+    select: { id: true, walletAddress: true, privyDid: true },
+  });
+
+  const directSelfVote =
+    preComment.userId === userId ||
+    (preVoter?.walletAddress && preVoter.walletAddress === preComment.authorWallet) ||
+    (signedCtx?.verifiedExtPubkey && signedCtx.verifiedExtPubkey === preComment.authorWallet);
+
+  if (directSelfVote) {
+    throw new Error("Cannot vote on your own comment");
+  }
+
+  if (
+    preComment.userId === null &&
+    preVoter?.privyDid &&
+    (await verifyPrivyUserOwnsSolanaWallet(preVoter.privyDid, preComment.authorWallet))
+  ) {
+    throw new Error("Cannot vote on your own comment");
+  }
+
   let signed = false;
 
-  const changed = await prisma.$transaction(async (tx) => {
-    const comment = await tx.protocolComment.findUnique({
-      where: { id: commentId },
-      select: {
-        id: true,
-        hidden: true,
-        authorDeletedAt: true,
-        userId: true,
-        authorWallet: true,
-        cidHash: true,
-      },
-    });
+  let changed: boolean;
+  try {
+    changed = await prisma.$transaction(async (tx) => {
+      const comment = await tx.protocolComment.findUnique({
+        where: { id: commentId },
+        select: {
+          id: true,
+          hidden: true,
+          authorDeletedAt: true,
+          userId: true,
+          authorWallet: true,
+          cidHash: true,
+        },
+      });
 
-    if (!comment || comment.hidden || comment.authorDeletedAt) {
-      throw new Error("Comment not found");
-    }
+      if (!comment || comment.hidden || comment.authorDeletedAt) {
+        throw new Error("Comment not found");
+      }
 
-    const voter = await tx.user.findUnique({
-      where: { id: userId },
-      select: { id: true, walletAddress: true },
-    });
+      const voter = await tx.user.findUnique({
+        where: { id: userId },
+        select: { id: true, walletAddress: true },
+      });
 
-    if (
-      comment.userId === userId ||
-      (voter?.walletAddress && voter.walletAddress === comment.authorWallet)
-    ) {
-      throw new Error("Cannot vote on your own comment");
-    }
-
-    const value = voteType === "up" ? 1 : -1;
-    let signedFields: {
-      voterWallet: string | null;
-      signedPayloadJson: string | null;
-      signedCreatedAt: string | null;
-      signature: string | null;
-      nonce: string | null;
-      commitmentStatus: string;
-      actionBatchId: null;
-      leafIndex: null;
-      leafHash: null;
-    } = {
-      voterWallet: null,
-      signedPayloadJson: null,
-      signedCreatedAt: null,
-      signature: null,
-      nonce: null,
-      commitmentStatus: "legacy",
-      actionBatchId: null,
-      leafIndex: null,
-      leafHash: null,
-    };
-
-    if (signedCtx?.signedVote) {
-      const sv = signedCtx.signedVote;
-      if (sv.comment_id !== commentId) {
-        throw new Error("Signed vote comment_id mismatch");
-      }
-      if (sv.comment_cid_hash !== comment.cidHash) {
-        throw new Error("Signed vote comment_cid_hash mismatch");
-      }
-      if (sv.value !== value) {
-        throw new Error("Signed vote value mismatch");
-      }
-      if (!isTimestampWithinWindow(sv.created_at)) {
-        throw new Error("Vote timestamp outside allowed window");
-      }
-      if (!verifySignedVote(sv)) {
-        throw new Error("Invalid vote signature");
-      }
-      const allowedKeys = new Set<string>();
-      if (voter?.walletAddress) allowedKeys.add(voter.walletAddress);
-      if (signedCtx.verifiedExtPubkey) allowedKeys.add(signedCtx.verifiedExtPubkey);
-      if (allowedKeys.size === 0 || !allowedKeys.has(sv.voter)) {
-        throw new Error("Signed vote voter key not linked to authenticated session");
-      }
-      if (sv.voter === comment.authorWallet) {
+      if (
+        comment.userId === userId ||
+        (voter?.walletAddress && voter.walletAddress === comment.authorWallet) ||
+        (signedCtx?.verifiedExtPubkey && signedCtx.verifiedExtPubkey === comment.authorWallet)
+      ) {
         throw new Error("Cannot vote on your own comment");
       }
-      const replayHit = await tx.protocolCommentVote.findFirst({
-        where: {
-          OR: [
-            { signature: sv.signature },
-            { voterWallet: sv.voter, nonce: sv.nonce },
-          ],
-        },
-        select: { id: true },
-      });
-      if (replayHit) {
-        throw new Error("Vote signature or nonce already used");
-      }
-      signed = true;
-      signedFields = {
-        voterWallet: sv.voter,
-        signedPayloadJson: canonicalActionJson(sv),
-        signedCreatedAt: sv.created_at,
-        signature: sv.signature,
-        nonce: sv.nonce,
-        commitmentStatus: "pending",
+
+      const value = voteType === "up" ? 1 : voteType === "down" ? -1 : 0;
+      let signedFields: {
+        voterWallet: string | null;
+        signedPayloadJson: string | null;
+        signedCreatedAt: string | null;
+        signature: string | null;
+        nonce: string | null;
+        commitmentStatus: string;
+        actionBatchId: null;
+        leafIndex: null;
+        leafHash: null;
+      } = {
+        voterWallet: null,
+        signedPayloadJson: null,
+        signedCreatedAt: null,
+        signature: null,
+        nonce: null,
+        commitmentStatus: "legacy",
         actionBatchId: null,
         leafIndex: null,
         leafHash: null,
       };
-    }
 
-    const existing = await tx.protocolCommentVote.findUnique({
-      where: { userId_commentId: { userId, commentId } },
-    });
-
-    if (existing) {
-      if (signed && signedCtx?.signedVote) {
+      if (signedCtx?.signedVote) {
         const sv = signedCtx.signedVote;
-        let prevCreatedAt = existing.signedCreatedAt;
-        if (!prevCreatedAt && existing.signedPayloadJson) {
-          try {
-            const parsedPrev = JSON.parse(existing.signedPayloadJson) as {
-              created_at?: unknown;
-            };
-            if (typeof parsedPrev.created_at === "string") {
-              prevCreatedAt = parsedPrev.created_at;
-            }
-          } catch {
-            /* ignore malformed legacy payload */
-          }
+        if (sv.comment_id !== commentId) {
+          throw new Error("Signed vote comment_id mismatch");
         }
-        if (prevCreatedAt) {
-          const nextTs = Date.parse(sv.created_at);
-          const prevTs = Date.parse(prevCreatedAt);
-          if (Number.isFinite(nextTs) && Number.isFinite(prevTs)) {
-            const prevNonce = existing.nonce ?? "";
-            if (nextTs < prevTs || (nextTs === prevTs && sv.nonce <= prevNonce)) {
-              throw new Error("Stale vote timestamp or nonce");
-            }
-          }
+        if (sv.comment_cid_hash !== comment.cidHash) {
+          throw new Error("Signed vote comment_cid_hash mismatch");
         }
+        if (sv.value !== value) {
+          throw new Error("Signed vote value mismatch");
+        }
+        if (!isTimestampWithinWindow(sv.created_at)) {
+          throw new Error("Vote timestamp outside allowed window");
+        }
+        if (!verifySignedVote(sv)) {
+          throw new Error("Invalid vote signature");
+        }
+        const allowedKeys = new Set<string>();
+        if (voter?.walletAddress) allowedKeys.add(voter.walletAddress);
+        if (signedCtx.verifiedExtPubkey) allowedKeys.add(signedCtx.verifiedExtPubkey);
+        if (allowedKeys.size === 0 || !allowedKeys.has(sv.voter)) {
+          throw new Error("Signed vote voter key not linked to authenticated session");
+        }
+        if (sv.voter === comment.authorWallet) {
+          throw new Error("Cannot vote on your own comment");
+        }
+        const replayHit = await tx.protocolCommentVote.findFirst({
+          where: {
+            OR: [
+              { signature: sv.signature },
+              { voterWallet: sv.voter, nonce: sv.nonce },
+            ],
+          },
+          select: { id: true },
+        });
+        if (replayHit) {
+          throw new Error("Vote signature or nonce already used");
+        }
+        signed = true;
+        signedFields = {
+          voterWallet: sv.voter,
+          signedPayloadJson: canonicalActionJson(sv),
+          signedCreatedAt: sv.created_at,
+          signature: sv.signature,
+          nonce: sv.nonce,
+          commitmentStatus: "pending",
+          actionBatchId: null,
+          leafIndex: null,
+          leafHash: null,
+        };
       }
 
-      const prevVal = existing.voteType === "retract" ? 0 : existing.value;
-      if (prevVal === value) {
-        // Allow upgrading a previously unsigned ("legacy") vote to a cryptographically signed vote
-        if (signed && existing.commitmentStatus === "legacy") {
-          await tx.protocolCommentVote.update({
-            where: { id: existing.id },
-            data: { voteType, value, source: "api", forceIncludeTxSig: null, ...signedFields },
-          });
-        }
-        return false;
-      }
-
-      const scoreDelta = value - prevVal;
-      const upDelta = (value === 1 ? 1 : 0) - (prevVal === 1 ? 1 : 0);
-      const downDelta = (value === -1 ? 1 : 0) - (prevVal === -1 ? 1 : 0);
-
-      const updated = await tx.protocolCommentVote.updateMany({
-        where: { id: existing.id, value: existing.value, voteType: existing.voteType },
-        data: { voteType, value, source: "api", forceIncludeTxSig: null, ...signedFields },
+      const existing = await tx.protocolCommentVote.findUnique({
+        where: { userId_commentId: { userId, commentId } },
       });
 
-      if (updated.count === 1 && (scoreDelta !== 0 || upDelta !== 0 || downDelta !== 0)) {
+      if (existing) {
+        // Never allow an unsigned request to downgrade or erase an existing signed vote proof!
+        if (!signed && (existing.commitmentStatus !== "legacy" || Boolean(existing.signature))) {
+          throw new Error("Signed vote required to modify signed vote");
+        }
+
+        if (signed && signedCtx?.signedVote) {
+          const sv = signedCtx.signedVote;
+          let prevCreatedAt = existing.signedCreatedAt;
+          if (!prevCreatedAt && existing.signedPayloadJson) {
+            try {
+              const parsedPrev = JSON.parse(existing.signedPayloadJson) as {
+                created_at?: unknown;
+              };
+              if (typeof parsedPrev.created_at === "string") {
+                prevCreatedAt = parsedPrev.created_at;
+              }
+            } catch {
+              /* ignore malformed legacy payload */
+            }
+          }
+          if (prevCreatedAt) {
+            const cmp = compareRfc3339Utc(sv.created_at, prevCreatedAt);
+            const prevNonce = existing.nonce ?? "";
+            if (cmp !== null) {
+              if (cmp < 0 || (cmp === 0 && sv.nonce <= prevNonce)) {
+                throw new Error("Stale vote timestamp or nonce");
+              }
+            } else {
+              const nextTs = Date.parse(sv.created_at);
+              const prevTs = Date.parse(prevCreatedAt);
+              if (Number.isFinite(nextTs) && Number.isFinite(prevTs)) {
+                if (nextTs < prevTs || (nextTs === prevTs && sv.nonce <= prevNonce)) {
+                  throw new Error("Stale vote timestamp or nonce");
+                }
+              }
+            }
+          }
+        }
+
+        const prevVal = existing.voteType === "retract" ? 0 : existing.value;
+        if (prevVal === value) {
+          // Allow upgrading a previously unsigned ("legacy") vote to a cryptographically signed vote
+          if (signed && existing.commitmentStatus === "legacy") {
+            await tx.protocolCommentVote.updateMany({
+              where: { id: existing.id, commitmentStatus: "legacy" },
+              data: { voteType, value, source: "api", forceIncludeTxSig: null, ...signedFields },
+            });
+          }
+          return false;
+        }
+
+        const scoreDelta = value - prevVal;
+        const upDelta = (value === 1 ? 1 : 0) - (prevVal === 1 ? 1 : 0);
+        const downDelta = (value === -1 ? 1 : 0) - (prevVal === -1 ? 1 : 0);
+
+        const updated = await tx.protocolCommentVote.updateMany({
+          where: { id: existing.id, value: existing.value, voteType: existing.voteType },
+          data: { voteType, value, source: "api", forceIncludeTxSig: null, ...signedFields },
+        });
+
+        if (updated.count === 1 && (scoreDelta !== 0 || upDelta !== 0 || downDelta !== 0)) {
+          await tx.protocolComment.update({
+            where: { id: commentId },
+            data: {
+              upvotes: { increment: upDelta },
+              downvotes: { increment: downDelta },
+              score: { increment: scoreDelta },
+            },
+          });
+        }
+        return updated.count === 1;
+      }
+
+      // First vote on this comment: if retracting when no prior vote exists, record signed retract cleanly with 0 delta
+      await tx.protocolCommentVote.create({
+        data: { userId, commentId, voteType, value, ...signedFields },
+      });
+
+      if (value !== 0) {
         await tx.protocolComment.update({
           where: { id: commentId },
           data: {
-            upvotes: { increment: upDelta },
-            downvotes: { increment: downDelta },
-            score: { increment: scoreDelta },
+            upvotes: { increment: value === 1 ? 1 : 0 },
+            downvotes: { increment: value === -1 ? 1 : 0 },
+            score: { increment: value },
           },
         });
       }
-      return updated.count === 1;
+      return value !== 0;
+    });
+  } catch (err) {
+    if ((err as { code?: string })?.code === "P2002") {
+      throw new Error("Vote signature or nonce already used");
     }
-
-    await tx.protocolCommentVote.create({
-      data: { userId, commentId, voteType, value, ...signedFields },
-    });
-
-    await tx.protocolComment.update({
-      where: { id: commentId },
-      data: {
-        upvotes: { increment: voteType === "up" ? 1 : 0 },
-        downvotes: { increment: voteType === "down" ? 1 : 0 },
-        score: { increment: voteType === "up" ? 1 : -1 },
-      },
-    });
-    return true;
-  });
+    throw err;
+  }
 
   return { signed, changed };
 }
@@ -1089,19 +1233,13 @@ export async function hideProtocolComment(
 
 
 export async function getRecentComments(input: {
-
   appId: string;
-
   category?: string | null;
-
   page?: number;
-
   limit?: number;
-
   sort?: "newest" | "reputation";
-
+  includeReplies?: boolean;
 }) {
-
   const rawPage =
     typeof input.page === "number" && Number.isFinite(input.page)
       ? Math.floor(input.page)
@@ -1116,44 +1254,31 @@ export async function getRecentComments(input: {
   const offset = (page - 1) * limit;
 
   const sort = input.sort ?? "newest";
+  const canonicalCategory = input.category
+    ? (canonicalizeCategoryTag(input.category) ?? input.category.trim())
+    : null;
 
   const where = {
-
     appId: input.appId,
-
     hidden: false,
-
-    parentId: null,
-
-    client: { not: "topnews-headline" },
-
-    ...(input.category ? { categoryTag: input.category } : {}),
-
+    ...(input.includeReplies ? {} : { parentId: null }),
+    ...EXCLUDE_HEADLINE_MIRROR_WHERE,
+    ...(canonicalCategory
+      ? { categoryTag: { equals: canonicalCategory, mode: "insensitive" as const } }
+      : {}),
   };
-
-
 
   const fetchLimit = sort === "reputation" ? Math.min(limit * 4, 200) : limit;
 
   const rows = await prisma.protocolComment.findMany({
-
     where,
-
     orderBy: { createdAt: "desc" },
-
     skip: sort === "newest" ? offset : 0,
-
     take: sort === "newest" ? limit : fetchLimit,
-
     include: {
-
       user: { select: { humanityTier: true, protocolReputationScore: true } },
-
     },
-
   });
-
-
 
   const rowIds = rows.map((r) => r.id);
   const [authorMap, replyRows, badgeMap] = await Promise.all([
@@ -1195,12 +1320,14 @@ export async function getRecentComments(input: {
     return {
       _id: row.id,
       author,
+      authorWallet: row.authorWallet,
+      parentId: row.parentId,
       comment: row.body,
       createdAt: row.createdAt.toISOString(),
       points: row.score,
       replies: repliesByParent.get(row.id) ?? [],
       item: extractItemId(row.targetId),
-      category: row.categoryTag ?? "Crypto",
+      category: row.categoryTag ?? null,
       commitmentStatus: row.commitmentStatus,
       verifiedOnChain: row.commitmentStatus === "committed",
       humanityTier,
@@ -1216,37 +1343,26 @@ export async function getRecentComments(input: {
     };
   });
 
-
-
   if (sort === "reputation") {
-
     mapped.sort(
-
       (a, b) =>
-
         (b.authorReputation ?? 0) - (a.authorReputation ?? 0) ||
-
         b.points - a.points ||
-
         new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
-
     );
-
     return mapped.slice(offset, offset + limit);
-
   }
 
-
-
   return mapped;
-
 }
 
 export function safeThreadUrl(targetId: string): string {
   const trimmed = targetId.trim();
   if (!trimmed || /[\x00-\x1f\x7f\\]/.test(trimmed)) return "";
+  const rewriteHeadlinePath = (pathname: string): string =>
+    pathname.replace(/\/headline\/([^/?#]+)/i, "/item/$1");
   if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
-    return trimmed;
+    return rewriteHeadlinePath(trimmed);
   }
   try {
     const parsed = new URL(trimmed);
@@ -1254,7 +1370,7 @@ export function safeThreadUrl(targetId: string): string {
       return "";
     }
     return parsed.pathname.startsWith("/") && !parsed.pathname.startsWith("//")
-      ? parsed.pathname
+      ? rewriteHeadlinePath(parsed.pathname)
       : "";
   } catch {
     return "";
@@ -1263,7 +1379,11 @@ export function safeThreadUrl(targetId: string): string {
 
 export async function getCommentsByUserId(userId: string) {
   const rows = await prisma.protocolComment.findMany({
-    where: { userId, hidden: false },
+    where: {
+      userId,
+      hidden: false,
+      ...EXCLUDE_HEADLINE_MIRROR_WHERE,
+    },
     orderBy: { createdAt: "desc" },
     take: 200,
   });
@@ -1334,26 +1454,15 @@ export async function getCommentCountsBatch(
 
 
 function extractItemId(targetId: string): string {
-
   try {
-
     const parts = new URL(targetId).pathname.split("/").filter(Boolean);
-
-    const idx = parts.indexOf("item");
-
+    const idx = parts.findIndex((p) => p === "item" || p === "headline");
     if (idx >= 0 && parts[idx + 1]) return parts[idx + 1];
-
   } catch {
-
     // fall through
-
   }
-
   return "";
-
 }
-
-
 
 const ALLOWED_TARGET_TYPES = new Set<CommentTargetType>([
   "url",
@@ -1365,10 +1474,10 @@ const ALLOWED_TARGET_TYPES = new Set<CommentTargetType>([
   "dao_proposal",
   "app_thread",
 ]);
-const ALLOWED_BODY_FORMATS = new Set(["plain_text", "markdown"]);
+const ALLOWED_BODY_FORMATS = new Set(["plain_text", "markdown", "limited_markdown"]);
 const ALLOWED_COMMENT_KINDS = new Set(["human", "agent"]);
-const CONTROL_CHAR_RE = /[\x00-\x1f\x7f\u2028\u2029]/;
-const ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+const CONTROL_CHAR_RE = UNSAFE_SINGLE_LINE_RE;
+const NONCE_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 
 function isValidHttpUrlTarget(raw: string): boolean {
   try {
@@ -1380,7 +1489,6 @@ function isValidHttpUrlTarget(raw: string): boolean {
 }
 
 export function parseCanonicalComment(body: unknown): CanonicalCommentV1 | null {
-
   if (typeof body !== "object" || body === null || Array.isArray(body)) return null;
 
   try {
@@ -1444,6 +1552,14 @@ export function parseCanonicalComment(body: unknown): CanonicalCommentV1 | null 
   }
 
   if (
+    c.title !== undefined &&
+    c.title !== null &&
+    (typeof c.title !== "string" || c.title.length > 300 || CONTROL_CHAR_RE.test(c.title))
+  ) {
+    return null;
+  }
+
+  if (
     c.comment_kind !== undefined &&
     (typeof c.comment_kind !== "string" || !ALLOWED_COMMENT_KINDS.has(c.comment_kind))
   ) {
@@ -1457,20 +1573,11 @@ export function parseCanonicalComment(body: unknown): CanonicalCommentV1 | null 
     return null;
   }
 
-  if (
-    typeof c.nonce !== "string" ||
-    c.nonce.length === 0 ||
-    c.nonce.length > 128 ||
-    CONTROL_CHAR_RE.test(c.nonce)
-  ) {
+  if (typeof c.nonce !== "string" || !NONCE_RE.test(c.nonce)) {
     return null;
   }
 
-  if (
-    typeof c.created_at !== "string" ||
-    !ISO_TIMESTAMP_RE.test(c.created_at) ||
-    Number.isNaN(Date.parse(c.created_at))
-  ) {
+  if (typeof c.created_at !== "string" || !parseStrictRfc3339Utc(c.created_at)) {
     return null;
   }
 
@@ -1493,13 +1600,24 @@ export function parseCanonicalComment(body: unknown): CanonicalCommentV1 | null 
     return null;
   }
 
-  if (
-    c.app_context !== undefined &&
-    (typeof c.app_context !== "object" ||
+  let safeAppContext: Record<string, unknown> | undefined;
+  if (c.app_context !== undefined) {
+    if (
+      typeof c.app_context !== "object" ||
       c.app_context === null ||
-      Array.isArray(c.app_context))
-  ) {
-    return null;
+      Array.isArray(c.app_context)
+    ) {
+      return null;
+    }
+    try {
+      // Strictly validates flat primitives, <= 32 keys, no prototype keys, <= 512 chars
+      const normalizedCtxStr = stableStringifyAppContext(
+        c.app_context as Record<string, string | number | boolean | null>,
+      );
+      safeAppContext = JSON.parse(normalizedCtxStr) as Record<string, unknown>;
+    } catch {
+      return null;
+    }
   }
 
   const normalized: CanonicalCommentV1 = {
@@ -1518,16 +1636,14 @@ export function parseCanonicalComment(body: unknown): CanonicalCommentV1 | null 
     nonce: c.nonce,
     client: c.client,
     signature: c.signature,
+    ...(c.title !== undefined ? { title: c.title } : {}),
     ...(c.language !== undefined ? { language: c.language } : {}),
-    ...(c.app_context !== undefined
-      ? { app_context: c.app_context as Record<string, unknown> }
-      : {}),
+    ...(safeAppContext !== undefined ? { app_context: safeAppContext } : {}),
     ...(c.comment_kind !== undefined ? { comment_kind: c.comment_kind } : {}),
     ...(c.agent_did !== undefined ? { agent_did: c.agent_did } : {}),
   };
 
   return normalized;
-
 }
 
 

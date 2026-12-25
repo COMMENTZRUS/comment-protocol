@@ -62,7 +62,8 @@ export function v1CorsHeaders(requestOrigin: string | null): HeadersInit {
   const origins = allowedOrigins();
   const headers: Record<string, string> = {
     "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization, x-ftdp-consent-flags",
+    "Access-Control-Allow-Headers":
+      "Content-Type, Authorization, x-ftdp-consent-flags, x-topnews-headline-attestation",
     Vary: "Origin",
   };
   if (

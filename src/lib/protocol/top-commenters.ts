@@ -1,4 +1,5 @@
 import { prisma } from "@/lib/prisma";
+import { canonicalizeCategoryTag, EXCLUDE_HEADLINE_MIRROR_WHERE } from "@/lib/protocol/category";
 
 export type TopCommenter = {
   wallet: string;
@@ -14,12 +15,18 @@ export async function getTopCommenters(
   limit = 20,
   categoryTag?: string | null,
 ): Promise<TopCommenter[]> {
+  const canonicalCategory = categoryTag
+    ? (canonicalizeCategoryTag(categoryTag) ?? categoryTag.trim())
+    : null;
   const rows = await prisma.protocolComment.groupBy({
     by: ["authorWallet"],
     where: {
       appId,
       hidden: false,
-      ...(categoryTag ? { categoryTag } : {}),
+      ...EXCLUDE_HEADLINE_MIRROR_WHERE,
+      ...(canonicalCategory
+        ? { categoryTag: { equals: canonicalCategory, mode: "insensitive" } }
+        : {}),
     },
     _count: { id: true },
     orderBy: { _count: { id: "desc" } },

@@ -1,17 +1,72 @@
-import nacl from "tweetnacl";
-import { decodeBase58, isValidSolanaAddress } from "@commentzrus/protocol-sdk";
+import { createPublicKey, verify as ed25519Verify } from "node:crypto";
+import {
+  decodeBase58,
+  decodeEd25519SignatureBytes,
+  isCanonicalEd25519PointBytes,
+  isLowOrderEd25519Point,
+  isValidSolanaAddress,
+} from "@commentzrus/protocol-sdk";
 import type { CanonicalCommentV1 } from "./constants";
 import { buildSignatureMessage } from "./canonical-comment";
 
-export function verifyCommentSignature(comment: CanonicalCommentV1): boolean {
+// ASN.1 SPKI DER prefix for a raw 32-byte Ed25519 public key (RFC 8410)
+const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
+
+/**
+ * Strict RFC-8032 / `ed25519-dalek::verify_strict` parity verifier:
+ * - Rejects non-canonical public keys (`y >= p` / non-canonical `x = 0` sign bit)
+ * - Rejects all 8 small-order / identity torsion points on `pubkey` and signature `R`
+ * - Rejects malleable `S >= L` signatures
+ * - Verifies using Node's native OpenSSL Ed25519 implementation
+ */
+export function verifyEd25519Strict(
+  messageStr: string,
+  signatureB58: string,
+  pubkeyB58: string,
+): boolean {
   try {
-    const message = new TextEncoder().encode(buildSignatureMessage(comment));
-    const signature = decodeBase58(comment.signature);
-    const publicKey = decodeBase58(comment.author);
-    if (!signature || signature.length !== 64 || !publicKey || publicKey.length !== 32) {
+    if (
+      typeof messageStr !== "string" ||
+      typeof signatureB58 !== "string" ||
+      typeof pubkeyB58 !== "string" ||
+      signatureB58.length === 0 ||
+      signatureB58.length > 96 ||
+      pubkeyB58.length === 0 ||
+      pubkeyB58.length > 48
+    ) {
       return false;
     }
-    return nacl.sign.detached.verify(message, signature, publicKey);
+    const publicKey = decodeBase58(pubkeyB58);
+    if (
+      !publicKey ||
+      publicKey.length !== 32 ||
+      !isCanonicalEd25519PointBytes(publicKey) ||
+      isLowOrderEd25519Point(publicKey)
+    ) {
+      return false;
+    }
+    const signature = decodeEd25519SignatureBytes(signatureB58);
+    if (!signature) {
+      return false;
+    }
+    const keyObj = createPublicKey({
+      key: Buffer.concat([ED25519_SPKI_PREFIX, Buffer.from(publicKey)]),
+      format: "der",
+      type: "spki",
+    });
+    return ed25519Verify(null, Buffer.from(messageStr, "utf8"), keyObj, Buffer.from(signature));
+  } catch {
+    return false;
+  }
+}
+
+export function verifyCommentSignature(comment: CanonicalCommentV1): boolean {
+  try {
+    return verifyEd25519Strict(
+      buildSignatureMessage(comment),
+      comment.signature,
+      comment.author,
+    );
   } catch {
     return false;
   }

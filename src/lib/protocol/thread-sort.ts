@@ -1,6 +1,6 @@
 import type { ProtocolCommentTreeNode } from "./service";
 
-export type ThreadSort = "newest" | "reputation" | "verified_human_first" | "controversial";
+export type ThreadSort = "newest" | "oldest" | "reputation" | "verified_human_first" | "controversial";
 export type ThreadFilter = "all" | "verified_human" | "high_reputation" | "staked_claims";
 
 export const HIGH_REPUTATION_THRESHOLD = 25;
@@ -19,7 +19,7 @@ function freshnessScore(iso: string): number {
 }
 
 function nodeSortScore(node: TrustEnrichedNode, sort: ThreadSort): number {
-  if (sort === "newest") {
+  if (sort === "newest" || sort === "oldest") {
     return new Date(node.createdAt).getTime();
   }
   if (sort === "controversial") {
@@ -41,7 +41,14 @@ function nodeSortScore(node: TrustEnrichedNode, sort: ThreadSort): number {
 function compareNodes(a: TrustEnrichedNode, b: TrustEnrichedNode, sort: ThreadSort): number {
   const sa = nodeSortScore(a, sort);
   const sb = nodeSortScore(b, sort);
-  if (sort === "newest") return sb - sa;
+  if (sort === "newest") {
+    if (sb !== sa) return sb - sa;
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  }
+  if (sort === "oldest") {
+    if (sa !== sb) return sa - sb;
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  }
   if (sb !== sa) return sb - sa;
   return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
 }

@@ -9,8 +9,24 @@ const COMMON_SECURITY_HEADERS: Record<string, string> = {
   "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
 };
 
-const EMBED_CSP = "frame-ancestors https:";
-const DEFAULT_CSP = "frame-ancestors 'none'; object-src 'none'; base-uri 'self'";
+const BASE_CSP_DIRECTIVES = [
+  "default-src 'self'",
+  "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://challenges.cloudflare.com https://auth.privy.io https://maps.googleapis.com https://js.stripe.com https://va.vercel-scripts.com https://vitals.vercel-insights.com",
+  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+  "img-src 'self' data: blob: https:",
+  "font-src 'self' data: https://fonts.gstatic.com",
+  "connect-src 'self' https: wss:",
+  "frame-src 'self' https://auth.privy.io https://verify.walletconnect.com https://verify.walletconnect.org https://challenges.cloudflare.com https://js.stripe.com https://hooks.stripe.com https://id.worldcoin.org https://www.youtube.com https://www.youtube-nocookie.com",
+  "worker-src 'self' blob:",
+  "child-src 'self' blob: https://auth.privy.io https://verify.walletconnect.com https://verify.walletconnect.org",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+  "upgrade-insecure-requests",
+];
+
+const EMBED_CSP = [...BASE_CSP_DIRECTIVES, "frame-ancestors https:"].join("; ");
+const DEFAULT_CSP = [...BASE_CSP_DIRECTIVES, "frame-ancestors 'none'"].join("; ");
 
 export function middleware(req: NextRequest) {
   const host = req.headers.get("host")?.toLowerCase() ?? "";

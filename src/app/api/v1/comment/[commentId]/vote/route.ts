@@ -15,6 +15,7 @@ const SAFE_VOTE_ERRORS = new Set([
   "Comment not found",
   "Cannot vote on your own comment",
   "Signed vote payload required",
+  "Signed vote required to modify signed vote",
   "Signed vote comment_id mismatch",
   "Signed vote comment_cid_hash mismatch",
   "Signed vote value mismatch",
@@ -22,6 +23,7 @@ const SAFE_VOTE_ERRORS = new Set([
   "Invalid vote signature",
   "Signed vote voter key not linked to authenticated session",
   "Vote signature or nonce already used",
+  "Stale vote timestamp or nonce",
 ]);
 
 const MAX_VOTE_REQUEST_BYTES = 16 * 1024;
@@ -88,11 +90,13 @@ export async function POST(
       ? "up"
       : parsedSignedVote?.value === -1
         ? "down"
-        : undefined);
+        : parsedSignedVote?.value === 0
+          ? "retract"
+          : undefined);
 
-  if (rawVoteType !== "up" && rawVoteType !== "down") {
+  if (rawVoteType !== "up" && rawVoteType !== "down" && rawVoteType !== "retract") {
     return withV1Cors(
-      NextResponse.json({ error: "voteType must be 'up' or 'down'" }, { status: 400 }),
+      NextResponse.json({ error: "voteType must be 'up', 'down', or 'retract'" }, { status: 400 }),
       origin,
     );
   }
@@ -102,9 +106,10 @@ export async function POST(
       commentId,
       authed.user.id,
       rawVoteType,
-      parsedSignedVote
-        ? { signedVote: parsedSignedVote, verifiedExtPubkey: authed.verifiedExtPubkey }
-        : undefined,
+      {
+        signedVote: parsedSignedVote ?? undefined,
+        verifiedExtPubkey: authed.verifiedExtPubkey,
+      },
     );
     const updated = await prisma.protocolComment.findUnique({
       where: { id: commentId },

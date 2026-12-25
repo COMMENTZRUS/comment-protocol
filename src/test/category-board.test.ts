@@ -23,10 +23,28 @@ describe("TopNews board category & headline target resolution", () => {
 
     expect(darkAi).toEqual({ slug: "dark-ai", categoryTag: "dark-ai", pathPrefix: "/degen/dark-ai" });
     expect(ai).toEqual({ slug: "ai", categoryTag: "AI", pathPrefix: "/ai" });
-    expect(degen).toEqual({ slug: "degen", categoryTag: "degen", pathPrefix: "/degen/degen" });
+    expect(degen).toEqual({
+      slug: "degen",
+      categoryTag: "degen",
+      pathPrefix: "/degen/degen",
+      legacyPathPrefixes: ["/degen/item", "/degen/headline"],
+    });
 
     expect(categoryTagFromTargetId("https://topnews.network/degen/dark-ai/headline/x")).toBe("dark-ai");
     expect(categoryTagFromTargetId("https://topnews.network/degen/dark-ai/headline/x")).not.toBe("AI");
     expect(categoryTagFromTargetId("https://topnews.network/degen/dark-ai/headline/x")).not.toBe("degen");
+  });
+
+  it("rejects external hostnames and cross-hub path mixing while honoring legacy aliases (H-3)", () => {
+    expect(categoryTagFromTargetId("https://evil.com/ai/1")).toBeNull();
+    expect(categoryTagFromTargetId("https://nytimes.com/politics/story")).toBeNull();
+    expect(categoryTagFromTargetId("https://topnews.network/degen/crypto/item/1")).toBeNull();
+    expect(categoryTagFromTargetId("https://topnews.network/degen/unknown/item/1")).toBeNull();
+    expect(categoryTagFromTargetId("https://topnews.network/denizen/crypto/item/1")).toBeNull();
+    expect(categoryTagFromTargetId("https://topnews.network/degen/item/123")).toBe("degen");
+    expect(categoryTagFromTargetId("https://topnews.network/depin/item/45")).toBe("Podcasts");
+    expect(categoryTagFromTargetId("https://topnews.network/ai-hollywood/item/9")).toBe("travel-destinations");
+    expect(resolveTopNewsBoardInfo("hub")).toBeNull();
+    expect(resolveTopNewsBoardInfo("depin")?.slug).toBe("podcasts");
   });
 });

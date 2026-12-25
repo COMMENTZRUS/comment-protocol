@@ -591,12 +591,12 @@ model ProtocolCommentVote {
   updatedAt         DateTime             @default(now()) @updatedAt
 
   @@unique([userId, commentId])
+  @@unique([signature])
+  @@unique([voterWallet, nonce])
   @@index([commentId])
   @@index([commitmentStatus])
   @@index([actionBatchId])
   @@index([forceIncludeTxSig])
-  @@index([signature])
-  @@index([voterWallet, nonce])
 }
 
 /// Dev / fallback IPFS blob store when no external pin service is configured.

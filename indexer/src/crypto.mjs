@@ -13,7 +13,52 @@ export const NODE_DOMAIN_PREFIX = Buffer.from([0x01]);
 export const HEX_32_RE = /^[a-f0-9]{64}$/;
 export const HEX_32_ANY_RE = /^[a-fA-F0-9]{64}$/;
 export const MAX_BODY_LENGTH = 4000;
-export const SINGLE_LINE_CONTROL_RE = /[\r\n\0]/;
+export const MAX_BASE58_INPUT_LENGTH = 128;
+export const SINGLE_LINE_CONTROL_RE =
+  /[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]/;
+const STRICT_RFC3339_UTC_RE =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
+const FORBIDDEN_JSON_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const MAX_JSON_DEPTH = 16;
+
+// Ed25519 curve order L, field prime p, and canonical 8-torsion small-order points
+const ED25519_L =
+  (1n << 252n) + 27742317777372353535851937790883648493n;
+const ED25519_P = (1n << 255n) - 19n;
+const ED25519_EIGHT_TORSION_HEX = new Set([
+  "0100000000000000000000000000000000000000000000000000000000000000",
+  "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+  "0000000000000000000000000000000000000000000000000000000000000080",
+  "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+  "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+  "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+  "0000000000000000000000000000000000000000000000000000000000000000",
+  "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+]);
+
+function bytesToLeBigInt(bytes) {
+  let out = 0n;
+  for (let i = bytes.length - 1; i >= 0; i--) {
+    out = (out << 8n) | BigInt(bytes[i]);
+  }
+  return out;
+}
+
+function isCanonicalEd25519PointBytes(bytes) {
+  if (!bytes || bytes.length !== 32) return false;
+  const copy = Uint8Array.from(bytes);
+  const signBit = (copy[31] & 0x80) !== 0;
+  copy[31] &= 0x7f;
+  const y = bytesToLeBigInt(copy);
+  if (y >= ED25519_P) return false;
+  if (signBit && (y === 1n || y === ED25519_P - 1n)) return false;
+  return true;
+}
+
+function isLowOrderEd25519Point(bytes) {
+  if (!bytes || bytes.length !== 32) return true;
+  return ED25519_EIGHT_TORSION_HEX.has(Buffer.from(bytes).toString("hex"));
+}
 
 const TRACKING_PARAMS = new Set([
   "utm_source",
@@ -139,7 +184,11 @@ function isSingleLineString(val) {
 }
 
 export function base58Decode(input) {
-  if (typeof input !== "string" || input.length === 0) {
+  if (
+    typeof input !== "string" ||
+    input.length === 0 ||
+    input.length > MAX_BASE58_INPUT_LENGTH
+  ) {
     throw new Error("Invalid base58 string");
   }
   let leadingOnes = 0;
@@ -199,15 +248,21 @@ export function sha256Hex(input) {
   return createHash("sha256").update(input, "utf8").digest("hex");
 }
 
-function sortKeysDeep(value) {
+function sortKeysDeep(value, depth = 0) {
+  if (depth > MAX_JSON_DEPTH) {
+    throw new Error("canonicalJson exceeded max nesting depth");
+  }
   if (value !== null && typeof value === "object") {
     if (typeof value.toJSON === "function") {
-      return sortKeysDeep(value.toJSON());
+      return sortKeysDeep(value.toJSON(), depth + 1);
     }
-    if (Array.isArray(value)) return value.map(sortKeysDeep);
-    const out = {};
+    if (Array.isArray(value)) return value.map((item) => sortKeysDeep(item, depth + 1));
+    const out = Object.create(null);
     for (const k of Object.keys(value).sort()) {
-      if (value[k] !== undefined) out[k] = sortKeysDeep(value[k]);
+      if (FORBIDDEN_JSON_KEYS.has(k)) {
+        throw new Error(`Forbidden key in canonicalJson: ${k}`);
+      }
+      if (value[k] !== undefined) out[k] = sortKeysDeep(value[k], depth + 1);
     }
     return out;
   }
@@ -215,7 +270,7 @@ function sortKeysDeep(value) {
 }
 
 export function canonicalJson(obj) {
-  return JSON.stringify(sortKeysDeep(obj));
+  return JSON.stringify(sortKeysDeep(obj, 0));
 }
 
 export function computeContentAddressedCommentId(comment) {
@@ -228,6 +283,15 @@ export function verifyEd25519Detached(message, signatureB58, pubkeyB58) {
     const pkBytes = base58Decode(pubkeyB58);
     const sigBytes = base58Decode(signatureB58);
     if (pkBytes.length !== 32 || sigBytes.length !== 64) return false;
+    if (!isCanonicalEd25519PointBytes(pkBytes) || isLowOrderEd25519Point(pkBytes)) {
+      return false;
+    }
+    const rBytes = sigBytes.subarray(0, 32);
+    const sBytes = sigBytes.subarray(32, 64);
+    if (!isCanonicalEd25519PointBytes(rBytes) || isLowOrderEd25519Point(rBytes)) {
+      return false;
+    }
+    if (bytesToLeBigInt(sBytes) >= ED25519_L) return false;
     const keyObj = createPublicKey({
       key: Buffer.concat([ED25519_SPKI_PREFIX, pkBytes]),
       format: "der",
@@ -257,7 +321,9 @@ export function verifyCanonicalComment(comment) {
   }
   if (!HEX_32_RE.test(comment.target_hash)) return false;
   if (comment.body.length === 0 || comment.body.length > MAX_BODY_LENGTH) return false;
-  if (!Number.isFinite(Date.parse(comment.created_at))) return false;
+  if (!STRICT_RFC3339_UTC_RE.test(comment.created_at) || !Number.isFinite(Date.parse(comment.created_at))) {
+    return false;
+  }
   if (
     comment.parent !== null &&
     comment.parent !== undefined &&
@@ -276,8 +342,7 @@ export function verifyCanonicalComment(comment) {
     return false;
   }
   const normalizedHash = computeTargetHash(comment.target.type, comment.target.id);
-  const rawHash = sha256Hex(`${comment.target.type}:${comment.target.id}`);
-  if (comment.target_hash !== normalizedHash && comment.target_hash !== rawHash) {
+  if (comment.target_hash !== normalizedHash) {
     return false;
   }
 
@@ -313,7 +378,9 @@ export function verifyCanonicalVote(vote) {
   ) {
     return false;
   }
-  if (!Number.isFinite(Date.parse(vote.created_at))) return false;
+  if (!STRICT_RFC3339_UTC_RE.test(vote.created_at) || !Number.isFinite(Date.parse(vote.created_at))) {
+    return false;
+  }
   const msg = [
     "COMMENT_PROTOCOL_VOTE_V1",
     vote.schema,
@@ -344,7 +411,9 @@ export function verifyCanonicalDelete(del) {
   ) {
     return false;
   }
-  if (!Number.isFinite(Date.parse(del.created_at))) return false;
+  if (!STRICT_RFC3339_UTC_RE.test(del.created_at) || !Number.isFinite(Date.parse(del.created_at))) {
+    return false;
+  }
   const msg = [
     "COMMENT_PROTOCOL_DELETE_V1",
     del.schema,
@@ -377,7 +446,9 @@ export function verifyCanonicalModeration(mod) {
   ) {
     return false;
   }
-  if (!Number.isFinite(Date.parse(mod.created_at))) return false;
+  if (!STRICT_RFC3339_UTC_RE.test(mod.created_at) || !Number.isFinite(Date.parse(mod.created_at))) {
+    return false;
+  }
   const msg = [
     "COMMENT_PROTOCOL_MODERATION_V1",
     mod.schema,

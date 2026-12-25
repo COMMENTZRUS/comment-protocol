@@ -882,6 +882,8 @@ export async function distributePoolForEpoch(
       proofMode: string;
       journalHash: string;
       claimDigest: string;
+      dailyVoteRoot?: string;
+      winnerCount?: number;
     } | null = null;
     if (isRisc0ProverConfigured()) {
       try {
@@ -895,6 +897,11 @@ export async function distributePoolForEpoch(
         if (witness) {
           const proven = await proveDailyTallyViaRailway(witness);
           if (proven) {
+            if (proven.winnerCount !== allocations.length) {
+              console.warn(
+                `[prize-pools] ZK witness winnerCount=${proven.winnerCount} differs from payout allocations=${allocations.length} for ${pool.topicType}:${pool.topicKey} (${epochDate})`,
+              );
+            }
             zkProof = {
               proofCid: proven.proofCid,
               proofArweaveTxId: proven.proofArweaveTxId,
@@ -902,6 +909,8 @@ export async function distributePoolForEpoch(
               proofMode: proven.proofMode,
               journalHash: proven.journalHash,
               claimDigest: proven.claimDigest,
+              dailyVoteRoot: proven.dailyVoteRoot,
+              winnerCount: proven.winnerCount,
             };
             proofCid = proven.proofCid;
             proofArweaveTxId = proven.proofArweaveTxId;

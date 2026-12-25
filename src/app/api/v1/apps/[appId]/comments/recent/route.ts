@@ -23,6 +23,7 @@ export async function GET(
   const rawPage = Number(req.nextUrl.searchParams.get("page") ?? "1");
   const rawLimit = Number(req.nextUrl.searchParams.get("limit") ?? "30");
   const sort = req.nextUrl.searchParams.get("sort")?.trim();
+  const includeReplies = req.nextUrl.searchParams.get("includeReplies") === "true";
 
   const page = Number.isFinite(rawPage) ? Math.min(10_000, Math.max(1, Math.trunc(rawPage))) : 1;
   const limit = Number.isFinite(rawLimit) ? Math.min(100, Math.max(1, Math.trunc(rawLimit))) : 30;
@@ -31,9 +32,10 @@ export async function GET(
   const comments = await getRecentComments({
     appId,
     category,
-    page: page - 1,
+    page,
     limit,
     sort: normalizedSort,
+    includeReplies,
   });
 
   return withV1Cors(NextResponse.json({ appId, sort: normalizedSort, comments }), origin);

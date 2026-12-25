@@ -26,7 +26,12 @@ pub const COMMENT_SIG_DOMAIN: &str = "COMMENT_PROTOCOL_COMMENT_V1";
 pub const VOTE_SIG_DOMAIN: &str = "COMMENT_PROTOCOL_VOTE_V1";
 pub const DELETE_SIG_DOMAIN: &str = "COMMENT_PROTOCOL_DELETE_V1";
 pub const EVM_LINK_SIG_DOMAIN: &str = "COMMENT_PROTOCOL_EVM_LINK_V1";
+pub const SESSION_DELEGATE_SIG_DOMAIN: &str = "COMMENT_PROTOCOL_DELEGATE_V1";
 pub const MAX_TOP_N: usize = 30;
+/// Daily prize pool cutoff: 08:00 UTC (3:00 AM EST / Midnight PST),
+/// matching `src/lib/prize-pools/config.ts` (`DAILY_CUTOFF_UTC_HOUR = 8`).
+pub const DAILY_CUTOFF_UTC_HOUR: u32 = 8;
+pub const DAILY_CUTOFF_UTC_SECS: u32 = DAILY_CUTOFF_UTC_HOUR * 3600;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommentTarget {
@@ -89,13 +94,32 @@ pub struct SignedEvmBindingV1 {
     pub signature: String,
 }
 
+/// Cryptographically signed certificate authorizing an ephemeral delegated session key
+/// to post/vote/delete on behalf of a canonical `owner_wallet` until `expires_at` (RFC-3339 UTC).
+/// Attributes winner score to `owner_wallet` and blocks cross-key self-votes / Sybil vote duplication.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignedSessionDelegationV1 {
+    pub owner_wallet: String,
+    pub session_pubkey: String,
+    pub expires_at: String,
+    pub signature: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TallyWitness {
     pub epoch_date: String,
+    /// Canonical prize pool scope type ("domain" | "topic" | "board").
+    /// Verified inside the guest against `pool_topic_hash` and every comment's `target`.
+    pub pool_topic_type: String,
+    /// Canonical prize pool scope key (e.g. "nytimes.com", "<targetHash>", "topnews:crypto").
+    pub pool_topic_key: String,
     pub pool_topic_hash: [u8; 32],
     /// Optional cryptographically signed Solana -> EVM payout address authorizations.
     #[serde(default)]
     pub evm_bindings: Vec<SignedEvmBindingV1>,
+    /// Optional cryptographically signed canonical-wallet -> delegated session key certificates.
+    #[serde(default)]
+    pub session_delegations: Vec<SignedSessionDelegationV1>,
     pub comments: Vec<SignedCommentV1>,
     pub votes: Vec<SignedVoteV1>,
     pub deletes: Vec<SignedDeleteV1>,
@@ -134,6 +158,7 @@ pub enum TallyError {
     InvalidSignature(String),
     CidHashMismatch(String),
     TargetHashMismatch(String),
+    PoolScopeMismatch(String),
     DuplicateCommentId(String),
     DuplicateCommentSignature(String),
     InvalidTimestamp(String),
@@ -203,6 +228,318 @@ pub fn parse_rfc3339_utc(ts: &str) -> Result<ParsedUtcTimestamp, TallyError> {
     })
 }
 
+/// Computes the next Gregorian calendar date (`YYYYMMDD`) for an already-validated epoch.
+pub fn next_epoch_yyyymmdd(epoch: u32) -> Result<u32, TallyError> {
+    if !journal::is_valid_epoch_yyyymmdd(epoch) {
+        return Err(TallyError::InvalidEpoch("invalid epoch_yyyymmdd"));
+    }
+    let mut year = epoch / 10_000;
+    let mut month = (epoch / 100) % 100;
+    let mut day = epoch % 100;
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return Err(TallyError::InvalidEpoch("invalid month")),
+    };
+    if day < max_day {
+        day += 1;
+    } else {
+        day = 1;
+        if month < 12 {
+            month += 1;
+        } else {
+            month = 1;
+            year += 1;
+        }
+    }
+    Ok(year * 10_000 + month * 100 + day)
+}
+
+/// Returns the half-open `[start, end)` UTC bounds for a PST prize-pool epoch (`08:00 UTC` cutoff):
+/// `[YYYY-MM-DD T08:00:00.000000000Z, (YYYY-MM-DD + 1) T08:00:00.000000000Z)`.
+pub fn epoch_window_bounds(
+    epoch_num: u32,
+) -> Result<(ParsedUtcTimestamp, ParsedUtcTimestamp), TallyError> {
+    let next_day = next_epoch_yyyymmdd(epoch_num)?;
+    let start = ParsedUtcTimestamp {
+        epoch_yyyymmdd: epoch_num,
+        day_secs: DAILY_CUTOFF_UTC_SECS,
+        nanos: 0,
+    };
+    let end = ParsedUtcTimestamp {
+        epoch_yyyymmdd: next_day,
+        day_secs: DAILY_CUTOFF_UTC_SECS,
+        nanos: 0,
+    };
+    Ok((start, end))
+}
+
+/// Computes the canonical SHA-256 prize pool topic hash:
+/// `sha256("comment-protocol:pool:v1:{topic_type}:{topic_key}")`.
+pub fn compute_pool_topic_hash(topic_type: &str, topic_key: &str) -> [u8; 32] {
+    sha256_bytes(format!("comment-protocol:pool:v1:{}:{}", topic_type, topic_key).as_bytes())
+}
+
+fn strip_www(host: &str) -> &str {
+    host.strip_prefix("www.").unwrap_or(host)
+}
+
+/// Parses an `http://` or `https://` URL into `(lowercase_host, path)` with zero external crates.
+/// Rejects embedded userinfo (`@`), backslashes, whitespace, and invalid ports.
+fn parse_http_url_host_and_path(raw: &str) -> Option<(String, &str)> {
+    let rest = if raw.len() >= 8 && raw[..8].eq_ignore_ascii_case("https://") {
+        &raw[8..]
+    } else if raw.len() >= 7 && raw[..7].eq_ignore_ascii_case("http://") {
+        &raw[7..]
+    } else {
+        return None;
+    };
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('\\')
+        || authority.chars().any(|c| c.is_whitespace())
+    {
+        return None;
+    }
+
+    let host_raw = if authority.starts_with('[') {
+        let close = authority.find(']')?;
+        let after = &authority[close + 1..];
+        if !after.is_empty() {
+            let port_str = after.strip_prefix(':')?;
+            let port: u16 = port_str.parse().ok()?;
+            if port == 0 {
+                return None;
+            }
+        }
+        &authority[..=close]
+    } else if let Some(colon) = authority.find(':') {
+        let port_str = &authority[colon + 1..];
+        if port_str.is_empty() || port_str.contains(':') {
+            return None;
+        }
+        let port: u16 = port_str.parse().ok()?;
+        if port == 0 {
+            return None;
+        }
+        &authority[..colon]
+    } else {
+        authority
+    };
+
+    let host = host_raw.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+
+    let tail = &rest[auth_end..];
+    let path = if tail.starts_with('/') {
+        let path_end = tail.find(['?', '#']).unwrap_or(tail.len());
+        &tail[..path_end]
+    } else {
+        ""
+    };
+    Some((host, path))
+}
+
+fn is_canonical_topnews_board_slug(slug: &str) -> bool {
+    matches!(
+        slug,
+        // Main hub (11)
+        "ai"
+            | "crypto"
+            | "memecoins"
+            | "podcasts"
+            | "nft"
+            | "desci"
+            | "film"
+            | "gaming"
+            | "awesome-news"
+            | "a-rich-mans-news"
+            | "brutal-news"
+            // Denizen hub (8)
+            | "good-books"
+            | "open-source-ai"
+            | "cool-hardware"
+            | "nature"
+            | "health-and-fitness"
+            | "ai-agriculture"
+            | "online-courses"
+            | "travel-destinations"
+            // Degen hub (8)
+            | "dark-ai"
+            | "robotics"
+            | "cyberhacks"
+            | "psychedelia"
+            | "gangsta-rap"
+            | "politics"
+            | "sportsbetting"
+            | "degen"
+    )
+}
+
+/// Hub-scoped TopNews board resolution from a URL pathname.
+/// Matches `src/lib/protocol/category.ts` strictly: rejects cross-hub mixing (e.g. `/degen/crypto/`)
+/// and only maps legacy `/degen/item/...` & `/degen/headline/...` to `"degen"`.
+fn resolve_topnews_board_slug_from_path(path: &str) -> Option<&'static str> {
+    let mut segs = path.split('/').filter(|s| !s.is_empty());
+    let first = segs.next()?.to_ascii_lowercase();
+    let second = segs.next().map(|s| s.to_ascii_lowercase());
+
+    match first.as_str() {
+        "denizen" => match second.as_deref()? {
+            "good-books" => Some("good-books"),
+            "open-source-ai" => Some("open-source-ai"),
+            "cool-hardware" => Some("cool-hardware"),
+            "nature" => Some("nature"),
+            "health-and-fitness" | "longevity" => Some("health-and-fitness"),
+            "ai-agriculture" => Some("ai-agriculture"),
+            "online-courses" => Some("online-courses"),
+            "travel-destinations" | "ai-hollywood" => Some("travel-destinations"),
+            _ => None,
+        },
+        "degen" => match second.as_deref()? {
+            "dark-ai" => Some("dark-ai"),
+            "robotics" => Some("robotics"),
+            "cyberhacks" => Some("cyberhacks"),
+            "psychedelia" => Some("psychedelia"),
+            "gangsta-rap" => Some("gangsta-rap"),
+            "politics" => Some("politics"),
+            "sportsbetting" => Some("sportsbetting"),
+            "degen" | "item" | "headline" => Some("degen"),
+            _ => None,
+        },
+        "ai" => Some("ai"),
+        "crypto" => Some("crypto"),
+        "memecoins" => Some("memecoins"),
+        "podcasts" | "depin" => Some("podcasts"),
+        "nft" => Some("nft"),
+        "desci" => Some("desci"),
+        "film" => Some("film"),
+        "gaming" => Some("gaming"),
+        "awesome-news" => Some("awesome-news"),
+        "a-rich-mans-news" => Some("a-rich-mans-news"),
+        "brutal-news" => Some("brutal-news"),
+        "ai-hollywood" => Some("travel-destinations"),
+        "longevity" => Some("health-and-fitness"),
+        _ => None,
+    }
+}
+
+fn validate_pool_scope(witness: &TallyWitness) -> Result<(), TallyError> {
+    check_single_line("pool_topic_type", &witness.pool_topic_type)?;
+    check_single_line("pool_topic_key", &witness.pool_topic_key)?;
+    if witness.pool_topic_key.is_empty() || witness.pool_topic_key.trim() != witness.pool_topic_key {
+        return Err(TallyError::PoolScopeMismatch(
+            "pool_topic_key must be non-empty and trimmed".to_string(),
+        ));
+    }
+
+    match witness.pool_topic_type.as_str() {
+        "topic" => {}
+        "domain" => {
+            let lower = witness.pool_topic_key.to_ascii_lowercase();
+            let apex = strip_www(&lower);
+            if lower != witness.pool_topic_key
+                || apex != lower
+                || apex.is_empty()
+                || apex.contains('/')
+                || apex.contains(':')
+                || apex.contains('@')
+                || apex.chars().any(|c| c.is_whitespace())
+            {
+                return Err(TallyError::PoolScopeMismatch(
+                    "domain pool_topic_key must be a lowercase apex hostname".to_string(),
+                ));
+            }
+        }
+        "board" => {
+            if witness.pool_topic_key.to_ascii_lowercase() != witness.pool_topic_key {
+                return Err(TallyError::PoolScopeMismatch(
+                    "board pool_topic_key must be lowercase".to_string(),
+                ));
+            }
+            let Some(slug) = witness.pool_topic_key.strip_prefix("topnews:") else {
+                return Err(TallyError::PoolScopeMismatch(
+                    "board pool_topic_key must start with topnews:".to_string(),
+                ));
+            };
+            if !is_canonical_topnews_board_slug(slug) {
+                return Err(TallyError::PoolScopeMismatch(format!(
+                    "unknown TopNews board slug: {}",
+                    slug
+                )));
+            }
+        }
+        _ => {
+            return Err(TallyError::PoolScopeMismatch(format!(
+                "unsupported pool_topic_type: {}",
+                witness.pool_topic_type
+            )));
+        }
+    }
+
+    let expected_hash = compute_pool_topic_hash(&witness.pool_topic_type, &witness.pool_topic_key);
+    if expected_hash != witness.pool_topic_hash {
+        return Err(TallyError::PoolScopeMismatch(
+            "pool_topic_hash does not match pool_topic_type:pool_topic_key".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn comment_matches_pool_scope(
+    c: &SignedCommentV1,
+    topic_type: &str,
+    topic_key: &str,
+) -> Result<(), TallyError> {
+    let matched = match topic_type {
+        "topic" => c.target_hash == topic_key || c.target.id == topic_key,
+        "domain" => {
+            let apex = strip_www(topic_key);
+            if c.target.target_type == "domain" {
+                strip_www(&c.target.id.trim().to_ascii_lowercase()) == apex
+            } else if c.target.target_type == "url" {
+                parse_http_url_host_and_path(&c.target.id)
+                    .map(|(host, _)| strip_www(&host) == apex)
+                    .unwrap_or(false)
+            } else {
+                false
+            }
+        }
+        "board" => {
+            let Some(expected_slug) = topic_key.strip_prefix("topnews:") else {
+                return Err(TallyError::PoolScopeMismatch(c.comment_id.clone()));
+            };
+            if c.target.target_type != "url" {
+                false
+            } else if let Some((host, path)) = parse_http_url_host_and_path(&c.target.id) {
+                let apex = strip_www(&host);
+                (apex == "topnews.network" || apex == "toptop.network")
+                    && resolve_topnews_board_slug_from_path(path) == Some(expected_slug)
+            } else {
+                false
+            }
+        }
+        _ => false,
+    };
+
+    if !matched {
+        return Err(TallyError::PoolScopeMismatch(c.comment_id.clone()));
+    }
+    Ok(())
+}
+
 pub fn sha256_bytes(input: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(input);
@@ -231,7 +568,16 @@ fn format_evm_hex(addr: &[u8; 20]) -> String {
 }
 
 fn check_single_line(field: &str, value: &str) -> Result<(), TallyError> {
-    if value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+    if value.chars().any(|c| {
+        let code = c as u32;
+        code <= 0x1F
+            || code == 0x7F
+            || (0x80..=0x9F).contains(&code)
+            || code == 0x2028
+            || code == 0x2029
+            || (0x202A..=0x202E).contains(&code)
+            || (0x2066..=0x2069).contains(&code)
+    }) {
         return Err(TallyError::InvalidField(field.to_string()));
     }
     Ok(())
@@ -432,20 +778,42 @@ pub fn verify_evm_binding(b: &SignedEvmBindingV1) -> Result<[u8; 32], TallyError
     verify_ed25519(&msg, &b.signature, &b.solana_wallet)
 }
 
+pub fn verify_session_delegation(
+    d: &SignedSessionDelegationV1,
+) -> Result<([u8; 32], [u8; 32], ParsedUtcTimestamp), TallyError> {
+    check_single_line("owner_wallet", &d.owner_wallet)?;
+    check_single_line("session_pubkey", &d.session_pubkey)?;
+    check_single_line("expires_at", &d.expires_at)?;
+    let session_bytes = decode_pubkey(&d.session_pubkey)?;
+    let expires_ts = parse_rfc3339_utc(&d.expires_at)?;
+    let msg = format!(
+        "{}\n{}\n{}\n{}",
+        SESSION_DELEGATE_SIG_DOMAIN, d.owner_wallet, d.session_pubkey, d.expires_at
+    );
+    let owner_bytes = verify_ed25519(&msg, &d.signature, &d.owner_wallet)?;
+    Ok((owner_bytes, session_bytes, expires_ts))
+}
+
 /// Core deterministic ZK tally function:
-/// - Validates Gregorian `epoch_date`
-/// - Strictly verifies every Ed25519 comment, vote, delete, and EVM address binding signature
+/// - Validates Gregorian `epoch_date` and enforces the exact `08:00 UTC` PST daily window
+///   `[epoch_date T08:00:00Z, (epoch_date + 1) T08:00:00Z)`
+/// - Verifies `pool_topic_hash == sha256("comment-protocol:pool:v1:{pool_topic_type}:{pool_topic_key}")`
+///   and constrains EVERY comment's `target` to belong to that pool scope
+/// - Strictly verifies every Ed25519 comment, vote, delete, EVM binding, and session delegation signature
 /// - Verifies `sha256("{target_type}:{target_id}") == target_hash` and RFC-3339 UTC `created_at`
-///   bounded strictly to `witness.epoch_date`
+/// - Maps verified delegated session keys -> canonical `owner_wallet` (crediting payouts to owners,
+///   blocking cross-key self-votes, and deduplicating multi-session votes per owner)
 /// - Rejects duplicate `comment_id` AND duplicate `(author, signature)` (blocking signature cloning)
 /// - Uniformly deduplicates `comments`+`forced_comments`, `votes`+`forced_votes`, `deletes`,
-///   and `evm_bindings` before hashing length-prefixed `commitment_leaves`
-/// - Enforces exact `unique(voter, comment_id)` deduplication with deterministic tie-breaking on
+///   `session_delegations`, and `evm_bindings` before hashing length-prefixed `commitment_leaves`
+/// - Enforces exact `unique(voter_owner, comment_id)` deduplication with deterministic tie-breaking on
 ///   `(parsed_created_at, nonce, value, signature)`
 /// - Uses checked arithmetic throughout and ranks Top 30 by `(score DESC, comment_count DESC, wallet ASC)`
 pub fn compute_verified_top30(witness: &TallyWitness) -> Result<TallyPublicValues, TallyError> {
     let epoch_num =
         journal::parse_epoch_yyyymmdd(&witness.epoch_date).map_err(TallyError::InvalidEpoch)?;
+    let (window_start, window_end) = epoch_window_bounds(epoch_num)?;
+    validate_pool_scope(witness)?;
 
     let mut commitment_leaves: Vec<[u8; 32]> = Vec::new();
 
@@ -485,33 +853,94 @@ pub fn compute_verified_top30(witness: &TallyWitness) -> Result<TallyPublicValue
         }
     }
 
+    // 1b. Verify optional delegated session key certificates (`COMMENT_PROTOCOL_DELEGATE_V1`).
+    let mut seen_delegation_leaves: BTreeSet<(&str, &str, &str, &str)> = BTreeSet::new();
+    let mut verified_delegations: BTreeMap<&str, (&str, [u8; 32], ParsedUtcTimestamp)> =
+        BTreeMap::new();
+    for deleg in &witness.session_delegations {
+        let (owner_bytes, _session_bytes, expires_ts) = verify_session_delegation(deleg)?;
+        if seen_delegation_leaves.insert((
+            deleg.owner_wallet.as_str(),
+            deleg.session_pubkey.as_str(),
+            deleg.expires_at.as_str(),
+            deleg.signature.as_str(),
+        )) {
+            commitment_leaves.push(leaf_hash_len_prefixed(
+                b"session_delegation",
+                &[
+                    deleg.owner_wallet.as_bytes(),
+                    deleg.session_pubkey.as_bytes(),
+                    deleg.expires_at.as_bytes(),
+                    deleg.signature.as_bytes(),
+                ],
+            ));
+        }
+        match verified_delegations.get_mut(deleg.session_pubkey.as_str()) {
+            Some(existing) => {
+                if existing.0 != deleg.owner_wallet.as_str() {
+                    return Err(TallyError::InvalidField(
+                        "conflicting session_pubkey delegation".to_string(),
+                    ));
+                }
+                if expires_ts > existing.2 {
+                    existing.2 = expires_ts;
+                }
+            }
+            None => {
+                verified_delegations.insert(
+                    deleg.session_pubkey.as_str(),
+                    (deleg.owner_wallet.as_str(), owner_bytes, expires_ts),
+                );
+            }
+        }
+    }
+
+    fn resolve_delegated_owner<'a>(
+        verified_delegations: &BTreeMap<&'a str, (&'a str, [u8; 32], ParsedUtcTimestamp)>,
+        signer: &'a str,
+        signer_bytes: [u8; 32],
+        action_ts: ParsedUtcTimestamp,
+    ) -> (&'a str, [u8; 32]) {
+        if let Some(&(owner_wallet, owner_bytes, expires_ts)) = verified_delegations.get(signer) {
+            if action_ts <= expires_ts {
+                return (owner_wallet, owner_bytes);
+            }
+        }
+        (signer, signer_bytes)
+    }
+
     // 2. Verify and uniformly deduplicate `comments` + `forced_comments`.
-    //    Reject duplicate `comment_id` AND cloned `(author, signature)` with fabricated IDs.
-    let mut comments_by_id: BTreeMap<&str, (&SignedCommentV1, [u8; 32])> = BTreeMap::new();
+    //    Enforce exact 08:00 UTC epoch window, target pool scope, and reject duplicate IDs/signatures.
+    //    Value tuple: (comment, canonical_owner_wallet, canonical_owner_bytes).
+    let mut comments_by_id: BTreeMap<&str, (&SignedCommentV1, &str, [u8; 32])> = BTreeMap::new();
     let mut seen_comment_sigs: BTreeSet<(&str, &str)> = BTreeSet::new();
 
     for c in &witness.comments {
         let author_bytes = verify_comment(c)?;
         let ts = parse_rfc3339_utc(&c.created_at)?;
-        if ts.epoch_yyyymmdd != epoch_num {
+        if ts < window_start || ts >= window_end {
             return Err(TallyError::TimestampOutOfEpoch(c.comment_id.clone()));
         }
+        comment_matches_pool_scope(c, &witness.pool_topic_type, &witness.pool_topic_key)?;
         if comments_by_id.contains_key(c.comment_id.as_str()) {
             return Err(TallyError::DuplicateCommentId(c.comment_id.clone()));
         }
         if !seen_comment_sigs.insert((c.author.as_str(), c.signature.as_str())) {
             return Err(TallyError::DuplicateCommentSignature(c.comment_id.clone()));
         }
-        comments_by_id.insert(c.comment_id.as_str(), (c, author_bytes));
+        let (owner_wallet, owner_bytes) =
+            resolve_delegated_owner(&verified_delegations, c.author.as_str(), author_bytes, ts);
+        comments_by_id.insert(c.comment_id.as_str(), (c, owner_wallet, owner_bytes));
     }
 
     for c in &witness.forced_comments {
         let author_bytes = verify_comment(c)?;
         let ts = parse_rfc3339_utc(&c.created_at)?;
-        if ts.epoch_yyyymmdd != epoch_num {
+        if ts < window_start || ts >= window_end {
             return Err(TallyError::TimestampOutOfEpoch(c.comment_id.clone()));
         }
-        if let Some((existing, _)) = comments_by_id.get(c.comment_id.as_str()) {
+        comment_matches_pool_scope(c, &witness.pool_topic_type, &witness.pool_topic_key)?;
+        if let Some((existing, _, _)) = comments_by_id.get(c.comment_id.as_str()) {
             if existing.target_hash == c.target_hash
                 && existing.cid_hash == c.cid_hash
                 && existing.author == c.author
@@ -524,11 +953,13 @@ pub fn compute_verified_top30(witness: &TallyWitness) -> Result<TallyPublicValue
         if !seen_comment_sigs.insert((c.author.as_str(), c.signature.as_str())) {
             return Err(TallyError::DuplicateCommentSignature(c.comment_id.clone()));
         }
-        comments_by_id.insert(c.comment_id.as_str(), (c, author_bytes));
+        let (owner_wallet, owner_bytes) =
+            resolve_delegated_owner(&verified_delegations, c.author.as_str(), author_bytes, ts);
+        comments_by_id.insert(c.comment_id.as_str(), (c, owner_wallet, owner_bytes));
     }
 
     // Emit one canonical length-prefixed leaf per uniformly deduplicated comment.
-    for (c, _) in comments_by_id.values() {
+    for (c, _, _) in comments_by_id.values() {
         commitment_leaves.push(leaf_hash_len_prefixed(
             b"comment",
             &[
@@ -541,13 +972,13 @@ pub fn compute_verified_top30(witness: &TallyWitness) -> Result<TallyPublicValue
         ));
     }
 
-    // 3. Verify and uniformly deduplicate author deletes.
+    // 3. Verify and uniformly deduplicate author deletes (bounded strictly to `< window_end`).
     let mut deleted_ids: BTreeSet<&str> = BTreeSet::new();
     let mut seen_deletes: BTreeSet<(&str, &str, &str, &str, &str)> = BTreeSet::new();
     for d in &witness.deletes {
-        verify_delete(d)?;
+        let deleter_bytes = verify_delete(d)?;
         let ts = parse_rfc3339_utc(&d.created_at)?;
-        if ts.epoch_yyyymmdd > epoch_num {
+        if ts >= window_end {
             return Err(TallyError::TimestampOutOfEpoch(d.comment_id.clone()));
         }
         if seen_deletes.insert((
@@ -569,22 +1000,26 @@ pub fn compute_verified_top30(witness: &TallyWitness) -> Result<TallyPublicValue
                 ],
             ));
         }
-        if let Some((target, _)) = comments_by_id.get(d.comment_id.as_str()) {
-            if target.author == d.author && target.cid_hash == d.comment_cid_hash {
+        let (deleter_owner, _) =
+            resolve_delegated_owner(&verified_delegations, d.author.as_str(), deleter_bytes, ts);
+        if let Some((target, target_owner, _)) = comments_by_id.get(d.comment_id.as_str()) {
+            if (*target_owner == deleter_owner || target.author == d.author)
+                && target.cid_hash == d.comment_cid_hash
+            {
                 deleted_ids.insert(d.comment_id.as_str());
             }
         }
     }
 
-    // 4. Verify and uniformly deduplicate `votes` + `forced_votes` before hashing leaves.
-    //    Resolve unique `(voter, comment_id)` deterministically on `(parsed_ts, nonce, value, signature)`.
+    // 4. Verify and uniformly deduplicate `votes` + `forced_votes` (bounded strictly to `< window_end`).
+    //    Resolve unique `(voter_owner, comment_id)` deterministically on `(parsed_ts, nonce, value, signature)`.
     let mut seen_votes: BTreeSet<(&str, &str, &str, i8, &str, &str, &str)> = BTreeSet::new();
     let mut latest_votes: BTreeMap<(&str, &str), (ParsedUtcTimestamp, &SignedVoteV1)> =
         BTreeMap::new();
     for v in witness.votes.iter().chain(witness.forced_votes.iter()) {
-        verify_vote(v)?;
+        let voter_bytes = verify_vote(v)?;
         let v_ts = parse_rfc3339_utc(&v.created_at)?;
-        if v_ts.epoch_yyyymmdd > epoch_num {
+        if v_ts >= window_end {
             return Err(TallyError::TimestampOutOfEpoch(v.comment_id.clone()));
         }
         if seen_votes.insert((
@@ -610,16 +1045,18 @@ pub fn compute_verified_top30(witness: &TallyWitness) -> Result<TallyPublicValue
                 ],
             ));
         }
-        let Some((target, _)) = comments_by_id.get(v.comment_id.as_str()) else {
+        let Some((target, target_owner, _)) = comments_by_id.get(v.comment_id.as_str()) else {
             continue;
         };
         if target.cid_hash != v.comment_cid_hash {
             continue;
         }
-        if v.voter == target.author {
+        let (voter_owner, _) =
+            resolve_delegated_owner(&verified_delegations, v.voter.as_str(), voter_bytes, v_ts);
+        if voter_owner == *target_owner || v.voter == target.author {
             continue;
         }
-        let key = (v.voter.as_str(), v.comment_id.as_str());
+        let key = (voter_owner, v.comment_id.as_str());
         let cand_rank = (v_ts, v.nonce.as_str(), v.value, v.signature.as_str());
         match latest_votes.get(&key) {
             Some(&(prev_ts, prev))
@@ -656,7 +1093,7 @@ pub fn compute_verified_top30(witness: &TallyWitness) -> Result<TallyPublicValue
     }
 
     let mut by_author: BTreeMap<&str, ([u8; 32], i64, u32)> = BTreeMap::new();
-    for (id, (c, author_bytes)) in &comments_by_id {
+    for (id, (_c, owner_wallet, owner_bytes)) in &comments_by_id {
         let Some(&sc) = score_by_comment.get(id) else {
             continue;
         };
@@ -664,8 +1101,8 @@ pub fn compute_verified_top30(witness: &TallyWitness) -> Result<TallyPublicValue
             continue;
         }
         let entry = by_author
-            .entry(c.author.as_str())
-            .or_insert((*author_bytes, 0, 0));
+            .entry(*owner_wallet)
+            .or_insert((*owner_bytes, 0, 0));
         entry.1 = entry
             .1
             .checked_add(sc)
@@ -722,10 +1159,16 @@ mod tests {
         bs58::encode(sk.verifying_key().as_bytes()).into_string()
     }
 
-    fn make_comment_at(sk: &SigningKey, id: &str, body: &str, created_at: &str) -> SignedCommentV1 {
+    fn make_comment_on(
+        sk: &SigningKey,
+        id: &str,
+        body: &str,
+        created_at: &str,
+        target_type: &str,
+        target_id: &str,
+    ) -> SignedCommentV1 {
         let author = pk_b58(sk);
-        let target_url = "https://example.com/article";
-        let target_hash = sha256_hex(&format!("url:{}", target_url));
+        let target_hash = sha256_hex(&format!("{}:{}", target_type, target_id));
         let cid = format!("QmTest{:0>40}", id);
         let cid_hash = sha256_hex(&cid);
         let nonce = format!("n-{}", id);
@@ -749,8 +1192,8 @@ mod tests {
             schema: "comment.v1".to_string(),
             author,
             target: CommentTarget {
-                target_type: "url".to_string(),
-                id: target_url.to_string(),
+                target_type: target_type.to_string(),
+                id: target_id.to_string(),
             },
             target_hash,
             parent: None,
@@ -762,8 +1205,12 @@ mod tests {
         }
     }
 
+    fn make_comment_at(sk: &SigningKey, id: &str, body: &str, created_at: &str) -> SignedCommentV1 {
+        make_comment_on(sk, id, body, created_at, "url", "https://example.com/article")
+    }
+
     fn make_comment(sk: &SigningKey, id: &str, body: &str) -> SignedCommentV1 {
-        make_comment_at(sk, id, body, "2026-12-14T00:00:00.000Z")
+        make_comment_at(sk, id, body, "2026-12-14T08:00:00.000Z")
     }
 
     fn make_vote(sk: &SigningKey, c: &SignedCommentV1, value: i8, ts: &str, nonce: &str) -> SignedVoteV1 {
@@ -788,9 +1235,8 @@ mod tests {
         }
     }
 
-    fn make_delete(sk: &SigningKey, c: &SignedCommentV1) -> SignedDeleteV1 {
+    fn make_delete_at(sk: &SigningKey, c: &SignedCommentV1, ts: &str) -> SignedDeleteV1 {
         let author = pk_b58(sk);
-        let ts = "2026-12-14T01:00:00.000Z";
         let nonce = "del-1";
         let client = "zk-test";
         let msg = format!(
@@ -811,6 +1257,10 @@ mod tests {
         }
     }
 
+    fn make_delete(sk: &SigningKey, c: &SignedCommentV1) -> SignedDeleteV1 {
+        make_delete_at(sk, c, "2026-12-14T09:00:00.000Z")
+    }
+
     fn make_evm_binding(sk: &SigningKey, evm_address: [u8; 20]) -> SignedEvmBindingV1 {
         let solana_wallet = pk_b58(sk);
         let msg = format!(
@@ -827,6 +1277,49 @@ mod tests {
         }
     }
 
+    fn make_session_delegation(
+        owner: &SigningKey,
+        session: &SigningKey,
+        expires_at: &str,
+    ) -> SignedSessionDelegationV1 {
+        let owner_wallet = pk_b58(owner);
+        let session_pubkey = pk_b58(session);
+        let msg = format!(
+            "{}\n{}\n{}\n{}",
+            SESSION_DELEGATE_SIG_DOMAIN, owner_wallet, session_pubkey, expires_at
+        );
+        let sig = bs58::encode(owner.sign(msg.as_bytes()).to_bytes()).into_string();
+        SignedSessionDelegationV1 {
+            owner_wallet,
+            session_pubkey,
+            expires_at: expires_at.to_string(),
+            signature: sig,
+        }
+    }
+
+    fn witness_for(
+        epoch_date: &str,
+        topic_type: &str,
+        topic_key: &str,
+        comments: Vec<SignedCommentV1>,
+        votes: Vec<SignedVoteV1>,
+        deletes: Vec<SignedDeleteV1>,
+    ) -> TallyWitness {
+        TallyWitness {
+            epoch_date: epoch_date.to_string(),
+            pool_topic_type: topic_type.to_string(),
+            pool_topic_key: topic_key.to_string(),
+            pool_topic_hash: compute_pool_topic_hash(topic_type, topic_key),
+            evm_bindings: vec![],
+            session_delegations: vec![],
+            comments,
+            votes,
+            deletes,
+            forced_comments: vec![],
+            forced_votes: vec![],
+        }
+    }
+
     #[test]
     fn dedup_self_vote_tombstone_and_signed_evm_binding() {
         let a1 = kp(1);
@@ -839,21 +1332,20 @@ mod tests {
         let c2 = make_comment(&a2, "cmt_2", "second");
         let c3 = make_comment(&a3, "cmt_3", "deleted");
 
-        let witness = TallyWitness {
-            epoch_date: "2026-12-14".to_string(),
-            pool_topic_hash: [7u8; 32],
-            evm_bindings: vec![make_evm_binding(&a2, [0xABu8; 20])],
-            comments: vec![c1.clone(), c2.clone(), c3.clone()],
-            votes: vec![
-                make_vote(&v1, &c2, 1, "2026-12-14T00:01:00.000Z", "v1"),
-                make_vote(&v1, &c2, 1, "2026-12-14T00:02:00.000Z", "v1-dup"),
-                make_vote(&v2, &c2, 1, "2026-12-14T00:03:00.000Z", "v2"),
-                make_vote(&a1, &c1, 1, "2026-12-14T00:04:00.000Z", "v-self"),
+        let mut witness = witness_for(
+            "2026-12-14",
+            "domain",
+            "example.com",
+            vec![c1.clone(), c2.clone(), c3.clone()],
+            vec![
+                make_vote(&v1, &c2, 1, "2026-12-14T08:01:00.000Z", "v1"),
+                make_vote(&v1, &c2, 1, "2026-12-14T08:02:00.000Z", "v1-dup"),
+                make_vote(&v2, &c2, 1, "2026-12-14T08:03:00.000Z", "v2"),
+                make_vote(&a1, &c1, 1, "2026-12-14T08:04:00.000Z", "v-self"),
             ],
-            deletes: vec![make_delete(&a3, &c3)],
-            forced_comments: vec![],
-            forced_votes: vec![],
-        };
+            vec![make_delete(&a3, &c3)],
+        );
+        witness.evm_bindings = vec![make_evm_binding(&a2, [0xABu8; 20])];
 
         let out = compute_verified_top30(&witness).expect("tally must verify");
         assert_ne!(out.daily_vote_root, [0u8; 32]);
@@ -878,32 +1370,21 @@ mod tests {
         let c1 = make_comment(&a1, "cmt_1", "hello");
 
         // 1. Invalid far-future / malformed Gregorian epoch
-        let bad_epoch = TallyWitness {
-            epoch_date: "9999-99-99".to_string(),
-            pool_topic_hash: [0u8; 32],
-            evm_bindings: vec![],
-            comments: vec![c1.clone()],
-            votes: vec![],
-            deletes: vec![],
-            forced_comments: vec![],
-            forced_votes: vec![],
-        };
+        let bad_epoch = witness_for("9999-99-99", "domain", "example.com", vec![c1.clone()], vec![], vec![]);
         assert!(matches!(
             compute_verified_top30(&bad_epoch),
             Err(TallyError::InvalidEpoch(_))
         ));
 
         // 2. Duplicate comment_id must fail
-        let dup_comment = TallyWitness {
-            epoch_date: "2026-12-14".to_string(),
-            pool_topic_hash: [0u8; 32],
-            evm_bindings: vec![],
-            comments: vec![c1.clone(), c1.clone()],
-            votes: vec![],
-            deletes: vec![],
-            forced_comments: vec![],
-            forced_votes: vec![],
-        };
+        let dup_comment = witness_for(
+            "2026-12-14",
+            "domain",
+            "example.com",
+            vec![c1.clone(), c1.clone()],
+            vec![],
+            vec![],
+        );
         assert!(matches!(
             compute_verified_top30(&dup_comment),
             Err(TallyError::DuplicateCommentId(_))
@@ -912,16 +1393,8 @@ mod tests {
         // 3. Forged EVM address binding (prover swaps evm_address after signature)
         let mut forged_bind = make_evm_binding(&a1, [0x11u8; 20]);
         forged_bind.evm_address = [0x99u8; 20];
-        let bad_bind = TallyWitness {
-            epoch_date: "2026-12-14".to_string(),
-            pool_topic_hash: [0u8; 32],
-            evm_bindings: vec![forged_bind],
-            comments: vec![c1],
-            votes: vec![],
-            deletes: vec![],
-            forced_comments: vec![],
-            forced_votes: vec![],
-        };
+        let mut bad_bind = witness_for("2026-12-14", "domain", "example.com", vec![c1], vec![], vec![]);
+        bad_bind.evm_bindings = vec![forged_bind];
         assert!(matches!(
             compute_verified_top30(&bad_bind),
             Err(TallyError::InvalidSignature(_))
@@ -933,19 +1406,10 @@ mod tests {
         let a1 = kp(1);
         let v1 = kp(10);
         let c1 = make_comment(&a1, "cmt_1", "hello");
-        let mut bad_vote = make_vote(&v1, &c1, 1, "2026-12-14T00:01:00.000Z", "v1");
+        let mut bad_vote = make_vote(&v1, &c1, 1, "2026-12-14T08:01:00.000Z", "v1");
         bad_vote.value = -1;
 
-        let witness = TallyWitness {
-            epoch_date: "2026-12-14".to_string(),
-            pool_topic_hash: [0u8; 32],
-            evm_bindings: vec![],
-            comments: vec![c1],
-            votes: vec![bad_vote],
-            deletes: vec![],
-            forced_comments: vec![],
-            forced_votes: vec![],
-        };
+        let witness = witness_for("2026-12-14", "domain", "example.com", vec![c1], vec![bad_vote], vec![]);
         assert!(matches!(
             compute_verified_top30(&witness),
             Err(TallyError::InvalidSignature(_))
@@ -963,31 +1427,31 @@ mod tests {
             &a1,
             &sha256_hex("canonical-c1"),
             "normal comment",
-            "2026-12-21T00:00:00.000Z",
+            "2026-12-21T08:00:00.000Z",
         );
         let c_forced = make_comment_at(
             &a2,
             &sha256_hex("canonical-forced"),
             "censored comment forced on L1",
-            "2026-12-21T00:10:00.000Z",
+            "2026-12-21T08:10:00.000Z",
         );
         assert!(is_content_addressed_comment_id(&c1.comment_id));
         assert!(is_content_addressed_comment_id(&c_forced.comment_id));
 
-        let fv1 = make_vote(&v1, &c_forced, 1, "2026-12-21T01:00:00.000Z", "fv1");
-        let fv2 = make_vote(&v2, &c_forced, 1, "2026-12-21T01:05:00.000Z", "fv2");
+        let fv1 = make_vote(&v1, &c_forced, 1, "2026-12-21T09:00:00.000Z", "fv1");
+        let fv2 = make_vote(&v2, &c_forced, 1, "2026-12-22T07:59:59.000Z", "fv2");
 
-        let witness = TallyWitness {
-            epoch_date: "2026-12-21".to_string(),
-            pool_topic_hash: [0x55u8; 32],
-            evm_bindings: vec![],
-            comments: vec![c1.clone()],
-            votes: vec![fv1.clone()],
-            deletes: vec![],
-            // Include duplicate of c1 + brand-new forced comment c_forced, and duplicate vote fv1
-            forced_comments: vec![c1.clone(), c_forced.clone()],
-            forced_votes: vec![fv1.clone(), fv2.clone()],
-        };
+        let mut witness = witness_for(
+            "2026-12-21",
+            "domain",
+            "example.com",
+            vec![c1.clone()],
+            vec![fv1.clone()],
+            vec![],
+        );
+        // Include duplicate of c1 + brand-new forced comment c_forced, and duplicate vote fv1
+        witness.forced_comments = vec![c1.clone(), c_forced.clone()];
+        witness.forced_votes = vec![fv1.clone(), fv2.clone()];
 
         let out = compute_verified_top30(&witness).expect("forced tally must succeed");
         assert_eq!(out.winners.len(), 2);
@@ -997,16 +1461,14 @@ mod tests {
         assert_eq!(out.winners[1].score, 1);
 
         // Uniform deduplication invariant: placing all items in comments/votes produces the EXACT same root
-        let canonical_witness = TallyWitness {
-            epoch_date: "2026-12-21".to_string(),
-            pool_topic_hash: [0x55u8; 32],
-            evm_bindings: vec![],
-            comments: vec![c1, c_forced],
-            votes: vec![fv1, fv2],
-            deletes: vec![],
-            forced_comments: vec![],
-            forced_votes: vec![],
-        };
+        let canonical_witness = witness_for(
+            "2026-12-21",
+            "domain",
+            "example.com",
+            vec![c1, c_forced],
+            vec![fv1, fv2],
+            vec![],
+        );
         let canonical_out = compute_verified_top30(&canonical_witness).expect("canonical tally");
         assert_eq!(out.daily_vote_root, canonical_out.daily_vote_root);
         assert_eq!(out.winners, canonical_out.winners);
@@ -1022,32 +1484,29 @@ mod tests {
         cloned.cid_hash = sha256_hex(&cloned.cid);
 
         // Cloning a signature under a fabricated comment_id in `comments` MUST fail
-        let witness = TallyWitness {
-            epoch_date: "2026-12-14".to_string(),
-            pool_topic_hash: [1u8; 32],
-            evm_bindings: vec![],
-            comments: vec![original.clone(), cloned.clone()],
-            votes: vec![],
-            deletes: vec![],
-            forced_comments: vec![],
-            forced_votes: vec![],
-        };
+        let witness = witness_for(
+            "2026-12-14",
+            "domain",
+            "example.com",
+            vec![original.clone(), cloned.clone()],
+            vec![],
+            vec![],
+        );
         assert!(matches!(
             compute_verified_top30(&witness),
             Err(TallyError::DuplicateCommentSignature(_))
         ));
 
         // Same attack split across `comments` and `forced_comments` MUST also fail
-        let split_witness = TallyWitness {
-            epoch_date: "2026-12-14".to_string(),
-            pool_topic_hash: [1u8; 32],
-            evm_bindings: vec![],
-            comments: vec![original],
-            votes: vec![],
-            deletes: vec![],
-            forced_comments: vec![cloned],
-            forced_votes: vec![],
-        };
+        let mut split_witness = witness_for(
+            "2026-12-14",
+            "domain",
+            "example.com",
+            vec![original],
+            vec![],
+            vec![],
+        );
+        split_witness.forced_comments = vec![cloned];
         assert!(matches!(
             compute_verified_top30(&split_witness),
             Err(TallyError::DuplicateCommentSignature(_))
@@ -1062,33 +1521,15 @@ mod tests {
         // 1. Tampered target.id not matching target_hash MUST fail
         let mut bad_target = make_comment(&a1, "cmt_bad_target", "hello");
         bad_target.target.id = "https://evil.example.com/other".to_string();
-        let w_bad_target = TallyWitness {
-            epoch_date: "2026-12-14".to_string(),
-            pool_topic_hash: [1u8; 32],
-            evm_bindings: vec![],
-            comments: vec![bad_target],
-            votes: vec![],
-            deletes: vec![],
-            forced_comments: vec![],
-            forced_votes: vec![],
-        };
+        let w_bad_target = witness_for("2026-12-14", "domain", "example.com", vec![bad_target], vec![], vec![]);
         assert!(matches!(
             compute_verified_top30(&w_bad_target),
             Err(TallyError::TargetHashMismatch(_))
         ));
 
-        // 2. Comment from yesterday (2026-12-13) replayed into 2026-12-14 epoch MUST fail
-        let old_comment = make_comment_at(&a1, "cmt_old", "replay", "2026-12-13T23:59:59Z");
-        let w_old = TallyWitness {
-            epoch_date: "2026-12-14".to_string(),
-            pool_topic_hash: [1u8; 32],
-            evm_bindings: vec![],
-            comments: vec![old_comment],
-            votes: vec![],
-            deletes: vec![],
-            forced_comments: vec![],
-            forced_votes: vec![],
-        };
+        // 2. Comment from before 08:00 UTC cutoff (07:59:59.999999999Z) MUST fail
+        let pre_cutoff = make_comment_at(&a1, "cmt_old", "replay", "2026-12-14T07:59:59.999999999Z");
+        let w_old = witness_for("2026-12-14", "domain", "example.com", vec![pre_cutoff], vec![], vec![]);
         assert!(matches!(
             compute_verified_top30(&w_old),
             Err(TallyError::TimestampOutOfEpoch(_))
@@ -1097,27 +1538,18 @@ mod tests {
         // 3. Non-RFC3339 vote created_at ("z" sort manipulation attack) MUST fail
         let c_ok = make_comment(&a1, "cmt_ok", "valid");
         let bad_ts_vote = make_vote(&v1, &c_ok, 1, "z", "n1");
-        let w_bad_ts = TallyWitness {
-            epoch_date: "2026-12-14".to_string(),
-            pool_topic_hash: [1u8; 32],
-            evm_bindings: vec![],
-            comments: vec![c_ok],
-            votes: vec![bad_ts_vote],
-            deletes: vec![],
-            forced_comments: vec![],
-            forced_votes: vec![],
-        };
+        let w_bad_ts = witness_for("2026-12-14", "domain", "example.com", vec![c_ok], vec![bad_ts_vote], vec![]);
         assert!(matches!(
             compute_verified_top30(&w_bad_ts),
             Err(TallyError::InvalidTimestamp(_))
         ));
 
         // 4. Fractional UTC timestamps parse & compare numerically (.5Z > .123Z)
-        let t_a = parse_rfc3339_utc("2026-12-14T00:01:00.123Z").unwrap();
-        let t_b = parse_rfc3339_utc("2026-12-14T00:01:00.5Z").unwrap();
+        let t_a = parse_rfc3339_utc("2026-12-14T08:01:00.123Z").unwrap();
+        let t_b = parse_rfc3339_utc("2026-12-14T08:01:00.5Z").unwrap();
         assert!(t_b > t_a);
-        assert!(parse_rfc3339_utc("2026-12-14T00:01:00+00:00").is_err());
-        assert!(parse_rfc3339_utc("2026-12-14t00:01:00z").is_err());
+        assert!(parse_rfc3339_utc("2026-12-14T08:01:00+00:00").is_err());
+        assert!(parse_rfc3339_utc("2026-12-14t08:01:00z").is_err());
     }
 
     #[test]
@@ -1130,26 +1562,22 @@ mod tests {
         let up = make_vote(&v1, &c1, 1, "2026-12-14T12:00:00.000Z", "same-nonce");
         let down = make_vote(&v1, &c1, -1, "2026-12-14T12:00:00.000Z", "same-nonce");
 
-        let w1 = TallyWitness {
-            epoch_date: "2026-12-14".to_string(),
-            pool_topic_hash: [2u8; 32],
-            evm_bindings: vec![],
-            comments: vec![c1.clone()],
-            votes: vec![up.clone(), down.clone()],
-            deletes: vec![],
-            forced_comments: vec![],
-            forced_votes: vec![],
-        };
-        let w2 = TallyWitness {
-            epoch_date: "2026-12-14".to_string(),
-            pool_topic_hash: [2u8; 32],
-            evm_bindings: vec![],
-            comments: vec![c1],
-            votes: vec![down, up],
-            deletes: vec![],
-            forced_comments: vec![],
-            forced_votes: vec![],
-        };
+        let w1 = witness_for(
+            "2026-12-14",
+            "domain",
+            "example.com",
+            vec![c1.clone()],
+            vec![up.clone(), down.clone()],
+            vec![],
+        );
+        let w2 = witness_for(
+            "2026-12-14",
+            "domain",
+            "example.com",
+            vec![c1],
+            vec![down, up],
+            vec![],
+        );
 
         let out1 = compute_verified_top30(&w1).expect("order 1");
         let out2 = compute_verified_top30(&w2).expect("order 2");
@@ -1171,26 +1599,23 @@ mod tests {
         let b_a1_new = make_evm_binding(&a1, [0x22u8; 20]);
         let b_a2 = make_evm_binding(&a2, [0x11u8; 20]);
 
-        let w_with_bindings = TallyWitness {
-            epoch_date: "2026-12-14".to_string(),
-            pool_topic_hash: [3u8; 32],
-            evm_bindings: vec![b_a1_old, b_a1_new, b_a2],
-            comments: vec![c1.clone(), c2.clone()],
-            votes: vec![],
-            deletes: vec![],
-            forced_comments: vec![],
-            forced_votes: vec![],
-        };
-        let w_without_bindings = TallyWitness {
-            epoch_date: "2026-12-14".to_string(),
-            pool_topic_hash: [3u8; 32],
-            evm_bindings: vec![],
-            comments: vec![c1, c2],
-            votes: vec![],
-            deletes: vec![],
-            forced_comments: vec![],
-            forced_votes: vec![],
-        };
+        let mut w_with_bindings = witness_for(
+            "2026-12-14",
+            "domain",
+            "example.com",
+            vec![c1.clone(), c2.clone()],
+            vec![],
+            vec![],
+        );
+        w_with_bindings.evm_bindings = vec![b_a1_old, b_a1_new, b_a2];
+        let w_without_bindings = witness_for(
+            "2026-12-14",
+            "domain",
+            "example.com",
+            vec![c1, c2],
+            vec![],
+            vec![],
+        );
 
         let out_bound = compute_verified_top30(&w_with_bindings).expect("bound tally");
         let out_unbound = compute_verified_top30(&w_without_bindings).expect("unbound tally");
@@ -1210,5 +1635,251 @@ mod tests {
             .unwrap();
         assert_eq!(w_a1.evm_address, [0x22u8; 20]);
         assert_eq!(w_a2.evm_address, [0x11u8; 20]);
+    }
+
+    #[test]
+    fn c5_enforces_0800_utc_pst_epoch_window_across_midnight_month_and_year_boundaries() {
+        let a1 = kp(1);
+        let v1 = kp(10);
+
+        // Dec 31 -> Jan 1 year rollover + peak US evening (00:00Z..07:59:59Z next day)
+        let c_start = make_comment_at(&a1, "cmt_start", "opening bell", "2026-12-31T08:00:00.000Z");
+        let c_evening = make_comment_at(&a1, "cmt_eve", "us evening", "2027-01-01T07:59:59.999999999Z");
+        let v_evening = make_vote(&v1, &c_evening, 1, "2027-01-01T07:59:59.999999999Z", "v-eve");
+
+        let w_ok = witness_for(
+            "2026-12-31",
+            "domain",
+            "example.com",
+            vec![c_start.clone(), c_evening.clone()],
+            vec![v_evening],
+            vec![],
+        );
+        let out = compute_verified_top30(&w_ok).expect("PST day spanning UTC midnight must pass");
+        assert_eq!(out.winners[0].score, 3);
+        assert_eq!(out.winners[0].comment_count, 2);
+
+        // Exact closing boundary 08:00:00Z next day MUST be rejected for comment, vote, and delete
+        let c_after = make_comment_at(&a1, "cmt_after", "too late", "2027-01-01T08:00:00.000Z");
+        assert!(matches!(
+            compute_verified_top30(&witness_for(
+                "2026-12-31",
+                "domain",
+                "example.com",
+                vec![c_after],
+                vec![],
+                vec![]
+            )),
+            Err(TallyError::TimestampOutOfEpoch(_))
+        ));
+
+        let v_after = make_vote(&v1, &c_start, 1, "2027-01-01T08:00:00.000Z", "v-late");
+        assert!(matches!(
+            compute_verified_top30(&witness_for(
+                "2026-12-31",
+                "domain",
+                "example.com",
+                vec![c_start.clone()],
+                vec![v_after],
+                vec![]
+            )),
+            Err(TallyError::TimestampOutOfEpoch(_))
+        ));
+
+        let d_after = make_delete_at(&a1, &c_start, "2027-01-01T08:00:00.000Z");
+        assert!(matches!(
+            compute_verified_top30(&witness_for(
+                "2026-12-31",
+                "domain",
+                "example.com",
+                vec![c_start],
+                vec![],
+                vec![d_after]
+            )),
+            Err(TallyError::TimestampOutOfEpoch(_))
+        ));
+
+        // Leap-year rollover checks
+        assert_eq!(next_epoch_yyyymmdd(20280228).unwrap(), 20280229);
+        assert_eq!(next_epoch_yyyymmdd(20280229).unwrap(), 20280301);
+        assert_eq!(next_epoch_yyyymmdd(20270228).unwrap(), 20270301);
+    }
+
+    #[test]
+    fn c7_constrains_pool_topic_hash_and_comment_targets_for_domain_topic_and_board() {
+        let a1 = kp(1);
+
+        // 1. Tampered pool_topic_hash MUST fail
+        let c_ex = make_comment(&a1, "cmt_ex", "ok");
+        let mut w_bad_hash = witness_for("2026-12-14", "domain", "example.com", vec![c_ex.clone()], vec![], vec![]);
+        w_bad_hash.pool_topic_hash = [0xAAu8; 32];
+        assert!(matches!(
+            compute_verified_top30(&w_bad_hash),
+            Err(TallyError::PoolScopeMismatch(_))
+        ));
+
+        // 2. Cross-domain substitution (example.com comment inside nytimes.com pool) MUST fail
+        let w_wrong_domain = witness_for("2026-12-14", "domain", "nytimes.com", vec![c_ex], vec![], vec![]);
+        assert!(matches!(
+            compute_verified_top30(&w_wrong_domain),
+            Err(TallyError::PoolScopeMismatch(_))
+        ));
+
+        // 3. TopNews board scope accepts canonical + legacy paths and rejects cross-hub / foreign hosts
+        let c_degen_canon = make_comment_on(
+            &a1,
+            "cmt_d1",
+            "canon",
+            "2026-12-14T10:00:00Z",
+            "url",
+            "https://topnews.network/degen/degen/item/123",
+        );
+        let c_degen_legacy = make_comment_on(
+            &a1,
+            "cmt_d2",
+            "legacy",
+            "2026-12-14T11:00:00Z",
+            "url",
+            "https://www.topnews.network/degen/item/456",
+        );
+        let w_degen_ok = witness_for(
+            "2026-12-14",
+            "board",
+            "topnews:degen",
+            vec![c_degen_canon, c_degen_legacy],
+            vec![],
+            vec![],
+        );
+        assert_eq!(compute_verified_top30(&w_degen_ok).unwrap().winners[0].comment_count, 2);
+
+        // Cross-hub `/degen/crypto/item/1` MUST fail for BOTH topnews:degen and topnews:crypto
+        let c_cross_hub = make_comment_on(
+            &a1,
+            "cmt_xhub",
+            "spoof",
+            "2026-12-14T10:00:00Z",
+            "url",
+            "https://topnews.network/degen/crypto/item/1",
+        );
+        assert!(matches!(
+            compute_verified_top30(&witness_for(
+                "2026-12-14",
+                "board",
+                "topnews:degen",
+                vec![c_cross_hub.clone()],
+                vec![],
+                vec![]
+            )),
+            Err(TallyError::PoolScopeMismatch(_))
+        ));
+        assert!(matches!(
+            compute_verified_top30(&witness_for(
+                "2026-12-14",
+                "board",
+                "topnews:crypto",
+                vec![c_cross_hub],
+                vec![],
+                vec![]
+            )),
+            Err(TallyError::PoolScopeMismatch(_))
+        ));
+
+        // Foreign host `https://evil.com/crypto/item/1` MUST fail topnews:crypto
+        let c_foreign = make_comment_on(
+            &a1,
+            "cmt_foreign",
+            "evil",
+            "2026-12-14T10:00:00Z",
+            "url",
+            "https://evil.com/crypto/item/1",
+        );
+        assert!(matches!(
+            compute_verified_top30(&witness_for(
+                "2026-12-14",
+                "board",
+                "topnews:crypto",
+                vec![c_foreign],
+                vec![],
+                vec![]
+            )),
+            Err(TallyError::PoolScopeMismatch(_))
+        ));
+
+        // Legacy `/depin/` maps to `topnews:podcasts`
+        let c_depin = make_comment_on(
+            &a1,
+            "cmt_depin",
+            "podcast",
+            "2026-12-14T10:00:00Z",
+            "url",
+            "https://topnews.network/depin/item/77",
+        );
+        assert_eq!(
+            compute_verified_top30(&witness_for(
+                "2026-12-14",
+                "board",
+                "topnews:podcasts",
+                vec![c_depin],
+                vec![],
+                vec![]
+            ))
+            .unwrap()
+            .winners[0]
+                .score,
+            1
+        );
+    }
+
+    #[test]
+    fn c4_and_c6_retract_restores_base_score_and_session_delegations_credit_owner_and_block_self_votes() {
+        let owner = kp(20);
+        let sess_a = kp(21);
+        let sess_b = kp(22);
+        let voter_owner = kp(30);
+        let voter_s1 = kp(31);
+        let voter_s2 = kp(32);
+
+        // Author posts via delegated session key `sess_a`
+        let c1 = make_comment(&sess_a, "cmt_deleg", "posted with session key");
+
+        // Author tries to self-vote using their owner key AND another delegated session `sess_b` -> BOTH blocked!
+        let self_v_owner = make_vote(&owner, &c1, 1, "2026-12-14T09:00:00Z", "sv1");
+        let self_v_sess = make_vote(&sess_b, &c1, 1, "2026-12-14T09:01:00Z", "sv2");
+
+        // External voter upvotes via `voter_s1`, then upvotes again via `voter_s2` (deduped to 1!),
+        // then retracts (`value = 0`) -> score returns to 1 (not 0!).
+        let v_up_1 = make_vote(&voter_s1, &c1, 1, "2026-12-14T09:02:00Z", "v1");
+        let v_up_2 = make_vote(&voter_s2, &c1, 1, "2026-12-14T09:03:00Z", "v2");
+
+        let mut w_up = witness_for(
+            "2026-12-14",
+            "domain",
+            "example.com",
+            vec![c1.clone()],
+            vec![self_v_owner.clone(), self_v_sess.clone(), v_up_1.clone(), v_up_2.clone()],
+            vec![],
+        );
+        w_up.evm_bindings = vec![make_evm_binding(&owner, [0xEFu8; 20])];
+        w_up.session_delegations = vec![
+            make_session_delegation(&owner, &sess_a, "2026-12-16T00:00:00Z"),
+            make_session_delegation(&owner, &sess_b, "2026-12-16T00:00:00Z"),
+            make_session_delegation(&voter_owner, &voter_s1, "2026-12-16T00:00:00Z"),
+            make_session_delegation(&voter_owner, &voter_s2, "2026-12-16T00:00:00Z"),
+        ];
+
+        let out_up = compute_verified_top30(&w_up).expect("delegated tally must verify");
+        assert_eq!(out_up.winners.len(), 1);
+        // Winner is canonical `owner` (NOT ephemeral `sess_a`), inherits `owner` EVM address,
+        // and score is 2 (1 base + 1 deduplicated external upvote; both self-votes blocked!).
+        assert_eq!(out_up.winners[0].wallet, pk_b58(&owner));
+        assert_eq!(out_up.winners[0].evm_address, [0xEFu8; 20]);
+        assert_eq!(out_up.winners[0].score, 2);
+
+        // Now voter retracts (`value = 0`) -> score drops cleanly from 2 back to 1 (comment remains eligible!)
+        let v_retract = make_vote(&voter_s2, &c1, 0, "2026-12-14T09:04:00Z", "v3");
+        w_up.votes.push(v_retract);
+        let out_retract = compute_verified_top30(&w_up).expect("retract tally must verify");
+        assert_eq!(out_retract.winners.len(), 1);
+        assert_eq!(out_retract.winners[0].score, 1);
     }
 }

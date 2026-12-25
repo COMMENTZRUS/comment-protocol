@@ -853,6 +853,8 @@ export type DailyTallyReceiptInput = {
     proofMode: string;
     journalHash: string;
     claimDigest: string;
+    dailyVoteRoot?: string;
+    winnerCount?: number;
   } | null;
 };
 
@@ -872,7 +874,7 @@ export async function anchorDailyTallyReceipt(input: DailyTallyReceiptInput): Pr
     ...input.actionBatches.map((b) => `a:${b.appId}:${b.merkleRoot}`),
   ].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 
-  const dailyVoteRoot =
+  const batchDailyRoot =
     rootInputs.length > 0
       ? buildMerkleTree(
           rootInputs.map((entry) =>
@@ -880,6 +882,15 @@ export async function anchorDailyTallyReceipt(input: DailyTallyReceiptInput): Pr
           ),
         ).root.toString("hex")
       : sha256Hex(`empty-epoch:${input.epochDate}:${input.topicType}:${input.topicKey}`);
+
+  // When a verified RISC Zero proof is attached, align the anchored `dailyVoteRoot`
+  // with the guest's proven `daily_vote_root` while preserving `batchDailyRoot` for batch auditability.
+  const provenDailyRoot =
+    typeof input.zkProof?.dailyVoteRoot === "string" &&
+    /^[a-f0-9]{64}$/i.test(input.zkProof.dailyVoteRoot)
+      ? input.zkProof.dailyVoteRoot.toLowerCase()
+      : null;
+  const dailyVoteRoot = provenDailyRoot ?? batchDailyRoot;
 
   const poolHash = sha256Hex(`${input.topicType}:${input.topicKey}`);
   const receiptObj = {
@@ -893,6 +904,7 @@ export async function anchorDailyTallyReceipt(input: DailyTallyReceiptInput): Pr
     windowStart: input.windowStartIso,
     windowEnd: input.windowEndIso,
     dailyVoteRoot,
+    batchDailyRoot,
     commentBatches: input.commentBatches,
     actionBatches: input.actionBatches,
     top30: input.top30,
@@ -908,6 +920,10 @@ export async function anchorDailyTallyReceipt(input: DailyTallyReceiptInput): Pr
             proofMode: input.zkProof.proofMode,
             journalHash: input.zkProof.journalHash,
             claimDigest: input.zkProof.claimDigest,
+            ...(provenDailyRoot ? { dailyVoteRoot: provenDailyRoot } : {}),
+            ...(typeof input.zkProof.winnerCount === "number"
+              ? { winnerCount: input.zkProof.winnerCount }
+              : {}),
           },
         }
       : {}),

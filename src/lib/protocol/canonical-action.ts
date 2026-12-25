@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
-import bs58 from "bs58";
-import nacl from "tweetnacl";
+import { canonicalJson as sdkCanonicalJson } from "@commentzrus/protocol-sdk";
 import { PROTOCOL_NAME } from "./constants";
+import { UNSAFE_SINGLE_LINE_RE } from "./canonical-comment";
+import { isValidSolanaPubkey, verifyEd25519Strict } from "./signature";
 import { sha256Hex } from "./target";
 
 export const VOTE_SCHEMA = "vote.v1";
@@ -14,8 +15,74 @@ export const MODERATION_SCHEMA = "moderation.v1";
 export const MODERATION_SIGNATURE_DOMAIN = "COMMENT_PROTOCOL_MODERATION_V1";
 
 const LEAF_DOMAIN_PREFIX = Buffer.from([0x00]);
-const SINGLE_LINE_CONTROL_RE = /[\r\n\0]/;
 const MAX_CLOCK_SKEW_MS = 10 * 60 * 1000;
+const HEX_32_RE = /^[a-f0-9]{64}$/;
+const NONCE_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+export const STRICT_RFC3339_UTC_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?Z$/;
+
+export type ParsedRfc3339Utc = {
+  epochMs: number;
+  subMsNanos: number;
+};
+
+/**
+ * Strictly parses an RFC-3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SS[.f{1..9}]Z`)
+ * with Gregorian calendar validation, matching `contracts/zk-tally`'s `parse_rfc3339_utc`.
+ */
+export function parseStrictRfc3339Utc(iso: string): ParsedRfc3339Utc | null {
+  if (typeof iso !== "string") return null;
+  const m = STRICT_RFC3339_UTC_RE.exec(iso);
+  if (!m) return null;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const second = Number(m[6]);
+  if (
+    year < 2024 ||
+    year > 2100 ||
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 59
+  ) {
+    return null;
+  }
+  const isLeap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+  const maxDay =
+    month === 2
+      ? isLeap
+        ? 29
+        : 28
+      : month === 4 || month === 6 || month === 9 || month === 11
+        ? 30
+        : 31;
+  if (day > maxDay) return null;
+
+  const fracPadded = (m[7] ?? "").padEnd(9, "0");
+  const msPart = Number(fracPadded.slice(0, 3));
+  const subMsNanos = Number(fracPadded.slice(3, 9));
+  const epochMs = Date.UTC(year, month - 1, day, hour, minute, second, msPart);
+  if (!Number.isFinite(epochMs)) return null;
+  return { epochMs, subMsNanos };
+}
+
+/**
+ * Compares two strict RFC-3339 UTC timestamps at full nanosecond precision.
+ * Returns -1 if `a < b`, 0 if `a == b`, 1 if `a > b`, or `null` if either is invalid.
+ */
+export function compareRfc3339Utc(a: string, b: string): number | null {
+  const pa = parseStrictRfc3339Utc(a);
+  const pb = parseStrictRfc3339Utc(b);
+  if (!pa || !pb) return null;
+  if (pa.epochMs !== pb.epochMs) return pa.epochMs < pb.epochMs ? -1 : 1;
+  if (pa.subMsNanos !== pb.subMsNanos) return pa.subMsNanos < pb.subMsNanos ? -1 : 1;
+  return 0;
+}
 
 export type CanonicalVoteV1 = {
   protocol: typeof PROTOCOL_NAME;
@@ -62,27 +129,13 @@ export type CanonicalActionV1 =
   | CanonicalModerationV1;
 
 function assertSingleLine(name: string, value: string): void {
-  if (SINGLE_LINE_CONTROL_RE.test(value)) {
+  if (UNSAFE_SINGLE_LINE_RE.test(value)) {
     throw new Error(`Invalid control character in signed field: ${name}`);
   }
 }
 
-function sortKeysDeep(value: unknown): unknown {
-  if (value !== null && typeof value === "object") {
-    if (Array.isArray(value)) return value.map(sortKeysDeep);
-    const rec = value as Record<string, unknown>;
-    const out: Record<string, unknown> = {};
-    for (const k of Object.keys(rec).sort()) {
-      const v = rec[k];
-      if (v !== undefined) out[k] = sortKeysDeep(v);
-    }
-    return out;
-  }
-  return value;
-}
-
 export function canonicalActionJson(action: CanonicalActionV1): string {
-  return JSON.stringify(sortKeysDeep(action));
+  return sdkCanonicalJson(action);
 }
 
 /**
@@ -173,28 +226,15 @@ export function noteHashForModeration(note: string | null | undefined): string {
   return sha256Hex((note ?? "").trim());
 }
 
-function verifyEd25519(messageStr: string, signatureB58: string, pubkeyB58: string): boolean {
-  try {
-    const pub = bs58.decode(pubkeyB58);
-    if (pub.length !== 32) return false;
-    const sig = bs58.decode(signatureB58);
-    if (sig.length !== 64) return false;
-    const msg = new TextEncoder().encode(messageStr);
-    return nacl.sign.detached.verify(msg, sig, pub);
-  } catch {
-    return false;
-  }
-}
-
 export function isTimestampWithinWindow(iso: string, nowMs = Date.now()): boolean {
-  const ts = Date.parse(iso);
-  if (!Number.isFinite(ts)) return false;
-  return Math.abs(nowMs - ts) <= MAX_CLOCK_SKEW_MS;
+  const parsed = parseStrictRfc3339Utc(iso);
+  if (!parsed) return false;
+  return Math.abs(nowMs - parsed.epochMs) <= MAX_CLOCK_SKEW_MS;
 }
 
 export function verifySignedVote(vote: CanonicalVoteV1): boolean {
   try {
-    return verifyEd25519(buildVoteSignatureMessage(vote), vote.signature, vote.voter);
+    return verifyEd25519Strict(buildVoteSignatureMessage(vote), vote.signature, vote.voter);
   } catch {
     return false;
   }
@@ -202,7 +242,7 @@ export function verifySignedVote(vote: CanonicalVoteV1): boolean {
 
 export function verifySignedDelete(del: CanonicalDeleteV1): boolean {
   try {
-    return verifyEd25519(buildDeleteSignatureMessage(del), del.signature, del.author);
+    return verifyEd25519Strict(buildDeleteSignatureMessage(del), del.signature, del.author);
   } catch {
     return false;
   }
@@ -210,14 +250,18 @@ export function verifySignedDelete(del: CanonicalDeleteV1): boolean {
 
 export function verifySignedModeration(mod: CanonicalModerationV1): boolean {
   try {
-    return verifyEd25519(buildModerationSignatureMessage(mod), mod.signature, mod.moderator);
+    return verifyEd25519Strict(buildModerationSignatureMessage(mod), mod.signature, mod.moderator);
   } catch {
     return false;
   }
 }
 
+function isValidSingleLineBounded(value: string, maxLen: number): boolean {
+  return value.length > 0 && value.length <= maxLen && !UNSAFE_SINGLE_LINE_RE.test(value);
+}
+
 export function parseSignedVote(raw: unknown): CanonicalVoteV1 | null {
-  if (!raw || typeof raw !== "object") return null;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const r = raw as Record<string, unknown>;
   if (
     r.protocol !== PROTOCOL_NAME ||
@@ -233,25 +277,43 @@ export function parseSignedVote(raw: unknown): CanonicalVoteV1 | null {
   ) {
     return null;
   }
-  if (!r.voter.trim() || !r.comment_id.trim() || !r.nonce.trim() || !r.client.trim()) {
+  const voter = r.voter.trim();
+  const comment_id = r.comment_id.trim();
+  const comment_cid_hash = r.comment_cid_hash.trim();
+  const created_at = r.created_at.trim();
+  const nonce = r.nonce.trim();
+  const client = r.client.trim();
+  const signature = r.signature.trim();
+
+  if (
+    !isValidSingleLineBounded(voter, 48) ||
+    !isValidSolanaPubkey(voter) ||
+    !isValidSingleLineBounded(comment_id, 128) ||
+    !HEX_32_RE.test(comment_cid_hash) ||
+    !parseStrictRfc3339Utc(created_at) ||
+    !NONCE_RE.test(nonce) ||
+    !isValidSingleLineBounded(client, 128) ||
+    !isValidSingleLineBounded(signature, 96)
+  ) {
     return null;
   }
+
   return {
     protocol: PROTOCOL_NAME,
     schema: VOTE_SCHEMA,
-    voter: r.voter.trim(),
-    comment_id: r.comment_id.trim(),
-    comment_cid_hash: r.comment_cid_hash.trim(),
+    voter,
+    comment_id,
+    comment_cid_hash,
     value: r.value,
-    created_at: r.created_at.trim(),
-    nonce: r.nonce.trim(),
-    client: r.client.trim(),
-    signature: r.signature.trim(),
+    created_at,
+    nonce,
+    client,
+    signature,
   };
 }
 
 export function parseSignedDelete(raw: unknown): CanonicalDeleteV1 | null {
-  if (!raw || typeof raw !== "object") return null;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const r = raw as Record<string, unknown>;
   if (
     r.protocol !== PROTOCOL_NAME ||
@@ -266,24 +328,42 @@ export function parseSignedDelete(raw: unknown): CanonicalDeleteV1 | null {
   ) {
     return null;
   }
-  if (!r.author.trim() || !r.comment_id.trim() || !r.nonce.trim() || !r.client.trim()) {
+  const author = r.author.trim();
+  const comment_id = r.comment_id.trim();
+  const comment_cid_hash = r.comment_cid_hash.trim();
+  const created_at = r.created_at.trim();
+  const nonce = r.nonce.trim();
+  const client = r.client.trim();
+  const signature = r.signature.trim();
+
+  if (
+    !isValidSingleLineBounded(author, 48) ||
+    !isValidSolanaPubkey(author) ||
+    !isValidSingleLineBounded(comment_id, 128) ||
+    !HEX_32_RE.test(comment_cid_hash) ||
+    !parseStrictRfc3339Utc(created_at) ||
+    !NONCE_RE.test(nonce) ||
+    !isValidSingleLineBounded(client, 128) ||
+    !isValidSingleLineBounded(signature, 96)
+  ) {
     return null;
   }
+
   return {
     protocol: PROTOCOL_NAME,
     schema: DELETE_SCHEMA,
-    author: r.author.trim(),
-    comment_id: r.comment_id.trim(),
-    comment_cid_hash: r.comment_cid_hash.trim(),
-    created_at: r.created_at.trim(),
-    nonce: r.nonce.trim(),
-    client: r.client.trim(),
-    signature: r.signature.trim(),
+    author,
+    comment_id,
+    comment_cid_hash,
+    created_at,
+    nonce,
+    client,
+    signature,
   };
 }
 
 export function parseSignedModeration(raw: unknown): CanonicalModerationV1 | null {
-  if (!raw || typeof raw !== "object") return null;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const r = raw as Record<string, unknown>;
   if (
     r.protocol !== PROTOCOL_NAME ||
@@ -299,19 +379,37 @@ export function parseSignedModeration(raw: unknown): CanonicalModerationV1 | nul
   ) {
     return null;
   }
-  if (!r.moderator.trim() || !r.comment_id.trim() || !r.nonce.trim() || !r.client.trim()) {
+  const moderator = r.moderator.trim();
+  const comment_id = r.comment_id.trim();
+  const note_hash = r.note_hash.trim();
+  const created_at = r.created_at.trim();
+  const nonce = r.nonce.trim();
+  const client = r.client.trim();
+  const signature = r.signature.trim();
+
+  if (
+    !isValidSingleLineBounded(moderator, 48) ||
+    !isValidSolanaPubkey(moderator) ||
+    !isValidSingleLineBounded(comment_id, 128) ||
+    !HEX_32_RE.test(note_hash) ||
+    !parseStrictRfc3339Utc(created_at) ||
+    !NONCE_RE.test(nonce) ||
+    !isValidSingleLineBounded(client, 128) ||
+    !isValidSingleLineBounded(signature, 96)
+  ) {
     return null;
   }
+
   return {
     protocol: PROTOCOL_NAME,
     schema: MODERATION_SCHEMA,
-    moderator: r.moderator.trim(),
-    comment_id: r.comment_id.trim(),
+    moderator,
+    comment_id,
     action: r.action,
-    note_hash: r.note_hash.trim(),
-    created_at: r.created_at.trim(),
-    nonce: r.nonce.trim(),
-    client: r.client.trim(),
-    signature: r.signature.trim(),
+    note_hash,
+    created_at,
+    nonce,
+    client,
+    signature,
   };
 }

@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { verifyCronBearer, getCronSecrets } from "@/lib/cron-auth";
+import { getPrivyUserEthWallets, verifyPrivyUserOwnsSolanaWallet } from "@/lib/privy";
 import { timingSafeEqual } from "node:crypto";
 import {
   getDailyWindowForEpochDate,
@@ -16,19 +17,27 @@ import { HUMANITY_TIER_PRIVY_AUTH } from "@/lib/protocol/reputation";
 export const dynamic = "force-dynamic";
 
 const MAX_BOARDS_PER_SYNC = 50;
-const MAX_ENTRIES_PER_BOARD = 50;
+const MAX_ENTRIES_PER_BOARD = 100;
+const MAX_SAFE_SCORE = 1_000_000_000;
 
 function verifyL2SyncBearer(authorization: string | null): boolean {
-  const customSecrets = [
+  // Prefer dedicated L2 sync secrets; fall back to admin/cron secrets only when dedicated secrets are unset.
+  const dedicatedSecrets = [
     process.env.L2_RANKING_SYNC_SECRET?.trim(),
-    process.env.PROTOCOL_ADMIN_SECRET?.trim(),
-    ...getCronSecrets(),
+    process.env.L2_SYNC_SECRET?.trim(),
   ].filter((s): s is string => Boolean(s && s.length >= 16));
 
-  if (customSecrets.length === 0) return false;
+  const acceptedSecrets =
+    dedicatedSecrets.length > 0
+      ? dedicatedSecrets
+      : [process.env.PROTOCOL_ADMIN_SECRET?.trim(), ...getCronSecrets()].filter(
+          (s): s is string => Boolean(s && s.length >= 16),
+        );
+
+  if (acceptedSecrets.length === 0) return false;
   if (!authorization || !authorization.startsWith("Bearer ")) return false;
   const presented = Buffer.from(authorization.slice(7).trim(), "utf8");
-  for (const secret of customSecrets) {
+  for (const secret of acceptedSecrets) {
     const expected = Buffer.from(secret, "utf8");
     if (
       presented.length === expected.length &&
@@ -37,7 +46,7 @@ function verifyL2SyncBearer(authorization: string | null): boolean {
       return true;
     }
   }
-  return verifyCronBearer(authorization);
+  return dedicatedSecrets.length === 0 ? verifyCronBearer(authorization) : false;
 }
 
 type SyncBoardPayload = {
@@ -135,12 +144,21 @@ export async function POST(req: NextRequest) {
       const existing = existingByPrivy.get(privyDid);
       if (existing) {
         userIdByPrivyDid.set(privyDid, existing.id);
-        // Best-effort hydrate missing username / wallet address without clobbering existing values
+        // Best-effort hydrate missing username; only hydrate missing wallets after Privy ownership verification (M-2).
         const patch: { username?: string; walletAddress?: string; ethWalletAddress?: string } = {};
         if (!existing.username && meta.username) patch.username = meta.username;
-        if (!existing.walletAddress && meta.walletAddress) patch.walletAddress = meta.walletAddress;
+        if (
+          !existing.walletAddress &&
+          meta.walletAddress &&
+          (await verifyPrivyUserOwnsSolanaWallet(privyDid, meta.walletAddress).catch(() => false))
+        ) {
+          patch.walletAddress = meta.walletAddress;
+        }
         if (!existing.ethWalletAddress && meta.ethWalletAddress) {
-          patch.ethWalletAddress = meta.ethWalletAddress;
+          const ownedEth = await getPrivyUserEthWallets(privyDid).catch(() => []);
+          if (ownedEth.some((w) => w.toLowerCase() === meta.ethWalletAddress)) {
+            patch.ethWalletAddress = meta.ethWalletAddress;
+          }
         }
         if (Object.keys(patch).length > 0) {
           await prisma.user
@@ -164,15 +182,21 @@ export async function POST(req: NextRequest) {
             .update({ where: { id: created.id }, data: { username: meta.username } })
             .catch(() => null);
         }
-        if (meta.walletAddress) {
+        if (
+          meta.walletAddress &&
+          (await verifyPrivyUserOwnsSolanaWallet(privyDid, meta.walletAddress).catch(() => false))
+        ) {
           await prisma.user
             .update({ where: { id: created.id }, data: { walletAddress: meta.walletAddress } })
             .catch(() => null);
         }
         if (meta.ethWalletAddress) {
-          await prisma.user
-            .update({ where: { id: created.id }, data: { ethWalletAddress: meta.ethWalletAddress } })
-            .catch(() => null);
+          const ownedEth = await getPrivyUserEthWallets(privyDid).catch(() => []);
+          if (ownedEth.some((w) => w.toLowerCase() === meta.ethWalletAddress)) {
+            await prisma.user
+              .update({ where: { id: created.id }, data: { ethWalletAddress: meta.ethWalletAddress } })
+              .catch(() => null);
+          }
         }
       } catch {
         const raced = await prisma.user
@@ -197,13 +221,15 @@ export async function POST(req: NextRequest) {
 
     const pool = await ensurePrizePool("board", topicKey, label);
 
-    const cleanEntries: ExternalRankingEntry[] = [];
+    const dedupedByIdentity = new Map<string, ExternalRankingEntry>();
     if (Array.isArray(b.entries)) {
       for (const raw of b.entries.slice(0, MAX_ENTRIES_PER_BOARD)) {
         if (!raw || typeof raw !== "object") continue;
         const e = raw as Record<string, unknown>;
-        const score = Number(e.score);
-        if (!Number.isFinite(score) || score <= 0) continue;
+        const rawScore = Number(e.score);
+        if (!Number.isFinite(rawScore) || rawScore <= 0) continue;
+        const roundedScore = Math.min(MAX_SAFE_SCORE, Math.round(rawScore));
+        if (roundedScore <= 0) continue;
         const privyDid =
           typeof e.privyDid === "string" && e.privyDid.trim() ? e.privyDid.trim() : null;
         const walletAddress =
@@ -219,22 +245,36 @@ export async function POST(req: NextRequest) {
             ? e.username.trim().slice(0, 80)
             : null;
         const resolvedUserId = privyDid ? (userIdByPrivyDid.get(privyDid) ?? null) : null;
-        cleanEntries.push({
+        const identityKey = resolvedUserId
+          ? `u:${resolvedUserId}`
+          : privyDid
+            ? `p:${privyDid}`
+            : walletAddress
+              ? `w:${walletAddress}`
+              : null;
+        if (!identityKey) continue;
+
+        const candidate: ExternalRankingEntry = {
           ...(resolvedUserId ? { userId: resolvedUserId } : {}),
           ...(privyDid ? { privyDid } : {}),
           ...(walletAddress ? { walletAddress } : {}),
           ...(ethWalletAddress ? { ethWalletAddress } : {}),
           ...(username ? { username } : {}),
-          score: Math.round(score),
-          postCount: Math.max(0, Math.floor(Number(e.postCount) || 0)),
-          commentCount: Math.max(0, Math.floor(Number(e.commentCount) || 0)),
+          score: roundedScore,
+          postCount: Math.min(100_000, Math.max(0, Math.floor(Number(e.postCount) || 0))),
+          commentCount: Math.min(100_000, Math.max(0, Math.floor(Number(e.commentCount) || 0))),
           ...(typeof e.og69Verified === "boolean" ? { og69Verified: e.og69Verified } : {}),
           ...(typeof e.reputationUsdc === "number" && Number.isFinite(e.reputationUsdc)
             ? { reputationUsdc: e.reputationUsdc }
             : {}),
-        });
+        };
+        const existingEntry = dedupedByIdentity.get(identityKey);
+        if (!existingEntry || candidate.score > existingEntry.score) {
+          dedupedByIdentity.set(identityKey, candidate);
+        }
       }
     }
+    const cleanEntries = Array.from(dedupedByIdentity.values());
 
     await prisma.poolExternalRanking.upsert({
       where: { poolId_epochDate: { poolId: pool.id, epochDate } },
