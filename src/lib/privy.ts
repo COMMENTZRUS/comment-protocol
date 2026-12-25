@@ -278,3 +278,31 @@ export async function verifyPrivyUserOwnsSolanaWallet(
   const wallets = await getPrivyUserSolanaWallets(privyDid);
   return wallets.includes(target);
 }
+
+/** Resolve a Comment Protocol Privy DID from an email address (server-to-server L2 handle sync). */
+export async function findPrivyDidByEmail(email: string): Promise<string | null> {
+  const clean = email.trim().toLowerCase();
+  if (!clean) return null;
+  const privy = getPrivyClient();
+  if (!privy) return null;
+  try {
+    const user = await privy.users().getByEmailAddress({ address: clean });
+    return typeof user?.id === "string" && user.id.trim() ? user.id.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Resolve a Comment Protocol Privy DID from a Solana or EVM wallet address. */
+export async function findPrivyDidByWallet(wallet: string): Promise<string | null> {
+  const clean = wallet.trim();
+  if (!clean) return null;
+  const privy = getPrivyClient();
+  if (!privy) return null;
+  try {
+    const user = await privy.users().getByWalletAddress({ address: clean });
+    return typeof user?.id === "string" && user.id.trim() ? user.id.trim() : null;
+  } catch {
+    return null;
+  }
+}
