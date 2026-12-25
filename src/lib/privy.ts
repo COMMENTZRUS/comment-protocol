@@ -279,18 +279,79 @@ export async function verifyPrivyUserOwnsSolanaWallet(
   return wallets.includes(target);
 }
 
+function privyUserMatchesEmail(user: unknown, cleanEmail: string): boolean {
+  if (!user || typeof user !== "object") return false;
+  const linked = (user as { linked_accounts?: unknown }).linked_accounts;
+  if (!Array.isArray(linked)) return false;
+  for (const raw of linked) {
+    if (!raw || typeof raw !== "object") continue;
+    const acc = raw as Record<string, unknown>;
+    const accType = typeof acc.type === "string" ? acc.type.toLowerCase() : "";
+    if (accType === "email" && typeof acc.address === "string") {
+      if (acc.address.trim().toLowerCase() === cleanEmail) return true;
+    }
+    if (
+      (accType === "google_oauth" ||
+        accType === "apple_oauth" ||
+        accType === "discord_oauth" ||
+        accType === "github_oauth" ||
+        accType === "linkedin_oauth" ||
+        accType === "spotify_oauth") &&
+      typeof acc.email === "string"
+    ) {
+      if (acc.email.trim().toLowerCase() === cleanEmail) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Resolve all Comment Protocol Privy DIDs matching an email address,
+ * including both standalone email accounts and OAuth-linked emails (e.g. Google OAuth).
+ */
+export async function findPrivyDidsByEmail(email: string): Promise<string[]> {
+  const clean = email.trim().toLowerCase();
+  if (!clean) return [];
+  const privy = getPrivyClient();
+  if (!privy) return [];
+
+  const dids = new Set<string>();
+  const [directRes, searchRes] = await Promise.allSettled([
+    privy.users().getByEmailAddress({ address: clean }),
+    privy.users().search({ searchTerm: clean }),
+  ]);
+
+  if (directRes.status === "fulfilled") {
+    const id = directRes.value?.id;
+    if (typeof id === "string" && id.trim()) {
+      dids.add(id.trim());
+    }
+  }
+
+  if (searchRes.status === "fulfilled" && searchRes.value) {
+    const raw = searchRes.value as unknown;
+    const candidates: unknown[] = Array.isArray(raw)
+      ? raw
+      : Array.isArray((raw as { data?: unknown }).data)
+        ? ((raw as { data: unknown[] }).data)
+        : [raw];
+    for (const candidate of candidates) {
+      if (!candidate || typeof candidate !== "object") continue;
+      const id = (candidate as { id?: unknown }).id;
+      if (typeof id !== "string" || !id.trim()) continue;
+      if (privyUserMatchesEmail(candidate, clean)) {
+        dids.add(id.trim());
+      }
+    }
+  }
+
+  return Array.from(dids);
+}
+
 /** Resolve a Comment Protocol Privy DID from an email address (server-to-server L2 handle sync). */
 export async function findPrivyDidByEmail(email: string): Promise<string | null> {
-  const clean = email.trim().toLowerCase();
-  if (!clean) return null;
-  const privy = getPrivyClient();
-  if (!privy) return null;
-  try {
-    const user = await privy.users().getByEmailAddress({ address: clean });
-    return typeof user?.id === "string" && user.id.trim() ? user.id.trim() : null;
-  } catch {
-    return null;
-  }
+  const dids = await findPrivyDidsByEmail(email);
+  return dids[0] ?? null;
 }
 
 /** Resolve a Comment Protocol Privy DID from a Solana or EVM wallet address. */
