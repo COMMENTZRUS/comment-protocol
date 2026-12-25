@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { prisma } from "@/lib/prisma";
 import { getCronSecrets, verifyCronBearer } from "@/lib/cron-auth";
-import { findPrivyDidByEmail, findPrivyDidByWallet } from "@/lib/privy";
+import { findPrivyDidsByEmail, findPrivyDidByWallet } from "@/lib/privy";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 
 export const dynamic = "force-dynamic";
@@ -152,7 +152,7 @@ export async function POST(req: NextRequest) {
       Promise.all(
         unresolvedEmails.map(async (email) => ({
           email,
-          did: await findPrivyDidByEmail(email),
+          dids: await findPrivyDidsByEmail(email),
         })),
       ),
       Promise.all(
@@ -164,7 +164,9 @@ export async function POST(req: NextRequest) {
     ]);
 
     const didSet = new Set<string>();
-    for (const r of emailDids) if (r.did) didSet.add(r.did);
+    for (const r of emailDids) {
+      for (const did of r.dids) didSet.add(did);
+    }
     for (const r of walletDids) if (r.did) didSet.add(r.did);
 
     if (didSet.size > 0) {
@@ -182,9 +184,9 @@ export async function POST(req: NextRequest) {
       });
       const userByDid = new Map(privyUsers.map((u) => [u.privyDid, u]));
 
-      for (const { email, did } of emailDids) {
-        if (!did) continue;
-        const matched = userByDid.get(did);
+      for (const { email, dids } of emailDids) {
+        if (!dids.length) continue;
+        const matched = dids.map((d) => userByDid.get(d)).find((u) => Boolean(u?.username?.trim()));
         const uname = matched?.username?.trim();
         if (uname) {
           byEmail[email] = uname;
