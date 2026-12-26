@@ -6,6 +6,10 @@
       "schedule": "*/10 * * * *"
     },
     {
+      "path": "/api/cron/reputation-snapshot",
+      "schedule": "55 7 * * *"
+    },
+    {
       "path": "/api/cron/distribute-pools",
       "schedule": "0 8 * * *"
     }

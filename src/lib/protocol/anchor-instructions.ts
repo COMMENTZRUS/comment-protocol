@@ -1,14 +1,14 @@
 import { createHash } from "node:crypto";
-
 import {
-
   PublicKey,
-
   SystemProgram,
-
   TransactionInstruction,
-
 } from "@solana/web3.js";
+import {
+  MAX_SNAPSHOT_MERKLE_DEPTH,
+  REPUTATION_LEAF_V1_LEN,
+  isValidEpochYyyymmdd,
+} from "./reputation-leaf";
 
 
 
@@ -398,6 +398,143 @@ export function findCommentBatchPdaLegacy(
 
   return findCommentBatchPda(programId, configPda, appId, batchId);
 
+}
+
+function encodeEpochU32LE(epochYyyymmdd: number): Buffer {
+  if (!isValidEpochYyyymmdd(epochYyyymmdd)) {
+    throw new Error(`Invalid Gregorian epochYyyymmdd: ${epochYyyymmdd}`);
+  }
+  const buf = Buffer.alloc(4);
+  buf.writeUInt32LE(epochYyyymmdd, 0);
+  return buf;
+}
+
+/**
+ * Derives the on-chain `ReputationSnapshot` PDA on the `comment-protocol` program:
+ * `seeds = [b"rep_snapshot", config_pda, &epoch_yyyymmdd.to_le_bytes()]`.
+ */
+export function findReputationSnapshotPda(
+  programId: PublicKey,
+  configPda: PublicKey,
+  epochYyyymmdd: number,
+): PublicKey {
+  const epochSeed = encodeEpochU32LE(epochYyyymmdd);
+  return PublicKey.findProgramAddressSync(
+    [Buffer.from("rep_snapshot"), configPda.toBuffer(), epochSeed],
+    programId,
+  )[0];
+}
+
+/**
+ * Builds the admin-only `record_reputation_snapshot` Anchor instruction for `comment-protocol`:
+ * `record_reputation_snapshot(epoch_yyyymmdd: u32, reputation_root: [u8; 32], manifest_cid_hash: [u8; 32], leaf_count: u32)`.
+ */
+export function buildRecordReputationSnapshotInstruction(params: {
+  programId: PublicKey;
+  configPda: PublicKey;
+  admin: PublicKey;
+  reputationSnapshotPda?: PublicKey;
+  epochYyyymmdd: number;
+  reputationRoot: Uint8Array;
+  manifestCidHash: Uint8Array;
+  leafCount: number;
+}): TransactionInstruction {
+  if (params.reputationRoot.length !== 32 || params.manifestCidHash.length !== 32) {
+    throw new Error("Expected 32-byte reputationRoot and manifestCidHash");
+  }
+  if (!Number.isInteger(params.leafCount) || params.leafCount <= 0 || params.leafCount > 0xffffffff) {
+    throw new Error(`Invalid leafCount: ${params.leafCount}`);
+  }
+
+  const epochBuf = encodeEpochU32LE(params.epochYyyymmdd);
+  const leafCountBuf = Buffer.alloc(4);
+  leafCountBuf.writeUInt32LE(params.leafCount, 0);
+
+  const snapshotPda =
+    params.reputationSnapshotPda ??
+    findReputationSnapshotPda(params.programId, params.configPda, params.epochYyyymmdd);
+
+  const data = Buffer.concat([
+    ixDiscriminator("record_reputation_snapshot"),
+    epochBuf,
+    Buffer.from(params.reputationRoot),
+    Buffer.from(params.manifestCidHash),
+    leafCountBuf,
+  ]);
+
+  return new TransactionInstruction({
+    programId: params.programId,
+    keys: [
+      { pubkey: params.configPda, isSigner: false, isWritable: false },
+      { pubkey: params.admin, isSigner: true, isWritable: true },
+      { pubkey: snapshotPda, isSigner: false, isWritable: true },
+      { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+    ],
+    data,
+  });
+}
+
+/**
+ * Builds the permissionless `sync_user_profile_from_snapshot` Anchor instruction for `comment-protocol`:
+ * `sync_user_profile_from_snapshot(epoch_yyyymmdd: u32, leaf_bytes: [u8; 77], leaf_index: u32, merkle_proof: Vec<[u8; 32]>)`.
+ */
+export function buildSyncUserProfileFromSnapshotInstruction(params: {
+  programId: PublicKey;
+  configPda: PublicKey;
+  reputationSnapshotPda?: PublicKey;
+  userProfilePda: PublicKey;
+  epochYyyymmdd: number;
+  leafBytes: Uint8Array;
+  leafIndex: number;
+  merkleProof: Uint8Array[];
+}): TransactionInstruction {
+  if (params.leafBytes.length !== REPUTATION_LEAF_V1_LEN) {
+    throw new Error(
+      `Expected ${REPUTATION_LEAF_V1_LEN}-byte REPUTATION_LEAF_V1 leafBytes, got ${params.leafBytes.length}`,
+    );
+  }
+  if (!Number.isInteger(params.leafIndex) || params.leafIndex < 0 || params.leafIndex > 0xffffffff) {
+    throw new Error(`Invalid leafIndex: ${params.leafIndex}`);
+  }
+  if (params.merkleProof.length > MAX_SNAPSHOT_MERKLE_DEPTH) {
+    throw new Error(
+      `merkleProof depth ${params.merkleProof.length} exceeds max ${MAX_SNAPSHOT_MERKLE_DEPTH}`,
+    );
+  }
+  for (let i = 0; i < params.merkleProof.length; i++) {
+    if (params.merkleProof[i].length !== 32) {
+      throw new Error(`Expected 32-byte Merkle sibling at index ${i}`);
+    }
+  }
+
+  const epochBuf = encodeEpochU32LE(params.epochYyyymmdd);
+  const leafIndexBuf = Buffer.alloc(4);
+  leafIndexBuf.writeUInt32LE(params.leafIndex, 0);
+  const proofLenBuf = Buffer.alloc(4);
+  proofLenBuf.writeUInt32LE(params.merkleProof.length, 0);
+
+  const snapshotPda =
+    params.reputationSnapshotPda ??
+    findReputationSnapshotPda(params.programId, params.configPda, params.epochYyyymmdd);
+
+  const data = Buffer.concat([
+    ixDiscriminator("sync_user_profile_from_snapshot"),
+    epochBuf,
+    Buffer.from(params.leafBytes),
+    leafIndexBuf,
+    proofLenBuf,
+    ...params.merkleProof.map((node) => Buffer.from(node)),
+  ]);
+
+  return new TransactionInstruction({
+    programId: params.programId,
+    keys: [
+      { pubkey: params.configPda, isSigner: false, isWritable: false },
+      { pubkey: snapshotPda, isSigner: false, isWritable: false },
+      { pubkey: params.userProfilePda, isSigner: false, isWritable: true },
+    ],
+    data,
+  });
 }
 
 

@@ -2,6 +2,7 @@ import { AppShell } from "@/components/app-shell";
 import { SiteHeader } from "@/components/site-header";
 import { NavPills } from "@/components/nav-pills";
 import { UserBadgesPanel } from "@/components/user-badges-panel";
+import { ReputationSnapshotCard } from "@/components/reputation-snapshot-card";
 import type {
   BadgeCategory,
   BadgeRarity,
@@ -276,6 +277,13 @@ export default async function PassportPage({ params }: Props) {
             initialData={initialBadges}
           />
         ) : null}
+
+        {/* Daily On-Chain Reputation Snapshot (in-browser WebCrypto RFC-6962 Merkle verification) */}
+        <ReputationSnapshotCard
+          wallet={wallet}
+          isOwner={false}
+          onChainProfileExists={passport.onChainProfileExists}
+        />
       </section>
     </AppShell>
   );

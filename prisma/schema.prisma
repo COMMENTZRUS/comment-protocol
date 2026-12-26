@@ -696,6 +696,8 @@ model PrizePoolDistribution {
   tallyTxSignature     String?
   proofCid             String?
   proofArweaveTxId     String?
+  reputationSnapshotId String?
+  reputationRoot       String?
   status               String             @default("completed")
   createdAt            DateTime           @default(now())
   earnings             PrizePoolEarning[]
@@ -820,4 +822,66 @@ model HumanityOAuthState {
 
   @@index([userId])
   @@index([expiresAt])
+}
+
+/// Daily on-chain Reputation Snapshot Merkle root anchored via Solana SPL Memo v2,
+/// IPFS, Arweave, and optional Solana PDA (`comment-protocol` / `usdc-prize-splitter`).
+model ReputationSnapshot {
+  id                       String                    @id @default(cuid())
+  epochDate                String                    @unique
+  epochYyyymmdd            Int
+  reputationRoot           String
+  leafCount                Int
+  totalKarma               BigInt                    @default(0)
+  totalReputationMicroUsdc BigInt                    @default(0)
+  manifestCid              String?
+  manifestCidHash          String?
+  arweaveTxId              String?
+  solanaTxSig              String?
+  solanaSlot               BigInt?
+  onChainSnapshotPda       String?
+  status                   String                    @default("anchored")
+  createdAt                DateTime                  @default(now())
+  entries                  ReputationSnapshotEntry[]
+
+  @@index([epochYyyymmdd])
+  @@index([createdAt])
+}
+
+/// Canonical 77-byte `REPUTATION_LEAF_V1` Merkle leaf & RFC-6962 inclusion proof
+/// for a single Solana wallet in a daily `ReputationSnapshot`.
+model ReputationSnapshotEntry {
+  id                      String             @id @default(cuid())
+  snapshotId              String
+  snapshot                ReputationSnapshot @relation(fields: [snapshotId], references: [id], onDelete: Cascade)
+  leafIndex               Int
+  walletAddress           String
+  ethWalletAddress        String?
+  userId                  String?
+  username                String?
+  karma                   BigInt
+  protocolReputationScore Int
+  reputationMicroUsdc     BigInt
+  commentCount            Int
+  upvotesReceived         Int
+  downvotesReceived       Int
+  streakDays              Int
+  flags                   Int
+  humanityVerified        Boolean
+  gitcoinVerified         Boolean
+  og69Verified            Boolean
+  pohEligible             Boolean
+  /// 154-char lowercase hex encoding of the canonical 77-byte `REPUTATION_LEAF_V1` payload.
+  leafHex                 String
+  /// 64-char lowercase hex RFC-6962 leaf digest: `SHA-256(0x00 || leaf77Bytes)`.
+  leafHash                String
+  /// JSON `string[]` of 64-char hex RFC-6962 sibling hashes from leaf to root.
+  merkleProof             Json
+  syncedToPdaTxSig        String?
+  syncedAt                DateTime?
+
+  @@unique([snapshotId, walletAddress])
+  @@unique([snapshotId, leafIndex])
+  @@index([walletAddress])
+  @@index([userId])
 }

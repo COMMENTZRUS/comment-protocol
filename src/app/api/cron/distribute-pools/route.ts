@@ -7,6 +7,10 @@ import {
 } from "@/lib/cron-auth";
 import { getUtcEpochDate } from "@/lib/prize-pools/config";
 import { distributeAllEligiblePools } from "@/lib/prize-pools/service";
+import {
+  ensureReputationSnapshotForEpoch,
+  type ReputationSnapshotSummary,
+} from "@/lib/protocol/reputation-snapshot";
 
 export const dynamic = "force-dynamic";
 
@@ -20,6 +24,19 @@ export async function GET(req: Request) {
   }
 
   const epochDate = getUtcEpochDate();
+
+  // Ensure the daily on-chain Reputation Snapshot exists BEFORE settling pools.
+  // Strictly fail-open so a transient snapshot/IPFS issue can never stall daily USDC payouts.
+  let reputationSnapshot: ReputationSnapshotSummary | null = null;
+  try {
+    reputationSnapshot = await ensureReputationSnapshotForEpoch(epochDate);
+  } catch (err) {
+    console.warn(
+      "[cron/distribute-pools] reputation snapshot failed (continuing fail-open):",
+      err instanceof Error ? err.message : String(err),
+    );
+  }
+
   const results = await distributeAllEligiblePools(epochDate);
   const distributed = results.filter((r) => r.status === "distributed");
   const totalMicroUsdc = distributed.reduce(
@@ -30,6 +47,7 @@ export async function GET(req: Request) {
   return NextResponse.json({
     ok: true,
     epochDate,
+    reputationSnapshot,
     poolsChecked: results.length,
     poolsDistributed: distributed.length,
     totalDistributedMicroUsdc: totalMicroUsdc.toString(),

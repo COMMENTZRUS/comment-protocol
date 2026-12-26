@@ -580,12 +580,13 @@ describe("Comment Protocol Wave 2 API & Crypto Smoke Suite", () => {
       await verifyMerkleProofLocally(sdkLeafHex, 0, proof, root.toString("hex")),
     ).toBe(true);
 
-    // Verify both live Vercel Crons remain intact in vercel.json
+    // Verify all three live Vercel Crons remain intact in vercel.json
     const vercelConfig = JSON.parse(
       fs.readFileSync(path.resolve(process.cwd(), "vercel.json"), "utf8"),
     ) as { crons: Array<{ path: string; schedule: string }> };
     expect(vercelConfig.crons.map((c) => c.path)).toEqual([
       "/api/cron/committer",
+      "/api/cron/reputation-snapshot",
       "/api/cron/distribute-pools",
     ]);
   });

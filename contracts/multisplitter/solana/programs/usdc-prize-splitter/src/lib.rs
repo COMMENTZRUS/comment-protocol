@@ -3,7 +3,13 @@ use anchor_lang::system_program::{self, CreateAccount};
 use anchor_spl::associated_token::AssociatedToken;
 use anchor_spl::token::{self, Mint, Token, TokenAccount, Transfer};
 
+pub mod reputation_snapshot;
 pub mod risc0_groth16;
+use crate::reputation_snapshot::{
+    compute_snapshot_share_weight, decode_reputation_leaf_v1, is_poh_eligible,
+    reputation_leaf_hash, verify_rfc6962_merkle_proof, SnapshotWinnerProof, FLAG_POH_ELIGIBLE,
+    WEIGHTING_MODE_EQUAL, WEIGHTING_MODE_REPUTATION,
+};
 use crate::risc0_groth16::{
     build_risc0_public_inputs, decode_journal_strict, epoch_to_unix_day, is_valid_epoch_yyyymmdd,
     risc0_receipt_claim_digest, validate_verifying_key, verify_risc0_groth16_seal,
@@ -1008,6 +1014,387 @@ pub mod usdc_prize_splitter {
         proven.applied_mask |= chunk_mask;
         Ok(())
     }
+
+    /// Option 1: Owner-only configuration of the pool's on-chain reputation snapshot settlement
+    /// mode (`weighting_mode`: 0 = Top-30 equal shares, 1 = reputation-weighted shares;
+    /// `snapshot_enforced`: marks snapshot settlement as active for this pool).
+    pub fn configure_snapshot_mode(
+        ctx: Context<ConfigureSnapshotMode>,
+        weighting_mode: u8,
+        snapshot_enforced: bool,
+    ) -> Result<()> {
+        let pool_key = ctx.accounts.pool.key();
+        configure_pool_snapshot_mode(
+            &mut ctx.accounts.snapshot_state,
+            pool_key,
+            ctx.bumps.snapshot_state,
+            weighting_mode,
+            snapshot_enforced,
+        )
+    }
+
+    /// Option 1: Anchors a daily canonical RFC-6962 `reputation_root` on-chain for this prize pool.
+    /// Callable by `pool.owner` (even before `PoolGovernance` exists) OR the configured `keeper`.
+    pub fn record_reputation_snapshot(
+        ctx: Context<RecordReputationSnapshot>,
+        epoch_yyyymmdd: u32,
+        reputation_root: [u8; 32],
+        manifest_cid_hash: [u8; 32],
+        leaf_count: u32,
+    ) -> Result<()> {
+        let pool_key = ctx.accounts.pool.key();
+        validate_root_recorder_authority(
+            &ctx.accounts.pool,
+            &ctx.accounts.governance.to_account_info(),
+            &ctx.accounts.authority.key(),
+            &pool_key,
+            ctx.program_id,
+        )?;
+        let clock = Clock::get()?;
+        init_pool_snapshot_state_if_needed(
+            &mut ctx.accounts.snapshot_state,
+            pool_key,
+            ctx.bumps.snapshot_state,
+        )?;
+        record_reputation_snapshot_state(
+            &mut ctx.accounts.snapshot_state,
+            &mut ctx.accounts.snapshot_epoch,
+            pool_key,
+            epoch_yyyymmdd,
+            reputation_root,
+            manifest_cid_hash,
+            leaf_count,
+            clock.unix_timestamp,
+            ctx.bumps.snapshot_epoch,
+        )
+    }
+
+    /// Option 1: Permissionless chunked clearing of previous snapshot epoch winners (`shares = 0`).
+    /// Snapshots RPS + past accrual before zeroing shares so prior days' USDC earnings are preserved
+    /// forever without leaving zombie winners across epochs.
+    /// `remaining_accounts` holds `[user_i, user_share_pda_i]` pairs matching `prev_snapshot_epoch.winners`.
+    pub fn clear_previous_snapshot_shares_chunk<'info>(
+        ctx: Context<'_, '_, 'info, 'info, ClearPreviousSnapshotSharesChunk<'info>>,
+        _prev_epoch_yyyymmdd: u32,
+        start_idx: u8,
+        count: u8,
+    ) -> Result<()> {
+        let prev_snapshot = &mut ctx.accounts.prev_snapshot_epoch;
+        let chunk_mask = validate_snapshot_chunk_clear(
+            &ctx.accounts.snapshot_state,
+            prev_snapshot,
+            start_idx,
+            count,
+        )?;
+        let n = count as usize;
+        require!(
+            ctx.remaining_accounts.len() == n * 2,
+            PrizeSplitterError::InvalidBatchAccounts
+        );
+
+        let pool_key = ctx.accounts.pool.key();
+        let splitter_bal = ctx.accounts.splitter_vault.amount;
+
+        // Validate every remaining account pair matches prev_snapshot.winners before mutating state.
+        for offset in 0..n {
+            let winner_key = prev_snapshot.winners[start_idx as usize + offset];
+            let user_info = &ctx.remaining_accounts[offset * 2];
+            let user_share_info = &ctx.remaining_accounts[offset * 2 + 1];
+            require_keys_eq!(
+                user_info.key(),
+                winner_key,
+                PrizeSplitterError::SnapshotWinnerMismatch
+            );
+            let (expected_pda, _bump) = Pubkey::find_program_address(
+                &[b"user_share", pool_key.as_ref(), winner_key.as_ref()],
+                ctx.program_id,
+            );
+            require_keys_eq!(
+                user_share_info.key(),
+                expected_pda,
+                PrizeSplitterError::InvalidUserSharePda
+            );
+            if !user_share_info.data_is_empty() {
+                require!(
+                    user_share_info.is_writable,
+                    PrizeSplitterError::AccountNotWritable
+                );
+            }
+        }
+
+        // Step 1: Snapshot RPS once before mutating shares.
+        let pool = &mut ctx.accounts.pool;
+        save_rps(pool, splitter_bal)?;
+
+        // Step 2: Load initialized UserShareState accounts & snapshot accrual BEFORE changing total_shares.
+        let mut states: Vec<Option<UserShareState>> = Vec::with_capacity(n);
+        for offset in 0..n {
+            let winner_key = prev_snapshot.winners[start_idx as usize + offset];
+            let user_share_info = &ctx.remaining_accounts[offset * 2 + 1];
+            if user_share_info.data_is_empty() {
+                states.push(None);
+            } else {
+                require_keys_eq!(
+                    *user_share_info.owner,
+                    *ctx.program_id,
+                    PrizeSplitterError::InvalidUserSharePda
+                );
+                let mut state = {
+                    let data = user_share_info.try_borrow_data()?;
+                    UserShareState::try_deserialize(&mut &data[..])?
+                };
+                require!(
+                    state.initialized && state.pool == pool_key && state.user == winner_key,
+                    PrizeSplitterError::InvalidUserSharePda
+                );
+                save_accrual(pool, splitter_bal, &mut state)?;
+                states.push(Some(state));
+            }
+        }
+
+        // Step 3: Zero shares atomically and serialize back (preserving accrued USDC forever).
+        for offset in 0..n {
+            if let Some(ref mut state) = states[offset] {
+                apply_share_delta(pool, state, 0)?;
+                let user_share_info = &ctx.remaining_accounts[offset * 2 + 1];
+                let mut data = user_share_info.try_borrow_mut_data()?;
+                let mut dst: &mut [u8] = &mut data[..];
+                state.try_serialize(&mut dst)?;
+            }
+        }
+
+        prev_snapshot.cleared_mask |= chunk_mask;
+        Ok(())
+    }
+
+    /// Option 1: Permissionless chunked winner share application verified directly against the
+    /// on-chain `ReputationSnapshotEpoch.reputation_root` via RFC-6962 SHA-256 Merkle inclusion
+    /// proofs. Enforces the 100-comment Proof-of-Humanity gate on-chain and computes deterministic
+    /// share weights directly from each verified 77-byte leaf.
+    /// `remaining_accounts` holds `[user_i, user_share_pda_i]` pairs matching `proofs`.
+    pub fn apply_snapshot_winners_chunk<'info>(
+        ctx: Context<'_, '_, 'info, 'info, ApplySnapshotWinnersChunk<'info>>,
+        epoch_yyyymmdd: u32,
+        proofs: Vec<SnapshotWinnerProof>,
+    ) -> Result<()> {
+        let pool_key = ctx.accounts.pool.key();
+        let snapshot_epoch = &mut ctx.accounts.snapshot_epoch;
+        let prev_snapshot = if snapshot_epoch.prev_epoch_yyyymmdd != 0 {
+            Some(load_required_prev_snapshot_epoch(
+                &ctx.accounts.prev_snapshot_epoch.to_account_info(),
+                &pool_key,
+                snapshot_epoch.prev_epoch_yyyymmdd,
+                ctx.program_id,
+            )?)
+        } else {
+            None
+        };
+
+        validate_snapshot_winners_chunk_preconditions(
+            &ctx.accounts.snapshot_state,
+            snapshot_epoch,
+            prev_snapshot.as_deref(),
+            epoch_yyyymmdd,
+            proofs.len(),
+            ctx.remaining_accounts.len(),
+        )?;
+
+        let n = proofs.len();
+        let existing_count = snapshot_epoch.winner_count as usize;
+        let splitter_bal = ctx.accounts.splitter_vault.amount;
+
+        // Verify all leaves, RFC-6962 Merkle proofs, on-chain PoH gates, duplicates, and PDAs
+        // BEFORE mutating any state.
+        let mut verified_wallets: Vec<Pubkey> = Vec::with_capacity(n);
+        let mut verified_weights: Vec<u64> = Vec::with_capacity(n);
+        let mut bumps: Vec<u8> = Vec::with_capacity(n);
+
+        for (i, proof) in proofs.iter().enumerate() {
+            let (wallet_pk, share_weight) = verify_snapshot_winner_proof(snapshot_epoch, proof)?;
+
+            let user_info = &ctx.remaining_accounts[i * 2];
+            let user_share_info = &ctx.remaining_accounts[i * 2 + 1];
+            require_keys_eq!(
+                user_info.key(),
+                wallet_pk,
+                PrizeSplitterError::SnapshotWinnerMismatch
+            );
+            require!(
+                user_share_info.is_writable,
+                PrizeSplitterError::AccountNotWritable
+            );
+
+            require!(
+                !snapshot_epoch.winners[..existing_count].contains(&wallet_pk)
+                    && !verified_wallets.contains(&wallet_pk),
+                PrizeSplitterError::DuplicateShareholder
+            );
+
+            let (expected_pda, bump) = Pubkey::find_program_address(
+                &[b"user_share", pool_key.as_ref(), wallet_pk.as_ref()],
+                ctx.program_id,
+            );
+            require_keys_eq!(
+                user_share_info.key(),
+                expected_pda,
+                PrizeSplitterError::InvalidUserSharePda
+            );
+
+            verified_wallets.push(wallet_pk);
+            verified_weights.push(share_weight);
+            bumps.push(bump);
+        }
+
+        // Step 1: Snapshot RPS once before mutating shares.
+        let pool = &mut ctx.accounts.pool;
+        save_rps(pool, splitter_bal)?;
+
+        // Step 2: Load or create UserShareState PDAs & snapshot accruals BEFORE changing total_shares.
+        let rent = Rent::get()?;
+        let lamports_needed = rent.minimum_balance(UserShareState::LEN);
+        let mut states: Vec<UserShareState> = Vec::with_capacity(n);
+
+        for i in 0..n {
+            let wallet_pk = verified_wallets[i];
+            let user_share_info = &ctx.remaining_accounts[i * 2 + 1];
+            let bump = bumps[i];
+
+            if user_share_info.data_is_empty() {
+                let signer_seeds: &[&[u8]] = &[
+                    b"user_share",
+                    pool_key.as_ref(),
+                    wallet_pk.as_ref(),
+                    &[bump],
+                ];
+                let existing_lamports = user_share_info.lamports();
+                let transfer_lamports = lamports_needed.saturating_sub(existing_lamports);
+                if existing_lamports == 0 {
+                    system_program::create_account(
+                        CpiContext::new_with_signer(
+                            ctx.accounts.system_program.to_account_info(),
+                            CreateAccount {
+                                from: ctx.accounts.payer.to_account_info(),
+                                to: user_share_info.clone(),
+                            },
+                            &[signer_seeds],
+                        ),
+                        lamports_needed,
+                        UserShareState::LEN as u64,
+                        ctx.program_id,
+                    )?;
+                } else {
+                    if transfer_lamports > 0 {
+                        system_program::transfer(
+                            CpiContext::new(
+                                ctx.accounts.system_program.to_account_info(),
+                                system_program::Transfer {
+                                    from: ctx.accounts.payer.to_account_info(),
+                                    to: user_share_info.clone(),
+                                },
+                            ),
+                            transfer_lamports,
+                        )?;
+                    }
+                    system_program::allocate(
+                        CpiContext::new_with_signer(
+                            ctx.accounts.system_program.to_account_info(),
+                            system_program::Allocate {
+                                account_to_allocate: user_share_info.clone(),
+                            },
+                            &[signer_seeds],
+                        ),
+                        UserShareState::LEN as u64,
+                    )?;
+                    system_program::assign(
+                        CpiContext::new_with_signer(
+                            ctx.accounts.system_program.to_account_info(),
+                            system_program::Assign {
+                                account_to_assign: user_share_info.clone(),
+                            },
+                            &[signer_seeds],
+                        ),
+                        ctx.program_id,
+                    )?;
+                }
+                states.push(UserShareState {
+                    initialized: true,
+                    pool: pool_key,
+                    user: wallet_pk,
+                    shares: 0,
+                    accrual: 0,
+                    withdrawn: 0,
+                    rps_at_last_change: pool.last_recorded_rps,
+                    bump,
+                });
+            } else {
+                require_keys_eq!(
+                    *user_share_info.owner,
+                    *ctx.program_id,
+                    PrizeSplitterError::InvalidUserSharePda
+                );
+                let mut state = {
+                    let data = user_share_info.try_borrow_data()?;
+                    UserShareState::try_deserialize(&mut &data[..])?
+                };
+                require!(
+                    state.initialized && state.pool == pool_key && state.user == wallet_pk,
+                    PrizeSplitterError::InvalidUserSharePda
+                );
+                save_accrual(pool, splitter_bal, &mut state)?;
+                states.push(state);
+            }
+        }
+
+        // Step 3: Apply computed share weights, persist UserShareState, and append winners.
+        for i in 0..n {
+            apply_share_delta(pool, &mut states[i], verified_weights[i])?;
+            let user_share_info = &ctx.remaining_accounts[i * 2 + 1];
+            let mut data = user_share_info.try_borrow_mut_data()?;
+            let mut dst: &mut [u8] = &mut data[..];
+            states[i].try_serialize(&mut dst)?;
+            snapshot_epoch.winners[existing_count + i] = verified_wallets[i];
+        }
+
+        snapshot_epoch.winner_count = (existing_count + n) as u8;
+        Ok(())
+    }
+
+    /// Option 1: Permissionless daily drip gated by the latest on-chain `ReputationSnapshotEpoch`.
+    /// Requires `snapshot_epoch` to match `snapshot_state.last_snapshot_epoch`, not yet dripped,
+    /// have at least one verified winner, and have the previous snapshot epoch fully cleared.
+    /// Marks `snapshot_epoch.dripped = true` and invokes `execute_drip_daily(...)` (23h cooldown).
+    pub fn drip_daily_from_snapshot(
+        ctx: Context<DripDailyFromSnapshot>,
+        epoch_yyyymmdd: u32,
+    ) -> Result<()> {
+        let pool_key = ctx.accounts.pool.key();
+        let prev_snapshot = if ctx.accounts.snapshot_epoch.prev_epoch_yyyymmdd != 0 {
+            Some(load_required_prev_snapshot_epoch(
+                &ctx.accounts.prev_snapshot_epoch.to_account_info(),
+                &pool_key,
+                ctx.accounts.snapshot_epoch.prev_epoch_yyyymmdd,
+                ctx.program_id,
+            )?)
+        } else {
+            None
+        };
+
+        validate_snapshot_drip_preconditions(
+            &ctx.accounts.snapshot_state,
+            &ctx.accounts.snapshot_epoch,
+            prev_snapshot.as_deref(),
+            epoch_yyyymmdd,
+        )?;
+        ctx.accounts.snapshot_epoch.dripped = true;
+
+        execute_drip_daily(
+            &mut ctx.accounts.pool,
+            &ctx.accounts.reserve_authority,
+            &ctx.accounts.reserve_vault,
+            &mut ctx.accounts.splitter_vault,
+            &ctx.accounts.token_program,
+        )
+    }
 }
 
 fn execute_drip_daily<'info>(
@@ -1724,6 +2111,256 @@ pub(crate) fn validate_proven_chunk_application(
     Ok(mask)
 }
 
+pub(crate) fn init_pool_snapshot_state_if_needed(
+    state: &mut PoolSnapshotState,
+    pool_key: Pubkey,
+    bump: u8,
+) -> Result<()> {
+    if state.pool == Pubkey::default() {
+        state.pool = pool_key;
+        state.last_snapshot_epoch = 0;
+        state.snapshot_enforced = false;
+        state.weighting_mode = WEIGHTING_MODE_EQUAL;
+        state.bump = bump;
+    } else {
+        require_keys_eq!(state.pool, pool_key, PrizeSplitterError::Unauthorized);
+    }
+    Ok(())
+}
+
+pub(crate) fn configure_pool_snapshot_mode(
+    state: &mut PoolSnapshotState,
+    pool_key: Pubkey,
+    bump: u8,
+    weighting_mode: u8,
+    snapshot_enforced: bool,
+) -> Result<()> {
+    require!(
+        weighting_mode <= WEIGHTING_MODE_REPUTATION,
+        PrizeSplitterError::InvalidWeightingMode
+    );
+    init_pool_snapshot_state_if_needed(state, pool_key, bump)?;
+    state.weighting_mode = weighting_mode;
+    state.snapshot_enforced = snapshot_enforced;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_reputation_snapshot_state(
+    snapshot_state: &mut PoolSnapshotState,
+    snapshot_epoch: &mut ReputationSnapshotEpoch,
+    pool_key: Pubkey,
+    epoch_yyyymmdd: u32,
+    reputation_root: [u8; 32],
+    manifest_cid_hash: [u8; 32],
+    leaf_count: u32,
+    now_ts: i64,
+    bump: u8,
+) -> Result<()> {
+    validate_epoch_not_in_future(epoch_yyyymmdd, now_ts)?;
+    require!(
+        epoch_yyyymmdd > snapshot_state.last_snapshot_epoch,
+        PrizeSplitterError::StaleEpoch
+    );
+    require!(
+        reputation_root != [0u8; 32],
+        PrizeSplitterError::InvalidReputationRoot
+    );
+    require!(leaf_count > 0, PrizeSplitterError::InvalidLeafCount);
+
+    let prev_epoch = snapshot_state.last_snapshot_epoch;
+    snapshot_epoch.pool = pool_key;
+    snapshot_epoch.epoch_yyyymmdd = epoch_yyyymmdd;
+    snapshot_epoch.prev_epoch_yyyymmdd = prev_epoch;
+    snapshot_epoch.reputation_root = reputation_root;
+    snapshot_epoch.manifest_cid_hash = manifest_cid_hash;
+    snapshot_epoch.leaf_count = leaf_count;
+    snapshot_epoch.weighting_mode = snapshot_state.weighting_mode;
+    snapshot_epoch.winner_count = 0;
+    for slot in snapshot_epoch.winners.iter_mut() {
+        *slot = Pubkey::default();
+    }
+    snapshot_epoch.cleared_mask = 0;
+    snapshot_epoch.dripped = false;
+    snapshot_epoch.recorded_at = now_ts;
+    snapshot_epoch.bump = bump;
+
+    snapshot_state.last_snapshot_epoch = epoch_yyyymmdd;
+    Ok(())
+}
+
+#[inline(never)]
+pub(crate) fn load_required_prev_snapshot_epoch(
+    prev_snapshot_info: &AccountInfo,
+    pool_key: &Pubkey,
+    prev_epoch_yyyymmdd: u32,
+    program_id: &Pubkey,
+) -> Result<Box<ReputationSnapshotEpoch>> {
+    let (expected_pda, _bump) = Pubkey::find_program_address(
+        &[
+            b"rep_snapshot",
+            pool_key.as_ref(),
+            &prev_epoch_yyyymmdd.to_le_bytes(),
+        ],
+        program_id,
+    );
+    require_keys_eq!(
+        prev_snapshot_info.key(),
+        expected_pda,
+        PrizeSplitterError::PreviousEpochNotCleared
+    );
+    require!(
+        !prev_snapshot_info.data_is_empty() && *prev_snapshot_info.owner == *program_id,
+        PrizeSplitterError::PreviousEpochNotCleared
+    );
+    let data = prev_snapshot_info.try_borrow_data()?;
+    let prev = ReputationSnapshotEpoch::try_deserialize(&mut &data[..])
+        .map_err(|_| error!(PrizeSplitterError::PreviousEpochNotCleared))?;
+    Ok(Box::new(prev))
+}
+
+pub(crate) fn validate_snapshot_chunk_clear(
+    snapshot_state: &PoolSnapshotState,
+    prev_snapshot: &ReputationSnapshotEpoch,
+    start_idx: u8,
+    count: u8,
+) -> Result<u32> {
+    // Only past snapshot epochs strictly older than `last_snapshot_epoch` may be cleared;
+    // prevents griefing the currently active epoch's winners.
+    require!(
+        prev_snapshot.epoch_yyyymmdd < snapshot_state.last_snapshot_epoch,
+        PrizeSplitterError::CannotClearActiveEpoch
+    );
+    require!(count > 0, PrizeSplitterError::EmptyBatch);
+    let end = (start_idx as usize)
+        .checked_add(count as usize)
+        .ok_or(PrizeSplitterError::MathOverflow)?;
+    require!(
+        end <= prev_snapshot.winner_count as usize && end <= MAX_TOP_WINNERS,
+        PrizeSplitterError::InvalidChunkRange
+    );
+    let mut mask: u32 = 0;
+    for idx in (start_idx as usize)..end {
+        let bit = 1u32 << idx;
+        require!(
+            (prev_snapshot.cleared_mask & bit) == 0,
+            PrizeSplitterError::ChunkAlreadyCleared
+        );
+        mask |= bit;
+    }
+    Ok(mask)
+}
+
+pub(crate) fn validate_prev_snapshot_fully_cleared(
+    snapshot_epoch: &ReputationSnapshotEpoch,
+    prev_snapshot: Option<&ReputationSnapshotEpoch>,
+) -> Result<()> {
+    if snapshot_epoch.prev_epoch_yyyymmdd != 0 {
+        let prev = prev_snapshot
+            .ok_or_else(|| error!(PrizeSplitterError::PreviousEpochNotCleared))?;
+        require!(
+            prev.pool == snapshot_epoch.pool
+                && prev.epoch_yyyymmdd == snapshot_epoch.prev_epoch_yyyymmdd,
+            PrizeSplitterError::PreviousEpochNotCleared
+        );
+        let prev_full_mask = expected_full_mask(prev.winner_count)?;
+        require!(
+            prev.cleared_mask == prev_full_mask,
+            PrizeSplitterError::PreviousEpochNotCleared
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_snapshot_winners_chunk_preconditions(
+    snapshot_state: &PoolSnapshotState,
+    snapshot_epoch: &ReputationSnapshotEpoch,
+    prev_snapshot: Option<&ReputationSnapshotEpoch>,
+    epoch_yyyymmdd: u32,
+    proof_count: usize,
+    remaining_accounts_len: usize,
+) -> Result<()> {
+    require!(
+        snapshot_state.last_snapshot_epoch != 0
+            && snapshot_epoch.epoch_yyyymmdd == epoch_yyyymmdd
+            && snapshot_epoch.epoch_yyyymmdd == snapshot_state.last_snapshot_epoch,
+        PrizeSplitterError::StaleEpoch
+    );
+    require!(
+        !snapshot_epoch.dripped,
+        PrizeSplitterError::SnapshotAlreadyDripped
+    );
+    validate_prev_snapshot_fully_cleared(snapshot_epoch, prev_snapshot)?;
+    require!(proof_count > 0, PrizeSplitterError::EmptyBatch);
+    require!(
+        remaining_accounts_len == proof_count * 2,
+        PrizeSplitterError::InvalidBatchAccounts
+    );
+    let new_total = (snapshot_epoch.winner_count as usize)
+        .checked_add(proof_count)
+        .ok_or(PrizeSplitterError::MathOverflow)?;
+    require!(
+        new_total <= MAX_TOP_SLOTS as usize,
+        PrizeSplitterError::SnapshotWinnersFull
+    );
+    Ok(())
+}
+
+pub(crate) fn verify_snapshot_winner_proof(
+    snapshot_epoch: &ReputationSnapshotEpoch,
+    proof: &SnapshotWinnerProof,
+) -> Result<(Pubkey, u64)> {
+    let leaf = decode_reputation_leaf_v1(&proof.leaf_bytes)?;
+    require!(
+        leaf.epoch_yyyymmdd == snapshot_epoch.epoch_yyyymmdd,
+        PrizeSplitterError::SnapshotEpochMismatch
+    );
+    require!(
+        proof.leaf_index < snapshot_epoch.leaf_count,
+        PrizeSplitterError::InvalidMerkleProof
+    );
+    let leaf_hash = reputation_leaf_hash(&proof.leaf_bytes);
+    require!(
+        verify_rfc6962_merkle_proof(
+            leaf_hash,
+            proof.leaf_index,
+            &proof.merkle_proof,
+            snapshot_epoch.reputation_root,
+        ),
+        PrizeSplitterError::InvalidMerkleProof
+    );
+    require!(
+        (leaf.flags & FLAG_POH_ELIGIBLE) != 0 && is_poh_eligible(leaf.comment_count, leaf.flags),
+        PrizeSplitterError::PohVerificationRequired
+    );
+    let share_weight = compute_snapshot_share_weight(&leaf, snapshot_epoch.weighting_mode)?;
+    Ok((Pubkey::new_from_array(leaf.wallet), share_weight))
+}
+
+pub(crate) fn validate_snapshot_drip_preconditions(
+    snapshot_state: &PoolSnapshotState,
+    snapshot_epoch: &ReputationSnapshotEpoch,
+    prev_snapshot: Option<&ReputationSnapshotEpoch>,
+    epoch_yyyymmdd: u32,
+) -> Result<()> {
+    require!(
+        snapshot_state.last_snapshot_epoch != 0
+            && snapshot_epoch.epoch_yyyymmdd == epoch_yyyymmdd
+            && snapshot_epoch.epoch_yyyymmdd == snapshot_state.last_snapshot_epoch,
+        PrizeSplitterError::StaleEpoch
+    );
+    require!(
+        !snapshot_epoch.dripped,
+        PrizeSplitterError::SnapshotAlreadyDripped
+    );
+    require!(
+        snapshot_epoch.winner_count > 0,
+        PrizeSplitterError::NoActiveShareholders
+    );
+    validate_prev_snapshot_fully_cleared(snapshot_epoch, prev_snapshot)?;
+    Ok(())
+}
+
 fn apply_share_delta(
     pool: &mut PrizePoolState,
     user_share: &mut UserShareState,
@@ -2032,6 +2669,46 @@ pub struct ProofBuffer {
 
 impl ProofBuffer {
     pub const LEN: usize = 8 + 32 + 32 + 4 + 2 + (4 + JOURNAL_TOTAL_LEN) + 1;
+}
+
+/// Option 1 companion PDA (`seeds = [b"snapshot_state", pool.key().as_ref()]`) tracking the
+/// latest on-chain reputation snapshot epoch, enforcement flag, and deterministic weighting mode
+/// without altering any existing mainnet account layout.
+#[account]
+pub struct PoolSnapshotState {
+    pub pool: Pubkey,
+    pub last_snapshot_epoch: u32,
+    pub snapshot_enforced: bool,
+    pub weighting_mode: u8,
+    pub bump: u8,
+}
+
+impl PoolSnapshotState {
+    pub const LEN: usize = 8 + 32 + 4 + 1 + 1 + 1; // 47
+}
+
+/// Option 1 companion PDA (`seeds = [b"rep_snapshot", pool.key().as_ref(), &epoch_yyyymmdd.to_le_bytes()]`)
+/// anchoring a daily RFC-6962 `reputation_root` and recording the verified Top-30 winners whose
+/// shares were computed directly on-chain from canonical 77-byte reputation leaves.
+#[account]
+pub struct ReputationSnapshotEpoch {
+    pub pool: Pubkey,
+    pub epoch_yyyymmdd: u32,
+    pub prev_epoch_yyyymmdd: u32,
+    pub reputation_root: [u8; 32],
+    pub manifest_cid_hash: [u8; 32],
+    pub leaf_count: u32,
+    pub weighting_mode: u8,
+    pub winner_count: u8,
+    pub winners: [Pubkey; 30],
+    pub cleared_mask: u32,
+    pub dripped: bool,
+    pub recorded_at: i64,
+    pub bump: u8,
+}
+
+impl ReputationSnapshotEpoch {
+    pub const LEN: usize = 8 + 32 + 4 + 4 + 32 + 32 + 4 + 1 + 1 + (32 * 30) + 4 + 1 + 8 + 1; // 1092
 }
 
 #[derive(Accounts)]
@@ -2790,6 +3467,165 @@ pub struct ApplyProvenSharesChunk<'info> {
     pub system_program: Program<'info, System>,
 }
 
+#[derive(Accounts)]
+pub struct ConfigureSnapshotMode<'info> {
+    #[account(mut)]
+    pub owner: Signer<'info>,
+    #[account(
+        seeds = [b"splitter", pool.topic_hash.as_ref()],
+        bump = pool.bump,
+        has_one = owner @ PrizeSplitterError::Unauthorized
+    )]
+    pub pool: Account<'info, PrizePoolState>,
+    #[account(
+        init_if_needed,
+        payer = owner,
+        seeds = [b"snapshot_state", pool.key().as_ref()],
+        bump,
+        space = PoolSnapshotState::LEN
+    )]
+    pub snapshot_state: Account<'info, PoolSnapshotState>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+#[instruction(epoch_yyyymmdd: u32)]
+pub struct RecordReputationSnapshot<'info> {
+    #[account(mut)]
+    pub authority: Signer<'info>,
+    #[account(
+        seeds = [b"splitter", pool.topic_hash.as_ref()],
+        bump = pool.bump
+    )]
+    pub pool: Account<'info, PrizePoolState>,
+    #[account(
+        init_if_needed,
+        payer = authority,
+        seeds = [b"snapshot_state", pool.key().as_ref()],
+        bump,
+        space = PoolSnapshotState::LEN
+    )]
+    pub snapshot_state: Account<'info, PoolSnapshotState>,
+    /// CHECK: canonical PoolGovernance PDA verified by seed; optional when authority == pool.owner
+    #[account(seeds = [b"pool_governance", pool.key().as_ref()], bump)]
+    pub governance: UncheckedAccount<'info>,
+    #[account(
+        init,
+        payer = authority,
+        seeds = [b"rep_snapshot", pool.key().as_ref(), &epoch_yyyymmdd.to_le_bytes()],
+        bump,
+        space = ReputationSnapshotEpoch::LEN
+    )]
+    pub snapshot_epoch: Box<Account<'info, ReputationSnapshotEpoch>>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+#[instruction(prev_epoch_yyyymmdd: u32)]
+pub struct ClearPreviousSnapshotSharesChunk<'info> {
+    #[account(
+        mut,
+        seeds = [b"splitter", pool.topic_hash.as_ref()],
+        bump = pool.bump
+    )]
+    pub pool: Account<'info, PrizePoolState>,
+    #[account(
+        seeds = [b"snapshot_state", pool.key().as_ref()],
+        bump = snapshot_state.bump,
+        has_one = pool @ PrizeSplitterError::Unauthorized
+    )]
+    pub snapshot_state: Account<'info, PoolSnapshotState>,
+    #[account(
+        mut,
+        seeds = [b"rep_snapshot", pool.key().as_ref(), &prev_epoch_yyyymmdd.to_le_bytes()],
+        bump = prev_snapshot_epoch.bump,
+        has_one = pool @ PrizeSplitterError::Unauthorized
+    )]
+    pub prev_snapshot_epoch: Box<Account<'info, ReputationSnapshotEpoch>>,
+    #[account(
+        associated_token::mint = pool.usdc_mint,
+        associated_token::authority = pool
+    )]
+    pub splitter_vault: Account<'info, TokenAccount>,
+}
+
+#[derive(Accounts)]
+#[instruction(epoch_yyyymmdd: u32)]
+pub struct ApplySnapshotWinnersChunk<'info> {
+    /// Permissionless relayer / commenter pushing Merkle-verified snapshot winners on-chain.
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    #[account(
+        mut,
+        seeds = [b"splitter", pool.topic_hash.as_ref()],
+        bump = pool.bump
+    )]
+    pub pool: Account<'info, PrizePoolState>,
+    #[account(
+        seeds = [b"snapshot_state", pool.key().as_ref()],
+        bump = snapshot_state.bump,
+        has_one = pool @ PrizeSplitterError::Unauthorized
+    )]
+    pub snapshot_state: Account<'info, PoolSnapshotState>,
+    #[account(
+        mut,
+        seeds = [b"rep_snapshot", pool.key().as_ref(), &epoch_yyyymmdd.to_le_bytes()],
+        bump = snapshot_epoch.bump,
+        has_one = pool @ PrizeSplitterError::Unauthorized
+    )]
+    pub snapshot_epoch: Box<Account<'info, ReputationSnapshotEpoch>>,
+    /// CHECK: canonical previous ReputationSnapshotEpoch PDA verified in handler when snapshot_epoch.prev_epoch_yyyymmdd != 0
+    pub prev_snapshot_epoch: UncheckedAccount<'info>,
+    #[account(
+        associated_token::mint = pool.usdc_mint,
+        associated_token::authority = pool
+    )]
+    pub splitter_vault: Account<'info, TokenAccount>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+#[instruction(epoch_yyyymmdd: u32)]
+pub struct DripDailyFromSnapshot<'info> {
+    #[account(
+        mut,
+        seeds = [b"splitter", pool.topic_hash.as_ref()],
+        bump = pool.bump
+    )]
+    pub pool: Account<'info, PrizePoolState>,
+    #[account(
+        seeds = [b"snapshot_state", pool.key().as_ref()],
+        bump = snapshot_state.bump,
+        has_one = pool @ PrizeSplitterError::Unauthorized
+    )]
+    pub snapshot_state: Account<'info, PoolSnapshotState>,
+    #[account(
+        mut,
+        seeds = [b"rep_snapshot", pool.key().as_ref(), &epoch_yyyymmdd.to_le_bytes()],
+        bump = snapshot_epoch.bump,
+        has_one = pool @ PrizeSplitterError::Unauthorized
+    )]
+    pub snapshot_epoch: Box<Account<'info, ReputationSnapshotEpoch>>,
+    /// CHECK: canonical previous ReputationSnapshotEpoch PDA verified in handler when snapshot_epoch.prev_epoch_yyyymmdd != 0
+    pub prev_snapshot_epoch: UncheckedAccount<'info>,
+    /// CHECK: PDA authority for reserve vault
+    #[account(seeds = [b"reserve", pool.topic_hash.as_ref()], bump = pool.reserve_bump)]
+    pub reserve_authority: UncheckedAccount<'info>,
+    #[account(
+        mut,
+        associated_token::mint = pool.usdc_mint,
+        associated_token::authority = reserve_authority
+    )]
+    pub reserve_vault: Account<'info, TokenAccount>,
+    #[account(
+        mut,
+        associated_token::mint = pool.usdc_mint,
+        associated_token::authority = pool
+    )]
+    pub splitter_vault: Account<'info, TokenAccount>,
+    pub token_program: Program<'info, Token>,
+}
+
 #[error_code]
 pub enum PrizeSplitterError {
     #[msg("Daily distribution basis points must be between 1 and 2000 (0.01% - 20%)")]
@@ -2870,6 +3706,26 @@ pub enum PrizeSplitterError {
     IncompleteProofBuffer,
     #[msg("Remaining account pubkey does not match proven winner slot")]
     ProvenWinnerMismatch,
+    #[msg("Snapshot weighting mode must be 0 (equal) or 1 (reputation-weighted)")]
+    InvalidWeightingMode,
+    #[msg("Reputation snapshot Merkle root cannot be all zeros")]
+    InvalidReputationRoot,
+    #[msg("Reputation snapshot leaf_count must be greater than zero")]
+    InvalidLeafCount,
+    #[msg("Reputation snapshot leaf failed canonical 77-byte decoding or validation")]
+    InvalidReputationLeaf,
+    #[msg("RFC-6962 Merkle inclusion proof verification failed")]
+    InvalidMerkleProof,
+    #[msg("Reputation leaf epoch_yyyymmdd does not match snapshot epoch")]
+    SnapshotEpochMismatch,
+    #[msg("Winner with >= 100 comments must pass Proof-of-Humanity verification")]
+    PohVerificationRequired,
+    #[msg("Remaining account pubkey does not match reputation leaf wallet")]
+    SnapshotWinnerMismatch,
+    #[msg("Reputation snapshot epoch already reached maximum 30 winner slots")]
+    SnapshotWinnersFull,
+    #[msg("Reputation snapshot epoch has already been dripped")]
+    SnapshotAlreadyDripped,
 }
 
 #[cfg(test)]
@@ -3909,5 +4765,357 @@ mod tests {
                 .unwrap_err(),
             error!(PrizeSplitterError::InvalidZkConfig)
         );
+    }
+
+    fn build_snapshot_merkle(leaf_hashes: &[[u8; 32]]) -> ([u8; 32], Vec<Vec<[u8; 32]>>) {
+        let mut layers: Vec<Vec<[u8; 32]>> = vec![leaf_hashes.to_vec()];
+        while layers.last().unwrap().len() > 1 {
+            let prev = layers.last().unwrap();
+            let mut next = Vec::with_capacity((prev.len() + 1) / 2);
+            let mut i = 0;
+            while i < prev.len() {
+                let left = &prev[i];
+                let right = if i + 1 < prev.len() {
+                    &prev[i + 1]
+                } else {
+                    &prev[i]
+                };
+                next.push(crate::reputation_snapshot::rfc6962_node_hash(left, right));
+                i += 2;
+            }
+            layers.push(next);
+        }
+        (layers.last().unwrap()[0], layers)
+    }
+
+    fn extract_snapshot_proof(layers: &[Vec<[u8; 32]>], leaf_index: usize) -> Vec<[u8; 32]> {
+        let mut proof = Vec::new();
+        let mut idx = leaf_index;
+        for layer in &layers[..layers.len() - 1] {
+            let sibling_idx = if idx % 2 == 0 { idx + 1 } else { idx - 1 };
+            let sibling = if sibling_idx < layer.len() {
+                layer[sibling_idx]
+            } else {
+                layer[idx]
+            };
+            proof.push(sibling);
+            idx /= 2;
+        }
+        proof
+    }
+
+    fn empty_snapshot_epoch() -> ReputationSnapshotEpoch {
+        ReputationSnapshotEpoch {
+            pool: Pubkey::default(),
+            epoch_yyyymmdd: 0,
+            prev_epoch_yyyymmdd: 0,
+            reputation_root: [0u8; 32],
+            manifest_cid_hash: [0u8; 32],
+            leaf_count: 0,
+            weighting_mode: 0,
+            winner_count: 0,
+            winners: [Pubkey::default(); 30],
+            cleared_mask: 0,
+            dripped: false,
+            recorded_at: 0,
+            bump: 0,
+        }
+    }
+
+    #[test]
+    fn option1_snapshot_account_sizes_and_borsh_serialization_match_exact_spec() {
+        assert_eq!(PoolSnapshotState::LEN, 47);
+        assert_eq!(ReputationSnapshotEpoch::LEN, 1092);
+
+        let state = PoolSnapshotState {
+            pool: Pubkey::new_unique(),
+            last_snapshot_epoch: 20261226,
+            snapshot_enforced: true,
+            weighting_mode: WEIGHTING_MODE_REPUTATION,
+            bump: 251,
+        };
+        let mut state_buf = vec![0u8; PoolSnapshotState::LEN];
+        {
+            let mut dst: &mut [u8] = &mut state_buf[..];
+            state.try_serialize(&mut dst).expect("serialize PoolSnapshotState");
+            assert_eq!(dst.len(), 0);
+        }
+        let decoded_state =
+            PoolSnapshotState::try_deserialize(&mut &state_buf[..]).expect("deserialize state");
+        assert_eq!(decoded_state.pool, state.pool);
+        assert_eq!(decoded_state.last_snapshot_epoch, 20261226);
+        assert!(decoded_state.snapshot_enforced);
+        assert_eq!(decoded_state.weighting_mode, WEIGHTING_MODE_REPUTATION);
+
+        let mut ep = empty_snapshot_epoch();
+        ep.pool = state.pool;
+        ep.epoch_yyyymmdd = 20261226;
+        ep.reputation_root = [0xAAu8; 32];
+        ep.manifest_cid_hash = [0xBBu8; 32];
+        ep.leaf_count = 42;
+        ep.weighting_mode = WEIGHTING_MODE_REPUTATION;
+        ep.winner_count = 1;
+        ep.winners[0] = Pubkey::new_unique();
+        ep.bump = 250;
+        let mut ep_buf = vec![0u8; ReputationSnapshotEpoch::LEN];
+        {
+            let mut dst: &mut [u8] = &mut ep_buf[..];
+            ep.try_serialize(&mut dst)
+                .expect("serialize ReputationSnapshotEpoch");
+            assert_eq!(dst.len(), 0);
+        }
+        let decoded_ep = ReputationSnapshotEpoch::try_deserialize(&mut &ep_buf[..])
+            .expect("deserialize snapshot epoch");
+        assert_eq!(decoded_ep.epoch_yyyymmdd, 20261226);
+        assert_eq!(decoded_ep.winners[0], ep.winners[0]);
+    }
+
+    #[test]
+    fn option1_snapshot_lifecycle_poh_gate_clearing_and_drip_preconditions() {
+        use crate::reputation_snapshot::{
+            encode_reputation_leaf_v1, DecodedReputationLeafV1, FLAG_HUMANITY_VERIFIED,
+            REPUTATION_LEAF_V1_VERSION,
+        };
+
+        let pool_key = Pubkey::new_unique();
+        let mut state = PoolSnapshotState {
+            pool: Pubkey::default(),
+            last_snapshot_epoch: 0,
+            snapshot_enforced: false,
+            weighting_mode: 0,
+            bump: 0,
+        };
+
+        // Reject invalid weighting mode (> 1)
+        assert_eq!(
+            configure_pool_snapshot_mode(&mut state, pool_key, 250, 2, true).unwrap_err(),
+            error!(PrizeSplitterError::InvalidWeightingMode)
+        );
+
+        // Configure mode 1 (reputation-weighted) & enforced
+        configure_pool_snapshot_mode(&mut state, pool_key, 250, WEIGHTING_MODE_REPUTATION, true)
+            .expect("configure mode 1");
+        assert_eq!(state.pool, pool_key);
+        assert_eq!(state.weighting_mode, WEIGHTING_MODE_REPUTATION);
+        assert!(state.snapshot_enforced);
+
+        let now_2026_12_26 = 20_813_i64 * 86_400 + 3_600; // 2026-12-26 01:00 UTC
+
+        // Build 3 leaves:
+        // 0: < 100 comments, PoH eligible, karma=500, rep=$10 -> weight = 1 + 50 + 10 = 61
+        // 1: >= 100 comments, Humanity verified -> PoH eligible, karma=100, rep=$0 -> weight = 1 + 10 = 11
+        // 2: >= 100 comments, NOT verified -> FLAG_POH_ELIGIBLE = 0 (must fail on-chain PoH gate!)
+        let w0 = Pubkey::new_unique();
+        let w1 = Pubkey::new_unique();
+        let w2 = Pubkey::new_unique();
+
+        let leaf0_bytes = encode_reputation_leaf_v1(&DecodedReputationLeafV1 {
+            version: REPUTATION_LEAF_V1_VERSION,
+            epoch_yyyymmdd: 20261225,
+            wallet: w0.to_bytes(),
+            karma: 500,
+            reputation_micro_usdc: 10_000_000,
+            comment_count: 42,
+            upvotes_received: 20,
+            downvotes_received: 1,
+            streak_days: 5,
+            flags: FLAG_POH_ELIGIBLE,
+        });
+        let leaf1_bytes = encode_reputation_leaf_v1(&DecodedReputationLeafV1 {
+            version: REPUTATION_LEAF_V1_VERSION,
+            epoch_yyyymmdd: 20261225,
+            wallet: w1.to_bytes(),
+            karma: 100,
+            reputation_micro_usdc: 0,
+            comment_count: 250,
+            upvotes_received: 100,
+            downvotes_received: 2,
+            streak_days: 12,
+            flags: FLAG_HUMANITY_VERIFIED | FLAG_POH_ELIGIBLE,
+        });
+        let leaf2_bytes = encode_reputation_leaf_v1(&DecodedReputationLeafV1 {
+            version: REPUTATION_LEAF_V1_VERSION,
+            epoch_yyyymmdd: 20261225,
+            wallet: w2.to_bytes(),
+            karma: 9_000,
+            reputation_micro_usdc: 50_000_000,
+            comment_count: 100,
+            upvotes_received: 300,
+            downvotes_received: 0,
+            streak_days: 20,
+            flags: 0, // unverified at >= 100 comments
+        });
+
+        let hashes = [
+            reputation_leaf_hash(&leaf0_bytes),
+            reputation_leaf_hash(&leaf1_bytes),
+            reputation_leaf_hash(&leaf2_bytes),
+        ];
+        let (root1, layers1) = build_snapshot_merkle(&hashes);
+
+        let mut ep1 = empty_snapshot_epoch();
+        // Reject future epoch, zero root, zero leaf_count
+        assert_eq!(
+            record_reputation_snapshot_state(
+                &mut state,
+                &mut ep1,
+                pool_key,
+                20261227,
+                root1,
+                [0x11u8; 32],
+                3,
+                now_2026_12_26,
+                249
+            )
+            .unwrap_err(),
+            error!(PrizeSplitterError::FutureEpochNotAllowed)
+        );
+        assert_eq!(
+            record_reputation_snapshot_state(
+                &mut state,
+                &mut ep1,
+                pool_key,
+                20261225,
+                [0u8; 32],
+                [0x11u8; 32],
+                3,
+                now_2026_12_26,
+                249
+            )
+            .unwrap_err(),
+            error!(PrizeSplitterError::InvalidReputationRoot)
+        );
+        assert_eq!(
+            record_reputation_snapshot_state(
+                &mut state,
+                &mut ep1,
+                pool_key,
+                20261225,
+                root1,
+                [0x11u8; 32],
+                0,
+                now_2026_12_26,
+                249
+            )
+            .unwrap_err(),
+            error!(PrizeSplitterError::InvalidLeafCount)
+        );
+
+        // Record epoch 1 (20261225)
+        record_reputation_snapshot_state(
+            &mut state,
+            &mut ep1,
+            pool_key,
+            20261225,
+            root1,
+            [0x11u8; 32],
+            3,
+            now_2026_12_26,
+            249,
+        )
+        .expect("record ep1");
+        assert_eq!(state.last_snapshot_epoch, 20261225);
+        assert_eq!(ep1.prev_epoch_yyyymmdd, 0);
+        assert_eq!(ep1.weighting_mode, WEIGHTING_MODE_REPUTATION);
+
+        // Verify valid PoH-eligible leaves 0 and 1
+        let p0 = SnapshotWinnerProof {
+            leaf_bytes: leaf0_bytes,
+            leaf_index: 0,
+            merkle_proof: extract_snapshot_proof(&layers1, 0),
+        };
+        let p1 = SnapshotWinnerProof {
+            leaf_bytes: leaf1_bytes,
+            leaf_index: 1,
+            merkle_proof: extract_snapshot_proof(&layers1, 1),
+        };
+        let p2 = SnapshotWinnerProof {
+            leaf_bytes: leaf2_bytes,
+            leaf_index: 2,
+            merkle_proof: extract_snapshot_proof(&layers1, 2),
+        };
+
+        assert_eq!(verify_snapshot_winner_proof(&ep1, &p0).unwrap(), (w0, 61));
+        assert_eq!(verify_snapshot_winner_proof(&ep1, &p1).unwrap(), (w1, 11));
+
+        // Leaf 2 (>= 100 comments, unverified) MUST fail on-chain PoH gate!
+        assert_eq!(
+            verify_snapshot_winner_proof(&ep1, &p2).unwrap_err(),
+            error!(PrizeSplitterError::PohVerificationRequired)
+        );
+
+        // Trailing-duplicate leaf_index == leaf_count (3) MUST fail even with duplicated proof!
+        let forged_dup_idx = SnapshotWinnerProof {
+            leaf_bytes: leaf2_bytes,
+            leaf_index: 3,
+            merkle_proof: extract_snapshot_proof(&layers1, 2),
+        };
+        assert_eq!(
+            verify_snapshot_winner_proof(&ep1, &forged_dup_idx).unwrap_err(),
+            error!(PrizeSplitterError::InvalidMerkleProof)
+        );
+
+        // Cannot drip with 0 winners applied
+        assert_eq!(
+            validate_snapshot_drip_preconditions(&state, &ep1, None, 20261225).unwrap_err(),
+            error!(PrizeSplitterError::NoActiveShareholders)
+        );
+
+        // Apply winners 0 & 1 and mark dripped
+        validate_snapshot_winners_chunk_preconditions(&state, &ep1, None, 20261225, 2, 4)
+            .expect("apply chunk");
+        ep1.winners[0] = w0;
+        ep1.winners[1] = w1;
+        ep1.winner_count = 2;
+
+        validate_snapshot_drip_preconditions(&state, &ep1, None, 20261225).expect("can drip ep1");
+        ep1.dripped = true;
+
+        // Re-dripping or adding more winners after drip MUST fail
+        assert_eq!(
+            validate_snapshot_drip_preconditions(&state, &ep1, None, 20261225).unwrap_err(),
+            error!(PrizeSplitterError::SnapshotAlreadyDripped)
+        );
+        assert_eq!(
+            validate_snapshot_winners_chunk_preconditions(&state, &ep1, None, 20261225, 1, 2)
+                .unwrap_err(),
+            error!(PrizeSplitterError::SnapshotAlreadyDripped)
+        );
+
+        // Cannot clear active epoch 20261225
+        assert_eq!(
+            validate_snapshot_chunk_clear(&state, &ep1, 0, 2).unwrap_err(),
+            error!(PrizeSplitterError::CannotClearActiveEpoch)
+        );
+
+        // Record epoch 2 (20261226) -> chains prev_epoch_yyyymmdd = 20261225
+        let mut ep2 = empty_snapshot_epoch();
+        record_reputation_snapshot_state(
+            &mut state,
+            &mut ep2,
+            pool_key,
+            20261226,
+            [0xCDu8; 32],
+            [0x22u8; 32],
+            1,
+            now_2026_12_26,
+            248,
+        )
+        .expect("record ep2");
+        assert_eq!(ep2.prev_epoch_yyyymmdd, 20261225);
+
+        // Applying ep2 before ep1 is cleared MUST fail
+        assert_eq!(
+            validate_snapshot_winners_chunk_preconditions(&state, &ep2, Some(&ep1), 20261226, 1, 2)
+                .unwrap_err(),
+            error!(PrizeSplitterError::PreviousEpochNotCleared)
+        );
+
+        // Clear ep1 winners -> now ep2 preconditions succeed!
+        let clear_mask = validate_snapshot_chunk_clear(&state, &ep1, 0, 2).expect("clear ep1");
+        ep1.cleared_mask |= clear_mask;
+        assert_eq!(ep1.cleared_mask, 0b11);
+        validate_snapshot_winners_chunk_preconditions(&state, &ep2, Some(&ep1), 20261226, 1, 2)
+            .expect("ep2 unlocked after ep1 cleared");
     }
 }

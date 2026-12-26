@@ -66,6 +66,8 @@ import {
   depositUsdcToSolanaMultiSplitterPool,
   initializeSolanaMultiSplitterPool,
   syncSolanaMultiSplitterDaily,
+  syncSolanaMultiSplitterFromSnapshot,
+  type SnapshotWinnerProofArg,
 } from "./multisplitter-sync";
 
 export class DuplicateDepositTxError extends Error {
@@ -768,12 +770,75 @@ export async function distributePoolForEpoch(
   );
   // Enforce the 100-comment Proof of Humanity payout gate:
   // users with < 100 total comments OR active Humanity Protocol / Gitcoin Passport stay eligible.
-  const eligibleUserIds = await filterPrizePoolEligibleUserIds(
-    candidates.map((c) => c.userId)
-  );
+  const [eligibleUserIds, epochSnapshot] = await Promise.all([
+    filterPrizePoolEligibleUserIds(candidates.map((c) => c.userId)),
+    prisma.reputationSnapshot
+      .findUnique({
+        where: { epochDate },
+        select: {
+          id: true,
+          epochYyyymmdd: true,
+          reputationRoot: true,
+          manifestCidHash: true,
+          leafCount: true,
+        },
+      })
+      .catch(() => null),
+  ]);
+
+  // Cross-verify candidate wallets against the anchored epoch ReputationSnapshot (when present)
+  // so cross-site PoH eligibility and Merkle proofs are bound directly to the daily distribution.
+  type SnapshotProofRow = {
+    walletAddress: string;
+    pohEligible: boolean;
+    leafHex: string;
+    leafIndex: number;
+    merkleProof: unknown;
+  };
+  const snapshotEntryByWallet = new Map<string, SnapshotProofRow>();
+  if (epochSnapshot) {
+    const candidateWallets = Array.from(
+      new Set(
+        candidates
+          .map((c) => c.walletAddress?.trim())
+          .filter((w): w is string => Boolean(w))
+      )
+    );
+    if (candidateWallets.length > 0) {
+      const entries = await prisma.reputationSnapshotEntry
+        .findMany({
+          where: {
+            snapshotId: epochSnapshot.id,
+            walletAddress: { in: candidateWallets },
+          },
+          select: {
+            walletAddress: true,
+            pohEligible: true,
+            leafHex: true,
+            leafIndex: true,
+            merkleProof: true,
+          },
+        })
+        .catch(() => [] as SnapshotProofRow[]);
+      for (const entry of entries) {
+        snapshotEntryByWallet.set(entry.walletAddress, entry);
+      }
+    }
+  }
+
   const perSlotBps = Math.round(10_000 / Math.max(1, pool.topN));
   const ranked = candidates
-    .filter((c) => eligibleUserIds.has(c.userId))
+    .filter((c) => {
+      if (!eligibleUserIds.has(c.userId)) return false;
+      const wallet = c.walletAddress?.trim();
+      if (wallet) {
+        const snapEntry = snapshotEntryByWallet.get(wallet);
+        if (snapEntry && !snapEntry.pohEligible) {
+          return false;
+        }
+      }
+      return true;
+    })
     .slice(0, pool.topN)
     .map((c, idx) => ({
       ...c,
@@ -810,23 +875,70 @@ export async function distributePoolForEpoch(
     solDrip = actualDailyDistribution - ethDrip;
   }
 
-  // If the on-chain Solana Multi-Splitter program + operator key are configured,
-  // sync Top-30 equal share weights (1 share each = 1/30th of 1% per commenter) and trigger drip_daily.
+  // If the on-chain Solana Multi-Splitter program + operator key are configured:
+  // - When `SPLITTER_SNAPSHOT_MODE === "true"` and anchored Merkle proofs exist for winners,
+  //   settle trustlessly via `syncSolanaMultiSplitterFromSnapshot` (on-chain Merkle + PoH + share math).
+  // - Otherwise (or if snapshot mode falls back cleanly), sync via `syncSolanaMultiSplitterDaily`.
   let solanaOnChainTxSig: string | null = null;
   let solanaSplitterPda: string | null = pool.solanaSplitterPda;
   try {
-    const syncRes = await syncSolanaMultiSplitterDaily({
-      topicType: pool.topicType,
-      topicKey: pool.topicKey,
-      dailyBps: pool.dailyDistributionBps,
-      topShareholders: allocations
-        .filter((a) => Boolean(a.walletAddress))
-        .map((a) => ({
-          walletAddress: a.walletAddress as string,
-          shares: 1,
-        })),
-      operator: loadSolanaOperatorKeypair(),
-    });
+    const operator = loadSolanaOperatorKeypair();
+    let syncRes: { txSig: string; splitterPda: string } | null = null;
+
+    if (
+      process.env.SPLITTER_SNAPSHOT_MODE === "true" &&
+      epochSnapshot &&
+      epochSnapshot.manifestCidHash &&
+      epochSnapshot.leafCount > 0
+    ) {
+      const winnerProofs: SnapshotWinnerProofArg[] = [];
+      for (const alloc of allocations) {
+        const wallet = alloc.walletAddress?.trim();
+        if (!wallet) continue;
+        const snapEntry = snapshotEntryByWallet.get(wallet);
+        if (!snapEntry || !snapEntry.pohEligible) continue;
+        const proofArr = Array.isArray(snapEntry.merkleProof)
+          ? snapEntry.merkleProof.filter((x): x is string => typeof x === "string")
+          : null;
+        if (!proofArr) continue;
+        winnerProofs.push({
+          walletAddress: wallet,
+          leafBytes: snapEntry.leafHex,
+          leafIndex: snapEntry.leafIndex,
+          merkleProof: proofArr,
+        });
+      }
+
+      if (winnerProofs.length > 0) {
+        syncRes = await syncSolanaMultiSplitterFromSnapshot({
+          topicType: pool.topicType,
+          topicKey: pool.topicKey,
+          dailyBps: pool.dailyDistributionBps,
+          epochYyyymmdd: epochSnapshot.epochYyyymmdd,
+          reputationRoot: epochSnapshot.reputationRoot,
+          manifestCidHash: epochSnapshot.manifestCidHash,
+          leafCount: epochSnapshot.leafCount,
+          winnerProofs,
+          operator,
+        });
+      }
+    }
+
+    if (!syncRes) {
+      syncRes = await syncSolanaMultiSplitterDaily({
+        topicType: pool.topicType,
+        topicKey: pool.topicKey,
+        dailyBps: pool.dailyDistributionBps,
+        topShareholders: allocations
+          .filter((a) => Boolean(a.walletAddress))
+          .map((a) => ({
+            walletAddress: a.walletAddress as string,
+            shares: 1,
+          })),
+        operator,
+      });
+    }
+
     if (syncRes) {
       solanaOnChainTxSig = syncRes.txSig;
       solanaSplitterPda = syncRes.splitterPda;
@@ -972,6 +1084,8 @@ export async function distributePoolForEpoch(
         tallyTxSignature,
         proofCid,
         proofArweaveTxId,
+        reputationSnapshotId: epochSnapshot?.id ?? null,
+        reputationRoot: epochSnapshot?.reputationRoot ?? null,
         status: "completed",
       },
     });

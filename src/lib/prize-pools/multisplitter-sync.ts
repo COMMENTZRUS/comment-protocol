@@ -25,6 +25,12 @@ import {
   isValidSolanaAddress,
   SOLANA_USDC_MINT,
 } from "./config";
+import {
+  MAX_SNAPSHOT_MERKLE_DEPTH,
+  REPUTATION_LEAF_V1_LEN,
+  hexToBytes,
+  isValidEpochYyyymmdd,
+} from "@/lib/protocol/reputation-leaf";
 
 /** Exact on-chain byte length of `UserShareState` in `contracts/multisplitter/solana/programs/usdc-prize-splitter/src/lib.rs`. */
 const USER_SHARE_STATE_LEN = 8 + 1 + 32 + 32 + 8 + 16 + 16 + 16 + 1; // 130 bytes
@@ -47,6 +53,23 @@ function encodeU16LE(value: number): Buffer {
   buf.writeUInt16LE(value, 0);
   return buf;
 }
+
+function encodeU32LE(value: number): Buffer {
+  const buf = Buffer.alloc(4);
+  buf.writeUInt32LE(value, 0);
+  return buf;
+}
+
+/** Exact on-chain layout offsets for `PoolSnapshotState` (47 bytes) & `ReputationSnapshotEpoch` (1092 bytes). */
+const POOL_SNAPSHOT_STATE_LEN = 47;
+const POOL_SNAPSHOT_STATE_LAST_EPOCH_OFFSET = 40;
+const REPUTATION_SNAPSHOT_EPOCH_LEN = 1092;
+const REPUTATION_SNAPSHOT_PREV_EPOCH_OFFSET = 44;
+const REPUTATION_SNAPSHOT_WINNER_COUNT_OFFSET = 117;
+const REPUTATION_SNAPSHOT_WINNERS_OFFSET = 118;
+const REPUTATION_SNAPSHOT_CLEARED_MASK_OFFSET = 1078;
+const REPUTATION_SNAPSHOT_DRIPPED_OFFSET = 1082;
+const MAX_SNAPSHOT_WINNERS = 30;
 
 type SplitterOperator = {
   publicKey: PublicKey;
@@ -557,4 +580,624 @@ export async function buildSolanaSplitterWithdrawTx(params: {
     .toString("base64");
 
   return { serializedTxBase64, claimablePools };
+}
+
+// ── On-Chain Reputation Snapshot Splitter Builders & Sync ────────────────────
+
+export interface SnapshotWinnerProofArg {
+  walletAddress: string;
+  leafBytes: Uint8Array | string;
+  leafIndex: number;
+  merkleProof: ReadonlyArray<Uint8Array | string>;
+}
+
+function normalizeBytes32(input: Uint8Array | string, label: string): Buffer {
+  const bytes = typeof input === "string" ? hexToBytes(input, 32) : input;
+  if (bytes.length !== 32) {
+    throw new Error(`Expected 32-byte ${label}, got ${bytes.length}`);
+  }
+  return Buffer.from(bytes);
+}
+
+function normalizeLeaf77(input: Uint8Array | string): Buffer {
+  const bytes =
+    typeof input === "string" ? hexToBytes(input, REPUTATION_LEAF_V1_LEN) : input;
+  if (bytes.length !== REPUTATION_LEAF_V1_LEN) {
+    throw new Error(
+      `Expected ${REPUTATION_LEAF_V1_LEN}-byte REPUTATION_LEAF_V1 leaf, got ${bytes.length}`
+    );
+  }
+  return Buffer.from(bytes);
+}
+
+function assertValidEpoch(epochYyyymmdd: number): void {
+  if (!isValidEpochYyyymmdd(epochYyyymmdd)) {
+    throw new Error(`Invalid Gregorian epochYyyymmdd: ${epochYyyymmdd}`);
+  }
+}
+
+export function derivePoolGovernancePda(
+  programId: PublicKey,
+  poolPda: PublicKey
+): PublicKey {
+  const [pda] = PublicKey.findProgramAddressSync(
+    [Buffer.from("pool_governance"), poolPda.toBuffer()],
+    programId
+  );
+  return pda;
+}
+
+/**
+ * Derives `PoolSnapshotState` PDA (`seeds = [b"snapshot_state", pool.key().as_ref()]`).
+ */
+export function deriveSnapshotStatePda(
+  programId: PublicKey,
+  poolPda: PublicKey
+): PublicKey {
+  const [pda] = PublicKey.findProgramAddressSync(
+    [Buffer.from("snapshot_state"), poolPda.toBuffer()],
+    programId
+  );
+  return pda;
+}
+
+/**
+ * Derives `ReputationSnapshotEpoch` PDA
+ * (`seeds = [b"rep_snapshot", pool.key().as_ref(), &epoch_yyyymmdd.to_le_bytes()]`).
+ */
+export function deriveReputationSnapshotEpochPda(
+  programId: PublicKey,
+  poolPda: PublicKey,
+  epochYyyymmdd: number
+): PublicKey {
+  assertValidEpoch(epochYyyymmdd);
+  const [pda] = PublicKey.findProgramAddressSync(
+    [Buffer.from("rep_snapshot"), poolPda.toBuffer(), encodeU32LE(epochYyyymmdd)],
+    programId
+  );
+  return pda;
+}
+
+function deriveUserSharePda(
+  programId: PublicKey,
+  poolPda: PublicKey,
+  userPk: PublicKey
+): PublicKey {
+  const [pda] = PublicKey.findProgramAddressSync(
+    [Buffer.from("user_share"), poolPda.toBuffer(), userPk.toBuffer()],
+    programId
+  );
+  return pda;
+}
+
+/**
+ * Builds `record_reputation_snapshot(epoch_yyyymmdd, reputation_root, manifest_cid_hash, leaf_count)`
+ * on `usdc-prize-splitter`.
+ */
+export function buildRecordSplitterReputationSnapshotInstruction(params: {
+  programId: PublicKey;
+  authority: PublicKey;
+  poolPda: PublicKey;
+  snapshotStatePda?: PublicKey;
+  governancePda?: PublicKey;
+  snapshotEpochPda?: PublicKey;
+  epochYyyymmdd: number;
+  reputationRoot: Uint8Array | string;
+  manifestCidHash: Uint8Array | string;
+  leafCount: number;
+}): TransactionInstruction {
+  assertValidEpoch(params.epochYyyymmdd);
+  if (
+    !Number.isInteger(params.leafCount) ||
+    params.leafCount <= 0 ||
+    params.leafCount > 0xffffffff
+  ) {
+    throw new Error(`Invalid leafCount: ${params.leafCount}`);
+  }
+
+  const snapshotStatePda =
+    params.snapshotStatePda ?? deriveSnapshotStatePda(params.programId, params.poolPda);
+  const governancePda =
+    params.governancePda ?? derivePoolGovernancePda(params.programId, params.poolPda);
+  const snapshotEpochPda =
+    params.snapshotEpochPda ??
+    deriveReputationSnapshotEpochPda(
+      params.programId,
+      params.poolPda,
+      params.epochYyyymmdd
+    );
+
+  const rootBuf = normalizeBytes32(params.reputationRoot, "reputationRoot");
+  const cidHashBuf = normalizeBytes32(params.manifestCidHash, "manifestCidHash");
+
+  const data = Buffer.concat([
+    anchorDiscriminator("record_reputation_snapshot"),
+    encodeU32LE(params.epochYyyymmdd),
+    rootBuf,
+    cidHashBuf,
+    encodeU32LE(params.leafCount),
+  ]);
+
+  return new TransactionInstruction({
+    programId: params.programId,
+    keys: [
+      { pubkey: params.authority, isSigner: true, isWritable: true },
+      { pubkey: params.poolPda, isSigner: false, isWritable: false },
+      { pubkey: snapshotStatePda, isSigner: false, isWritable: true },
+      { pubkey: governancePda, isSigner: false, isWritable: false },
+      { pubkey: snapshotEpochPda, isSigner: false, isWritable: true },
+      { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+    ],
+    data,
+  });
+}
+
+/**
+ * Builds permissionless `clear_previous_snapshot_shares_chunk(prev_epoch_yyyymmdd, start_idx, count)`
+ * with `remaining_accounts = [user_i, user_share_pda_i]` pairs.
+ */
+export function buildClearPreviousSnapshotSharesChunkInstruction(params: {
+  programId: PublicKey;
+  poolPda: PublicKey;
+  snapshotStatePda?: PublicKey;
+  prevSnapshotEpochPda?: PublicKey;
+  splitterVault: PublicKey;
+  prevEpochYyyymmdd: number;
+  startIdx: number;
+  winnerWallets: PublicKey[];
+}): TransactionInstruction {
+  assertValidEpoch(params.prevEpochYyyymmdd);
+  if (
+    !Number.isInteger(params.startIdx) ||
+    params.startIdx < 0 ||
+    params.startIdx >= MAX_SNAPSHOT_WINNERS
+  ) {
+    throw new Error(`Invalid startIdx: ${params.startIdx}`);
+  }
+  const count = params.winnerWallets.length;
+  if (count === 0 || params.startIdx + count > MAX_SNAPSHOT_WINNERS) {
+    throw new Error(`Invalid clear chunk count: ${count}`);
+  }
+
+  const snapshotStatePda =
+    params.snapshotStatePda ?? deriveSnapshotStatePda(params.programId, params.poolPda);
+  const prevSnapshotEpochPda =
+    params.prevSnapshotEpochPda ??
+    deriveReputationSnapshotEpochPda(
+      params.programId,
+      params.poolPda,
+      params.prevEpochYyyymmdd
+    );
+
+  const remainingKeys = params.winnerWallets.flatMap((userPk) => [
+    { pubkey: userPk, isSigner: false, isWritable: false },
+    {
+      pubkey: deriveUserSharePda(params.programId, params.poolPda, userPk),
+      isSigner: false,
+      isWritable: true,
+    },
+  ]);
+
+  const data = Buffer.concat([
+    anchorDiscriminator("clear_previous_snapshot_shares_chunk"),
+    encodeU32LE(params.prevEpochYyyymmdd),
+    Buffer.from([params.startIdx & 0xff, count & 0xff]),
+  ]);
+
+  return new TransactionInstruction({
+    programId: params.programId,
+    keys: [
+      { pubkey: params.poolPda, isSigner: false, isWritable: true },
+      { pubkey: snapshotStatePda, isSigner: false, isWritable: false },
+      { pubkey: prevSnapshotEpochPda, isSigner: false, isWritable: true },
+      { pubkey: params.splitterVault, isSigner: false, isWritable: false },
+      ...remainingKeys,
+    ],
+    data,
+  });
+}
+
+function encodeSnapshotWinnerProofBorsh(proof: SnapshotWinnerProofArg): Buffer {
+  const leafBuf = normalizeLeaf77(proof.leafBytes);
+  if (
+    !Number.isInteger(proof.leafIndex) ||
+    proof.leafIndex < 0 ||
+    proof.leafIndex > 0xffffffff
+  ) {
+    throw new Error(`Invalid leafIndex: ${proof.leafIndex}`);
+  }
+  if (proof.merkleProof.length > MAX_SNAPSHOT_MERKLE_DEPTH) {
+    throw new Error(
+      `merkleProof depth ${proof.merkleProof.length} exceeds max ${MAX_SNAPSHOT_MERKLE_DEPTH}`
+    );
+  }
+  const proofNodes = proof.merkleProof.map((node, i) =>
+    normalizeBytes32(node, `merkleProof[${i}]`)
+  );
+  return Buffer.concat([
+    leafBuf,
+    encodeU32LE(proof.leafIndex),
+    encodeU32LE(proofNodes.length),
+    ...proofNodes,
+  ]);
+}
+
+/**
+ * Builds permissionless `apply_snapshot_winners_chunk(epoch_yyyymmdd, proofs)`
+ * with `remaining_accounts = [user_i, user_share_pda_i]` pairs matching `proofs`.
+ */
+export function buildApplySnapshotWinnersChunkInstruction(params: {
+  programId: PublicKey;
+  payer: PublicKey;
+  poolPda: PublicKey;
+  snapshotStatePda?: PublicKey;
+  snapshotEpochPda?: PublicKey;
+  prevSnapshotEpochPda?: PublicKey;
+  splitterVault: PublicKey;
+  epochYyyymmdd: number;
+  proofs: SnapshotWinnerProofArg[];
+}): TransactionInstruction {
+  assertValidEpoch(params.epochYyyymmdd);
+  if (params.proofs.length === 0 || params.proofs.length > MAX_SNAPSHOT_WINNERS) {
+    throw new Error(`Invalid snapshot winner proofs chunk size: ${params.proofs.length}`);
+  }
+
+  const snapshotStatePda =
+    params.snapshotStatePda ?? deriveSnapshotStatePda(params.programId, params.poolPda);
+  const snapshotEpochPda =
+    params.snapshotEpochPda ??
+    deriveReputationSnapshotEpochPda(
+      params.programId,
+      params.poolPda,
+      params.epochYyyymmdd
+    );
+  const prevSnapshotEpochPda = params.prevSnapshotEpochPda ?? SystemProgram.programId;
+
+  const encodedProofs = params.proofs.map(encodeSnapshotWinnerProofBorsh);
+  const remainingKeys = params.proofs.flatMap((proof) => {
+    const userPk = new PublicKey(proof.walletAddress);
+    return [
+      { pubkey: userPk, isSigner: false, isWritable: false },
+      {
+        pubkey: deriveUserSharePda(params.programId, params.poolPda, userPk),
+        isSigner: false,
+        isWritable: true,
+      },
+    ];
+  });
+
+  const data = Buffer.concat([
+    anchorDiscriminator("apply_snapshot_winners_chunk"),
+    encodeU32LE(params.epochYyyymmdd),
+    encodeU32LE(encodedProofs.length),
+    ...encodedProofs,
+  ]);
+
+  return new TransactionInstruction({
+    programId: params.programId,
+    keys: [
+      { pubkey: params.payer, isSigner: true, isWritable: true },
+      { pubkey: params.poolPda, isSigner: false, isWritable: true },
+      { pubkey: snapshotStatePda, isSigner: false, isWritable: false },
+      { pubkey: snapshotEpochPda, isSigner: false, isWritable: true },
+      { pubkey: prevSnapshotEpochPda, isSigner: false, isWritable: false },
+      { pubkey: params.splitterVault, isSigner: false, isWritable: false },
+      { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+      ...remainingKeys,
+    ],
+    data,
+  });
+}
+
+/**
+ * Builds permissionless `drip_daily_from_snapshot(epoch_yyyymmdd)` on `usdc-prize-splitter`.
+ */
+export function buildDripDailyFromSnapshotInstruction(params: {
+  programId: PublicKey;
+  poolPda: PublicKey;
+  snapshotStatePda?: PublicKey;
+  snapshotEpochPda?: PublicKey;
+  prevSnapshotEpochPda?: PublicKey;
+  reserveAuthority: PublicKey;
+  reserveVault: PublicKey;
+  splitterVault: PublicKey;
+  epochYyyymmdd: number;
+}): TransactionInstruction {
+  assertValidEpoch(params.epochYyyymmdd);
+  const snapshotStatePda =
+    params.snapshotStatePda ?? deriveSnapshotStatePda(params.programId, params.poolPda);
+  const snapshotEpochPda =
+    params.snapshotEpochPda ??
+    deriveReputationSnapshotEpochPda(
+      params.programId,
+      params.poolPda,
+      params.epochYyyymmdd
+    );
+  const prevSnapshotEpochPda = params.prevSnapshotEpochPda ?? SystemProgram.programId;
+
+  const data = Buffer.concat([
+    anchorDiscriminator("drip_daily_from_snapshot"),
+    encodeU32LE(params.epochYyyymmdd),
+  ]);
+
+  return new TransactionInstruction({
+    programId: params.programId,
+    keys: [
+      { pubkey: params.poolPda, isSigner: false, isWritable: true },
+      { pubkey: snapshotStatePda, isSigner: false, isWritable: false },
+      { pubkey: snapshotEpochPda, isSigner: false, isWritable: true },
+      { pubkey: prevSnapshotEpochPda, isSigner: false, isWritable: false },
+      { pubkey: params.reserveAuthority, isSigner: false, isWritable: false },
+      { pubkey: params.reserveVault, isSigner: false, isWritable: true },
+      { pubkey: params.splitterVault, isSigner: false, isWritable: true },
+      { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+    ],
+    data,
+  });
+}
+
+type DecodedSnapshotEpochHeader = {
+  prevEpochYyyymmdd: number;
+  winnerCount: number;
+  winners: PublicKey[];
+  clearedMask: number;
+  dripped: boolean;
+};
+
+function decodeSnapshotEpochAccount(data: Buffer): DecodedSnapshotEpochHeader | null {
+  if (data.length < REPUTATION_SNAPSHOT_EPOCH_LEN) return null;
+  const prevEpochYyyymmdd = data.readUInt32LE(REPUTATION_SNAPSHOT_PREV_EPOCH_OFFSET);
+  const winnerCount = Math.min(
+    MAX_SNAPSHOT_WINNERS,
+    data.readUInt8(REPUTATION_SNAPSHOT_WINNER_COUNT_OFFSET)
+  );
+  const winners: PublicKey[] = [];
+  for (let i = 0; i < winnerCount; i++) {
+    const start = REPUTATION_SNAPSHOT_WINNERS_OFFSET + i * 32;
+    winners.push(new PublicKey(data.subarray(start, start + 32)));
+  }
+  const clearedMask = data.readUInt32LE(REPUTATION_SNAPSHOT_CLEARED_MASK_OFFSET);
+  const dripped = data.readUInt8(REPUTATION_SNAPSHOT_DRIPPED_OFFSET) === 1;
+  return { prevEpochYyyymmdd, winnerCount, winners, clearedMask, dripped };
+}
+
+/**
+ * Partition `SnapshotWinnerProofArg[]` into Solana MTU-safe batches (~<= 700B instruction data
+ * so every transaction stays comfortably below Solana's 1,232-byte packet ceiling).
+ */
+function chunkSnapshotWinnerProofs(
+  proofs: SnapshotWinnerProofArg[],
+  maxChunkDataBytes = 680
+): SnapshotWinnerProofArg[][] {
+  const chunks: SnapshotWinnerProofArg[][] = [];
+  let current: SnapshotWinnerProofArg[] = [];
+  let currentBytes = 16; // discriminator (8) + epoch (4) + vec len (4)
+
+  for (const proof of proofs) {
+    const proofBytes = 77 + 4 + 4 + proof.merkleProof.length * 32 + 64; // data + ~2 acct metas
+    if (current.length > 0 && currentBytes + proofBytes > maxChunkDataBytes) {
+      chunks.push(current);
+      current = [];
+      currentBytes = 16;
+    }
+    current.push(proof);
+    currentBytes += proofBytes;
+  }
+  if (current.length > 0) chunks.push(current);
+  return chunks;
+}
+
+/**
+ * Merkle-verified on-chain snapshot settlement for `usdc-prize-splitter` (Option 1):
+ * Active ONLY when `process.env.SPLITTER_SNAPSHOT_MODE === "true"`.
+ * 1. Records the epoch's `reputation_root` on-chain (`record_reputation_snapshot`).
+ * 2. Clears previous snapshot epoch winners cleanly (`clear_previous_snapshot_shares_chunk`).
+ * 3. Submits Merkle-verified winner leaves in MTU-safe chunks (`apply_snapshot_winners_chunk`),
+ *    where the Rust program enforces the 100-comment PoH gate and calculates share weights on-chain.
+ * 4. Calls `drip_daily_from_snapshot`.
+ *
+ * Returns `null` cleanly if disabled, unconfigured, or if the deployed program is not yet upgraded,
+ * allowing callers to fall back safely to `syncSolanaMultiSplitterDaily`.
+ */
+export async function syncSolanaMultiSplitterFromSnapshot(params: {
+  topicType: string;
+  topicKey: string;
+  dailyBps: number;
+  epochYyyymmdd: number;
+  reputationRoot: string;
+  manifestCidHash: string;
+  leafCount: number;
+  winnerProofs: SnapshotWinnerProofArg[];
+  operator: Keypair | null;
+}): Promise<{
+  txSig: string;
+  splitterPda: string;
+  snapshotEpochPda: string;
+  mode: "snapshot";
+} | null> {
+  if (process.env.SPLITTER_SNAPSHOT_MODE !== "true") {
+    return null;
+  }
+  const programIdStr = getSolanaSplitterProgramId();
+  const signer = resolveSplitterOperator(params.operator);
+  if (!programIdStr || !signer) return null;
+
+  const validProofs = params.winnerProofs
+    .filter((p) => isValidSolanaAddress(p.walletAddress))
+    .slice(0, MAX_SNAPSHOT_WINNERS);
+  if (validProofs.length === 0) return null;
+
+  try {
+    const connection = new Connection(getSolanaRpcUrl(), "confirmed");
+    const programId = new PublicKey(programIdStr);
+    const { configPda } = await ensureProtocolConfigInitialized(
+      connection,
+      programId,
+      signer
+    );
+    const { usdcMint, topicHash, poolPda, reserveAuthority, reserveVault, splitterVault } =
+      derivePoolPdas(programId, params.topicType, params.topicKey);
+
+    // 1. Ensure pool PDA exists on-chain
+    const poolAcct = await connection.getAccountInfo(poolPda);
+    if (!poolAcct) {
+      const initIx = buildInitializePoolInstruction({
+        programId,
+        owner: signer.publicKey,
+        configPda,
+        usdcMint,
+        topicHash,
+        dailyBps: params.dailyBps,
+        poolPda,
+        reserveAuthority,
+        reserveVault,
+        splitterVault,
+      });
+      await signer.send(connection, new Transaction().add(initIx));
+    }
+
+    const snapshotStatePda = deriveSnapshotStatePda(programId, poolPda);
+    const governancePda = derivePoolGovernancePda(programId, poolPda);
+    const snapshotEpochPda = deriveReputationSnapshotEpochPda(
+      programId,
+      poolPda,
+      params.epochYyyymmdd
+    );
+
+    // 2. Record snapshot root on-chain if not yet recorded for this epoch
+    let snapshotAcct = await connection.getAccountInfo(snapshotEpochPda);
+    if (!snapshotAcct) {
+      const stateAcct = await connection.getAccountInfo(snapshotStatePda);
+      if (stateAcct && stateAcct.data.length >= POOL_SNAPSHOT_STATE_LEN) {
+        const lastEpoch = stateAcct.data.readUInt32LE(
+          POOL_SNAPSHOT_STATE_LAST_EPOCH_OFFSET
+        );
+        if (lastEpoch >= params.epochYyyymmdd) {
+          console.warn(
+            `[multisplitter-sync] on-chain last_snapshot_epoch (${lastEpoch}) >= requested (${params.epochYyyymmdd}); skipping snapshot sync`
+          );
+          return null;
+        }
+      }
+
+      const recordIx = buildRecordSplitterReputationSnapshotInstruction({
+        programId,
+        authority: signer.publicKey,
+        poolPda,
+        snapshotStatePda,
+        governancePda,
+        snapshotEpochPda,
+        epochYyyymmdd: params.epochYyyymmdd,
+        reputationRoot: params.reputationRoot,
+        manifestCidHash: params.manifestCidHash,
+        leafCount: params.leafCount,
+      });
+      await signer.send(connection, new Transaction().add(recordIx));
+      snapshotAcct = await connection.getAccountInfo(snapshotEpochPda);
+    }
+
+    const decodedEpoch = snapshotAcct
+      ? decodeSnapshotEpochAccount(snapshotAcct.data)
+      : null;
+    if (!decodedEpoch) {
+      return null;
+    }
+    if (decodedEpoch.dripped) {
+      return null;
+    }
+
+    // 3. Clear previous snapshot winners in chunks of 6 if prevEpochYyyymmdd != 0
+    let prevSnapshotEpochPda = SystemProgram.programId;
+    if (decodedEpoch.prevEpochYyyymmdd > 0) {
+      prevSnapshotEpochPda = deriveReputationSnapshotEpochPda(
+        programId,
+        poolPda,
+        decodedEpoch.prevEpochYyyymmdd
+      );
+      const prevAcct = await connection.getAccountInfo(prevSnapshotEpochPda);
+      const prevDecoded = prevAcct ? decodeSnapshotEpochAccount(prevAcct.data) : null;
+      if (prevDecoded && prevDecoded.winnerCount > 0) {
+        const CLEAR_CHUNK = 6;
+        let idx = 0;
+        while (idx < prevDecoded.winnerCount) {
+          // Skip already-cleared slots
+          if ((prevDecoded.clearedMask & (1 << idx)) !== 0) {
+            idx++;
+            continue;
+          }
+          const startIdx = idx;
+          const chunkWallets: PublicKey[] = [];
+          while (
+            idx < prevDecoded.winnerCount &&
+            chunkWallets.length < CLEAR_CHUNK &&
+            (prevDecoded.clearedMask & (1 << idx)) === 0
+          ) {
+            chunkWallets.push(prevDecoded.winners[idx]);
+            idx++;
+          }
+          if (chunkWallets.length > 0) {
+            const clearIx = buildClearPreviousSnapshotSharesChunkInstruction({
+              programId,
+              poolPda,
+              snapshotStatePda,
+              prevSnapshotEpochPda,
+              splitterVault,
+              prevEpochYyyymmdd: decodedEpoch.prevEpochYyyymmdd,
+              startIdx,
+              winnerWallets: chunkWallets,
+            });
+            await signer.send(connection, new Transaction().add(clearIx));
+          }
+        }
+      }
+    }
+
+    // 4. Apply Merkle-verified winners in MTU-safe chunks (skipping any already recorded on-chain)
+    const existingWinnerSet = new Set(decodedEpoch.winners.map((pk) => pk.toBase58()));
+    const remainingProofs = validProofs.filter(
+      (p) => !existingWinnerSet.has(p.walletAddress)
+    );
+    const chunks = chunkSnapshotWinnerProofs(remainingProofs);
+    for (const chunk of chunks) {
+      const applyIx = buildApplySnapshotWinnersChunkInstruction({
+        programId,
+        payer: signer.publicKey,
+        poolPda,
+        snapshotStatePda,
+        snapshotEpochPda,
+        prevSnapshotEpochPda,
+        splitterVault,
+        epochYyyymmdd: params.epochYyyymmdd,
+        proofs: chunk,
+      });
+      await signer.send(connection, new Transaction().add(applyIx));
+    }
+
+    // 5. Drip daily 1% from Reserve Vault -> Splitter Vault using snapshot state
+    const dripIx = buildDripDailyFromSnapshotInstruction({
+      programId,
+      poolPda,
+      snapshotStatePda,
+      snapshotEpochPda,
+      prevSnapshotEpochPda,
+      reserveAuthority,
+      reserveVault,
+      splitterVault,
+      epochYyyymmdd: params.epochYyyymmdd,
+    });
+    const txSig = await signer.send(connection, new Transaction().add(dripIx));
+
+    return {
+      txSig,
+      splitterPda: poolPda.toBase58(),
+      snapshotEpochPda: snapshotEpochPda.toBase58(),
+      mode: "snapshot",
+    };
+  } catch (err) {
+    console.warn(
+      "[multisplitter-sync] snapshot-mode sync failed (falling back if applicable):",
+      err instanceof Error ? err.message : String(err)
+    );
+    return null;
+  }
 }

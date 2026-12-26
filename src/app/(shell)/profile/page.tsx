@@ -13,6 +13,7 @@ import {
   type HumanityStatusPayload,
 } from "@/components/humanity-verify-widget";
 import { UserBadgesPanel } from "@/components/user-badges-panel";
+import { ReputationSnapshotCard } from "@/components/reputation-snapshot-card";
 import type {
   EarnedEmojiBadge,
   UserBadgesResponse,
@@ -431,6 +432,11 @@ export default function ProfilePage() {
             onBadgesLoaded={setLiveBadges}
             onNavigateSection={handleNavigateSection}
           />
+
+          {/* 3b. Daily On-Chain Reputation Snapshot (WebCrypto RFC-6962 verification + Solana PDA Sync) */}
+          {me?.walletAddress ? (
+            <ReputationSnapshotCard wallet={me.walletAddress} isOwner={true} />
+          ) : null}
 
           {/* 4. Three USDC Wallets + Collect Button next to Comment Earnings */}
           <div id="usdc-wallets">

@@ -1,0 +1,68 @@
+import { NextResponse } from "next/server";
+import {
+  cronAuthFailureResponse,
+  cronNotConfiguredResponse,
+  getCronSecrets,
+  verifyCronBearer,
+} from "@/lib/cron-auth";
+import { getUtcEpochDate } from "@/lib/prize-pools/config";
+import { epochDateToYyyymmdd } from "@/lib/protocol/reputation-leaf";
+import { createAndAnchorReputationSnapshot } from "@/lib/protocol/reputation-snapshot";
+
+export const dynamic = "force-dynamic";
+
+/**
+ * Resolves the target daily epoch date for the `55 7 * * *` (07:55 UTC) cron:
+ * adds a 10-minute lookahead so firing at 07:55 UTC aligns with the 08:00 UTC
+ * `distribute-pools` settlement epoch date (avoiding a 1-day off-by-one miss).
+ */
+function resolveDefaultSnapshotEpochDate(): string {
+  return getUtcEpochDate(new Date(Date.now() + 10 * 60 * 1000));
+}
+
+export async function GET(req: Request) {
+  const secrets = getCronSecrets();
+  if (secrets.length === 0) {
+    return cronNotConfiguredResponse();
+  }
+  if (!verifyCronBearer(req.headers.get("authorization"))) {
+    return cronAuthFailureResponse();
+  }
+
+  const url = new URL(req.url);
+  const rawEpoch = url.searchParams.get("epochDate")?.trim();
+  const forceParam = (url.searchParams.get("force") ?? "").trim().toLowerCase();
+  const force = forceParam === "1" || forceParam === "true";
+
+  let epochDate: string;
+  if (rawEpoch) {
+    try {
+      epochDateToYyyymmdd(rawEpoch);
+      epochDate = rawEpoch;
+    } catch {
+      return NextResponse.json(
+        { error: "Invalid epochDate parameter (expected YYYY-MM-DD)" },
+        { status: 400 },
+      );
+    }
+  } else {
+    epochDate = resolveDefaultSnapshotEpochDate();
+  }
+
+  try {
+    const snapshot = await createAndAnchorReputationSnapshot(epochDate, { force });
+    return NextResponse.json({
+      ok: true,
+      epochDate,
+      force,
+      snapshot,
+    });
+  } catch (err) {
+    const message =
+      err instanceof Error ? err.message : "Failed to anchor reputation snapshot";
+    console.error("[cron/reputation-snapshot] failed:", message);
+    return NextResponse.json({ ok: false, error: message }, { status: 500 });
+  }
+}
+
+export const POST = GET;
