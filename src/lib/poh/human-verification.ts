@@ -1,5 +1,4 @@
 import { prisma } from "@/lib/prisma";
-import { EXCLUDE_HEADLINE_MIRROR_WHERE } from "@/lib/protocol/category";
 import {
   getGitcoinPassportConfig,
   hasActiveGitcoinVerification,
@@ -93,13 +92,12 @@ export async function getHumanVerificationStatus(
     where:
       userWallets.length > 0
         ? {
-            ...EXCLUDE_HEADLINE_MIRROR_WHERE,
             OR: [
               { userId },
               { userId: null, authorWallet: { in: userWallets } },
             ],
           }
-        : { userId, ...EXCLUDE_HEADLINE_MIRROR_WHERE },
+        : { userId },
   });
 
   const totalComments = commentCount + protocolCommentCount;
@@ -190,7 +188,7 @@ export async function filterPrizePoolEligibleUserIds(
     }),
     prisma.protocolComment.groupBy({
       by: ["userId"],
-      where: { userId: { in: uniqueIds }, ...EXCLUDE_HEADLINE_MIRROR_WHERE },
+      where: { userId: { in: uniqueIds } },
       _count: { _all: true },
     }),
   ]);
@@ -219,7 +217,6 @@ export async function filterPrizePoolEligibleUserIds(
       where: {
         userId: null,
         authorWallet: { in: Array.from(walletToUserId.keys()) },
-        ...EXCLUDE_HEADLINE_MIRROR_WHERE,
       },
       _count: { _all: true },
     });

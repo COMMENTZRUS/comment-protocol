@@ -1,5 +1,5 @@
 import { prisma } from "@/lib/prisma";
-import { canonicalizeCategoryTag, EXCLUDE_HEADLINE_MIRROR_WHERE } from "@/lib/protocol/category";
+import { canonicalizeCategoryTag } from "@/lib/protocol/category";
 
 export type TopCommenter = {
   wallet: string;
@@ -23,7 +23,6 @@ export async function getTopCommenters(
     where: {
       appId,
       hidden: false,
-      ...EXCLUDE_HEADLINE_MIRROR_WHERE,
       ...(canonicalCategory
         ? { categoryTag: { equals: canonicalCategory, mode: "insensitive" } }
         : {}),
