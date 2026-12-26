@@ -79,6 +79,8 @@ export type ProtocolCommentTreeNode = {
 
   authorWallet: string;
 
+  authorOwnerWallet?: string | null;
+
   authorUsername: string | null;
 
   parentId: string | null;
@@ -233,7 +235,12 @@ type CommentRow = {
 
   protocolBatch?: { arweaveTxId: string | null } | null;
 
-  user: { humanityTier: number; protocolReputationScore: number } | null;
+  user: {
+    humanityTier: number;
+    protocolReputationScore: number;
+    walletAddress?: string | null;
+    ethWalletAddress?: string | null;
+  } | null;
 
 };
 
@@ -285,6 +292,7 @@ function rowToNodeSync(
     targetType: row.targetType,
     targetId: row.targetId,
     authorWallet: row.authorWallet,
+    authorOwnerWallet: row.user?.walletAddress ?? row.user?.ethWalletAddress ?? null,
     authorUsername,
     parentId: row.parentId,
     body: row.body,
@@ -743,7 +751,7 @@ export async function getThreadByTargetHash(
 
     include: {
 
-      user: { select: { humanityTier: true, protocolReputationScore: true } },
+      user: { select: { humanityTier: true, protocolReputationScore: true, walletAddress: true, ethWalletAddress: true } },
 
       protocolBatch: { select: { arweaveTxId: true } },
 
@@ -796,7 +804,7 @@ export async function getCommentById(commentId: string): Promise<ProtocolComment
   const row = await prisma.protocolComment.findUnique({
     where: { id: commentId },
     include: {
-      user: { select: { humanityTier: true, protocolReputationScore: true } },
+      user: { select: { humanityTier: true, protocolReputationScore: true, walletAddress: true, ethWalletAddress: true } },
       protocolBatch: { select: { arweaveTxId: true } },
     },
   });
@@ -807,7 +815,7 @@ export async function getCommentById(commentId: string): Promise<ProtocolComment
     where: { parentId: commentId, hidden: false },
     orderBy: { createdAt: "asc" },
     include: {
-      user: { select: { humanityTier: true, protocolReputationScore: true } },
+      user: { select: { humanityTier: true, protocolReputationScore: true, walletAddress: true, ethWalletAddress: true } },
       protocolBatch: { select: { arweaveTxId: true } },
     },
   });
@@ -1276,7 +1284,7 @@ export async function getRecentComments(input: {
     skip: sort === "newest" ? offset : 0,
     take: sort === "newest" ? limit : fetchLimit,
     include: {
-      user: { select: { humanityTier: true, protocolReputationScore: true } },
+      user: { select: { humanityTier: true, protocolReputationScore: true, walletAddress: true, ethWalletAddress: true } },
     },
   });
 
@@ -1321,6 +1329,7 @@ export async function getRecentComments(input: {
       _id: row.id,
       author,
       authorWallet: row.authorWallet,
+      authorOwnerWallet: row.user?.walletAddress ?? row.user?.ethWalletAddress ?? null,
       parentId: row.parentId,
       comment: row.body,
       createdAt: row.createdAt.toISOString(),
