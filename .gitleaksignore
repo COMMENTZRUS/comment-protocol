@@ -1,0 +1,3 @@
+# Verified false positives from historical commits (never real secrets):
+# localStorage key name in src/components/panorama-ad-mount.tsx
+d4ab0cf833aa7bfe1bd8cf051c148ca7bebd9476:src/components/panorama-ad-mount.tsx:generic-api-key:5
