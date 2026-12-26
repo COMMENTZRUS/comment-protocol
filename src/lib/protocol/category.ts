@@ -34,6 +34,7 @@ const DENIZEN_BOARD_MAP = new Map<string, string>([
   // Legacy aliases inside Denizen hub
   ["ai-hollywood", "travel-destinations"],
   ["longevity", "health-and-fitness"],
+  ["lo-fi-music", "health-and-fitness"],
 ]);
 
 const DEGEN_BOARD_MAP = new Map<string, string>([
@@ -45,6 +46,8 @@ const DEGEN_BOARD_MAP = new Map<string, string>([
   ["politics", "politics"],
   ["sportsbetting", "sportsbetting"],
   ["degen", "degen"],
+  // Legacy aliases inside Degen hub
+  ["psychedelics", "psychedelia"],
   // Legacy `/degen/item/<id>` and `/degen/headline/<id>` paths belong to the `degen` board
   ["item", "degen"],
   ["headline", "degen"],
@@ -54,6 +57,8 @@ const BOARD_SLUG_ALIASES = new Map<string, string>([
   ["depin", "podcasts"],
   ["ai-hollywood", "travel-destinations"],
   ["longevity", "health-and-fitness"],
+  ["lo-fi-music", "health-and-fitness"],
+  ["psychedelics", "psychedelia"],
 ]);
 
 const CANONICAL_CATEGORY_BY_SLUG = new Map<string, string>([
@@ -165,7 +170,9 @@ export function resolveTopNewsBoardInfo(rawBoard: string): {
   if (slug === "degen") legacyPathPrefixes = ["/degen/item", "/degen/headline"];
   else if (slug === "podcasts") legacyPathPrefixes = ["/depin"];
   else if (slug === "travel-destinations") legacyPathPrefixes = ["/ai-hollywood", "/denizen/ai-hollywood"];
-  else if (slug === "health-and-fitness") legacyPathPrefixes = ["/longevity", "/denizen/longevity"];
+  else if (slug === "health-and-fitness")
+    legacyPathPrefixes = ["/longevity", "/denizen/longevity", "/denizen/lo-fi-music"];
+  else if (slug === "psychedelia") legacyPathPrefixes = ["/degen/psychedelics"];
 
   return {
     slug,
@@ -177,13 +184,14 @@ export function resolveTopNewsBoardInfo(rawBoard: string): {
 
 /**
  * Extracts a canonical TopNews `categoryTag` ONLY from `http:`/`https:` URLs hosted on
- * `topnews.network` or `toptop.network` (with optional `www.`) and strictly matching
- * hub-scoped board paths (no cross-hub mixing like `/degen/crypto/`).
+ * `topnews.network` or `toptop.network` (with optional `www.`, default ports only) and
+ * strictly matching hub-scoped board paths (no cross-hub mixing like `/degen/crypto/`).
  */
 export function categoryTagFromTargetId(targetId: string): string | null {
   try {
     const url = new URL(targetId);
     if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    if (url.port !== "") return null;
     if (!isTopNewsHost(url.hostname)) return null;
     const parts = url.pathname.split("/").filter(Boolean);
     if (parts.length === 0) return null;
@@ -203,8 +211,8 @@ export function categoryTagFromTargetId(targetId: string): string | null {
 }
 
 /**
- * Validates that a TopNews URL target is a valid `/item/<id>` or `/headline/<id>` URL
- * on `topnews.network` / `toptop.network` for a canonical board.
+ * Validates that a TopNews URL target is a strictly canonical `/item/<id>` or `/headline/<id>` URL
+ * on `topnews.network` / `toptop.network` with no non-default port, query string, or extra segments.
  */
 export function parseTopNewsTargetUrl(targetId: string): {
   boardSlug: string;
@@ -215,6 +223,8 @@ export function parseTopNewsTargetUrl(targetId: string): {
   try {
     const url = new URL(targetId);
     if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    if (url.port !== "" || url.search !== "" || url.hash !== "") return null;
+    if (url.username !== "" || url.password !== "") return null;
     if (!isTopNewsHost(url.hostname)) return null;
     const categoryTag = categoryTagFromTargetId(targetId);
     if (!categoryTag) return null;
@@ -222,14 +232,23 @@ export function parseTopNewsTargetUrl(targetId: string): {
     if (!boardInfo) return null;
 
     const parts = url.pathname.split("/").filter(Boolean);
-    const kindIdx = parts.findIndex((p) => {
-      const low = p.toLowerCase();
-      return low === "item" || low === "headline";
-    });
-    if (kindIdx < 1 || !parts[kindIdx + 1]) return null;
-    const itemId = parts[kindIdx + 1];
+    if (parts.length < 3 || parts.length > 4) return null;
+    const first = parts[0].toLowerCase();
+    let expectedKindIdx: number;
+    if (first === "denizen") {
+      expectedKindIdx = 2;
+    } else if (first === "degen") {
+      const second = parts[1]?.toLowerCase();
+      expectedKindIdx = second === "item" || second === "headline" ? 1 : 2;
+    } else {
+      expectedKindIdx = 1;
+    }
+    if (parts.length !== expectedKindIdx + 2) return null;
+    const kindRaw = parts[expectedKindIdx].toLowerCase();
+    if (kindRaw !== "item" && kindRaw !== "headline") return null;
+    const itemId = parts[expectedKindIdx + 1];
     if (!itemId || itemId === "." || itemId === "..") return null;
-    const kind = parts[kindIdx].toLowerCase() as "item" | "headline";
+    const kind = kindRaw as "item" | "headline";
     return {
       boardSlug: boardInfo.slug,
       categoryTag: boardInfo.categoryTag,

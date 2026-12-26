@@ -17,7 +17,9 @@ import {
 } from "@/lib/protocol/arweave";
 import {
   canonicalActionJson,
+  compareRfc3339Utc,
   parseSignedVote,
+  parseStrictRfc3339Utc,
   verifySignedVote,
   type CanonicalVoteV1,
 } from "@/lib/protocol/canonical-action";
@@ -35,6 +37,9 @@ import {
   DuplicateCommentError,
   ingestSignedComment,
   parseCanonicalComment,
+  PermanentValidationError,
+  SAFE_INGEST_ERRORS,
+  WalletOwnershipError,
 } from "@/lib/protocol/service";
 import { isValidSolanaPubkey, verifyCommentSignature } from "@/lib/protocol/signature";
 import { targetHash } from "@/lib/protocol/target";
@@ -55,7 +60,6 @@ const FORCE_INCLUDE_SCAN_PAGE_LIMIT = 100;
 const FORCE_INCLUDE_SCAN_MAX_PAGES = 5;
 const FORCE_INCLUDE_SCAN_MAX_TXS = FORCE_INCLUDE_SCAN_PAGE_LIMIT * FORCE_INCLUDE_SCAN_MAX_PAGES;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
-const ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
 
 export function getForceIncludeInboxAddress(): string {
   const raw = process.env.FORCE_INCLUDE_INBOX_PUBKEY?.trim();
@@ -241,10 +245,10 @@ export async function prepareForceIncludePayload(params: {
     if (comment.body.length === 0 || comment.body.length > MAX_BODY_LENGTH) {
       throw new Error(`Body must be 1–${MAX_BODY_LENGTH} characters`);
     }
-    const createdMs = Date.parse(comment.created_at);
+    const parsedCreated = parseStrictRfc3339Utc(comment.created_at);
     if (
-      !Number.isFinite(createdMs) ||
-      Math.abs(Date.now() - createdMs) > FORCE_INCLUDE_CLOCK_WINDOW_MS
+      !parsedCreated ||
+      Math.abs(Date.now() - parsedCreated.epochMs) > FORCE_INCLUDE_CLOCK_WINDOW_MS
     ) {
       throw new Error("Comment timestamp outside allowed window");
     }
@@ -307,11 +311,10 @@ export async function prepareForceIncludePayload(params: {
     if (!isValidSolanaPubkey(vote.voter)) {
       throw new Error("Invalid voter wallet");
     }
-    const voteMs = Date.parse(vote.created_at);
+    const parsedVoteTs = parseStrictRfc3339Utc(vote.created_at);
     if (
-      !ISO_TIMESTAMP_RE.test(vote.created_at) ||
-      !Number.isFinite(voteMs) ||
-      Math.abs(Date.now() - voteMs) > FORCE_INCLUDE_CLOCK_WINDOW_MS
+      !parsedVoteTs ||
+      Math.abs(Date.now() - parsedVoteTs.epochMs) > FORCE_INCLUDE_CLOCK_WINDOW_MS
     ) {
       throw new Error("Vote timestamp outside allowed window");
     }
@@ -477,13 +480,34 @@ async function ensureUserForForceWallet(wallet: string): Promise<string> {
   }
 }
 
-function isPermanentMemoValidationError(err: unknown): boolean {
-  if (err instanceof DuplicateCommentError) return true;
+export function isPermanentMemoValidationError(err: unknown): boolean {
+  if (
+    err instanceof DuplicateCommentError ||
+    err instanceof WalletOwnershipError ||
+    err instanceof PermanentValidationError
+  ) {
+    return true;
+  }
   if (!(err instanceof Error)) return false;
+  if (err.name === "WalletOwnershipError" || err.name === "DuplicateCommentError") {
+    return true;
+  }
   const msg = err.message;
+  if (SAFE_INGEST_ERRORS.has(msg)) return true;
   return (
     msg.includes("Unsupported comment schema") ||
     msg.includes("Invalid author wallet") ||
+    msg.includes("Invalid URL target") ||
+    msg.includes("Target ID must be normalized") ||
+    msg.includes("Invalid TopNews target URL") ||
+    msg.includes("Private board comments are not permitted on public protocol") ||
+    msg.includes("Headline root cannot be a reply") ||
+    msg.includes("Headline root comments are not permitted via force-include") ||
+    msg.includes("Authentication required for TopNews headline root") ||
+    msg.includes("Invalid headline attestation") ||
+    msg.includes("Headline root comment already exists") ||
+    msg.includes("Authenticated user does not own author wallet") ||
+    msg.includes("Authenticated user not found") ||
     msg.includes("Body must be") ||
     msg.includes("Comment timestamp outside allowed window") ||
     msg.includes("parentId mismatch") ||
@@ -491,6 +515,8 @@ function isPermanentMemoValidationError(err: unknown): boolean {
     msg.includes("Invalid signature") ||
     msg.includes("Unknown appId") ||
     msg.includes("Thread gate denied") ||
+    msg.startsWith("Minimum ") ||
+    msg.startsWith("Requires ") ||
     msg.includes("agent_did required") ||
     msg.includes("Agent comments not allowed") ||
     msg.includes("Invalid comment_kind") ||
@@ -572,10 +598,10 @@ export async function ingestForceIncludeTxSignature(
           skipped += 1;
           continue;
         }
-        const createdMs = Date.parse(commentObj.created_at);
+        const parsedCommentTs = parseStrictRfc3339Utc(commentObj.created_at);
         if (
-          !Number.isFinite(createdMs) ||
-          Math.abs(Date.now() - createdMs) > FORCE_INCLUDE_CLOCK_WINDOW_MS
+          !parsedCommentTs ||
+          Math.abs(Date.now() - parsedCommentTs.epochMs) > FORCE_INCLUDE_CLOCK_WINDOW_MS
         ) {
           skipped += 1;
           continue;
@@ -634,15 +660,15 @@ export async function ingestForceIncludeTxSignature(
           skipped += 1;
           continue;
         }
-        const voteTs = Date.parse(vote.created_at);
+        const parsedVoteTs = parseStrictRfc3339Utc(vote.created_at);
         if (
-          !ISO_TIMESTAMP_RE.test(vote.created_at) ||
-          !Number.isFinite(voteTs) ||
-          Math.abs(Date.now() - voteTs) > FORCE_INCLUDE_CLOCK_WINDOW_MS
+          !parsedVoteTs ||
+          Math.abs(Date.now() - parsedVoteTs.epochMs) > FORCE_INCLUDE_CLOCK_WINDOW_MS
         ) {
           skipped += 1;
           continue;
         }
+        const voteTs = parsedVoteTs.epochMs;
         if (!verifySignedVote(vote)) {
           skipped += 1;
           continue;
@@ -698,14 +724,18 @@ export async function ingestForceIncludeTxSignature(
               }
             }
             if (prevCreatedAt) {
-              const prevTs = Date.parse(prevCreatedAt);
-              if (Number.isFinite(prevTs)) {
-                const prevNonce = existing.nonce ?? "";
-                if (
-                  voteTs < prevTs ||
-                  (voteTs === prevTs && vote.nonce <= prevNonce)
-                ) {
+              const cmp = compareRfc3339Utc(vote.created_at, prevCreatedAt);
+              const prevNonce = existing.nonce ?? "";
+              if (cmp !== null) {
+                if (cmp < 0 || (cmp === 0 && vote.nonce <= prevNonce)) {
                   return false;
+                }
+              } else {
+                const prevTs = Date.parse(prevCreatedAt);
+                if (Number.isFinite(prevTs)) {
+                  if (voteTs < prevTs || (voteTs === prevTs && vote.nonce <= prevNonce)) {
+                    return false;
+                  }
                 }
               }
             } else if (existing.nonce && existing.nonce === vote.nonce) {

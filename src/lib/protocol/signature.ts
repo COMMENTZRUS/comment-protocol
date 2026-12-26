@@ -1,8 +1,8 @@
 import { createPublicKey, verify as ed25519Verify } from "node:crypto";
 import {
   decodeBase58,
-  decodeEd25519SignatureBytes,
   isCanonicalEd25519PointBytes,
+  isCanonicalEd25519Signature,
   isLowOrderEd25519Point,
   isValidSolanaAddress,
 } from "@commentzrus/protocol-sdk";
@@ -13,7 +13,34 @@ import { buildSignatureMessage } from "./canonical-comment";
 const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
 
 /**
+ * Strictly decodes a 64-byte Base58 Ed25519 signature and enforces RFC-8032 /
+ * `ed25519-dalek::verify_strict` canonicality (`S < L`, canonical non-low-order `R`).
+ * Rejects Base64 and hex encodings so every accepted signature is accepted by `contracts/zk-tally`.
+ */
+export function decodeCanonicalBase58Ed25519Signature(
+  signatureB58: string,
+): Uint8Array | null {
+  if (
+    typeof signatureB58 !== "string" ||
+    signatureB58.length === 0 ||
+    signatureB58.length > 96
+  ) {
+    return null;
+  }
+  const bytes = decodeBase58(signatureB58, 96);
+  if (!bytes || bytes.length !== 64 || !isCanonicalEd25519Signature(bytes)) {
+    return null;
+  }
+  return bytes;
+}
+
+export function isCanonicalBase58Ed25519Signature(signatureB58: string): boolean {
+  return decodeCanonicalBase58Ed25519Signature(signatureB58) !== null;
+}
+
+/**
  * Strict RFC-8032 / `ed25519-dalek::verify_strict` parity verifier:
+ * - Strictly requires Base58 encoding for both 32-byte pubkey and 64-byte signature
  * - Rejects non-canonical public keys (`y >= p` / non-canonical `x = 0` sign bit)
  * - Rejects all 8 small-order / identity torsion points on `pubkey` and signature `R`
  * - Rejects malleable `S >= L` signatures
@@ -36,7 +63,7 @@ export function verifyEd25519Strict(
     ) {
       return false;
     }
-    const publicKey = decodeBase58(pubkeyB58);
+    const publicKey = decodeBase58(pubkeyB58, 48);
     if (
       !publicKey ||
       publicKey.length !== 32 ||
@@ -45,7 +72,7 @@ export function verifyEd25519Strict(
     ) {
       return false;
     }
-    const signature = decodeEd25519SignatureBytes(signatureB58);
+    const signature = decodeCanonicalBase58Ed25519Signature(signatureB58);
     if (!signature) {
       return false;
     }

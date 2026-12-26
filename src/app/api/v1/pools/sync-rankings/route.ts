@@ -12,6 +12,7 @@ import {
 } from "@/lib/prize-pools/config";
 import { ensurePrizePool } from "@/lib/prize-pools/service";
 import type { ExternalRankingEntry } from "@/lib/prize-pools/ranking";
+import { resolveTopNewsBoardInfo } from "@/lib/protocol/category";
 import { HUMANITY_TIER_PRIVY_AUTH } from "@/lib/protocol/reputation";
 
 export const dynamic = "force-dynamic";
@@ -144,26 +145,32 @@ export async function POST(req: NextRequest) {
       const existing = existingByPrivy.get(privyDid);
       if (existing) {
         userIdByPrivyDid.set(privyDid, existing.id);
-        // Best-effort hydrate missing username; only hydrate missing wallets after Privy ownership verification (M-2).
-        const patch: { username?: string; walletAddress?: string; ethWalletAddress?: string } = {};
-        if (!existing.username && meta.username) patch.username = meta.username;
+        // Best-effort hydrate missing username separately from verified wallets so a
+        // P2002 username collision never discards verified wallet updates (L-V3-2).
+        if (!existing.username && meta.username) {
+          await prisma.user
+            .update({ where: { id: existing.id }, data: { username: meta.username } })
+            .catch(() => null);
+        }
         if (
           !existing.walletAddress &&
           meta.walletAddress &&
           (await verifyPrivyUserOwnsSolanaWallet(privyDid, meta.walletAddress).catch(() => false))
         ) {
-          patch.walletAddress = meta.walletAddress;
+          await prisma.user
+            .update({ where: { id: existing.id }, data: { walletAddress: meta.walletAddress } })
+            .catch(() => null);
         }
         if (!existing.ethWalletAddress && meta.ethWalletAddress) {
           const ownedEth = await getPrivyUserEthWallets(privyDid).catch(() => []);
           if (ownedEth.some((w) => w.toLowerCase() === meta.ethWalletAddress)) {
-            patch.ethWalletAddress = meta.ethWalletAddress;
+            await prisma.user
+              .update({
+                where: { id: existing.id },
+                data: { ethWalletAddress: meta.ethWalletAddress },
+              })
+              .catch(() => null);
           }
-        }
-        if (Object.keys(patch).length > 0) {
-          await prisma.user
-            .update({ where: { id: existing.id }, data: patch })
-            .catch(() => null);
         }
         continue;
       }
@@ -215,9 +222,19 @@ export async function POST(req: NextRequest) {
     const prefixedKey = rawKey.toLowerCase().startsWith(`${appId}:`)
       ? rawKey
       : `${appId}:${rawKey}`;
-    const topicKey = normalizeTopicKey("board", prefixedKey);
+    let topicKey = normalizeTopicKey("board", prefixedKey);
+    let canonicalBoardLabel: string | undefined;
+    if (topicKey.startsWith("topnews:")) {
+      const boardInfo = resolveTopNewsBoardInfo(topicKey.slice("topnews:".length));
+      if (boardInfo) {
+        topicKey = normalizeTopicKey("board", `topnews:${boardInfo.categoryTag}`);
+        canonicalBoardLabel = boardInfo.categoryTag;
+      }
+    }
     const label =
-      typeof b.label === "string" && b.label.trim() ? b.label.trim().slice(0, 120) : undefined;
+      typeof b.label === "string" && b.label.trim()
+        ? b.label.trim().slice(0, 120)
+        : canonicalBoardLabel;
 
     const pool = await ensurePrizePool("board", topicKey, label);
 

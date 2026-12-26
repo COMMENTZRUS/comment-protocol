@@ -63,7 +63,7 @@ export async function GET(
       const ids = collectCommentIds(comments);
       if (ids.length > 0) {
         const votes = await prisma.protocolCommentVote.findMany({
-          where: { userId: viewer.id, commentId: { in: ids } },
+          where: { userId: viewer.id, commentId: { in: ids }, value: { gt: 0 } },
           select: { commentId: true },
         });
         viewerVotedIds = votes.map((v) => v.commentId);

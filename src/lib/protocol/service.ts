@@ -59,7 +59,11 @@ import {
 
 import { pinCommentObject, verifyCidHash } from "./ipfs";
 
-import { isValidSolanaPubkey, verifyCommentSignature } from "./signature";
+import {
+  isCanonicalBase58Ed25519Signature,
+  isValidSolanaPubkey,
+  verifyCommentSignature,
+} from "./signature";
 
 import { normalizeTargetId, targetHash } from "./target";
 
@@ -404,6 +408,40 @@ export class WalletOwnershipError extends Error {
   }
 }
 
+export class PermanentValidationError extends Error {
+  readonly status = 400;
+  readonly permanent = true;
+  constructor(message: string) {
+    super(message);
+    this.name = "PermanentValidationError";
+  }
+}
+
+export const SAFE_INGEST_ERRORS = new Set([
+  "Unsupported comment schema",
+  "Invalid author wallet",
+  "Invalid URL target",
+  "Target ID must be normalized",
+  "Invalid TopNews target URL",
+  "Private board comments are not permitted on public protocol",
+  "Authentication required for TopNews headline root",
+  "Headline root comments are not permitted via force-include",
+  "Headline root cannot be a reply",
+  "Invalid headline attestation",
+  "Headline root comment already exists",
+  "Comment timestamp outside allowed window",
+  "parentId mismatch with signed comment",
+  "target_hash mismatch",
+  "Invalid signature",
+  "Unknown appId",
+  "Thread gate denied",
+  "agent_did required for agent comments",
+  "Agent comments not allowed for this app",
+  "Invalid comment_kind",
+  "Parent comment not found",
+  "CID hash mismatch",
+]);
+
 const DEFAULT_CLOCK_SKEW_MS = 10 * 60 * 1000;
 
 function verifyOptionalHeadlineAttestation(
@@ -412,7 +450,14 @@ function verifyOptionalHeadlineAttestation(
   authorWallet: string,
 ): boolean {
   const secret = process.env.TOPNEWS_HEADLINE_ATTESTATION_SECRET?.trim();
-  if (!secret) return true;
+  if (!secret) {
+    // Fail closed when strict attestation enforcement is explicitly enabled;
+    // otherwise preserve live TopNews browser headline submissions until TopNews emits attestations.
+    if (process.env.TOPNEWS_HEADLINE_ATTESTATION_REQUIRED === "true") {
+      return false;
+    }
+    return true;
+  }
   if (!attestation || !/^[a-f0-9]{64}$/i.test(attestation.trim())) return false;
   const expected = crypto
     .createHmac("sha256", secret)
@@ -442,89 +487,93 @@ export async function ingestSignedComment(
 
   if (signed.schema !== "comment.v1" || signed.protocol !== "comment-protocol") {
 
-    throw new Error("Unsupported comment schema");
+    throw new PermanentValidationError("Unsupported comment schema");
 
   }
 
   if (!isValidSolanaPubkey(signed.author)) {
 
-    throw new Error("Invalid author wallet");
+    throw new PermanentValidationError("Invalid author wallet");
 
   }
 
   if (signed.target.type === "url" && !isValidHttpUrlTarget(signed.target.id)) {
-    throw new Error("Invalid URL target");
+    throw new PermanentValidationError("Invalid URL target");
   }
 
   // Enforce normalized target.id so DB targetId matches Rust guest `sha256("{type}:{id}")` verbatim.
   const normalizedTarget = normalizeTargetId(signed.target.type, signed.target.id);
   if (signed.target.id !== normalizedTarget) {
-    throw new Error("Target ID must be normalized");
+    throw new PermanentValidationError("Target ID must be normalized");
   }
 
   if (signed.body.length === 0 || signed.body.length > MAX_BODY_LENGTH) {
 
-    throw new Error(`Body must be 1–${MAX_BODY_LENGTH} characters`);
+    throw new PermanentValidationError(`Body must be 1–${MAX_BODY_LENGTH} characters`);
 
   }
 
   const maxSkewMs = opts.maxClockSkewMs ?? DEFAULT_CLOCK_SKEW_MS;
   const parsedCreated = parseStrictRfc3339Utc(signed.created_at);
   if (!parsedCreated || Math.abs(Date.now() - parsedCreated.epochMs) > maxSkewMs) {
-    throw new Error("Comment timestamp outside allowed window");
+    throw new PermanentValidationError("Comment timestamp outside allowed window");
   }
 
   const expectedParent = opts.parentProtocolId ?? null;
   const signedParent = signed.parent ?? null;
   if (expectedParent !== signedParent) {
-    throw new Error("parentId mismatch with signed comment");
+    throw new PermanentValidationError("parentId mismatch with signed comment");
   }
 
   const expectedTargetHash = targetHash(signed.target.type, signed.target.id);
 
   if (signed.target_hash !== expectedTargetHash) {
 
-    throw new Error("target_hash mismatch");
+    throw new PermanentValidationError("target_hash mismatch");
 
   }
 
   if (!verifyCommentSignature(signed)) {
 
-    throw new Error("Invalid signature");
+    throw new PermanentValidationError("Invalid signature");
 
   }
 
-  // Enforce TopNews app target structure, private-board block (C-1), and headline anti-spoofing (C-2).
+  // Enforce TopNews app target structure, private-board block (C-1), and headline anti-spoofing (C-2, H-V3-5).
   const isHeadlineMirror = isTopNewsHeadlineTarget(signed.target.id, signed.client);
   if (opts.appId === "topnews" || isHeadlineMirror) {
     if (signed.target.type !== "url") {
-      throw new Error("Invalid TopNews target URL");
+      throw new PermanentValidationError("Invalid TopNews target URL");
     }
     const parsedTopNews = parseTopNewsTargetUrl(signed.target.id);
     if (!parsedTopNews) {
-      throw new Error("Invalid TopNews target URL");
+      throw new PermanentValidationError("Invalid TopNews target URL");
     }
     if (PRIVATE_TOPNEWS_BOARDS.has(parsedTopNews.boardSlug)) {
-      throw new Error("Private board comments are not permitted on public protocol");
+      throw new PermanentValidationError("Private board comments are not permitted on public protocol");
     }
     if (isHeadlineMirror) {
+      if (opts.source === "solana_force_include") {
+        throw new PermanentValidationError(
+          "Headline root comments are not permitted via force-include",
+        );
+      }
       if (opts.appId !== "topnews" || parsedTopNews.kind !== "headline") {
-        throw new Error("Invalid TopNews target URL");
+        throw new PermanentValidationError("Invalid TopNews target URL");
       }
       if (signed.client.trim().toLowerCase() !== "topnews-headline") {
-        throw new Error("Invalid TopNews target URL");
+        throw new PermanentValidationError("Invalid TopNews target URL");
       }
       if (signedParent !== null) {
-        throw new Error("Headline root cannot be a reply");
+        throw new PermanentValidationError("Headline root cannot be a reply");
       }
-      if (!opts.userId && opts.source !== "solana_force_include") {
-        throw new Error("Authentication required for TopNews headline root");
+      if (!opts.userId) {
+        throw new PermanentValidationError("Authentication required for TopNews headline root");
       }
       if (
-        opts.source !== "solana_force_include" &&
         !verifyOptionalHeadlineAttestation(opts.headlineAttestation, signed.target.id, signed.author)
       ) {
-        throw new Error("Invalid headline attestation");
+        throw new PermanentValidationError("Invalid headline attestation");
       }
       const existingHeadlineRoot = await prisma.protocolComment.findFirst({
         where: {
@@ -559,7 +608,7 @@ export async function ingestSignedComment(
 
   const app = await prisma.protocolApp.findUnique({ where: { id: opts.appId } });
 
-  if (!app) throw new Error("Unknown appId");
+  if (!app) throw new PermanentValidationError("Unknown appId");
 
   let humanityTier = 0;
   let reputation = 0;
@@ -599,17 +648,17 @@ export async function ingestSignedComment(
     authorWallet: signed.author,
   });
   if (!gate.allowed) {
-    throw new Error(gate.reason ?? "Thread gate denied");
+    throw new PermanentValidationError(gate.reason ?? "Thread gate denied");
   }
 
   const commentKind = signed.comment_kind ?? "human";
   const agentDid = signed.agent_did?.trim() ?? null;
   if (commentKind === "agent") {
-    if (!agentDid) throw new Error("agent_did required for agent comments");
+    if (!agentDid) throw new PermanentValidationError("agent_did required for agent comments");
     const policy = await getAppPolicy(opts.appId);
-    if (!policy?.allowAgents) throw new Error("Agent comments not allowed for this app");
+    if (!policy?.allowAgents) throw new PermanentValidationError("Agent comments not allowed for this app");
   } else if (commentKind !== "human") {
-    throw new Error("Invalid comment_kind");
+    throw new PermanentValidationError("Invalid comment_kind");
   }
 
   if (opts.userId && shouldLinkWallet) {
@@ -634,7 +683,7 @@ export async function ingestSignedComment(
 
     });
 
-    if (!parent) throw new Error("Parent comment not found");
+    if (!parent) throw new PermanentValidationError("Parent comment not found");
 
   }
 
@@ -642,7 +691,7 @@ export async function ingestSignedComment(
 
   if (!verifyCidHash(cid, cidHash)) {
 
-    throw new Error("CID hash mismatch");
+    throw new PermanentValidationError("CID hash mismatch");
 
   }
 
@@ -707,6 +756,30 @@ export async function ingestSignedComment(
     });
   } catch (err) {
     if ((err as { code?: string })?.code === "P2002") {
+      const meta = (err as { meta?: { target?: unknown; constraint?: unknown } })?.meta;
+      const metaStr = JSON.stringify(meta ?? "").toLowerCase();
+      if (
+        metaStr.includes("headline_root") ||
+        (isHeadlineMirror && metaStr.includes("targethash"))
+      ) {
+        throw new DuplicateCommentError("Headline root comment already exists");
+      }
+      if (isHeadlineMirror) {
+        const existingHeadline = await prisma.protocolComment
+          .findFirst({
+            where: {
+              appId: "topnews",
+              targetHash: expectedTargetHash,
+              hidden: false,
+              authorDeletedAt: null,
+            },
+            select: { id: true },
+          })
+          .catch(() => null);
+        if (existingHeadline) {
+          throw new DuplicateCommentError("Headline root comment already exists");
+        }
+      }
       throw new DuplicateCommentError("Duplicate comment signature or nonce");
     }
     throw err;
@@ -809,10 +882,10 @@ export async function getCommentById(commentId: string): Promise<ProtocolComment
     },
   });
 
-  if (!row || row.hidden) return null;
+  if (!row || row.hidden || row.authorDeletedAt) return null;
 
   const children = await prisma.protocolComment.findMany({
-    where: { parentId: commentId, hidden: false },
+    where: { parentId: commentId, hidden: false, authorDeletedAt: null },
     orderBy: { createdAt: "asc" },
     include: {
       user: { select: { humanityTier: true, protocolReputationScore: true, walletAddress: true, ethWalletAddress: true } },
@@ -864,6 +937,7 @@ export async function voteProtocolComment(
       userId: true,
       authorWallet: true,
       cidHash: true,
+      user: { select: { privyDid: true } },
     },
   });
   if (!preComment || preComment.hidden || preComment.authorDeletedAt) {
@@ -885,7 +959,8 @@ export async function voteProtocolComment(
   }
 
   if (
-    preComment.userId === null &&
+    (preComment.userId === null ||
+      preComment.user?.privyDid?.startsWith("did:solana:force:")) &&
     preVoter?.privyDid &&
     (await verifyPrivyUserOwnsSolanaWallet(preVoter.privyDid, preComment.authorWallet))
   ) {
@@ -1487,11 +1562,18 @@ const ALLOWED_BODY_FORMATS = new Set(["plain_text", "markdown", "limited_markdow
 const ALLOWED_COMMENT_KINDS = new Set(["human", "agent"]);
 const CONTROL_CHAR_RE = UNSAFE_SINGLE_LINE_RE;
 const NONCE_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+const FORBIDDEN_APP_CONTEXT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 function isValidHttpUrlTarget(raw: string): boolean {
   try {
     const parsed = new URL(raw.trim());
-    return parsed.protocol === "http:" || parsed.protocol === "https:";
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return false;
+    }
+    if (parsed.port === "0" || (parsed.port !== "" && Number(parsed.port) === 0)) {
+      return false;
+    }
+    return true;
   } catch {
     return false;
   }
@@ -1521,7 +1603,8 @@ export function parseCanonicalComment(body: unknown): CanonicalCommentV1 | null 
     typeof c.signature !== "string" ||
     !c.signature ||
     c.signature.length > 96 ||
-    CONTROL_CHAR_RE.test(c.signature)
+    CONTROL_CHAR_RE.test(c.signature) ||
+    !isCanonicalBase58Ed25519Signature(c.signature)
   ) {
     return null;
   }
@@ -1618,12 +1701,28 @@ export function parseCanonicalComment(body: unknown): CanonicalCommentV1 | null 
     ) {
       return null;
     }
+    const rawCtx = c.app_context as Record<string, unknown>;
+    for (const [k, v] of Object.entries(rawCtx)) {
+      if (FORBIDDEN_APP_CONTEXT_KEYS.has(k)) return null;
+      if (typeof v === "number" && !Number.isFinite(v)) return null;
+    }
     try {
-      // Strictly validates flat primitives, <= 32 keys, no prototype keys, <= 512 chars
+      // Strictly validates flat primitives, <= 32 keys, no prototype keys, <= 512 chars.
+      // `stableStringifyAppContext` returns a JSON array of sorted `[k, v]` pairs; reconstruct a plain object.
       const normalizedCtxStr = stableStringifyAppContext(
         c.app_context as Record<string, string | number | boolean | null>,
       );
-      safeAppContext = JSON.parse(normalizedCtxStr) as Record<string, unknown>;
+      const entries = JSON.parse(normalizedCtxStr) as unknown;
+      if (!Array.isArray(entries)) return null;
+      const obj: Record<string, unknown> = {};
+      for (const entry of entries) {
+        if (!Array.isArray(entry) || entry.length !== 2) return null;
+        const [k, v] = entry;
+        if (typeof k !== "string" || FORBIDDEN_APP_CONTEXT_KEYS.has(k)) return null;
+        if (typeof v === "number" && !Number.isFinite(v)) return null;
+        obj[k] = v;
+      }
+      safeAppContext = obj;
     } catch {
       return null;
     }

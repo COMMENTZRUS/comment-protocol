@@ -10,6 +10,8 @@ import {
   DuplicateCommentError,
   ingestSignedComment,
   parseCanonicalComment,
+  PermanentValidationError,
+  SAFE_INGEST_ERRORS,
   WalletOwnershipError,
 } from "@/lib/protocol/service";
 import {
@@ -93,29 +95,6 @@ async function syncExtensionCommentToDomainPool(
     ensurePrizePool("domain", domain.hostname, domain.hostname),
   ]);
 }
-
-const SAFE_INGEST_ERRORS = new Set([
-  "Unsupported comment schema",
-  "Invalid author wallet",
-  "Invalid URL target",
-  "Target ID must be normalized",
-  "Invalid TopNews target URL",
-  "Private board comments are not permitted on public protocol",
-  "Authentication required for TopNews headline root",
-  "Headline root cannot be a reply",
-  "Invalid headline attestation",
-  "Comment timestamp outside allowed window",
-  "parentId mismatch with signed comment",
-  "target_hash mismatch",
-  "Invalid signature",
-  "Unknown appId",
-  "Thread gate denied",
-  "agent_did required for agent comments",
-  "Agent comments not allowed for this app",
-  "Invalid comment_kind",
-  "Parent comment not found",
-  "CID hash mismatch",
-]);
 
 function isSafeClientErrorMessage(msg: string): boolean {
   if (SAFE_INGEST_ERRORS.has(msg)) return true;
@@ -267,6 +246,9 @@ export async function POST(req: NextRequest) {
     }
     if (err instanceof WalletOwnershipError) {
       return withV1Cors(NextResponse.json({ error: err.message }, { status: 403 }), origin);
+    }
+    if (err instanceof PermanentValidationError) {
+      return withV1Cors(NextResponse.json({ error: err.message }, { status: 400 }), origin);
     }
     if (err instanceof Error && isSafeClientErrorMessage(err.message)) {
       return withV1Cors(NextResponse.json({ error: err.message }, { status: 400 }), origin);

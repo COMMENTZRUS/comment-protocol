@@ -2,7 +2,11 @@ import { createHash } from "node:crypto";
 import { canonicalJson as sdkCanonicalJson } from "@commentzrus/protocol-sdk";
 import { PROTOCOL_NAME } from "./constants";
 import { UNSAFE_SINGLE_LINE_RE } from "./canonical-comment";
-import { isValidSolanaPubkey, verifyEd25519Strict } from "./signature";
+import {
+  isCanonicalBase58Ed25519Signature,
+  isValidSolanaPubkey,
+  verifyEd25519Strict,
+} from "./signature";
 import { sha256Hex } from "./target";
 
 export const VOTE_SCHEMA = "vote.v1";
@@ -293,7 +297,8 @@ export function parseSignedVote(raw: unknown): CanonicalVoteV1 | null {
     !parseStrictRfc3339Utc(created_at) ||
     !NONCE_RE.test(nonce) ||
     !isValidSingleLineBounded(client, 128) ||
-    !isValidSingleLineBounded(signature, 96)
+    !isValidSingleLineBounded(signature, 96) ||
+    !isCanonicalBase58Ed25519Signature(signature)
   ) {
     return null;
   }
@@ -344,7 +349,8 @@ export function parseSignedDelete(raw: unknown): CanonicalDeleteV1 | null {
     !parseStrictRfc3339Utc(created_at) ||
     !NONCE_RE.test(nonce) ||
     !isValidSingleLineBounded(client, 128) ||
-    !isValidSingleLineBounded(signature, 96)
+    !isValidSingleLineBounded(signature, 96) ||
+    !isCanonicalBase58Ed25519Signature(signature)
   ) {
     return null;
   }
@@ -395,7 +401,8 @@ export function parseSignedModeration(raw: unknown): CanonicalModerationV1 | nul
     !parseStrictRfc3339Utc(created_at) ||
     !NONCE_RE.test(nonce) ||
     !isValidSingleLineBounded(client, 128) ||
-    !isValidSingleLineBounded(signature, 96)
+    !isValidSingleLineBounded(signature, 96) ||
+    !isCanonicalBase58Ed25519Signature(signature)
   ) {
     return null;
   }

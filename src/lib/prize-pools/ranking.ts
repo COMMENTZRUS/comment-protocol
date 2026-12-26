@@ -1,6 +1,7 @@
 import { prisma } from "@/lib/prisma";
 import {
   apexHostCandidates,
+  hostMatchesDomain,
   stripWww,
   targetUrlMatchesHost,
 } from "@/lib/hostname";
@@ -305,6 +306,10 @@ export async function getTopCommentersForPool(
               OR: [
                 { targetType: "domain", targetId: { in: domainCandidates } },
                 {
+                  targetType: "domain",
+                  targetId: { endsWith: `.${normDomain}`, mode: "insensitive" },
+                },
+                {
                   targetType: "url",
                   targetId: { contains: normDomain, mode: "insensitive" },
                 },
@@ -366,10 +371,25 @@ export async function getTopCommentersForPool(
       if (pc.score <= 0) continue;
       if (
         topicType === "domain" &&
+        pc.targetType === "domain" &&
+        !hostMatchesDomain(pc.targetId, normDomain)
+      ) {
+        continue;
+      }
+      if (
+        topicType === "domain" &&
         pc.targetType === "url" &&
         !targetUrlMatchesHost(pc.targetId, normDomain)
       ) {
         continue;
+      }
+      if (topicType === "domain" && pc.targetType === "url") {
+        try {
+          const parsedUrl = new URL(pc.targetId);
+          if (parsedUrl.port === "0") continue;
+        } catch {
+          continue;
+        }
       }
       // Prevent TopNews board comments/headlines from double-counting inside `domain:topnews.network` (M-3)
       if (

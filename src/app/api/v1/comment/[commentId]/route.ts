@@ -2,7 +2,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { getAuthedDbUserWithMeta } from "@/lib/auth-user";
 import { v1CorsHeaders, v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
 import { parseSignedDelete } from "@/lib/protocol/canonical-action";
-import { deleteProtocolCommentByAuthor } from "@/lib/protocol/service";
+import { UNSAFE_SINGLE_LINE_RE } from "@/lib/protocol/canonical-comment";
+import { deleteProtocolCommentByAuthor, getCommentById } from "@/lib/protocol/service";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 
 const SAFE_DELETE_ERRORS = new Set([
@@ -16,6 +17,41 @@ const SAFE_DELETE_ERRORS = new Set([
 
 export async function OPTIONS(req: NextRequest) {
   return v1CorsPreflight(req);
+}
+
+/**
+ * Fetches a single public protocol comment node by ID (including non-hidden direct replies).
+ * Returns 404 for unknown, admin-hidden, or author-deleted comments so deleted/private content
+ * is never leaked.
+ */
+export async function GET(
+  req: NextRequest,
+  context: { params: Promise<{ commentId: string }> },
+) {
+  const origin = req.headers.get("origin");
+  const rl = await checkRateLimit(`v1:comment:get:${getClientIp(req)}`, 120, 60);
+  if (!rl.allowed) {
+    return rateLimitResponse(rl.retryAfterSeconds, v1CorsHeaders(origin));
+  }
+
+  const { commentId } = await context.params;
+  const cleanId = typeof commentId === "string" ? commentId.trim() : "";
+  if (!cleanId || cleanId.length > 128 || UNSAFE_SINGLE_LINE_RE.test(cleanId)) {
+    return withV1Cors(NextResponse.json({ error: "Not found" }, { status: 404 }), origin);
+  }
+
+  const comment = await getCommentById(cleanId);
+  if (!comment) {
+    return withV1Cors(NextResponse.json({ error: "Not found" }, { status: 404 }), origin);
+  }
+
+  return withV1Cors(
+    NextResponse.json({
+      ...comment,
+      author: comment.authorUsername,
+    }),
+    origin,
+  );
 }
 
 /**

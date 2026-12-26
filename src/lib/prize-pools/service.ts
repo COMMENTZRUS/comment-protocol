@@ -897,23 +897,30 @@ export async function distributePoolForEpoch(
         if (witness) {
           const proven = await proveDailyTallyViaRailway(witness);
           if (proven) {
-            if (proven.winnerCount !== allocations.length) {
+            const expectedWallets = allocations.map((a) => a.walletAddress ?? null);
+            const provenWallets = (proven.winners ?? []).map((w) => w.wallet);
+            const winnersMatch =
+              proven.winnerCount === allocations.length &&
+              provenWallets.length === allocations.length &&
+              provenWallets.every((w, idx) => expectedWallets[idx] === w);
+            if (!winnersMatch) {
               console.warn(
-                `[prize-pools] ZK witness winnerCount=${proven.winnerCount} differs from payout allocations=${allocations.length} for ${pool.topicType}:${pool.topicKey} (${epochDate})`,
+                `[prize-pools] ZK witness winners diverge from DB payout allocations for ${pool.topicType}:${pool.topicKey} (${epochDate}): zkWinnerCount=${proven.winnerCount} dbAllocations=${allocations.length} — omitting divergent zkProof`,
               );
+            } else {
+              zkProof = {
+                proofCid: proven.proofCid,
+                proofArweaveTxId: proven.proofArweaveTxId,
+                imageId: proven.imageId,
+                proofMode: proven.proofMode,
+                journalHash: proven.journalHash,
+                claimDigest: proven.claimDigest,
+                dailyVoteRoot: proven.dailyVoteRoot,
+                winnerCount: proven.winnerCount,
+              };
+              proofCid = proven.proofCid;
+              proofArweaveTxId = proven.proofArweaveTxId;
             }
-            zkProof = {
-              proofCid: proven.proofCid,
-              proofArweaveTxId: proven.proofArweaveTxId,
-              imageId: proven.imageId,
-              proofMode: proven.proofMode,
-              journalHash: proven.journalHash,
-              claimDigest: proven.claimDigest,
-              dailyVoteRoot: proven.dailyVoteRoot,
-              winnerCount: proven.winnerCount,
-            };
-            proofCid = proven.proofCid;
-            proofArweaveTxId = proven.proofArweaveTxId;
           }
         }
       } catch (zkErr) {

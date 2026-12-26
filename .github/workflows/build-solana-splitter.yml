@@ -8,19 +8,25 @@ on:
       - "contracts/multisplitter/solana/**"
       - ".github/workflows/build-solana-splitter.yml"
 
+permissions:
+  contents: read
+
 jobs:
   build-sbf:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
       - name: Install Agave / Solana CLI (cargo-build-sbf)
         run: |
-          sh -c "$(curl -sSfL https://release.anza.xyz/stable/install)"
+          AGAVE_VERSION="v2.1.21"
+          sh -c "$(curl -sSfL "https://release.anza.xyz/${AGAVE_VERSION}/install")"
           echo "$HOME/.local/share/solana/install/active_release/bin" >> "$GITHUB_PATH"
 
       - name: Verify Solana CLI and build SBF program (.so)
@@ -33,7 +39,7 @@ jobs:
           sha256sum target/deploy/usdc_prize_splitter.so
 
       - name: Upload compiled Solana program artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: usdc-prize-splitter-sbf
           path: contracts/multisplitter/solana/target/deploy/usdc_prize_splitter.so

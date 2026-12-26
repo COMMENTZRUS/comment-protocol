@@ -17,9 +17,56 @@ export const MAX_BASE58_INPUT_LENGTH = 128;
 export const SINGLE_LINE_CONTROL_RE =
   /[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]/;
 const STRICT_RFC3339_UTC_RE =
-  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?Z$/;
+export const MAX_MERKLE_PROOF_DEPTH = 64;
 const FORBIDDEN_JSON_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const MAX_JSON_DEPTH = 16;
+
+/**
+ * Strictly parses an RFC-3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SS[.f{1..9}]Z`)
+ * with Gregorian calendar bounds (`2024..=2100`), matching `contracts/zk-tally`
+ * and `src/lib/protocol/canonical-action.ts`.
+ */
+export function parseStrictRfc3339Utc(iso) {
+  if (typeof iso !== "string") return null;
+  const m = STRICT_RFC3339_UTC_RE.exec(iso);
+  if (!m) return null;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const second = Number(m[6]);
+  if (
+    year < 2024 ||
+    year > 2100 ||
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 59
+  ) {
+    return null;
+  }
+  const isLeap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+  const maxDay =
+    month === 2
+      ? isLeap
+        ? 29
+        : 28
+      : month === 4 || month === 6 || month === 9 || month === 11
+        ? 30
+        : 31;
+  if (day > maxDay) return null;
+
+  const fracPadded = (m[7] ?? "").padEnd(9, "0");
+  const msPart = Number(fracPadded.slice(0, 3));
+  const subMsNanos = Number(fracPadded.slice(3, 9));
+  const epochMs = Date.UTC(year, month - 1, day, hour, minute, second, msPart);
+  if (!Number.isFinite(epochMs)) return null;
+  return { epochMs, subMsNanos };
+}
 
 // Ed25519 curve order L, field prime p, and canonical 8-torsion small-order points
 const ED25519_L =
@@ -321,7 +368,7 @@ export function verifyCanonicalComment(comment) {
   }
   if (!HEX_32_RE.test(comment.target_hash)) return false;
   if (comment.body.length === 0 || comment.body.length > MAX_BODY_LENGTH) return false;
-  if (!STRICT_RFC3339_UTC_RE.test(comment.created_at) || !Number.isFinite(Date.parse(comment.created_at))) {
+  if (!parseStrictRfc3339Utc(comment.created_at)) {
     return false;
   }
   if (
@@ -339,6 +386,23 @@ export function verifyCanonicalComment(comment) {
     comment.target.id.trim().length === 0 ||
     SINGLE_LINE_CONTROL_RE.test(comment.target.id)
   ) {
+    return false;
+  }
+  if (comment.target.type === "url") {
+    try {
+      const parsedUrl = new URL(comment.target.id);
+      if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+        return false;
+      }
+      if (parsedUrl.port === "0" || (parsedUrl.port !== "" && Number(parsedUrl.port) === 0)) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  const normalizedTargetId = normalizeTargetId(comment.target.type, comment.target.id);
+  if (comment.target.id !== normalizedTargetId) {
     return false;
   }
   const normalizedHash = computeTargetHash(comment.target.type, comment.target.id);
@@ -378,7 +442,8 @@ export function verifyCanonicalVote(vote) {
   ) {
     return false;
   }
-  if (!STRICT_RFC3339_UTC_RE.test(vote.created_at) || !Number.isFinite(Date.parse(vote.created_at))) {
+  if (!HEX_32_RE.test(vote.comment_cid_hash)) return false;
+  if (!parseStrictRfc3339Utc(vote.created_at)) {
     return false;
   }
   const msg = [
@@ -411,7 +476,8 @@ export function verifyCanonicalDelete(del) {
   ) {
     return false;
   }
-  if (!STRICT_RFC3339_UTC_RE.test(del.created_at) || !Number.isFinite(Date.parse(del.created_at))) {
+  if (!HEX_32_RE.test(del.comment_cid_hash)) return false;
+  if (!parseStrictRfc3339Utc(del.created_at)) {
     return false;
   }
   const msg = [
@@ -446,7 +512,8 @@ export function verifyCanonicalModeration(mod) {
   ) {
     return false;
   }
-  if (!STRICT_RFC3339_UTC_RE.test(mod.created_at) || !Number.isFinite(Date.parse(mod.created_at))) {
+  if (!HEX_32_RE.test(mod.note_hash)) return false;
+  if (!parseStrictRfc3339Utc(mod.created_at)) {
     return false;
   }
   const msg = [
@@ -531,6 +598,7 @@ export function verifyMerkleProof(leafHex, leafIndex, proof, rootHex) {
     typeof leafHex !== "string" ||
     typeof rootHex !== "string" ||
     !Array.isArray(proof) ||
+    proof.length > MAX_MERKLE_PROOF_DEPTH ||
     !HEX_32_ANY_RE.test(leafHex) ||
     !HEX_32_ANY_RE.test(rootHex) ||
     !Number.isInteger(leafIndex) ||

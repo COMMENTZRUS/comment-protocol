@@ -1,9 +1,16 @@
 import crypto from "node:crypto";
 import net from "node:net";
+import { encodeBase58 } from "@commentzrus/protocol-sdk";
 import { prisma } from "@/lib/prisma";
-import { apexHostCandidates, stripWww, targetUrlMatchesHost } from "@/lib/hostname";
+import {
+  apexHostCandidates,
+  hostMatchesDomain,
+  stripWww,
+  targetUrlMatchesHost,
+} from "@/lib/hostname";
 import {
   computeTopicHash,
+  getDailyWindowForEpochDate,
   normalizeTopicKey,
   type PrizePoolTopicType,
 } from "@/lib/prize-pools/config";
@@ -15,9 +22,17 @@ import {
   type CanonicalDeleteV1,
   type CanonicalVoteV1,
 } from "@/lib/protocol/canonical-action";
-import { categoryTagFromTargetId, resolveTopNewsBoardInfo } from "@/lib/protocol/category";
+import { UNSAFE_SINGLE_LINE_RE } from "@/lib/protocol/canonical-comment";
+import {
+  categoryTagFromTargetId,
+  isTopNewsHost,
+  resolveTopNewsBoardInfo,
+} from "@/lib/protocol/category";
 import { pinJsonObject } from "@/lib/protocol/ipfs";
-import { verifyCommentSignature } from "@/lib/protocol/signature";
+import {
+  isCanonicalBase58Ed25519Signature,
+  verifyCommentSignature,
+} from "@/lib/protocol/signature";
 import { sha256Hex } from "@/lib/protocol/target";
 
 export type Risc0SignedCommentWitness = {
@@ -77,10 +92,27 @@ export type Risc0TallyWitness = {
     session_pubkey: string;
     expires_at: string;
     signature: string;
+    session_signature: string;
   }>;
   comments: Risc0SignedCommentWitness[];
   votes: Risc0SignedVoteWitness[];
   deletes: Risc0SignedDeleteWitness[];
+};
+
+export type DecodedJournalWinner = {
+  wallet: string;
+  evmAddress: string | null;
+  score: bigint;
+  commentCount: number;
+};
+
+export type DecodedTallyJournal = {
+  epochYyyymmdd: number;
+  epochDate: string;
+  poolTopicHash: string;
+  dailyVoteRoot: string;
+  winnerCount: number;
+  winners: DecodedJournalWinner[];
 };
 
 export type Risc0AnchoredProofSummary = {
@@ -92,6 +124,7 @@ export type Risc0AnchoredProofSummary = {
   claimDigest: string;
   dailyVoteRoot: string;
   winnerCount: number;
+  winners: DecodedJournalWinner[];
   provingMs: number;
 };
 
@@ -107,6 +140,216 @@ export type Risc0VerifyResult = {
 
 const HEX_EVEN_RE = /^[a-f0-9]+$/i;
 const HEX_64_RE = /^[a-f0-9]{64}$/i;
+const DB_QUERY_SKEW_BUFFER_MS = 15 * 60_000;
+const JOURNAL_HEADER_LEN = 4 + 32 + 32 + 1; // 69 bytes
+const JOURNAL_WINNER_SLOT_LEN = 32 + 20 + 8 + 4; // 64 bytes
+const JOURNAL_MAX_TOP_N = 30;
+export const JOURNAL_TOTAL_LEN =
+  JOURNAL_HEADER_LEN + JOURNAL_MAX_TOP_N * JOURNAL_WINNER_SLOT_LEN; // 1,989 bytes
+
+function isValidGuestHttpUrl(raw: string): boolean {
+  try {
+    const trimmed = raw.trim();
+    if (!trimmed) return false;
+    const u = new URL(trimmed);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+    if (u.username !== "" || u.password !== "") return false;
+    if (u.port === "0" || (u.port !== "" && Number(u.port) === 0)) return false;
+    const rest = trimmed.replace(/^https?:\/\//i, "");
+    const authEnd = rest.search(/[/?#]/);
+    const authority = authEnd >= 0 ? rest.slice(0, authEnd) : rest;
+    if (
+      !authority ||
+      authority.includes("@") ||
+      authority.includes("\\") ||
+      /\s/.test(authority)
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function commentMatchesWitnessScope(params: {
+  topicType: "domain" | "topic" | "board";
+  normalizedScopeKey: string;
+  boardInfo: ReturnType<typeof resolveTopNewsBoardInfo>;
+  targetType: string;
+  targetId: string;
+  targetHash: string;
+}): boolean {
+  const { topicType, normalizedScopeKey, boardInfo, targetType, targetId, targetHash } = params;
+  if (targetType === "url" && !isValidGuestHttpUrl(targetId)) {
+    return false;
+  }
+  if (topicType === "topic") {
+    return targetHash === normalizedScopeKey || targetId === normalizedScopeKey;
+  }
+  if (topicType === "domain") {
+    const normDomain = stripWww(normalizedScopeKey);
+    if (targetType === "domain") {
+      return hostMatchesDomain(targetId, normDomain);
+    }
+    if (targetType === "url") {
+      if (!targetUrlMatchesHost(targetId, normDomain)) return false;
+      // Exclude TopNews board URLs from `domain:topnews.network` / `domain:toptop.network`
+      // so ZK witness matches `ranking.ts` and `contracts/zk-tally` verbatim (M-V3-3).
+      if (isTopNewsHost(normDomain) && categoryTagFromTargetId(targetId) !== null) {
+        return false;
+      }
+      return true;
+    }
+    return false;
+  }
+  if (topicType === "board" && boardInfo) {
+    if (targetType !== "url") return false;
+    const urlCategory = categoryTagFromTargetId(targetId);
+    return Boolean(urlCategory && urlCategory.toLowerCase() === boardInfo.categoryTag.toLowerCase());
+  }
+  return false;
+}
+
+/**
+ * Locally parses and strictly verifies the 1,989-byte dual-chain RISC Zero journal
+ * (`contracts/zk-tally/src/journal.rs`, big-endian integers) against expected witness
+ * `epochDate`/`poolTopicHash` and prover-reported metadata so a tampered or mismatched
+ * prover response is rejected before pinning or anchoring (L-V3-5).
+ */
+export function parseAndVerifyTallyJournal(
+  journalHex: string,
+  expected: {
+    epochDate: string;
+    poolTopicHash: number[] | Uint8Array | Buffer;
+    reportedEpochDate?: string;
+    reportedDailyVoteRoot?: string;
+    reportedWinnerCount?: number;
+  },
+): DecodedTallyJournal {
+  if (
+    typeof journalHex !== "string" ||
+    journalHex.length !== JOURNAL_TOTAL_LEN * 2 ||
+    !HEX_EVEN_RE.test(journalHex)
+  ) {
+    throw new Error(
+      `Invalid journalHex length: expected ${JOURNAL_TOTAL_LEN * 2} hex chars`,
+    );
+  }
+  const buf = Buffer.from(journalHex, "hex");
+  if (buf.length !== JOURNAL_TOTAL_LEN) {
+    throw new Error("Invalid decoded journal byte length");
+  }
+
+  // [0..4] epoch_yyyymmdd (u32 big-endian, matching contracts/zk-tally/src/journal.rs)
+  const epochYyyymmdd = buf.readUInt32BE(0);
+  const year = Math.floor(epochYyyymmdd / 10_000);
+  const month = Math.floor((epochYyyymmdd / 100) % 100);
+  const day = epochYyyymmdd % 100;
+  const epochDate = `${String(year).padStart(4, "0")}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+  if (year < 2024 || year > 2100 || !getDailyWindowForEpochDate(epochDate)) {
+    throw new Error(`Invalid Gregorian epoch_yyyymmdd in journal: ${epochYyyymmdd}`);
+  }
+  if (epochDate !== expected.epochDate) {
+    throw new Error(
+      `Journal epochDate mismatch: expected=${expected.epochDate} got=${epochDate}`,
+    );
+  }
+  if (expected.reportedEpochDate && expected.reportedEpochDate !== epochDate) {
+    throw new Error(
+      `Prover reported epochDate mismatch: reported=${expected.reportedEpochDate} journal=${epochDate}`,
+    );
+  }
+
+  // [4..36] pool_topic_hash
+  const expectedTopicBuf = Buffer.from(expected.poolTopicHash);
+  if (expectedTopicBuf.length !== 32) {
+    throw new Error("Expected poolTopicHash must be 32 bytes");
+  }
+  const journalTopicBuf = buf.subarray(4, 36);
+  if (!journalTopicBuf.equals(expectedTopicBuf)) {
+    throw new Error("Journal pool_topic_hash mismatch against witness");
+  }
+  const poolTopicHash = journalTopicBuf.toString("hex");
+
+  // [36..68] daily_vote_root
+  const dailyVoteRoot = buf.subarray(36, 68).toString("hex");
+  if (
+    expected.reportedDailyVoteRoot &&
+    expected.reportedDailyVoteRoot.trim().toLowerCase() !== dailyVoteRoot
+  ) {
+    throw new Error("Prover reported dailyVoteRoot mismatch against journal");
+  }
+
+  // [68] winner_count (0..=30)
+  const winnerCount = buf.readUInt8(68);
+  if (winnerCount > JOURNAL_MAX_TOP_N) {
+    throw new Error(`Journal winnerCount exceeds ${JOURNAL_MAX_TOP_N}: ${winnerCount}`);
+  }
+  if (
+    typeof expected.reportedWinnerCount === "number" &&
+    expected.reportedWinnerCount !== winnerCount
+  ) {
+    throw new Error(
+      `Prover reported winnerCount mismatch: reported=${expected.reportedWinnerCount} journal=${winnerCount}`,
+    );
+  }
+
+  // Enforce zero-padding on all unused trailing winner slots
+  const trailingStart = JOURNAL_HEADER_LEN + winnerCount * JOURNAL_WINNER_SLOT_LEN;
+  for (let i = trailingStart; i < JOURNAL_TOTAL_LEN; i += 1) {
+    if (buf[i] !== 0) {
+      throw new Error("Non-zero trailing bytes in unused journal winner slots");
+    }
+  }
+
+  const zero32 = Buffer.alloc(32);
+  const zero20 = Buffer.alloc(20);
+  const seenSol = new Set<string>();
+  const seenEvm = new Set<string>();
+  const winners: DecodedJournalWinner[] = [];
+
+  for (let idx = 0; idx < winnerCount; idx += 1) {
+    const off = JOURNAL_HEADER_LEN + idx * JOURNAL_WINNER_SLOT_LEN;
+    const solBuf = buf.subarray(off, off + 32);
+    const evmBuf = buf.subarray(off + 32, off + 52);
+    const score = buf.readBigUInt64BE(off + 52);
+    const commentCount = buf.readUInt32BE(off + 60);
+
+    if (solBuf.equals(zero32)) {
+      throw new Error(`Zero Solana pubkey in journal winner slot ${idx}`);
+    }
+    const wallet = encodeBase58(solBuf);
+    if (seenSol.has(wallet)) {
+      throw new Error(`Duplicate Solana pubkey in journal winner slot ${idx}`);
+    }
+    seenSol.add(wallet);
+
+    let evmAddress: string | null = null;
+    if (!evmBuf.equals(zero20)) {
+      evmAddress = `0x${evmBuf.toString("hex")}`;
+      if (seenEvm.has(evmAddress)) {
+        throw new Error(`Duplicate EVM address in journal winner slot ${idx}`);
+      }
+      seenEvm.add(evmAddress);
+    }
+
+    if (score <= BigInt(0) || commentCount === 0) {
+      throw new Error(`Non-positive score or commentCount in journal winner slot ${idx}`);
+    }
+
+    winners.push({ wallet, evmAddress, score, commentCount });
+  }
+
+  return {
+    epochYyyymmdd,
+    epochDate,
+    poolTopicHash,
+    dailyVoteRoot,
+    winnerCount,
+    winners,
+  };
+}
 
 function isBlockedPrivateOrLoopbackHost(hostname: string): boolean {
   const clean = hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
@@ -244,6 +487,8 @@ export async function buildPoolTallyWitness(params: {
     nonce: true,
     client: true,
     signature: true,
+    hidden: true,
+    authorDeletedAt: true,
     deletePayloadJson: true,
     votes: {
       where: {
@@ -256,10 +501,16 @@ export async function buildPoolTallyWitness(params: {
   } as const;
 
   // Exclude admin-hidden spam while retaining author-deleted comments with signed delete tombstones
-  // so the ZK guest can still verify tombstones deterministically (M-5).
+  // so the ZK guest can still verify tombstones deterministically (M-5); cross-session deletes
+  // without matching author/delegation are filtered below before admission (H-V3-7).
   const visibilityWhere = {
     OR: [{ hidden: false }, { deletePayloadJson: { not: null } }],
   };
+
+  // Widen DB createdAt window by ±15 minutes to capture clock-skewed comments near the
+  // 08:00 UTC boundary; exact signed `created_at` is still strictly filtered to `[since, until)` (M-V3-4).
+  const dbSince = new Date(since.getTime() - DB_QUERY_SKEW_BUFFER_MS);
+  const dbUntil = new Date(until.getTime() + DB_QUERY_SKEW_BUFFER_MS);
 
   const boardPathFilters = boardInfo
     ? [
@@ -277,7 +528,7 @@ export async function buildPoolTallyWitness(params: {
             visibilityWhere,
             {
               appId: "topnews",
-              createdAt: { gte: since, lt: until },
+              createdAt: { gte: dbSince, lt: dbUntil },
               OR: [
                 { categoryTag: { equals: boardInfo.categoryTag, mode: "insensitive" as const } },
                 ...boardPathFilters,
@@ -290,7 +541,7 @@ export async function buildPoolTallyWitness(params: {
             AND: [
               visibilityWhere,
               {
-                createdAt: { gte: since, lt: until },
+                createdAt: { gte: dbSince, lt: dbUntil },
                 OR: [{ targetHash: normalizedScopeKey }, { targetId: normalizedScopeKey }],
               },
             ],
@@ -299,13 +550,17 @@ export async function buildPoolTallyWitness(params: {
             AND: [
               visibilityWhere,
               {
-                createdAt: { gte: since, lt: until },
+                createdAt: { gte: dbSince, lt: dbUntil },
                 OR: [
                   { targetType: "domain", targetId: { in: domainCandidates } },
-                  ...domainCandidates.map((host) => ({
+                  {
+                    targetType: "domain",
+                    targetId: { endsWith: `.${normDomain}`, mode: "insensitive" as const },
+                  },
+                  {
                     targetType: "url",
-                    targetId: { contains: `://${host}`, mode: "insensitive" as const },
-                  })),
+                    targetId: { contains: normDomain, mode: "insensitive" as const },
+                  },
                 ],
               },
             ],
@@ -332,15 +587,17 @@ export async function buildPoolTallyWitness(params: {
     if (rawBatch.length === 0) break;
     scanned += rawBatch.length;
     for (const c of rawBatch) {
-      if (topicType === "domain" && c.targetType === "url") {
-        if (!targetUrlMatchesHost(c.targetId, normDomain)) continue;
-      }
-      if (topicType === "board" && boardInfo) {
-        if (c.targetType !== "url") continue;
-        const urlCategory = categoryTagFromTargetId(c.targetId);
-        if (!urlCategory || urlCategory.toLowerCase() !== boardInfo.categoryTag.toLowerCase()) {
-          continue;
-        }
+      if (
+        !commentMatchesWitnessScope({
+          topicType,
+          normalizedScopeKey,
+          boardInfo,
+          targetType: c.targetType,
+          targetId: c.targetId,
+          targetHash: c.targetHash,
+        })
+      ) {
+        continue;
       }
       matchingComments.push(c);
     }
@@ -412,6 +669,44 @@ export async function buildPoolTallyWitness(params: {
       id: parsedCanonical?.target?.id || c.targetId,
     };
     const witnessTargetHash = parsedCanonical?.target_hash || c.targetHash;
+    const witnessProtocol = parsedCanonical?.protocol || "comment-protocol";
+    const witnessSchema = parsedCanonical?.schema || "comment.v1";
+    const witnessParent = parsedCanonical?.parent !== undefined ? parsedCanonical.parent : c.parentId;
+
+    // Revalidate hydrated ProtocolIpfsBlob fields strictly against guest invariants (M-V3-3, C-V3-3).
+    if (witnessProtocol !== "comment-protocol" || witnessSchema !== "comment.v1") {
+      continue;
+    }
+    if (
+      !c.id ||
+      !c.cid ||
+      UNSAFE_SINGLE_LINE_RE.test(c.id) ||
+      UNSAFE_SINGLE_LINE_RE.test(c.cid) ||
+      UNSAFE_SINGLE_LINE_RE.test(c.cidHash) ||
+      UNSAFE_SINGLE_LINE_RE.test(c.authorWallet) ||
+      UNSAFE_SINGLE_LINE_RE.test(witnessTarget.type) ||
+      UNSAFE_SINGLE_LINE_RE.test(witnessTarget.id) ||
+      UNSAFE_SINGLE_LINE_RE.test(witnessTargetHash) ||
+      (witnessParent !== null && UNSAFE_SINGLE_LINE_RE.test(witnessParent)) ||
+      UNSAFE_SINGLE_LINE_RE.test(signedCreatedAt) ||
+      UNSAFE_SINGLE_LINE_RE.test(c.nonce) ||
+      UNSAFE_SINGLE_LINE_RE.test(c.client) ||
+      UNSAFE_SINGLE_LINE_RE.test(c.signature)
+    ) {
+      continue;
+    }
+    if (
+      !commentMatchesWitnessScope({
+        topicType,
+        normalizedScopeKey,
+        boardInfo,
+        targetType: witnessTarget.type,
+        targetId: witnessTarget.id,
+        targetHash: witnessTargetHash,
+      })
+    ) {
+      continue;
+    }
     // Defensively skip legacy rows whose target_hash, cid_hash, or Ed25519 signature would fail guest verify_strict
     if (
       sha256Hex(`${witnessTarget.type}:${witnessTarget.id}`) !== witnessTargetHash ||
@@ -424,12 +719,12 @@ export async function buildPoolTallyWitness(params: {
       comment_id: c.id,
       cid: c.cid,
       cid_hash: c.cidHash,
-      protocol: parsedCanonical?.protocol || "comment-protocol",
-      schema: parsedCanonical?.schema || "comment.v1",
+      protocol: witnessProtocol,
+      schema: witnessSchema,
       author: c.authorWallet,
       target: witnessTarget,
       target_hash: witnessTargetHash,
-      parent: parsedCanonical?.parent !== undefined ? parsedCanonical.parent : c.parentId,
+      parent: witnessParent,
       body: c.body,
       created_at: signedCreatedAt,
       nonce: c.nonce,
@@ -438,6 +733,7 @@ export async function buildPoolTallyWitness(params: {
     };
 
     if (
+      !isCanonicalBase58Ed25519Signature(witnessComment.signature) ||
       !verifyCommentSignature({
         protocol: "comment-protocol",
         schema: "comment.v1",
@@ -456,7 +752,58 @@ export async function buildPoolTallyWitness(params: {
       continue;
     }
 
+    // Parse and verify any author delete tombstone BEFORE admitting the comment into the witness.
+    // For hidden or author-deleted comments, ONLY admit comment + tombstone if the delete is signed
+    // by the comment's exact author key (so the ZK guest deterministically tombstones it instead of
+    // re-admitting and scoring cross-session-deleted comments, H-V3-7).
+    let verifiedDeleteForComment: Risc0SignedDeleteWitness | null = null;
+    if (c.deletePayloadJson) {
+      try {
+        const parsed = JSON.parse(c.deletePayloadJson) as Partial<Risc0SignedDeleteWitness>;
+        if (
+          parsed.author &&
+          parsed.comment_id === c.id &&
+          parsed.comment_cid_hash === c.cidHash &&
+          typeof parsed.created_at === "string" &&
+          parsed.signature &&
+          (parsed.protocol === undefined || parsed.protocol === "comment-protocol") &&
+          (parsed.schema === undefined || parsed.schema === "delete.v1")
+        ) {
+          const parsedDelTs = parseStrictRfc3339Utc(parsed.created_at);
+          if (parsedDelTs && parsedDelTs.epochMs < untilMs) {
+            const deleteWitness: Risc0SignedDeleteWitness = {
+              protocol: "comment-protocol",
+              schema: "delete.v1",
+              author: parsed.author,
+              comment_id: parsed.comment_id,
+              comment_cid_hash: parsed.comment_cid_hash,
+              created_at: parsed.created_at,
+              nonce: parsed.nonce || "",
+              client: parsed.client || "web",
+              signature: parsed.signature,
+            };
+            if (
+              isCanonicalBase58Ed25519Signature(deleteWitness.signature) &&
+              verifySignedDelete(deleteWitness as CanonicalDeleteV1) &&
+              deleteWitness.author === c.authorWallet
+            ) {
+              verifiedDeleteForComment = deleteWitness;
+            }
+          }
+        }
+      } catch {
+        /* skip malformed delete payload */
+      }
+    }
+
+    if ((c.hidden || c.authorDeletedAt !== null) && !verifiedDeleteForComment) {
+      continue;
+    }
+
     comments.push(witnessComment);
+    if (verifiedDeleteForComment) {
+      deletes.push(verifiedDeleteForComment);
+    }
 
     for (const v of c.votes) {
       if (!v.signedPayloadJson) continue;
@@ -468,13 +815,15 @@ export async function buildPoolTallyWitness(params: {
           parsed.comment_cid_hash &&
           (parsed.value === 1 || parsed.value === -1 || parsed.value === 0) &&
           typeof parsed.created_at === "string" &&
-          parsed.signature
+          parsed.signature &&
+          (parsed.protocol === undefined || parsed.protocol === "comment-protocol") &&
+          (parsed.schema === undefined || parsed.schema === "vote.v1")
         ) {
           const parsedVoteTs = parseStrictRfc3339Utc(parsed.created_at);
           if (!parsedVoteTs || parsedVoteTs.epochMs >= untilMs) continue;
           const voteWitness: Risc0SignedVoteWitness = {
-            protocol: parsed.protocol || "comment-protocol",
-            schema: parsed.schema || "vote.v1",
+            protocol: "comment-protocol",
+            schema: "vote.v1",
             voter: parsed.voter,
             comment_id: parsed.comment_id,
             comment_cid_hash: parsed.comment_cid_hash,
@@ -484,44 +833,15 @@ export async function buildPoolTallyWitness(params: {
             client: parsed.client || "web",
             signature: parsed.signature,
           };
-          if (verifySignedVote(voteWitness as CanonicalVoteV1)) {
+          if (
+            isCanonicalBase58Ed25519Signature(voteWitness.signature) &&
+            verifySignedVote(voteWitness as CanonicalVoteV1)
+          ) {
             votes.push(voteWitness);
           }
         }
       } catch {
         /* skip malformed legacy vote payload */
-      }
-    }
-
-    if (c.deletePayloadJson) {
-      try {
-        const parsed = JSON.parse(c.deletePayloadJson) as Partial<Risc0SignedDeleteWitness>;
-        if (
-          parsed.author &&
-          parsed.comment_id &&
-          parsed.comment_cid_hash &&
-          typeof parsed.created_at === "string" &&
-          parsed.signature
-        ) {
-          const parsedDelTs = parseStrictRfc3339Utc(parsed.created_at);
-          if (!parsedDelTs || parsedDelTs.epochMs >= untilMs) continue;
-          const deleteWitness: Risc0SignedDeleteWitness = {
-            protocol: parsed.protocol || "comment-protocol",
-            schema: parsed.schema || "delete.v1",
-            author: parsed.author,
-            comment_id: parsed.comment_id,
-            comment_cid_hash: parsed.comment_cid_hash,
-            created_at: parsed.created_at,
-            nonce: parsed.nonce || "",
-            client: parsed.client || "web",
-            signature: parsed.signature,
-          };
-          if (verifySignedDelete(deleteWitness as CanonicalDeleteV1)) {
-            deletes.push(deleteWitness);
-          }
-        }
-      } catch {
-        /* skip malformed delete payload */
       }
     }
   }
@@ -636,7 +956,7 @@ export async function proveDailyTallyViaRailway(
         );
       }
 
-      // Sanity-check journalHash locally before pinning
+      // Sanity-check journalHash AND parse/verify canonical binary journal fields locally (L-V3-5)
       const computedHash = crypto
         .createHash("sha256")
         .update(Buffer.from(r.journalHex, "hex"))
@@ -645,15 +965,23 @@ export async function proveDailyTallyViaRailway(
         throw new Error("Prover journalHash mismatch against journalHex");
       }
 
+      const decodedJournal = parseAndVerifyTallyJournal(r.journalHex, {
+        epochDate: witness.epoch_date,
+        poolTopicHash: witness.pool_topic_hash,
+        reportedEpochDate: r.epochDate,
+        reportedDailyVoteRoot: r.dailyVoteRoot,
+        reportedWinnerCount: r.winnerCount,
+      });
+
       const proofArtifact = {
         version: 1,
         schema: "comment-protocol-risc0-proof.v1",
         system: "risc0",
         proofMode,
         imageId: r.imageId,
-        epochDate: r.epochDate || witness.epoch_date,
-        dailyVoteRoot: r.dailyVoteRoot || "",
-        winnerCount: r.winnerCount ?? 0,
+        epochDate: decodedJournal.epochDate,
+        dailyVoteRoot: decodedJournal.dailyVoteRoot,
+        winnerCount: decodedJournal.winnerCount,
         journalHash: r.journalHash.toLowerCase(),
         claimDigest: r.claimDigest || r.journalHash.toLowerCase(),
         journalHex: r.journalHex,
@@ -677,8 +1005,9 @@ export async function proveDailyTallyViaRailway(
         proofMode,
         journalHash: r.journalHash.toLowerCase(),
         claimDigest: r.claimDigest || r.journalHash.toLowerCase(),
-        dailyVoteRoot: r.dailyVoteRoot || "",
-        winnerCount: r.winnerCount ?? 0,
+        dailyVoteRoot: decodedJournal.dailyVoteRoot,
+        winnerCount: decodedJournal.winnerCount,
+        winners: decodedJournal.winners,
         provingMs: data.provingMs ?? 0,
       };
     } catch (err) {

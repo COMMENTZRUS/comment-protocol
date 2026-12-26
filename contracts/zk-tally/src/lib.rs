@@ -27,6 +27,7 @@ pub const VOTE_SIG_DOMAIN: &str = "COMMENT_PROTOCOL_VOTE_V1";
 pub const DELETE_SIG_DOMAIN: &str = "COMMENT_PROTOCOL_DELETE_V1";
 pub const EVM_LINK_SIG_DOMAIN: &str = "COMMENT_PROTOCOL_EVM_LINK_V1";
 pub const SESSION_DELEGATE_SIG_DOMAIN: &str = "COMMENT_PROTOCOL_DELEGATE_V1";
+pub const SESSION_DELEGATE_ACK_SIG_DOMAIN: &str = "COMMENT_PROTOCOL_DELEGATE_ACK_V1";
 pub const MAX_TOP_N: usize = 30;
 /// Daily prize pool cutoff: 08:00 UTC (3:00 AM EST / Midnight PST),
 /// matching `src/lib/prize-pools/config.ts` (`DAILY_CUTOFF_UTC_HOUR = 8`).
@@ -94,15 +95,18 @@ pub struct SignedEvmBindingV1 {
     pub signature: String,
 }
 
-/// Cryptographically signed certificate authorizing an ephemeral delegated session key
+/// Mutually signed certificate authorizing an ephemeral delegated session key
 /// to post/vote/delete on behalf of a canonical `owner_wallet` until `expires_at` (RFC-3339 UTC).
-/// Attributes winner score to `owner_wallet` and blocks cross-key self-votes / Sybil vote duplication.
+/// Requires BOTH `signature` (by `owner_wallet` over `COMMENT_PROTOCOL_DELEGATE_V1`) AND
+/// `session_signature` (by `session_pubkey` over `COMMENT_PROTOCOL_DELEGATE_ACK_V1`) to prevent
+/// unilateral session-key takeover.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignedSessionDelegationV1 {
     pub owner_wallet: String,
     pub session_pubkey: String,
     pub expires_at: String,
     pub signature: String,
+    pub session_signature: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -292,16 +296,29 @@ fn strip_www(host: &str) -> &str {
     host.strip_prefix("www.").unwrap_or(host)
 }
 
-/// Parses an `http://` or `https://` URL into `(lowercase_host, path)` with zero external crates.
-/// Rejects embedded userinfo (`@`), backslashes, whitespace, and invalid ports.
-fn parse_http_url_host_and_path(raw: &str) -> Option<(String, &str)> {
-    let rest = if raw.len() >= 8 && raw[..8].eq_ignore_ascii_case("https://") {
-        &raw[8..]
-    } else if raw.len() >= 7 && raw[..7].eq_ignore_ascii_case("http://") {
-        &raw[7..]
-    } else {
-        return None;
-    };
+fn host_matches_domain(candidate_host: &str, domain_apex: &str) -> bool {
+    let norm_cand = strip_www(candidate_host);
+    let norm_dom = strip_www(domain_apex);
+    if norm_cand.is_empty() || norm_dom.is_empty() {
+        return false;
+    }
+    norm_cand == norm_dom
+        || (norm_cand.len() > norm_dom.len()
+            && norm_cand.ends_with(norm_dom)
+            && norm_cand.as_bytes()[norm_cand.len() - norm_dom.len() - 1] == b'.')
+}
+
+/// Parses an `http://` or `https://` URL into `(lowercase_host, path, has_non_default_port)`
+/// with zero external crates. Rejects embedded userinfo (`@`), backslashes, whitespace, and port `:0`.
+fn parse_http_url_host_and_path(raw: &str) -> Option<(String, &str, bool)> {
+    let (default_port, rest): (u16, &str) =
+        if raw.len() >= 8 && raw[..8].eq_ignore_ascii_case("https://") {
+            (443, &raw[8..])
+        } else if raw.len() >= 7 && raw[..7].eq_ignore_ascii_case("http://") {
+            (80, &raw[7..])
+        } else {
+            return None;
+        };
     let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..auth_end];
     if authority.is_empty()
@@ -312,6 +329,7 @@ fn parse_http_url_host_and_path(raw: &str) -> Option<(String, &str)> {
         return None;
     }
 
+    let mut has_non_default_port = false;
     let host_raw = if authority.starts_with('[') {
         let close = authority.find(']')?;
         let after = &authority[close + 1..];
@@ -320,6 +338,9 @@ fn parse_http_url_host_and_path(raw: &str) -> Option<(String, &str)> {
             let port: u16 = port_str.parse().ok()?;
             if port == 0 {
                 return None;
+            }
+            if port != default_port {
+                has_non_default_port = true;
             }
         }
         &authority[..=close]
@@ -331,6 +352,9 @@ fn parse_http_url_host_and_path(raw: &str) -> Option<(String, &str)> {
         let port: u16 = port_str.parse().ok()?;
         if port == 0 {
             return None;
+        }
+        if port != default_port {
+            has_non_default_port = true;
         }
         &authority[..colon]
     } else {
@@ -349,7 +373,7 @@ fn parse_http_url_host_and_path(raw: &str) -> Option<(String, &str)> {
     } else {
         ""
     };
-    Some((host, path))
+    Some((host, path, has_non_default_port))
 }
 
 fn is_canonical_topnews_board_slug(slug: &str) -> bool {
@@ -402,7 +426,7 @@ fn resolve_topnews_board_slug_from_path(path: &str) -> Option<&'static str> {
             "open-source-ai" => Some("open-source-ai"),
             "cool-hardware" => Some("cool-hardware"),
             "nature" => Some("nature"),
-            "health-and-fitness" | "longevity" => Some("health-and-fitness"),
+            "health-and-fitness" | "longevity" | "lo-fi-music" => Some("health-and-fitness"),
             "ai-agriculture" => Some("ai-agriculture"),
             "online-courses" => Some("online-courses"),
             "travel-destinations" | "ai-hollywood" => Some("travel-destinations"),
@@ -412,7 +436,7 @@ fn resolve_topnews_board_slug_from_path(path: &str) -> Option<&'static str> {
             "dark-ai" => Some("dark-ai"),
             "robotics" => Some("robotics"),
             "cyberhacks" => Some("cyberhacks"),
-            "psychedelia" => Some("psychedelia"),
+            "psychedelia" | "psychedelics" => Some("psychedelia"),
             "gangsta-rap" => Some("gangsta-rap"),
             "politics" => Some("politics"),
             "sportsbetting" => Some("sportsbetting"),
@@ -508,10 +532,24 @@ fn comment_matches_pool_scope(
         "domain" => {
             let apex = strip_www(topic_key);
             if c.target.target_type == "domain" {
-                strip_www(&c.target.id.trim().to_ascii_lowercase()) == apex
+                let cand = c.target.id.trim().to_ascii_lowercase();
+                host_matches_domain(&cand, apex)
             } else if c.target.target_type == "url" {
                 parse_http_url_host_and_path(&c.target.id)
-                    .map(|(host, _)| strip_www(&host) == apex)
+                    .map(|(host, path, _has_non_default_port)| {
+                        if !host_matches_domain(&host, apex) {
+                            return false;
+                        }
+                        // Prevent TopNews board URLs from double-counting inside `domain:topnews.network` / `domain:toptop.network`
+                        let norm_host = strip_www(&host);
+                        if (apex == "topnews.network" || apex == "toptop.network")
+                            && (norm_host == "topnews.network" || norm_host == "toptop.network")
+                            && resolve_topnews_board_slug_from_path(path).is_some()
+                        {
+                            return false;
+                        }
+                        true
+                    })
                     .unwrap_or(false)
             } else {
                 false
@@ -523,9 +561,12 @@ fn comment_matches_pool_scope(
             };
             if c.target.target_type != "url" {
                 false
-            } else if let Some((host, path)) = parse_http_url_host_and_path(&c.target.id) {
+            } else if let Some((host, path, has_non_default_port)) =
+                parse_http_url_host_and_path(&c.target.id)
+            {
                 let apex = strip_www(&host);
-                (apex == "topnews.network" || apex == "toptop.network")
+                !has_non_default_port
+                    && (apex == "topnews.network" || apex == "toptop.network")
                     && resolve_topnews_board_slug_from_path(path) == Some(expected_slug)
             } else {
                 false
@@ -784,13 +825,29 @@ pub fn verify_session_delegation(
     check_single_line("owner_wallet", &d.owner_wallet)?;
     check_single_line("session_pubkey", &d.session_pubkey)?;
     check_single_line("expires_at", &d.expires_at)?;
-    let session_bytes = decode_pubkey(&d.session_pubkey)?;
+    check_single_line("signature", &d.signature)?;
+    check_single_line("session_signature", &d.session_signature)?;
+    if d.owner_wallet == d.session_pubkey {
+        return Err(TallyError::InvalidField(
+            "self-delegation is forbidden".to_string(),
+        ));
+    }
     let expires_ts = parse_rfc3339_utc(&d.expires_at)?;
-    let msg = format!(
+    let owner_msg = format!(
         "{}\n{}\n{}\n{}",
         SESSION_DELEGATE_SIG_DOMAIN, d.owner_wallet, d.session_pubkey, d.expires_at
     );
-    let owner_bytes = verify_ed25519(&msg, &d.signature, &d.owner_wallet)?;
+    let owner_bytes = verify_ed25519(&owner_msg, &d.signature, &d.owner_wallet)?;
+    let ack_msg = format!(
+        "{}\n{}\n{}\n{}",
+        SESSION_DELEGATE_ACK_SIG_DOMAIN, d.owner_wallet, d.session_pubkey, d.expires_at
+    );
+    let session_bytes = verify_ed25519(&ack_msg, &d.session_signature, &d.session_pubkey)?;
+    if owner_bytes == session_bytes {
+        return Err(TallyError::InvalidField(
+            "self-delegation is forbidden".to_string(),
+        ));
+    }
     Ok((owner_bytes, session_bytes, expires_ts))
 }
 
@@ -853,17 +910,25 @@ pub fn compute_verified_top30(witness: &TallyWitness) -> Result<TallyPublicValue
         }
     }
 
-    // 1b. Verify optional delegated session key certificates (`COMMENT_PROTOCOL_DELEGATE_V1`).
-    let mut seen_delegation_leaves: BTreeSet<(&str, &str, &str, &str)> = BTreeSet::new();
+    // 1b. Verify mutually signed delegated session key certificates
+    //     (`COMMENT_PROTOCOL_DELEGATE_V1` + `COMMENT_PROTOCOL_DELEGATE_ACK_V1`).
+    let mut seen_delegation_leaves: BTreeSet<(&str, &str, &str, &str, &str)> = BTreeSet::new();
     let mut verified_delegations: BTreeMap<&str, (&str, [u8; 32], ParsedUtcTimestamp)> =
         BTreeMap::new();
+    let mut delegation_owners: BTreeSet<&str> = BTreeSet::new();
+    let mut delegation_owner_bytes: BTreeSet<[u8; 32]> = BTreeSet::new();
+    let mut delegation_session_bytes: BTreeSet<[u8; 32]> = BTreeSet::new();
     for deleg in &witness.session_delegations {
-        let (owner_bytes, _session_bytes, expires_ts) = verify_session_delegation(deleg)?;
+        let (owner_bytes, session_bytes, expires_ts) = verify_session_delegation(deleg)?;
+        delegation_owners.insert(deleg.owner_wallet.as_str());
+        delegation_owner_bytes.insert(owner_bytes);
+        delegation_session_bytes.insert(session_bytes);
         if seen_delegation_leaves.insert((
             deleg.owner_wallet.as_str(),
             deleg.session_pubkey.as_str(),
             deleg.expires_at.as_str(),
             deleg.signature.as_str(),
+            deleg.session_signature.as_str(),
         )) {
             commitment_leaves.push(leaf_hash_len_prefixed(
                 b"session_delegation",
@@ -872,6 +937,7 @@ pub fn compute_verified_top30(witness: &TallyWitness) -> Result<TallyPublicValue
                     deleg.session_pubkey.as_bytes(),
                     deleg.expires_at.as_bytes(),
                     deleg.signature.as_bytes(),
+                    deleg.session_signature.as_bytes(),
                 ],
             ));
         }
@@ -893,6 +959,19 @@ pub fn compute_verified_top30(witness: &TallyWitness) -> Result<TallyPublicValue
                 );
             }
         }
+    }
+    // Forbid transitive delegation chains (`A -> B` and `B -> C`) or cycles (`A -> B -> A`).
+    for session_pk in verified_delegations.keys() {
+        if delegation_owners.contains(session_pk) {
+            return Err(TallyError::InvalidField(
+                "transitive session delegation chains are forbidden".to_string(),
+            ));
+        }
+    }
+    if !delegation_owner_bytes.is_disjoint(&delegation_session_bytes) {
+        return Err(TallyError::InvalidField(
+            "transitive session delegation chains are forbidden".to_string(),
+        ));
     }
 
     fn resolve_delegated_owner<'a>(
@@ -1284,16 +1363,22 @@ mod tests {
     ) -> SignedSessionDelegationV1 {
         let owner_wallet = pk_b58(owner);
         let session_pubkey = pk_b58(session);
-        let msg = format!(
+        let owner_msg = format!(
             "{}\n{}\n{}\n{}",
             SESSION_DELEGATE_SIG_DOMAIN, owner_wallet, session_pubkey, expires_at
         );
-        let sig = bs58::encode(owner.sign(msg.as_bytes()).to_bytes()).into_string();
+        let sig = bs58::encode(owner.sign(owner_msg.as_bytes()).to_bytes()).into_string();
+        let ack_msg = format!(
+            "{}\n{}\n{}\n{}",
+            SESSION_DELEGATE_ACK_SIG_DOMAIN, owner_wallet, session_pubkey, expires_at
+        );
+        let session_sig = bs58::encode(session.sign(ack_msg.as_bytes()).to_bytes()).into_string();
         SignedSessionDelegationV1 {
             owner_wallet,
             session_pubkey,
             expires_at: expires_at.to_string(),
             signature: sig,
+            session_signature: session_sig,
         }
     }
 
@@ -1881,5 +1966,278 @@ mod tests {
         let out_retract = compute_verified_top30(&w_up).expect("retract tally must verify");
         assert_eq!(out_retract.winners.len(), 1);
         assert_eq!(out_retract.winners[0].score, 1);
+    }
+
+    #[test]
+    fn cv3_2_rejects_missing_forged_session_sig_self_delegation_and_transitive_chains() {
+        let owner = kp(40);
+        let victim = kp(41);
+        let key_c = kp(42);
+        let c_victim = make_comment(&victim, "cmt_victim", "victim comment");
+
+        // (i) Unilateral takeover: attacker signs owner side claiming victim as their session key,
+        //     missing or forged session_signature MUST be rejected!
+        let mut missing_ack = make_session_delegation(&owner, &victim, "2026-12-16T00:00:00Z");
+        missing_ack.session_signature = String::new();
+        let mut w_missing = witness_for(
+            "2026-12-14",
+            "domain",
+            "example.com",
+            vec![c_victim.clone()],
+            vec![],
+            vec![],
+        );
+        w_missing.session_delegations = vec![missing_ack];
+        assert!(matches!(
+            compute_verified_top30(&w_missing),
+            Err(TallyError::InvalidSignature(_))
+        ));
+
+        // Forged session_signature (signed by attacker instead of victim, or wrong domain) MUST be rejected!
+        let mut forged_ack = make_session_delegation(&owner, &victim, "2026-12-16T00:00:00Z");
+        forged_ack.session_signature = forged_ack.signature.clone();
+        let mut w_forged = witness_for(
+            "2026-12-14",
+            "domain",
+            "example.com",
+            vec![c_victim.clone()],
+            vec![],
+            vec![],
+        );
+        w_forged.session_delegations = vec![forged_ack];
+        assert!(matches!(
+            compute_verified_top30(&w_forged),
+            Err(TallyError::InvalidSignature(_))
+        ));
+
+        // Wrong domain on session_signature (reusing DELEGATE_V1 instead of DELEGATE_ACK_V1) MUST be rejected!
+        let mut wrong_domain_ack = make_session_delegation(&owner, &victim, "2026-12-16T00:00:00Z");
+        let wrong_msg = format!(
+            "{}\n{}\n{}\n{}",
+            SESSION_DELEGATE_SIG_DOMAIN,
+            wrong_domain_ack.owner_wallet,
+            wrong_domain_ack.session_pubkey,
+            wrong_domain_ack.expires_at
+        );
+        wrong_domain_ack.session_signature =
+            bs58::encode(victim.sign(wrong_msg.as_bytes()).to_bytes()).into_string();
+        let mut w_wrong_domain = witness_for(
+            "2026-12-14",
+            "domain",
+            "example.com",
+            vec![c_victim.clone()],
+            vec![],
+            vec![],
+        );
+        w_wrong_domain.session_delegations = vec![wrong_domain_ack];
+        assert!(matches!(
+            compute_verified_top30(&w_wrong_domain),
+            Err(TallyError::InvalidSignature(_))
+        ));
+
+        // (ii) Self-delegation (owner == session) MUST be rejected!
+        let self_deleg = make_session_delegation(&owner, &owner, "2026-12-16T00:00:00Z");
+        let mut w_self = witness_for(
+            "2026-12-14",
+            "domain",
+            "example.com",
+            vec![c_victim.clone()],
+            vec![],
+            vec![],
+        );
+        w_self.session_delegations = vec![self_deleg];
+        assert!(matches!(
+            compute_verified_top30(&w_self),
+            Err(TallyError::InvalidField(_))
+        ));
+
+        // (iii) Transitive delegation chain `A -> B -> C` MUST be rejected in either order!
+        let d_ab = make_session_delegation(&owner, &victim, "2026-12-16T00:00:00Z");
+        let d_bc = make_session_delegation(&victim, &key_c, "2026-12-16T00:00:00Z");
+        let mut w_chain_1 = witness_for(
+            "2026-12-14",
+            "domain",
+            "example.com",
+            vec![c_victim.clone()],
+            vec![],
+            vec![],
+        );
+        w_chain_1.session_delegations = vec![d_ab.clone(), d_bc.clone()];
+        assert!(matches!(
+            compute_verified_top30(&w_chain_1),
+            Err(TallyError::InvalidField(_))
+        ));
+
+        let mut w_chain_2 = witness_for(
+            "2026-12-14",
+            "domain",
+            "example.com",
+            vec![c_victim],
+            vec![],
+            vec![],
+        );
+        w_chain_2.session_delegations = vec![d_bc, d_ab];
+        assert!(matches!(
+            compute_verified_top30(&w_chain_2),
+            Err(TallyError::InvalidField(_))
+        ));
+    }
+
+    #[test]
+    fn mv3_3_and_lv3_19_domain_subdomains_topnews_board_exclusion_and_legacy_redirects() {
+        let a1 = kp(50);
+
+        // Subdomains match `domain:example.com`, suffix lookalikes do NOT
+        let c_sub = make_comment_on(
+            &a1,
+            "cmt_sub",
+            "subdomain comment",
+            "2026-12-14T10:00:00Z",
+            "url",
+            "https://blog.example.com/post/1",
+        );
+        let out_sub = compute_verified_top30(&witness_for(
+            "2026-12-14",
+            "domain",
+            "example.com",
+            vec![c_sub],
+            vec![],
+            vec![],
+        ))
+        .expect("subdomain must match apex domain pool");
+        assert_eq!(out_sub.winners[0].score, 1);
+
+        let c_fake = make_comment_on(
+            &a1,
+            "cmt_fake",
+            "lookalike",
+            "2026-12-14T10:00:00Z",
+            "url",
+            "https://evil-example.com/post/1",
+        );
+        assert!(matches!(
+            compute_verified_top30(&witness_for(
+                "2026-12-14",
+                "domain",
+                "example.com",
+                vec![c_fake],
+                vec![],
+                vec![]
+            )),
+            Err(TallyError::PoolScopeMismatch(_))
+        ));
+
+        // TopNews board URLs MUST be excluded from `domain:topnews.network`
+        let c_tn_board = make_comment_on(
+            &a1,
+            "cmt_tn_board",
+            "board comment",
+            "2026-12-14T10:00:00Z",
+            "url",
+            "https://topnews.network/crypto/item/42",
+        );
+        assert!(matches!(
+            compute_verified_top30(&witness_for(
+                "2026-12-14",
+                "domain",
+                "topnews.network",
+                vec![c_tn_board],
+                vec![],
+                vec![]
+            )),
+            Err(TallyError::PoolScopeMismatch(_))
+        ));
+
+        // Non-board TopNews URL is allowed in `domain:topnews.network`
+        let c_tn_about = make_comment_on(
+            &a1,
+            "cmt_tn_about",
+            "about page",
+            "2026-12-14T10:00:00Z",
+            "url",
+            "https://topnews.network/about",
+        );
+        assert_eq!(
+            compute_verified_top30(&witness_for(
+                "2026-12-14",
+                "domain",
+                "topnews.network",
+                vec![c_tn_about],
+                vec![],
+                vec![]
+            ))
+            .unwrap()
+            .winners[0]
+                .score,
+            1
+        );
+
+        // L-V3-19 legacy redirect paths `/denizen/lo-fi-music/` and `/degen/psychedelics/`
+        let c_lofi = make_comment_on(
+            &a1,
+            "cmt_lofi",
+            "lofi",
+            "2026-12-14T10:00:00Z",
+            "url",
+            "https://topnews.network/denizen/lo-fi-music/item/7",
+        );
+        assert_eq!(
+            compute_verified_top30(&witness_for(
+                "2026-12-14",
+                "board",
+                "topnews:health-and-fitness",
+                vec![c_lofi],
+                vec![],
+                vec![]
+            ))
+            .unwrap()
+            .winners[0]
+                .score,
+            1
+        );
+
+        let c_psych = make_comment_on(
+            &a1,
+            "cmt_psych",
+            "psych",
+            "2026-12-14T10:00:00Z",
+            "url",
+            "https://topnews.network/degen/psychedelics/item/9",
+        );
+        assert_eq!(
+            compute_verified_top30(&witness_for(
+                "2026-12-14",
+                "board",
+                "topnews:psychedelia",
+                vec![c_psych],
+                vec![],
+                vec![]
+            ))
+            .unwrap()
+            .winners[0]
+                .score,
+            1
+        );
+
+        // Non-default port on TopNews board URL MUST fail
+        let c_port = make_comment_on(
+            &a1,
+            "cmt_port",
+            "bad port",
+            "2026-12-14T10:00:00Z",
+            "url",
+            "https://topnews.network:8080/crypto/item/1",
+        );
+        assert!(matches!(
+            compute_verified_top30(&witness_for(
+                "2026-12-14",
+                "board",
+                "topnews:crypto",
+                vec![c_port],
+                vec![],
+                vec![]
+            )),
+            Err(TallyError::PoolScopeMismatch(_))
+        ));
     }
 }

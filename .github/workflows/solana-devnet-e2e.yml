@@ -12,22 +12,28 @@ on:
           - local-validator
           - devnet
 
+permissions:
+  contents: read
+
 jobs:
   devnet-e2e:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
 
       - name: Install Rust + Agave Solana CLI (x86_64)
         run: |
-          curl -sSfL https://release.anza.xyz/stable/install | sh
+          AGAVE_VERSION="v2.1.21"
+          curl -sSfL "https://release.anza.xyz/${AGAVE_VERSION}/install" | sh
           echo "$HOME/.local/share/solana/install/active_release/bin" >> $GITHUB_PATH
           "$HOME/.local/share/solana/install/active_release/bin/solana" --version
           "$HOME/.local/share/solana/install/active_release/bin/cargo-build-sbf" --version
@@ -72,7 +78,7 @@ jobs:
           DEVNET_PROGRAM_ID: ${{ steps.devnet_keys.outputs.program_id }}
           DEVNET_KEYPAIR_PATH: /tmp/devnet-keys/deployer.json
         run: |
-          npm install --no-save @solana/web3.js @solana/spl-token
+          npm install --no-save @solana/web3.js@1.98.4 @solana/spl-token@0.4.14
           if [ "$CLUSTER_MODE" = "devnet" ]; then
             RPC_URL="https://api.devnet.solana.com"
             solana config set --url "$RPC_URL" --keypair "$DEVNET_KEYPAIR_PATH"

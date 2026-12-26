@@ -19,7 +19,7 @@
     "db:studio": "prisma studio"
   },
   "dependencies": {
-    "@commentzrus/protocol-sdk": "https://github.com/COMMENTZRUS/comment-protocol/releases/download/sdk-v2.0.3/commentzrus-protocol-sdk-2.0.3.tgz",
+    "@commentzrus/protocol-sdk": "https://github.com/COMMENTZRUS/comment-protocol/releases/download/sdk-v2.0.4/commentzrus-protocol-sdk-2.0.4.tgz",
     "@ftdp/da-anchor": "https://github.com/COMMENTZRUS/fair-trade-data-protocol/releases/download/wave1-v1.1.0/ftdp-da-anchor-1.0.0.tgz",
     "@prisma/client": "^6.19.0",
     "@privy-io/node": "^0.6.0",
@@ -57,16 +57,21 @@
     "tailwindcss": "^4",
     "tsx": "^4.20.6",
     "typescript": "^5",
-    "vitest": "^3.2.4"
+    "vitest": "^4.1.12"
   },
   "overrides": {
     "es-toolkit": "^1.54.0",
     "source-map-js": "^1.2.2",
+    "deepmerge-ts": "^8.0.0",
+    "effect": "^3.22.5",
+    "@typescript-eslint/typescript-estree": {
+      "minimatch": "^11.0.1"
+    },
     "jayson": {
-      "ws": "^7.5.14"
+      "ws": "^7.5.16"
     },
     "@walletconnect/jsonrpc-ws-connection": {
-      "ws": "^7.5.14"
+      "ws": "^7.5.16"
     },
     "viem": {
       "ws": "^8.23.4"
