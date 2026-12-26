@@ -25,9 +25,13 @@ jobs:
 
       - name: Install Agave / Solana CLI (cargo-build-sbf)
         run: |
-          AGAVE_VERSION="v2.1.21"
+          AGAVE_VERSION="v4.4.1"
           sh -c "$(curl -sSfL "https://release.anza.xyz/${AGAVE_VERSION}/install")"
           echo "$HOME/.local/share/solana/install/active_release/bin" >> "$GITHUB_PATH"
+
+      - name: Run Rust unit tests (usdc-prize-splitter)
+        working-directory: contracts/multisplitter/solana
+        run: cargo test
 
       - name: Verify Solana CLI and build SBF program (.so)
         working-directory: contracts/multisplitter/solana
