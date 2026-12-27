@@ -1,3 +1,7 @@
 # Verified false positives from historical commits (never real secrets):
 # localStorage key name in src/components/panorama-ad-mount.tsx
 d4ab0cf833aa7bfe1bd8cf051c148ca7bebd9476:src/components/panorama-ad-mount.tsx:generic-api-key:5
+# False positives on dummy test fixture strings in historical commit f8e2660
+f8e26609fd06c36521e74b598580008ae46f07cf:src/test/reputation-snapshot.test.ts:generic-api-key:877
+f8e26609fd06c36521e74b598580008ae46f07cf:src/test/reputation-snapshot.test.ts:generic-api-key:894
+f8e26609fd06c36521e74b598580008ae46f07cf:src/test/reputation-snapshot.test.ts:generic-api-key:897

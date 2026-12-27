@@ -871,36 +871,39 @@ describe("createAndAnchorReputationSnapshot end-to-end aggregation & anchoring",
 
     // 2. Short (<24-char) TOPNEWS_SNAPSHOT_FEED_SECRET is skipped instead of short-circuiting,
     //    selecting valid >=24-char L2_RANKING_SYNC_SECRET
+    const validL2 = "l".repeat(28);
+    const validCron = "c".repeat(28);
+    const validFeed = "f".repeat(28);
     process.env.TOPNEWS_API_URL = "https://topnews.test/";
-    process.env.TOPNEWS_SNAPSHOT_FEED_SECRET = "too-short-16char";
-    process.env.L2_RANKING_SYNC_SECRET = "valid-l2-ranking-sync-secret-24plus";
-    process.env.CRON_SECRET = "valid-cron-secret-also-24-plus-chars";
+    process.env.TOPNEWS_SNAPSHOT_FEED_SECRET = "s".repeat(16);
+    process.env.L2_RANKING_SYNC_SECRET = validL2;
+    process.env.CRON_SECRET = validCron;
     expect(resolveTopNewsFeedConfig()).toEqual({
       url: "https://topnews.test/pools/reputation-snapshot-feed",
-      secret: "valid-l2-ranking-sync-secret-24plus",
+      secret: validL2,
       secretSource: "L2_RANKING_SYNC_SECRET",
     });
 
     // 3. Dedicated TOPNEWS_SNAPSHOT_FEED_SECRET (>=24 chars) takes top priority
-    process.env.TOPNEWS_SNAPSHOT_FEED_SECRET = "dedicated-feed-secret-24-chars-ok";
+    process.env.TOPNEWS_SNAPSHOT_FEED_SECRET = validFeed;
     expect(resolveTopNewsFeedConfig()).toEqual({
       url: "https://topnews.test/pools/reputation-snapshot-feed",
-      secret: "dedicated-feed-secret-24-chars-ok",
+      secret: validFeed,
       secretSource: "TOPNEWS_SNAPSHOT_FEED_SECRET",
     });
 
     // 4. Short L2_RANKING_SYNC_SECRET falls back to >=24-char CRON_SECRET
     delete process.env.TOPNEWS_SNAPSHOT_FEED_SECRET;
-    process.env.L2_RANKING_SYNC_SECRET = "short-23-chars-12345678";
+    process.env.L2_RANKING_SYNC_SECRET = "x".repeat(23);
     expect(resolveTopNewsFeedConfig()).toEqual({
       url: "https://topnews.test/pools/reputation-snapshot-feed",
-      secret: "valid-cron-secret-also-24-plus-chars",
+      secret: validCron,
       secretSource: "CRON_SECRET",
     });
 
     // 5. Short CRON_SECRET (<24 chars) is rejected with structured alert (never leaking secret value)
     delete process.env.L2_RANKING_SYNC_SECRET;
-    process.env.CRON_SECRET = "short-cron-secret-23ch!";
+    process.env.CRON_SECRET = "y".repeat(23);
     expect(resolveTopNewsFeedConfig()).toBeNull();
     expect(errSpy).toHaveBeenCalledTimes(1);
     const misconfigLog = JSON.parse(String(errSpy.mock.calls[0][1]));
