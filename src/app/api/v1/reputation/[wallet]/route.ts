@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { v1CorsHeaders, v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
 import { getReputationPassport } from "@/lib/protocol/reputation";
-import { isValidSolanaPubkey } from "@/lib/protocol/signature";
+import { isValidEthAddress, isValidSolanaPubkey } from "@/lib/protocol/signature";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 
 export async function OPTIONS(req: NextRequest) {
@@ -20,7 +20,7 @@ export async function GET(
 
   const { wallet } = await context.params;
 
-  if (!wallet || !isValidSolanaPubkey(wallet)) {
+  if (!wallet || (!isValidSolanaPubkey(wallet) && !isValidEthAddress(wallet))) {
     return withV1Cors(NextResponse.json({ error: "Invalid wallet" }, { status: 400 }), origin);
   }
 

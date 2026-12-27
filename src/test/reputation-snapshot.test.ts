@@ -102,7 +102,12 @@ import {
   deriveReputationSnapshotEpochPda,
   deriveSnapshotStatePda,
 } from "@/lib/prize-pools/multisplitter-sync";
-import { createAndAnchorReputationSnapshot } from "@/lib/protocol/reputation-snapshot";
+import {
+  MIN_SNAPSHOT_FEED_SECRET_LENGTH,
+  TOPNEWS_FEED_TIMEOUT_MS,
+  createAndAnchorReputationSnapshot,
+  resolveTopNewsFeedConfig,
+} from "@/lib/protocol/reputation-snapshot";
 
 function anchorDisc(name: string): Buffer {
   return crypto.createHash("sha256").update(`global:${name}`).digest().subarray(0, 8);
@@ -849,5 +854,206 @@ describe("createAndAnchorReputationSnapshot end-to-end aggregation & anchoring",
       expect(check.valid).toBe(true);
       expect(check.leafHashHex).toBe(entry.leafHash);
     }
+  });
+
+  it("H-10: enforces >=24-char secret priority, 20s timeout, and structured error alerts on TopNews feed failures", async () => {
+    expect(MIN_SNAPSHOT_FEED_SECRET_LENGTH).toBe(24);
+    expect(TOPNEWS_FEED_TIMEOUT_MS).toBe(20_000);
+
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    // 1. Unconfigured returns null without emitting an error alert
+    delete process.env.TOPNEWS_SNAPSHOT_FEED_SECRET;
+    delete process.env.L2_RANKING_SYNC_SECRET;
+    delete process.env.CRON_SECRET;
+    expect(resolveTopNewsFeedConfig()).toBeNull();
+    expect(errSpy).not.toHaveBeenCalled();
+
+    // 2. Short (<24-char) TOPNEWS_SNAPSHOT_FEED_SECRET is skipped instead of short-circuiting,
+    //    selecting valid >=24-char L2_RANKING_SYNC_SECRET
+    process.env.TOPNEWS_API_URL = "https://topnews.test/";
+    process.env.TOPNEWS_SNAPSHOT_FEED_SECRET = "too-short-16char";
+    process.env.L2_RANKING_SYNC_SECRET = "valid-l2-ranking-sync-secret-24plus";
+    process.env.CRON_SECRET = "valid-cron-secret-also-24-plus-chars";
+    expect(resolveTopNewsFeedConfig()).toEqual({
+      url: "https://topnews.test/pools/reputation-snapshot-feed",
+      secret: "valid-l2-ranking-sync-secret-24plus",
+      secretSource: "L2_RANKING_SYNC_SECRET",
+    });
+
+    // 3. Dedicated TOPNEWS_SNAPSHOT_FEED_SECRET (>=24 chars) takes top priority
+    process.env.TOPNEWS_SNAPSHOT_FEED_SECRET = "dedicated-feed-secret-24-chars-ok";
+    expect(resolveTopNewsFeedConfig()).toEqual({
+      url: "https://topnews.test/pools/reputation-snapshot-feed",
+      secret: "dedicated-feed-secret-24-chars-ok",
+      secretSource: "TOPNEWS_SNAPSHOT_FEED_SECRET",
+    });
+
+    // 4. Short L2_RANKING_SYNC_SECRET falls back to >=24-char CRON_SECRET
+    delete process.env.TOPNEWS_SNAPSHOT_FEED_SECRET;
+    process.env.L2_RANKING_SYNC_SECRET = "short-23-chars-12345678";
+    expect(resolveTopNewsFeedConfig()).toEqual({
+      url: "https://topnews.test/pools/reputation-snapshot-feed",
+      secret: "valid-cron-secret-also-24-plus-chars",
+      secretSource: "CRON_SECRET",
+    });
+
+    // 5. Short CRON_SECRET (<24 chars) is rejected with structured alert (never leaking secret value)
+    delete process.env.L2_RANKING_SYNC_SECRET;
+    process.env.CRON_SECRET = "short-cron-secret-23ch!";
+    expect(resolveTopNewsFeedConfig()).toBeNull();
+    expect(errSpy).toHaveBeenCalledTimes(1);
+    const misconfigLog = JSON.parse(String(errSpy.mock.calls[0][1]));
+    expect(misconfigLog).toMatchObject({
+      alert: "topnews_snapshot_feed_misconfigured",
+      reason: "secret_too_short",
+      minLength: 24,
+      skippedVars: ["CRON_SECRET"],
+    });
+    expect(JSON.stringify(errSpy.mock.calls[0])).not.toContain("short-cron-secret-23ch!");
+
+    // 6. Non-2xx response from TopNews feed logs structured console.error alert and fails open
+    errSpy.mockClear();
+    const w1 = Keypair.generate().publicKey.toBase58();
+    process.env.TOPNEWS_SNAPSHOT_FEED_SECRET = "dedicated-feed-secret-24-chars-ok";
+    mockPrisma.reputationSnapshot.findUnique.mockResolvedValueOnce(null);
+    mockPrisma.user.findMany.mockResolvedValueOnce([
+      {
+        id: "u1",
+        username: "alice",
+        walletAddress: w1,
+        ethWalletAddress: null,
+        karma: 5,
+        protocolReputationScore: 1,
+        reputationMicroUsdc: BigInt(0),
+        humanityVerified: false,
+        humanityExpiresAt: null,
+        gitcoinVerified: false,
+        gitcoinExpiresAt: null,
+        og69Verified: false,
+      },
+    ]);
+    mockPrisma.comment.groupBy.mockResolvedValueOnce([]);
+    mockPrisma.meme.groupBy.mockResolvedValueOnce([]);
+    mockPrisma.protocolComment.groupBy
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([]);
+    mockStreak.computeUserStreaksBatch.mockResolvedValueOnce(new Map());
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce({
+      ok: false,
+      status: 503,
+    } as Response);
+    mockIpfs.pinJsonObject.mockResolvedValueOnce({
+      cid: "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+      cidHash: "e".repeat(64),
+      uri: "ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+    });
+    mockArweave.uploadJsonToArweave.mockResolvedValueOnce(null);
+    mockCommitter.anchorSolanaMemo.mockResolvedValueOnce({
+      sig: "5MockSolanaSig2222222222222222222222222222222",
+      slot: 310_000_001,
+    });
+    mockPrisma.$transaction.mockImplementationOnce(
+      async (fn: (tx: typeof mockPrisma) => Promise<unknown>) => {
+        const tx = {
+          ...mockPrisma,
+          reputationSnapshot: {
+            ...mockPrisma.reputationSnapshot,
+            create: vi.fn(async ({ data }) => ({
+              id: "snap_2",
+              ...data,
+              createdAt: new Date("2026-12-26T07:55:00Z"),
+            })),
+          },
+          reputationSnapshotEntry: {
+            ...mockPrisma.reputationSnapshotEntry,
+            createMany: vi.fn(async ({ data }) => ({ count: data.length })),
+          },
+        };
+        return fn(tx as unknown as typeof mockPrisma);
+      },
+    );
+
+    const summaryNon2xx = await createAndAnchorReputationSnapshot("2026-12-26");
+    expect(summaryNon2xx.leafCount).toBe(1);
+    expect(errSpy).toHaveBeenCalledTimes(1);
+    const non2xxLog = JSON.parse(String(errSpy.mock.calls[0][1]));
+    expect(non2xxLog).toMatchObject({
+      alert: "topnews_snapshot_feed_failed",
+      reason: "non_2xx_response",
+      status: 503,
+      secretSource: "TOPNEWS_SNAPSHOT_FEED_SECRET",
+      timeoutMs: 20_000,
+    });
+
+    // 7. Fetch AbortError (timeout) logs structured console.error alert with reason "timeout" and fails open
+    errSpy.mockClear();
+    mockPrisma.reputationSnapshot.findUnique.mockResolvedValueOnce(null);
+    mockPrisma.user.findMany.mockResolvedValueOnce([
+      {
+        id: "u1",
+        username: "alice",
+        walletAddress: w1,
+        ethWalletAddress: null,
+        karma: 5,
+        protocolReputationScore: 1,
+        reputationMicroUsdc: BigInt(0),
+        humanityVerified: false,
+        humanityExpiresAt: null,
+        gitcoinVerified: false,
+        gitcoinExpiresAt: null,
+        og69Verified: false,
+      },
+    ]);
+    mockPrisma.comment.groupBy.mockResolvedValueOnce([]);
+    mockPrisma.meme.groupBy.mockResolvedValueOnce([]);
+    mockPrisma.protocolComment.groupBy
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([]);
+    mockStreak.computeUserStreaksBatch.mockResolvedValueOnce(new Map());
+    const abortErr = new Error("The operation was aborted");
+    abortErr.name = "AbortError";
+    vi.spyOn(globalThis, "fetch").mockRejectedValueOnce(abortErr);
+    mockIpfs.pinJsonObject.mockResolvedValueOnce({
+      cid: "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+      cidHash: "e".repeat(64),
+      uri: "ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+    });
+    mockArweave.uploadJsonToArweave.mockResolvedValueOnce(null);
+    mockCommitter.anchorSolanaMemo.mockResolvedValueOnce({
+      sig: "5MockSolanaSig3333333333333333333333333333333",
+      slot: 310_000_002,
+    });
+    mockPrisma.$transaction.mockImplementationOnce(
+      async (fn: (tx: typeof mockPrisma) => Promise<unknown>) => {
+        const tx = {
+          ...mockPrisma,
+          reputationSnapshot: {
+            ...mockPrisma.reputationSnapshot,
+            create: vi.fn(async ({ data }) => ({
+              id: "snap_3",
+              ...data,
+              createdAt: new Date("2026-12-26T07:55:00Z"),
+            })),
+          },
+          reputationSnapshotEntry: {
+            ...mockPrisma.reputationSnapshotEntry,
+            createMany: vi.fn(async ({ data }) => ({ count: data.length })),
+          },
+        };
+        return fn(tx as unknown as typeof mockPrisma);
+      },
+    );
+
+    const summaryTimeout = await createAndAnchorReputationSnapshot("2026-12-26");
+    expect(summaryTimeout.leafCount).toBe(1);
+    expect(errSpy).toHaveBeenCalledTimes(1);
+    const timeoutLog = JSON.parse(String(errSpy.mock.calls[0][1]));
+    expect(timeoutLog).toMatchObject({
+      alert: "topnews_snapshot_feed_failed",
+      reason: "timeout",
+      secretSource: "TOPNEWS_SNAPSHOT_FEED_SECRET",
+      timeoutMs: 20_000,
+    });
   });
 });

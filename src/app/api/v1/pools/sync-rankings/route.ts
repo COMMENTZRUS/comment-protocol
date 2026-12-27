@@ -1,9 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
-import { verifyCronBearer, getCronSecrets } from "@/lib/cron-auth";
+import { getCronSecrets } from "@/lib/cron-auth";
 import { getPrivyUserEthWallets, verifyPrivyUserOwnsSolanaWallet } from "@/lib/privy";
-import { timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import {
   getDailyWindowForEpochDate,
   isValidEthAddress,
@@ -20,34 +20,40 @@ export const dynamic = "force-dynamic";
 const MAX_BOARDS_PER_SYNC = 50;
 const MAX_ENTRIES_PER_BOARD = 100;
 const MAX_SAFE_SCORE = 1_000_000_000;
+const MIN_L2_SYNC_SECRET_LENGTH = 24;
+
+function sha256Digest(value: string): Buffer {
+  return createHash("sha256").update(value, "utf8").digest();
+}
 
 function verifyL2SyncBearer(authorization: string | null): boolean {
-  // Prefer dedicated L2 sync secrets; fall back to admin/cron secrets only when dedicated secrets are unset.
+  // Prefer dedicated L2 sync secrets (>= 24 chars); fall back to admin/cron secrets (>= 24 chars)
+  // only when no valid dedicated secret is configured.
   const dedicatedSecrets = [
     process.env.L2_RANKING_SYNC_SECRET?.trim(),
     process.env.L2_SYNC_SECRET?.trim(),
-  ].filter((s): s is string => Boolean(s && s.length >= 16));
+  ].filter((s): s is string => Boolean(s && s.length >= MIN_L2_SYNC_SECRET_LENGTH));
 
   const acceptedSecrets =
     dedicatedSecrets.length > 0
       ? dedicatedSecrets
       : [process.env.PROTOCOL_ADMIN_SECRET?.trim(), ...getCronSecrets()].filter(
-          (s): s is string => Boolean(s && s.length >= 16),
+          (s): s is string => Boolean(s && s.length >= MIN_L2_SYNC_SECRET_LENGTH),
         );
 
-  if (acceptedSecrets.length === 0) return false;
-  if (!authorization || !authorization.startsWith("Bearer ")) return false;
-  const presented = Buffer.from(authorization.slice(7).trim(), "utf8");
+  if (acceptedSecrets.length === 0 || !authorization) return false;
+  const match = authorization.match(/^Bearer\s+(.+)$/i);
+  const token = match?.[1]?.trim();
+  if (!token) return false;
+
+  const presented = sha256Digest(token);
+  let matched = false;
   for (const secret of acceptedSecrets) {
-    const expected = Buffer.from(secret, "utf8");
-    if (
-      presented.length === expected.length &&
-      timingSafeEqual(presented, expected)
-    ) {
-      return true;
+    if (timingSafeEqual(presented, sha256Digest(secret))) {
+      matched = true;
     }
   }
-  return dedicatedSecrets.length === 0 ? verifyCronBearer(authorization) : false;
+  return matched;
 }
 
 type SyncBoardPayload = {

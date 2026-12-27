@@ -41,7 +41,8 @@ import {
 import { isValidSolanaPubkey } from "./signature";
 
 const DEFAULT_TOPNEWS_API_URL = "https://topnews-api-production.up.railway.app";
-const TOPNEWS_FEED_TIMEOUT_MS = 8_000;
+export const TOPNEWS_FEED_TIMEOUT_MS = 20_000;
+export const MIN_SNAPSHOT_FEED_SECRET_LENGTH = 24;
 const MAX_SOLANA_MEMO_BYTES = 566;
 const U32_MAX = 0xffffffff;
 const I64_MIN = -(BigInt(1) << BigInt(63));
@@ -308,14 +309,51 @@ function serializeSnapshotSummary(
   };
 }
 
-function resolveTopNewsFeedConfig(): { url: string; secret: string } | null {
-  const secret = (
-    process.env.TOPNEWS_SNAPSHOT_FEED_SECRET ||
-    process.env.L2_RANKING_SYNC_SECRET ||
-    process.env.CRON_SECRET ||
-    ""
-  ).trim();
-  if (!secret) return null;
+export function resolveTopNewsFeedConfig(): {
+  url: string;
+  secret: string;
+  secretSource: "TOPNEWS_SNAPSHOT_FEED_SECRET" | "L2_RANKING_SYNC_SECRET" | "CRON_SECRET";
+} | null {
+  const candidates: Array<{
+    name: "TOPNEWS_SNAPSHOT_FEED_SECRET" | "L2_RANKING_SYNC_SECRET" | "CRON_SECRET";
+    value: string | undefined;
+  }> = [
+    { name: "TOPNEWS_SNAPSHOT_FEED_SECRET", value: process.env.TOPNEWS_SNAPSHOT_FEED_SECRET },
+    { name: "L2_RANKING_SYNC_SECRET", value: process.env.L2_RANKING_SYNC_SECRET },
+    { name: "CRON_SECRET", value: process.env.CRON_SECRET },
+  ];
+
+  let selected: {
+    secret: string;
+    secretSource: "TOPNEWS_SNAPSHOT_FEED_SECRET" | "L2_RANKING_SYNC_SECRET" | "CRON_SECRET";
+  } | null = null;
+  const skippedShortVars: string[] = [];
+
+  for (const candidate of candidates) {
+    const trimmed = candidate.value?.trim() ?? "";
+    if (!trimmed) continue;
+    if (trimmed.length < MIN_SNAPSHOT_FEED_SECRET_LENGTH) {
+      skippedShortVars.push(candidate.name);
+      continue;
+    }
+    selected = { secret: trimmed, secretSource: candidate.name };
+    break;
+  }
+
+  if (!selected) {
+    if (skippedShortVars.length > 0) {
+      console.error(
+        "[reputation-snapshot] ALERT: TopNews snapshot feed secret rejected (<24 chars); TopNews feed skipped",
+        JSON.stringify({
+          alert: "topnews_snapshot_feed_misconfigured",
+          reason: "secret_too_short",
+          minLength: MIN_SNAPSHOT_FEED_SECRET_LENGTH,
+          skippedVars: skippedShortVars,
+        }),
+      );
+    }
+    return null;
+  }
 
   const baseRaw = (process.env.TOPNEWS_API_URL || DEFAULT_TOPNEWS_API_URL)
     .trim()
@@ -323,9 +361,11 @@ function resolveTopNewsFeedConfig(): { url: string; secret: string } | null {
   try {
     const parsed = new URL(baseRaw);
     if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+    const basePath = parsed.pathname.replace(/\/+$/, "");
     return {
-      url: `${parsed.toString().replace(/\/+$/, "")}/pools/reputation-snapshot-feed`,
-      secret,
+      url: `${parsed.origin}${basePath}/pools/reputation-snapshot-feed`,
+      secret: selected.secret,
+      secretSource: selected.secretSource,
     };
   } catch {
     return null;
@@ -334,7 +374,8 @@ function resolveTopNewsFeedConfig(): { url: string; secret: string } | null {
 
 /**
  * Fetches cross-site TopNews user reputation metrics when configured.
- * Strictly fail-open (8s timeout) so Comment Protocol snapshot generation never stalls.
+ * Strictly fail-open (20s timeout) so Comment Protocol snapshot generation never stalls,
+ * while emitting structured `console.error` alerts on non-2xx or fetch/timeout failures.
  */
 async function fetchTopNewsSnapshotFeed(): Promise<Map<string, NormalizedTopNewsEntry>> {
   const out = new Map<string, NormalizedTopNewsEntry>();
@@ -343,6 +384,7 @@ async function fetchTopNewsSnapshotFeed(): Promise<Map<string, NormalizedTopNews
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TOPNEWS_FEED_TIMEOUT_MS);
+  const startedAt = Date.now();
 
   try {
     const res = await fetch(cfg.url, {
@@ -355,8 +397,17 @@ async function fetchTopNewsSnapshotFeed(): Promise<Map<string, NormalizedTopNews
       signal: controller.signal,
     });
     if (!res.ok) {
-      console.warn(
-        `[reputation-snapshot] TopNews feed returned HTTP ${res.status}; continuing with Comment Protocol data only`,
+      console.error(
+        "[reputation-snapshot] ALERT: TopNews snapshot feed returned non-2xx; continuing fail-open with Comment Protocol data only",
+        JSON.stringify({
+          alert: "topnews_snapshot_feed_failed",
+          reason: "non_2xx_response",
+          status: res.status,
+          url: cfg.url,
+          secretSource: cfg.secretSource,
+          durationMs: Date.now() - startedAt,
+          timeoutMs: TOPNEWS_FEED_TIMEOUT_MS,
+        }),
       );
       return out;
     }
@@ -418,9 +469,20 @@ async function fetchTopNewsSnapshotFeed(): Promise<Map<string, NormalizedTopNews
       }
     }
   } catch (err) {
-    console.warn(
-      "[reputation-snapshot] TopNews feed fetch failed (fail-open):",
-      err instanceof Error ? err.message : String(err),
+    const isTimeout =
+      err instanceof Error &&
+      (err.name === "AbortError" || err.name === "TimeoutError");
+    console.error(
+      "[reputation-snapshot] ALERT: TopNews snapshot feed fetch failed; continuing fail-open with Comment Protocol data only",
+      JSON.stringify({
+        alert: "topnews_snapshot_feed_failed",
+        reason: isTimeout ? "timeout" : "fetch_error",
+        url: cfg.url,
+        secretSource: cfg.secretSource,
+        durationMs: Date.now() - startedAt,
+        timeoutMs: TOPNEWS_FEED_TIMEOUT_MS,
+        error: err instanceof Error ? err.message : String(err),
+      }),
     );
   } finally {
     clearTimeout(timer);

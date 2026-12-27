@@ -120,6 +120,7 @@ export type UserPublicProfile = {
   gitcoinScore: number | null;
   og69Verified: boolean;
   streakDays: number;
+  totalComments: number;
   earnedBadges: EarnedEmojiBadge[];
   badgeCatalog: UserBadgesResponse;
   createdAt: string;
@@ -194,6 +195,7 @@ export async function getUserPublicProfile(
     gitcoinScore: badgeCatalog.gitcoinScore,
     og69Verified: badgeCatalog.og69Verified,
     streakDays: badgeCatalog.streakDays,
+    totalComments: badgeCatalog.totalComments,
     earnedBadges: toEarnedEmojiBadges(badgeCatalog.badges),
     badgeCatalog,
     createdAt: user.createdAt.toISOString(),

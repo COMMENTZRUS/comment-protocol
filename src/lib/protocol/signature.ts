@@ -99,6 +99,12 @@ export function verifyCommentSignature(comment: CanonicalCommentV1): boolean {
   }
 }
 
+const ETH_ADDRESS_RE = /^0x[a-fA-F0-9]{40}$/;
+
 export function isValidSolanaPubkey(value: string): boolean {
   return isValidSolanaAddress(value);
+}
+
+export function isValidEthAddress(value: string): boolean {
+  return typeof value === "string" && ETH_ADDRESS_RE.test(value);
 }
