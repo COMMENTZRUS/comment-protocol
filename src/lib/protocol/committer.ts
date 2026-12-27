@@ -17,6 +17,8 @@ import {
   signAndSendSolanaTxViaPrivy,
 } from "@/lib/privy-server-wallets";
 import { getSolanaRpcUrl } from "@/lib/solana-json-rpc";
+import { prependPriorityFeeInstructions } from "@/lib/protocol/solana-priority-fee";
+import { redactRpcError } from "@/lib/protocol/rpc";
 import { uploadJsonToArweave } from "@/lib/protocol/arweave";
 import { isSyntheticCid, pinJsonObject } from "@/lib/protocol/ipfs";
 import {
@@ -100,6 +102,11 @@ export async function anchorSolanaMemo(
       blockhash,
       lastValidBlockHeight,
     }).add(memoIx);
+    await prependPriorityFeeInstructions(tx, {
+      rpcUrl: connection.rpcEndpoint,
+      feePayer: fallbackKeypair!.publicKey,
+      computeUnitLimit: 100_000,
+    });
     tx.sign(fallbackKeypair!);
     sig = await connection.sendRawTransaction(tx.serialize(), {
       skipPreflight: false,
@@ -127,12 +134,6 @@ function assertNonSyntheticInProd(cid: string, label: string): void {
   if (process.env.NODE_ENV === "production" && !allowSynthetic && isSyntheticCid(cid)) {
     throw new Error(`Refusing to anchor synthetic ${label} CID to Solana in production`);
   }
-}
-
-/** Redact query strings (e.g. `?api-key=...`) from RPC error messages before logging. */
-function redactRpcError(err: unknown): string {
-  const raw = err instanceof Error ? err.message : String(err);
-  return raw.replace(/(https?:\/\/[^\s?#]+)\?[^\s"'<>]*/gi, "$1?[REDACTED]");
 }
 
 type PendingComment = {

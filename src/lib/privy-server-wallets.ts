@@ -6,6 +6,7 @@ import {
   getAssociatedTokenAddressSync,
 } from "@solana/spl-token";
 import { getSolanaRpcUrl } from "@/lib/solana-json-rpc";
+import { prependPriorityFeeInstructions } from "@/lib/protocol/solana-priority-fee";
 import {
   ETH_PRIZE_CHAIN_ID,
   ETH_USDC_ADDRESS,
@@ -94,6 +95,12 @@ export async function signAndSendSolanaTxViaPrivy(
   }
   const conn = connection ?? new Connection(getSolanaRpcUrl(), "confirmed");
   const payerPk = new PublicKey(wallet.address);
+
+  await prependPriorityFeeInstructions(tx, {
+    rpcUrl: conn.rpcEndpoint,
+    feePayer: payerPk,
+    computeUnitLimit: 250_000,
+  });
 
   const { blockhash, lastValidBlockHeight } = await conn.getLatestBlockhash("confirmed");
   tx.feePayer = payerPk;

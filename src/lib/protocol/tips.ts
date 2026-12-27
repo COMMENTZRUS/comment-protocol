@@ -5,6 +5,7 @@ import {
   Transaction,
 } from "@solana/web3.js";
 import {
+  createAssociatedTokenAccountIdempotentInstruction,
   createTransferInstruction,
   getAssociatedTokenAddressSync,
   TOKEN_PROGRAM_ID,
@@ -12,6 +13,7 @@ import {
 import bs58 from "bs58";
 import { prisma } from "@/lib/prisma";
 import { defaultRpcUrl } from "@/lib/protocol/rpc";
+import { prependPriorityFeeInstructions } from "@/lib/protocol/solana-priority-fee";
 import { getAppPolicy } from "@/lib/protocol/app-policy";
 import { isValidSolanaPubkey } from "@/lib/protocol/signature";
 
@@ -159,18 +161,26 @@ export async function prepareCommentTipTransaction(input: {
     if (micro < BigInt(1)) throw new TipError("Minimum tip is 0.000001 USDC", 400);
     const { recipient, fee } = splitAmount(micro, effectiveFeeBps);
     const mint = new PublicKey(USDC_MINT_MAINNET);
-    const fromAta = getAssociatedTokenAddressSync(mint, from);
-    const toAta = getAssociatedTokenAddressSync(mint, to);
+    const fromAta = getAssociatedTokenAddressSync(mint, from, true);
+    const toAta = getAssociatedTokenAddressSync(mint, to, true);
     if (fee > BigInt(0) && treasury) {
-      const treasuryAta = getAssociatedTokenAddressSync(mint, treasury);
+      const treasuryAta = getAssociatedTokenAddressSync(mint, treasury, true);
       tx.add(
+        createAssociatedTokenAccountIdempotentInstruction(from, treasuryAta, treasury, mint),
         createTransferInstruction(fromAta, treasuryAta, from, fee, [], TOKEN_PROGRAM_ID),
       );
     }
     tx.add(
+      createAssociatedTokenAccountIdempotentInstruction(from, toAta, to, mint),
       createTransferInstruction(fromAta, toAta, from, recipient, [], TOKEN_PROGRAM_ID),
     );
   }
+
+  await prependPriorityFeeInstructions(tx, {
+    rpcUrl: connection.rpcEndpoint,
+    feePayer: from,
+    computeUnitLimit: input.mint === "USDC" ? 120_000 : 50_000,
+  });
 
   return {
     transaction: tx.serialize({ requireAllSignatures: false }).toString("base64"),

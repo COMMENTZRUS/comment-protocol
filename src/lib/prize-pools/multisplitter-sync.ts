@@ -350,16 +350,148 @@ export async function depositUsdcToSolanaMultiSplitterPool(params: {
   };
 }
 
+const GPA_V2_PAGE_LIMIT = 1_000;
+const GPA_V2_MAX_PAGES = 100;
+const GPA_V2_TIMEOUT_MS = 12_000;
+
+type GetProgramAccountsV2AccountEntry = {
+  pubkey?: string;
+  account?: {
+    data?: [string, string] | string;
+  };
+};
+
+type GetProgramAccountsV2Response = {
+  result?: {
+    accounts?: GetProgramAccountsV2AccountEntry[];
+    paginationKey?: string | null;
+  };
+  error?: { code?: number; message?: string };
+};
+
+function decodeBase64AccountData(raw: unknown): Buffer | null {
+  if (Buffer.isBuffer(raw)) return raw;
+  if (typeof raw === "string") return Buffer.from(raw, "base64");
+  if (Array.isArray(raw) && typeof raw[0] === "string") {
+    return Buffer.from(raw[0], "base64");
+  }
+  return null;
+}
+
+function parseUserShareStateData(
+  data: Buffer
+): { userPk: string; shares: bigint } | null {
+  if (data.length < USER_SHARE_STATE_LEN) return null;
+  const initialized = data[8] === 1;
+  if (!initialized) return null;
+  const userPk = new PublicKey(
+    data.subarray(USER_SHARE_USER_OFFSET, USER_SHARE_USER_OFFSET + 32)
+  ).toBase58();
+  const shares = data.readBigUInt64LE(USER_SHARE_SHARES_OFFSET);
+  if (shares <= BigInt(0)) return null;
+  return { userPk, shares };
+}
+
+async function fetchActiveShareholdersViaGpaV2(
+  rpcEndpoint: string,
+  programId: PublicKey,
+  poolPda: PublicKey
+): Promise<Map<string, bigint> | null> {
+  const active = new Map<string, bigint>();
+  const filters = [
+    { dataSize: USER_SHARE_STATE_LEN },
+    { memcmp: { offset: USER_SHARE_POOL_OFFSET, bytes: poolPda.toBase58() } },
+  ];
+  const seenKeys = new Set<string>();
+  let paginationKey: string | undefined;
+
+  for (let page = 0; page < GPA_V2_MAX_PAGES; page += 1) {
+    const config: Record<string, unknown> = {
+      encoding: "base64",
+      limit: GPA_V2_PAGE_LIMIT,
+      filters,
+    };
+    if (paginationKey) {
+      config.paginationKey = paginationKey;
+    }
+
+    const res = await fetch(rpcEndpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: `gpa-v2-${page}`,
+        method: "getProgramAccountsV2",
+        params: [programId.toBase58(), config],
+      }),
+      cache: "no-store",
+      signal: AbortSignal.timeout(GPA_V2_TIMEOUT_MS),
+    });
+
+    if (!res.ok) return null;
+    const json = (await res.json()) as GetProgramAccountsV2Response;
+    if (json.error || !json.result || !Array.isArray(json.result.accounts)) {
+      return null;
+    }
+
+    for (const entry of json.result.accounts) {
+      const data = decodeBase64AccountData(entry?.account?.data);
+      if (!data) continue;
+      const parsed = parseUserShareStateData(data);
+      if (parsed) {
+        active.set(parsed.userPk, parsed.shares);
+      }
+    }
+
+    const nextKey =
+      typeof json.result.paginationKey === "string" &&
+      json.result.paginationKey.trim().length > 0
+        ? json.result.paginationKey.trim()
+        : undefined;
+
+    if (!nextKey || json.result.accounts.length === 0) {
+      return active;
+    }
+    if (seenKeys.has(nextKey)) {
+      return null;
+    }
+    seenKeys.add(nextKey);
+    paginationKey = nextKey;
+  }
+
+  // Hit page ceiling before cursor terminated — fall back to avoid partial reads.
+  return null;
+}
+
 /**
  * Queries on-chain `UserShareState` accounts for a given pool PDA to discover every wallet
  * currently holding active shares (`shares > 0`), so dropped commenters from previous days
  * are cleanly reset to `shares = 0` before calling `drip_daily`.
+ *
+ * Uses Helius `getProgramAccountsV2` with cursor pagination when supported by the RPC,
+ * falling back transparently to standard `connection.getProgramAccounts`.
  */
-async function fetchActiveOnChainShareholders(
+export async function fetchActiveOnChainShareholders(
   connection: Connection,
   programId: PublicKey,
   poolPda: PublicKey
 ): Promise<Map<string, bigint>> {
+  const rpcEndpoint = connection.rpcEndpoint?.trim();
+  if (rpcEndpoint) {
+    try {
+      const v2Result = await fetchActiveShareholdersViaGpaV2(
+        rpcEndpoint,
+        programId,
+        poolPda
+      );
+      if (v2Result !== null) {
+        return v2Result;
+      }
+    } catch {
+      // Fall through to standard getProgramAccounts on non-Helius RPCs or network errors.
+    }
+  }
+
   const active = new Map<string, bigint>();
   const accounts = await connection.getProgramAccounts(programId, {
     filters: [
@@ -369,16 +501,9 @@ async function fetchActiveOnChainShareholders(
   });
 
   for (const acct of accounts) {
-    const data = acct.account.data;
-    if (data.length < USER_SHARE_STATE_LEN) continue;
-    const initialized = data[8] === 1;
-    if (!initialized) continue;
-    const userPk = new PublicKey(
-      data.subarray(USER_SHARE_USER_OFFSET, USER_SHARE_USER_OFFSET + 32)
-    ).toBase58();
-    const shares = data.readBigUInt64LE(USER_SHARE_SHARES_OFFSET);
-    if (shares > BigInt(0)) {
-      active.set(userPk, shares);
+    const parsed = parseUserShareStateData(acct.account.data);
+    if (parsed) {
+      active.set(parsed.userPk, parsed.shares);
     }
   }
   return active;

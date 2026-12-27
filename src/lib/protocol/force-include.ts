@@ -9,6 +9,10 @@ import {
 import bs58 from "bs58";
 import { prisma } from "@/lib/prisma";
 import { getSolanaRpcUrl } from "@/lib/solana-json-rpc";
+import {
+  MAX_PRIORITY_FEE_MICRO_LAMPORTS,
+  prependPriorityFeeInstructions,
+} from "@/lib/protocol/solana-priority-fee";
 import { SOLANA_MEMO_PROGRAM_ID } from "@/lib/protocol/committer";
 import {
   fetchJsonFromArweave,
@@ -343,6 +347,12 @@ export async function prepareForceIncludePayload(params: {
       const tx = new Transaction({ feePayer: payerKey, recentBlockhash: blockhash }).add(
         ix,
       );
+      await prependPriorityFeeInstructions(tx, {
+        rpcUrl: connection.rpcEndpoint,
+        feePayer: payerKey,
+        computeUnitLimit: 100_000,
+        maxMicroLamports: MAX_PRIORITY_FEE_MICRO_LAMPORTS,
+      });
       unsignedTxBase64 = tx
         .serialize({ requireAllSignatures: false, verifySignatures: false })
         .toString("base64");

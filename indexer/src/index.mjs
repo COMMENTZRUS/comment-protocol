@@ -15,6 +15,7 @@ import http from "node:http";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { generateKeyPairSync, sign as ed25519Sign } from "node:crypto";
 import {
   base58Decode,
@@ -38,8 +39,39 @@ const SOLANA_MEMO_PROGRAM_ID = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr";
 const PORT = Number(process.env.PORT || 8787);
 const DATA_DIR = process.env.DATA_DIR || path.resolve(process.cwd(), "data");
 const STATE_FILE = path.join(DATA_DIR, "indexer-state.json");
-const SOLANA_RPC_URL =
-  process.env.SOLANA_RPC_URL || "https://api.mainnet-beta.solana.com";
+const DEFAULT_SOLANA_RPC_URL = "https://api.mainnet-beta.solana.com";
+
+export function getSolanaRpcUrl() {
+  return process.env.SOLANA_RPC_URL?.trim() || DEFAULT_SOLANA_RPC_URL;
+}
+
+/**
+ * Strips query parameters (e.g. Helius `?api-key=...`), hash fragments, and
+ * embedded basic-auth credentials from a Solana RPC URL before exposing it in
+ * `/health`, `/api/v1/stats`, or logs.
+ */
+export function redactRpcUrl(rawUrl) {
+  const trimmed = typeof rawUrl === "string" ? rawUrl.trim() : "";
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed);
+    const pathname = parsed.pathname === "/" ? "" : parsed.pathname;
+    return `${parsed.origin}${pathname}`;
+  } catch {
+    return trimmed
+      .replace(/\/\/[^/@\s]+@/g, "//")
+      .replace(/[?#].*$/, "");
+  }
+}
+
+/** Redacts embedded RPC query strings, credentials, and `api-key` params from error text. */
+export function redactRpcError(err) {
+  const raw = err instanceof Error ? err.message : String(err);
+  return raw
+    .replace(/(https?:\/\/)[^/@\s]+@/gi, "$1")
+    .replace(/(https?:\/\/[^\s?#"'<>]+)[?#][^\s"'<>]*/gi, "$1?[REDACTED]")
+    .replace(/([?&]api[-_]?key=)[^&\s"'<>]+/gi, "$1[REDACTED]");
+}
 const ARWEAVE_GATEWAY = (
   process.env.ARWEAVE_GATEWAY_URL || "https://arweave.net"
 ).replace(/\/+$/, "");
@@ -123,6 +155,7 @@ export function createEmptyState() {
     version: 1,
     lastSyncAt: null,
     cursors: {},
+    lastSlots: {},
     seenTxs: {},
     comments: {}, // commentId -> CommentRecord
     votes: {}, // `${voter}:${commentId}` -> VoteRecord
@@ -243,16 +276,30 @@ async function fetchProtocolArtifact({ arweaveTxId, ipfsCid, maxBytes = MAX_DA_B
 }
 
 async function solanaRpc(method, params) {
-  const res = await fetch(SOLANA_RPC_URL, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    redirect: "error",
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-    signal: AbortSignal.timeout(15_000),
-  });
-  if (!res.ok) throw new Error(`Solana RPC HTTP ${res.status}`);
+  const rpcUrl = getSolanaRpcUrl();
+  let res;
+  try {
+    res = await fetch(rpcUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      redirect: "error",
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      signal: AbortSignal.timeout(15_000),
+    });
+  } catch (err) {
+    throw new Error(`Solana RPC request failed (${redactRpcUrl(rpcUrl)}): ${redactRpcError(err)}`);
+  }
+  if (!res.ok) {
+    throw new Error(`Solana RPC HTTP ${res.status} (${redactRpcUrl(rpcUrl)})`);
+  }
   const body = await res.json();
-  if (body.error) throw new Error(`Solana RPC error: ${body.error.message}`);
+  if (body.error) {
+    const rpcErr = new Error(
+      `Solana RPC error: ${redactRpcError(body.error.message ?? "unknown")}`,
+    );
+    rpcErr.rpcCode = body.error.code;
+    throw rpcErr;
+  }
   return body.result;
 }
 
@@ -1012,21 +1059,248 @@ export function buildThreadTree(state, targetHash, appId) {
 let syncing = false;
 let shuttingDown = false;
 let syncTimer = null;
+const HELIUS_TX_PAGE_LIMIT = 100;
+let heliusGtaUnsupportedRpc = null;
 
-async function fetchSignaturesBackToCursor(addr, cursor) {
+function isUnsupportedRpcMethodError(err) {
+  if (!err) return false;
+  if (typeof err === "object" && "rpcCode" in err && err.rpcCode === -32601) {
+    return true;
+  }
+  const msg = String(err instanceof Error ? err.message : err).toLowerCase();
+  return (
+    msg.includes("method not found") ||
+    msg.includes("not supported") ||
+    msg.includes("unsupported") ||
+    msg.includes("unknown method")
+  );
+}
+
+async function fetchSignaturesBackToCursor(addr, cursor, rpcFn = solanaRpc) {
   const allSigs = [];
   let before;
   for (let page = 0; page < MAX_SIG_PAGES; page++) {
     const opts = { limit: SIG_PAGE_LIMIT };
     if (cursor) opts.until = cursor;
     if (before) opts.before = before;
-    const sigs = await solanaRpc("getSignaturesForAddress", [addr, opts]);
+    const sigs = await rpcFn("getSignaturesForAddress", [addr, opts]);
     if (!Array.isArray(sigs) || sigs.length === 0) break;
     allSigs.push(...sigs);
     if (sigs.length < SIG_PAGE_LIMIT) break;
     before = sigs[sigs.length - 1].signature;
   }
   return allSigs;
+}
+
+async function fetchFullTransactionsViaHelius(addr, { minSlot, rpcFn = solanaRpc } = {}) {
+  const allTxs = [];
+  const seenTokens = new Set();
+  let paginationToken;
+
+  for (let page = 0; page < MAX_SIG_PAGES; page++) {
+    const paramsObj = {
+      sortOrder: "asc",
+      transactionDetails: "full",
+      encoding: "jsonParsed",
+      commitment: "confirmed",
+      maxSupportedTransactionVersion: 0,
+      limit: HELIUS_TX_PAGE_LIMIT,
+    };
+    if (typeof minSlot === "number" && Number.isFinite(minSlot) && minSlot >= 0) {
+      paramsObj.filters = { slot: { gte: minSlot } };
+    }
+    if (paginationToken) {
+      paramsObj.paginationToken = paginationToken;
+    }
+
+    const res = await rpcFn("getTransactionsForAddress", [addr, paramsObj]);
+    const items = Array.isArray(res)
+      ? res
+      : res && typeof res === "object" && Array.isArray(res.data)
+        ? res.data
+        : null;
+    if (!items) {
+      throw new Error("Invalid getTransactionsForAddress response");
+    }
+
+    allTxs.push(...items);
+
+    const nextToken =
+      !Array.isArray(res) &&
+      typeof res?.paginationToken === "string" &&
+      res.paginationToken.trim().length > 0
+        ? res.paginationToken.trim()
+        : undefined;
+
+    if (!nextToken || items.length === 0 || seenTokens.has(nextToken)) {
+      break;
+    }
+    seenTokens.add(nextToken);
+    paginationToken = nextToken;
+  }
+
+  return allTxs;
+}
+
+async function ingestRpcTransaction(state, tx, sig, fetcher) {
+  if (tx?.meta?.err) {
+    state.seenTxs[sig] = Date.now();
+    return { dirty: false, transientFailure: false };
+  }
+  const signers = extractSignersFromRpcTx(tx);
+  const memos = extractMemosFromRpcTx(tx);
+  let txHadTransientFailure = false;
+  let dirty = false;
+
+  for (const m of memos) {
+    const res = await processProtocolMemo(
+      state,
+      m,
+      sig,
+      fetcher,
+      { signers, deferRescore: true },
+    );
+    if (res?.transient) {
+      txHadTransientFailure = true;
+    }
+    if (res?.ok) {
+      dirty = true;
+    }
+  }
+
+  if (!txHadTransientFailure) {
+    state.seenTxs[sig] = Date.now();
+  }
+  return { dirty, transientFailure: txHadTransientFailure };
+}
+
+/**
+ * Syncs a single watched Solana address into `state`.
+ * Prefers Helius `getTransactionsForAddress` (`sortOrder: "asc"`, `transactionDetails: "full"`)
+ * to eliminate N+1 `getTransaction` round-trips, and falls back transparently to
+ * `getSignaturesForAddress` + `getTransaction` on standard Solana RPCs.
+ */
+export async function syncAddress(state, addr, opts = {}) {
+  const rpcFn = opts.rpcFn ?? solanaRpc;
+  const fetcher = opts.fetcher ?? fetchProtocolArtifact;
+  const useCustomRpcFn = Boolean(opts.rpcFn);
+  const currentRpcUrl = getSolanaRpcUrl();
+  const allowHeliusGta =
+    opts.allowHeliusGta ??
+    (process.env.HELIUS_BACKFILL_ENABLED !== "false" &&
+      (useCustomRpcFn || heliusGtaUnsupportedRpc !== currentRpcUrl));
+
+  if (!state.lastSlots || typeof state.lastSlots !== "object") {
+    state.lastSlots = {};
+  }
+
+  const cursor = Object.hasOwn(state.cursors, addr) ? state.cursors[addr] : undefined;
+  const lastSlot = Object.hasOwn(state.lastSlots, addr) ? state.lastSlots[addr] : undefined;
+
+  let dirty = false;
+  let contiguousSucceededSig = null;
+  let contiguousSucceededSlot = undefined;
+  let hitTransientFailure = false;
+  let usedHeliusGta = false;
+
+  try {
+    // Use Helius ascending full-tx backfill on fresh syncs or once `lastSlots[addr]` is tracked.
+    // If an older persisted state has `cursor` without `lastSlot`, run one cursor catch-up pass
+    // via `getSignaturesForAddress` first to seed `lastSlots[addr]` without re-scanning from slot 0.
+    const canTryHeliusGta = allowHeliusGta && (lastSlot !== undefined || !cursor);
+
+    if (canTryHeliusGta) {
+      try {
+        const fullTxs = await fetchFullTransactionsViaHelius(addr, {
+          minSlot: lastSlot,
+          rpcFn,
+        });
+        usedHeliusGta = true;
+
+        for (const tx of fullTxs) {
+          if (shuttingDown) break;
+          const sig =
+            typeof tx?.transaction?.signatures?.[0] === "string"
+              ? tx.transaction.signatures[0]
+              : typeof tx?.signature === "string"
+                ? tx.signature
+                : null;
+          if (!sig) continue;
+          const slot = typeof tx?.slot === "number" ? tx.slot : undefined;
+
+          if (Object.hasOwn(state.seenTxs, sig)) {
+            if (!hitTransientFailure) {
+              contiguousSucceededSig = sig;
+              if (slot !== undefined) contiguousSucceededSlot = slot;
+            }
+            continue;
+          }
+
+          const result = await ingestRpcTransaction(state, tx, sig, fetcher);
+          if (result.dirty) dirty = true;
+          if (result.transientFailure) {
+            hitTransientFailure = true;
+          } else if (!hitTransientFailure) {
+            contiguousSucceededSig = sig;
+            if (slot !== undefined) contiguousSucceededSlot = slot;
+          }
+        }
+      } catch (err) {
+        if (!useCustomRpcFn && isUnsupportedRpcMethodError(err)) {
+          heliusGtaUnsupportedRpc = currentRpcUrl;
+        }
+        // Fall back cleanly to standard getSignaturesForAddress + getTransaction below.
+      }
+    }
+
+    if (!usedHeliusGta) {
+      const sigs = await fetchSignaturesBackToCursor(addr, cursor, rpcFn);
+      for (const info of [...sigs].reverse()) {
+        if (shuttingDown) break;
+        const slot = typeof info.slot === "number" ? info.slot : undefined;
+        if (info.err) {
+          if (!hitTransientFailure) {
+            contiguousSucceededSig = info.signature;
+            if (slot !== undefined) contiguousSucceededSlot = slot;
+          }
+          continue;
+        }
+        if (Object.hasOwn(state.seenTxs, info.signature)) {
+          if (!hitTransientFailure) {
+            contiguousSucceededSig = info.signature;
+            if (slot !== undefined) contiguousSucceededSlot = slot;
+          }
+          continue;
+        }
+        const tx = await rpcFn("getTransaction", [
+          info.signature,
+          { encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0 },
+        ]);
+        if (!tx) {
+          hitTransientFailure = true;
+          continue;
+        }
+        const txSlot = typeof tx.slot === "number" ? tx.slot : slot;
+        const result = await ingestRpcTransaction(state, tx, info.signature, fetcher);
+        if (result.dirty) dirty = true;
+        if (result.transientFailure) {
+          hitTransientFailure = true;
+        } else if (!hitTransientFailure) {
+          contiguousSucceededSig = info.signature;
+          if (txSlot !== undefined) contiguousSucceededSlot = txSlot;
+        }
+      }
+    }
+  } finally {
+    if (contiguousSucceededSig) {
+      state.cursors[addr] = contiguousSucceededSig;
+    }
+    if (contiguousSucceededSlot !== undefined) {
+      state.lastSlots[addr] = contiguousSucceededSlot;
+    }
+  }
+
+  return { dirty, mode: usedHeliusGta ? "helius_gta" : "standard_rpc" };
 }
 
 async function syncOnce(state) {
@@ -1036,67 +1310,11 @@ async function syncOnce(state) {
   try {
     for (const addr of WATCH_ADDRESSES) {
       if (shuttingDown) break;
-      let contiguousSucceededSig = null;
-      let hitTransientFailure = false;
       try {
-        const cursor = Object.hasOwn(state.cursors, addr) ? state.cursors[addr] : undefined;
-        const sigs = await fetchSignaturesBackToCursor(addr, cursor);
-        if (sigs.length === 0) continue;
-
-        for (const info of [...sigs].reverse()) {
-          if (shuttingDown) break;
-          if (info.err) {
-            if (!hitTransientFailure) contiguousSucceededSig = info.signature;
-            continue;
-          }
-          if (Object.hasOwn(state.seenTxs, info.signature)) {
-            if (!hitTransientFailure) contiguousSucceededSig = info.signature;
-            continue;
-          }
-          const tx = await solanaRpc("getTransaction", [
-            info.signature,
-            { encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0 },
-          ]);
-          if (!tx) {
-            hitTransientFailure = true;
-            continue;
-          }
-          if (tx?.meta?.err) {
-            state.seenTxs[info.signature] = Date.now();
-            if (!hitTransientFailure) contiguousSucceededSig = info.signature;
-            continue;
-          }
-          const signers = extractSignersFromRpcTx(tx);
-          const memos = extractMemosFromRpcTx(tx);
-          let txHadTransientFailure = false;
-          for (const m of memos) {
-            const res = await processProtocolMemo(
-              state,
-              m,
-              info.signature,
-              fetchProtocolArtifact,
-              { signers, deferRescore: true },
-            );
-            if (res?.transient) {
-              txHadTransientFailure = true;
-            }
-            if (res?.ok) {
-              dirty = true;
-            }
-          }
-          if (txHadTransientFailure) {
-            hitTransientFailure = true;
-          } else {
-            state.seenTxs[info.signature] = Date.now();
-            if (!hitTransientFailure) contiguousSucceededSig = info.signature;
-          }
-        }
+        const res = await syncAddress(state, addr);
+        if (res.dirty) dirty = true;
       } catch (err) {
-        console.warn(`[indexer] sync warning for ${addr}:`, err.message);
-      } finally {
-        if (contiguousSucceededSig) {
-          state.cursors[addr] = contiguousSucceededSig;
-        }
+        console.warn(`[indexer] sync warning for ${addr}:`, redactRpcError(err));
       }
     }
     if (dirty) {
@@ -1105,7 +1323,7 @@ async function syncOnce(state) {
     state.lastSyncAt = new Date().toISOString();
     await saveState(state);
   } catch (err) {
-    console.warn("[indexer] sync cycle error:", err.message);
+    console.warn("[indexer] sync cycle error:", redactRpcError(err));
   } finally {
     syncing = false;
   }
@@ -1166,7 +1384,7 @@ export function handleRequest(state, req, res) {
       {
         ok: true,
         service: "comment-protocol-community-indexer",
-        solanaRpc: SOLANA_RPC_URL,
+        solanaRpc: redactRpcUrl(getSolanaRpcUrl()),
         arweaveGateway: ARWEAVE_GATEWAY,
         watchAddresses: WATCH_ADDRESSES,
         committerAddresses: COMMITTER_ADDRESSES,
@@ -2003,8 +2221,45 @@ async function runSelfTest() {
     "Malformed Host header must not crash URL parsing",
   );
 
+  // 15. Verify RPC URL & error redaction on /health and /api/v1/stats
+  const prevRpc = process.env.SOLANA_RPC_URL;
+  try {
+    process.env.SOLANA_RPC_URL =
+      "https://user:pass@mainnet.helius-rpc.com/v1?api-key=secret-helius-token#frag";
+    assert(
+      redactRpcUrl(process.env.SOLANA_RPC_URL) === "https://mainnet.helius-rpc.com/v1",
+      "redactRpcUrl must strip credentials, query params, and hash",
+    );
+    assert(
+      redactRpcUrl("https://mainnet.helius-rpc.com/?api-key=secret") ===
+        "https://mainnet.helius-rpc.com",
+      "redactRpcUrl must strip root trailing slash and query params",
+    );
+    const healthRedacted = mockHttpCall("GET", "/health");
+    assert(
+      healthRedacted.statusCode === 200 &&
+        healthRedacted.json.solanaRpc === "https://mainnet.helius-rpc.com/v1" &&
+        !healthRedacted.body.includes("secret-helius-token") &&
+        !healthRedacted.body.includes("user:pass"),
+      `GET /health leaked RPC secrets: ${healthRedacted.body}`,
+    );
+    const statsRedacted = mockHttpCall("GET", "/api/v1/stats");
+    assert(
+      statsRedacted.statusCode === 200 &&
+        statsRedacted.json.solanaRpc === "https://mainnet.helius-rpc.com/v1" &&
+        !statsRedacted.body.includes("secret-helius-token"),
+      `GET /api/v1/stats leaked RPC secrets: ${statsRedacted.body}`,
+    );
+  } finally {
+    if (prevRpc === undefined) {
+      delete process.env.SOLANA_RPC_URL;
+    } else {
+      process.env.SOLANA_RPC_URL = prevRpc;
+    }
+  }
+
   console.log(
-    `[indexer self-test] PASS — verified base58 edge cases, batch + actions (vote/delete/mod) + fc + fv + tally + v0 ALT/CPI + spoofing/prototype/HTTP hardening, score=${thread[0].score}`,
+    `[indexer self-test] PASS — verified base58 edge cases, batch + actions (vote/delete/mod) + fc + fv + tally + v0 ALT/CPI + spoofing/prototype/HTTP/RPC-redaction hardening, score=${thread[0].score}`,
   );
 }
 
@@ -2041,14 +2296,20 @@ function registerShutdownHandlers(server, state) {
   process.on("SIGINT", () => shutdown("SIGINT"));
 }
 
-if (process.argv.includes("--self-test")) {
-  runSelfTest().catch((err) => {
-    console.error("[indexer self-test] FAIL:", err);
-    process.exit(1);
-  });
-} else {
-  const state = loadState();
-  const server = startServer(state);
-  registerShutdownHandlers(server, state);
-  void runSyncLoop(state);
+const isMainModule =
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isMainModule) {
+  if (process.argv.includes("--self-test")) {
+    runSelfTest().catch((err) => {
+      console.error("[indexer self-test] FAIL:", err);
+      process.exit(1);
+    });
+  } else {
+    const state = loadState();
+    const server = startServer(state);
+    registerShutdownHandlers(server, state);
+    void runSyncLoop(state);
+  }
 }
