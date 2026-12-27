@@ -1,7 +1,10 @@
 import crypto from "node:crypto";
 import { stableStringifyAppContext } from "@commentzrus/protocol-sdk";
 import { prisma } from "@/lib/prisma";
-import { verifyPrivyUserOwnsSolanaWallet } from "@/lib/privy";
+import {
+  fetchPrivyUserAccountsStrict,
+  verifyPrivyUserOwnsSolanaWallet,
+} from "@/lib/privy";
 import {
   computeAuthorBadgeSummariesBatch,
   type CommenterBadgeSummary,
@@ -240,6 +243,7 @@ type CommentRow = {
   protocolBatch?: { arweaveTxId: string | null } | null;
 
   user: {
+    privyDid?: string | null;
     humanityTier: number;
     protocolReputationScore: number;
     walletAddress?: string | null;
@@ -247,6 +251,89 @@ type CommentRow = {
   } | null;
 
 };
+
+const FORCE_INCLUDE_DID_PREFIX = "did:solana:force:";
+
+/**
+ * Ensures a Privy-authenticated user posting via an ephemeral delegated web/extension session key
+ * still has their canonical Solana / EVM owner wallet linked on `User` so `authorOwnerWallet` is
+ * never `null` on public feeds and L2 prize pools never drop delegated-session commenters.
+ */
+async function syncMissingUserWalletsFromPrivy(
+  userId: string,
+  privyDid: string | null | undefined,
+  existingSol?: string | null,
+  existingEth?: string | null,
+): Promise<{ walletAddress: string | null; ethWalletAddress: string | null }> {
+  let walletAddress = existingSol?.trim() || null;
+  let ethWalletAddress = existingEth?.trim() || null;
+  const cleanDid = (privyDid || "").trim();
+  if (
+    (walletAddress && ethWalletAddress) ||
+    !cleanDid ||
+    cleanDid.startsWith(FORCE_INCLUDE_DID_PREFIX)
+  ) {
+    return { walletAddress, ethWalletAddress };
+  }
+
+  try {
+    const res = await fetchPrivyUserAccountsStrict(cleanDid, false);
+    if (!res.ok) return { walletAddress, ethWalletAddress };
+    const sol = res.summary.solanaWallets[0]?.trim() || null;
+    const evm = res.summary.evmWallets[0]?.trim() || null;
+
+    if (!walletAddress && sol) {
+      await linkWalletToUser(userId, sol).catch(() => false);
+      walletAddress = sol;
+    }
+    if (!ethWalletAddress && evm) {
+      await prisma.user
+        .updateMany({
+          where: { id: userId, ethWalletAddress: null },
+          data: { ethWalletAddress: evm },
+        })
+        .catch(() => undefined);
+      ethWalletAddress = evm;
+    }
+  } catch {
+    /* non-blocking fallback */
+  }
+  return { walletAddress, ethWalletAddress };
+}
+
+async function resolveMissingOwnerWalletsBatch(
+  rows: ReadonlyArray<{
+    userId?: string | null;
+    user?: {
+      privyDid?: string | null;
+      walletAddress?: string | null;
+      ethWalletAddress?: string | null;
+    } | null;
+  }>,
+): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  const toResolve = new Map<string, string>();
+  for (const r of rows) {
+    if (!r.userId || !r.user) continue;
+    if (r.user.walletAddress || r.user.ethWalletAddress) continue;
+    const did = (r.user.privyDid || "").trim();
+    if (!did || did.startsWith(FORCE_INCLUDE_DID_PREFIX)) continue;
+    if (!toResolve.has(r.userId)) {
+      toResolve.set(r.userId, did);
+    }
+  }
+  if (toResolve.size === 0) return out;
+
+  const entries = Array.from(toResolve.entries()).slice(0, 15);
+  await Promise.allSettled(
+    entries.map(async ([uid, did]) => {
+      const synced = await syncMissingUserWalletsFromPrivy(uid, did, null, null);
+      const owner = synced.walletAddress ?? synced.ethWalletAddress;
+      if (owner) out.set(uid, owner);
+    }),
+  );
+  return out;
+}
 
 
 
@@ -271,6 +358,7 @@ function rowToNodeSync(
   stakedIds?: Set<string>,
   signedCreatedAtByCid?: Map<string, string>,
   badgeMap?: Map<string, CommenterBadgeSummary>,
+  ownerWalletMap?: Map<string, string>,
 ): ProtocolCommentTreeNode {
   const authorUsername =
     authorMap.get(authorDisplayKey(row.authorWallet, row.userId)) ??
@@ -289,6 +377,10 @@ function rowToNodeSync(
   const merkleProof = Array.isArray(row.merkleProof)
     ? (row.merkleProof.filter((x): x is string => typeof x === "string"))
     : null;
+  const authorOwnerWallet =
+    row.user?.walletAddress ??
+    row.user?.ethWalletAddress ??
+    (row.userId ? ownerWalletMap?.get(row.userId) ?? null : null);
   return {
     id: row.id,
     appId: row.appId,
@@ -296,7 +388,7 @@ function rowToNodeSync(
     targetType: row.targetType,
     targetId: row.targetId,
     authorWallet: row.authorWallet,
-    authorOwnerWallet: row.user?.walletAddress ?? row.user?.ethWalletAddress ?? null,
+    authorOwnerWallet,
     authorUsername,
     parentId: row.parentId,
     body: row.body,
@@ -364,17 +456,21 @@ async function resolveSignedCreatedAtByCid(rows: CommentRow[]): Promise<Map<stri
 }
 
 async function buildTree(rows: CommentRow[], stakedIds?: Set<string>): Promise<ProtocolCommentTreeNode[]> {
-  const [authorMap, signedCreatedAtByCid, badgeMap] = await Promise.all([
+  const [authorMap, signedCreatedAtByCid, badgeMap, ownerWalletMap] = await Promise.all([
     resolveAuthorDisplaysBatch(rows),
     resolveSignedCreatedAtByCid(rows),
     computeAuthorBadgeSummariesBatch(
       rows.map((r) => ({ userId: r.userId, walletAddress: r.authorWallet })),
     ),
+    resolveMissingOwnerWalletsBatch(rows),
   ]);
   const map = new Map<string, ProtocolCommentTreeNode>();
 
   for (const row of rows) {
-    map.set(row.id, rowToNodeSync(row, authorMap, stakedIds, signedCreatedAtByCid, badgeMap));
+    map.set(
+      row.id,
+      rowToNodeSync(row, authorMap, stakedIds, signedCreatedAtByCid, badgeMap, ownerWalletMap),
+    );
   }
 
   const roots: ProtocolCommentTreeNode[] = [];
@@ -613,6 +709,10 @@ export async function ingestSignedComment(
   let humanityTier = 0;
   let reputation = 0;
   let shouldLinkWallet = false;
+  let shouldSyncPrivyOwnerWallets = false;
+  let authedUserPrivyDid: string | null = null;
+  let authedUserSolWallet: string | null = null;
+  let authedUserEthWallet: string | null = null;
   if (opts.userId) {
     const u = await prisma.user.findUnique({
       where: { id: opts.userId },
@@ -620,6 +720,7 @@ export async function ingestSignedComment(
         humanityTier: true,
         protocolReputationScore: true,
         walletAddress: true,
+        ethWalletAddress: true,
         privyDid: true,
       },
     });
@@ -636,6 +737,10 @@ export async function ingestSignedComment(
       throw new WalletOwnershipError("Authenticated user does not own author wallet");
     }
     shouldLinkWallet = !u.walletAddress && !isVerifiedExtKey;
+    shouldSyncPrivyOwnerWallets = isVerifiedExtKey && (!u.walletAddress || !u.ethWalletAddress);
+    authedUserPrivyDid = u.privyDid;
+    authedUserSolWallet = u.walletAddress;
+    authedUserEthWallet = u.ethWalletAddress;
     humanityTier = u.humanityTier ?? 0;
     reputation = u.protocolReputationScore ?? 0;
   }
@@ -665,6 +770,13 @@ export async function ingestSignedComment(
 
     await linkWalletToUser(opts.userId, signed.author);
 
+  } else if (opts.userId && shouldSyncPrivyOwnerWallets) {
+    await syncMissingUserWalletsFromPrivy(
+      opts.userId,
+      authedUserPrivyDid,
+      authedUserSolWallet,
+      authedUserEthWallet,
+    );
   }
 
   if (opts.parentProtocolId) {
@@ -824,7 +936,7 @@ export async function getThreadByTargetHash(
 
     include: {
 
-      user: { select: { humanityTier: true, protocolReputationScore: true, walletAddress: true, ethWalletAddress: true } },
+      user: { select: { privyDid: true, humanityTier: true, protocolReputationScore: true, walletAddress: true, ethWalletAddress: true } },
 
       protocolBatch: { select: { arweaveTxId: true } },
 
@@ -877,7 +989,7 @@ export async function getCommentById(commentId: string): Promise<ProtocolComment
   const row = await prisma.protocolComment.findUnique({
     where: { id: commentId },
     include: {
-      user: { select: { humanityTier: true, protocolReputationScore: true, walletAddress: true, ethWalletAddress: true } },
+      user: { select: { privyDid: true, humanityTier: true, protocolReputationScore: true, walletAddress: true, ethWalletAddress: true } },
       protocolBatch: { select: { arweaveTxId: true } },
     },
   });
@@ -888,22 +1000,30 @@ export async function getCommentById(commentId: string): Promise<ProtocolComment
     where: { parentId: commentId, hidden: false, authorDeletedAt: null },
     orderBy: { createdAt: "asc" },
     include: {
-      user: { select: { humanityTier: true, protocolReputationScore: true, walletAddress: true, ethWalletAddress: true } },
+      user: { select: { privyDid: true, humanityTier: true, protocolReputationScore: true, walletAddress: true, ethWalletAddress: true } },
       protocolBatch: { select: { arweaveTxId: true } },
     },
   });
 
   const allRows = [row as CommentRow, ...(children as CommentRow[])];
-  const [authorMap, signedCreatedAtByCid, badgeMap] = await Promise.all([
+  const [authorMap, signedCreatedAtByCid, badgeMap, ownerWalletMap] = await Promise.all([
     resolveAuthorDisplaysBatch(allRows),
     resolveSignedCreatedAtByCid(allRows),
     computeAuthorBadgeSummariesBatch(
       allRows.map((r) => ({ userId: r.userId, walletAddress: r.authorWallet })),
     ),
+    resolveMissingOwnerWalletsBatch(allRows),
   ]);
-  const node = rowToNodeSync(row as CommentRow, authorMap, undefined, signedCreatedAtByCid, badgeMap);
+  const node = rowToNodeSync(
+    row as CommentRow,
+    authorMap,
+    undefined,
+    signedCreatedAtByCid,
+    badgeMap,
+    ownerWalletMap,
+  );
   node.replies = (children as CommentRow[]).map((c) =>
-    rowToNodeSync(c, authorMap, undefined, signedCreatedAtByCid, badgeMap),
+    rowToNodeSync(c, authorMap, undefined, signedCreatedAtByCid, badgeMap, ownerWalletMap),
   );
 
   return node;
@@ -1359,12 +1479,12 @@ export async function getRecentComments(input: {
     skip: sort === "newest" ? offset : 0,
     take: sort === "newest" ? limit : fetchLimit,
     include: {
-      user: { select: { humanityTier: true, protocolReputationScore: true, walletAddress: true, ethWalletAddress: true } },
+      user: { select: { privyDid: true, humanityTier: true, protocolReputationScore: true, walletAddress: true, ethWalletAddress: true } },
     },
   });
 
   const rowIds = rows.map((r) => r.id);
-  const [authorMap, replyRows, badgeMap] = await Promise.all([
+  const [authorMap, replyRows, badgeMap, ownerWalletMap] = await Promise.all([
     resolveAuthorDisplaysBatch(rows),
     rowIds.length > 0
       ? prisma.protocolComment.findMany({
@@ -1375,6 +1495,7 @@ export async function getRecentComments(input: {
     computeAuthorBadgeSummariesBatch(
       rows.map((r) => ({ userId: r.userId, walletAddress: r.authorWallet })),
     ),
+    resolveMissingOwnerWalletsBatch(rows),
   ]);
 
   const repliesByParent = new Map<string, string[]>();
@@ -1400,11 +1521,15 @@ export async function getRecentComments(input: {
       badgeSummary?.humanityVerified || badgeSummary?.gitcoinVerified
         ? Math.max(baseTier, HUMANITY_TIER_VERIFIED_HUMAN)
         : baseTier;
+    const authorOwnerWallet =
+      row.user?.walletAddress ??
+      row.user?.ethWalletAddress ??
+      (row.userId ? ownerWalletMap.get(row.userId) ?? null : null);
     return {
       _id: row.id,
       author,
       authorWallet: row.authorWallet,
-      authorOwnerWallet: row.user?.walletAddress ?? row.user?.ethWalletAddress ?? null,
+      authorOwnerWallet,
       parentId: row.parentId,
       comment: row.body,
       createdAt: row.createdAt.toISOString(),

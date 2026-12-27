@@ -44,6 +44,49 @@ export async function GET(req: Request) {
     BigInt(0)
   );
 
+  // Redundant 08:00 UTC (3:00 AM EST) trigger for TopNews-API legacy Solana prize pools so
+  // daily distributions never rely solely on Railway's in-process setInterval timer.
+  let topNewsCron: {
+    triggered: boolean;
+    ok: boolean;
+    status?: number;
+    error?: string;
+  } = { triggered: false, ok: false };
+  const topNewsCronSecret = (process.env.TOPNEWS_CRON_SECRET || "").trim();
+  if (topNewsCronSecret.length >= 24) {
+    const topNewsBase = (
+      process.env.TOPNEWS_API_URL || "https://topnews-api-production.up.railway.app"
+    )
+      .trim()
+      .replace(/\/+$/, "");
+    try {
+      const res = await fetch(`${topNewsBase}/pools/cron/distribute`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${topNewsCronSecret}`,
+          "Content-Type": "application/json",
+        },
+        signal: AbortSignal.timeout(25_000),
+      });
+      topNewsCron = { triggered: true, ok: res.ok, status: res.status };
+      if (!res.ok) {
+        console.warn(
+          `[cron/distribute-pools] TopNews-API cron trigger returned HTTP ${res.status}`,
+        );
+      }
+    } catch (err) {
+      topNewsCron = {
+        triggered: true,
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+      console.warn(
+        "[cron/distribute-pools] TopNews-API cron trigger failed (fail-open):",
+        topNewsCron.error,
+      );
+    }
+  }
+
   return NextResponse.json({
     ok: true,
     epochDate,
@@ -52,6 +95,7 @@ export async function GET(req: Request) {
     poolsDistributed: distributed.length,
     totalDistributedMicroUsdc: totalMicroUsdc.toString(),
     results,
+    topNewsCron,
   });
 }
 
