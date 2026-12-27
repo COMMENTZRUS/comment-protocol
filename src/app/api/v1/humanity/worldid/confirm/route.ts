@@ -1,6 +1,7 @@
 import { Prisma } from "@prisma/client";
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthedDbUser } from "@/lib/auth-user";
+import { invalidateUserBadgeCache } from "@/lib/badges";
 import { verifyPrivyUserOwnsSolanaWallet } from "@/lib/privy";
 import { v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
 import { isValidSolanaPubkey } from "@/lib/protocol/signature";
@@ -140,6 +141,7 @@ export async function POST(req: NextRequest) {
         humanityTier: Math.max(user.humanityTier, HUMANITY_TIER_WORLD_ID),
       },
     });
+    invalidateUserBadgeCache(user.id);
   } catch (err) {
     if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
       return withV1Cors(

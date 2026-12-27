@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthedDbUser } from "@/lib/auth-user";
+import { invalidateUserBadgeCache } from "@/lib/badges";
 import { getHumanVerificationStatus } from "@/lib/poh/human-verification";
 import {
   completeHumanityVerification,
@@ -51,6 +52,7 @@ export async function POST(req: NextRequest) {
 
   try {
     const result = await completeHumanityVerification(user.id, { code, state });
+    invalidateUserBadgeCache(user.id);
     const humanVerification = await getHumanVerificationStatus(user.id);
     return withV1Cors(
       NextResponse.json({

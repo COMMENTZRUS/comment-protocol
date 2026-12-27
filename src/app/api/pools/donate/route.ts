@@ -25,12 +25,15 @@ import {
 } from "@/lib/prize-pools/verify-usdc";
 import {
   DuplicateDepositTxError,
-  ensurePrizePool,
   forwardSolanaPoolContributionToVault,
   isDepositTxAlreadyUsed,
   recordVerifiedDonation,
   verifyUserOwnsDepositWallet,
 } from "@/lib/prize-pools/service";
+import {
+  PRIVATE_TOPNEWS_BOARDS,
+  resolveTopNewsBoardInfo,
+} from "@/lib/protocol/category";
 
 export const dynamic = "force-dynamic";
 
@@ -89,23 +92,47 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const topicKey = normalizeTopicKey(rawType, rawKey);
-  const pool = await ensurePrizePool(rawType, topicKey, body.label);
+  let topicKey = normalizeTopicKey(rawType, rawKey);
+  const isBoardPool = rawType === "board";
+
+  // C-9: Strictly allowlist canonical public board topicKeys so attackers cannot mint
+  // arbitrary board pools (`topnews:attacker-board`) or target private boards.
+  if (isBoardPool) {
+    if (!topicKey.startsWith("topnews:")) {
+      return withV1Cors(
+        NextResponse.json({ error: "Invalid board topicKey." }, { status: 400 }),
+        origin
+      );
+    }
+    const boardInfo = resolveTopNewsBoardInfo(topicKey.slice("topnews:".length));
+    if (!boardInfo || PRIVATE_TOPNEWS_BOARDS.has(boardInfo.slug)) {
+      return withV1Cors(
+        NextResponse.json({ error: "Unsupported or private board topicKey." }, { status: 400 }),
+        origin
+      );
+    }
+    topicKey = `topnews:${boardInfo.slug}`;
+  }
+
+  // Read existing pool config without writing a DB row before auth & tx verification succeed.
+  const existingPool = await prisma.prizePool.findUnique({
+    where: { topicType_topicKey: { topicType: rawType, topicKey } },
+  });
 
   // Board pools use the 96.5% pool / 3.5% protocol revenue split (supporting atomic 2-leg Solana transfers
   // to Privy Reserve + Privy Revenue wallets, or single-leg manual transfer to Privy Reserve / PDA).
-  const isBoardPool = rawType === "board";
-
   let donorAddress = "";
   let poolMicroUsdc = BigInt(0);
   let protocolFeeMicroUsdc = BigInt(0);
   let feeSettledOnChain = false;
   let needsVaultForward = false;
+  let verifiedAgainstSharedTreasury = false;
 
   if (rawChain === "solana") {
     const derivedSol = deriveSolanaPoolAddresses(rawType, topicKey);
     const treasuryReserve = getSolanaPrizeTreasuryAddress();
     const solRevenue = getSolanaFeeAddress();
+    const effectiveSplitterPda = existingPool?.solanaSplitterPda || derivedSol.splitterPda;
 
     if (isBoardPool) {
       // Check Privy Reserve (standard TopNews board flow) first, and fallback to PDA vault if sent directly.
@@ -127,6 +154,7 @@ export async function POST(req: NextRequest) {
       if (reserveRes.ok) {
         donorAddress = reserveRes.donorAddress;
         needsVaultForward = true;
+        verifiedAgainstSharedTreasury = true;
         if (feeRes.ok && feeRes.amountMicroUsdc > BigInt(0)) {
           const total = reserveRes.amountMicroUsdc + feeRes.amountMicroUsdc;
           const expected = splitPrizePoolContribution(total);
@@ -148,10 +176,11 @@ export async function POST(req: NextRequest) {
           protocolFeeMicroUsdc = split.protocolFeeMicroUsdc;
           feeSettledOnChain = false;
         }
-      } else if (pool.solanaSplitterPda && derivedSol.reserveAuthorityPda) {
+      } else if (effectiveSplitterPda && derivedSol.reserveAuthorityPda) {
+        const pdaOwner = existingPool?.solanaReserveAddress || derivedSol.reserveAuthorityPda;
         const pdaRes = await verifySolanaUsdcDeposit({
           txSignature: txHash,
-          expectedRecipientOwner: pool.solanaReserveAddress || derivedSol.reserveAuthorityPda,
+          expectedRecipientOwner: pdaOwner,
           expectedRecipientAta: derivedSol.reserveUsdcAta,
           usdcMint: SOLANA_USDC_MINT,
         });
@@ -162,17 +191,20 @@ export async function POST(req: NextRequest) {
         poolMicroUsdc = pdaRes.amountMicroUsdc;
         protocolFeeMicroUsdc = feeRes.ok ? feeRes.amountMicroUsdc : BigInt(0);
         feeSettledOnChain = feeRes.ok && feeRes.amountMicroUsdc > BigInt(0);
+        verifiedAgainstSharedTreasury = pdaOwner === treasuryReserve;
       } else {
         return withV1Cors(NextResponse.json({ error: reserveRes.error }, { status: 400 }), origin);
       }
     } else {
-      const expectedOwner = pool.solanaSplitterPda
-        ? pool.solanaReserveAddress || derivedSol.reserveAuthorityPda || treasuryReserve
+      const expectedOwner = effectiveSplitterPda
+        ? existingPool?.solanaReserveAddress || derivedSol.reserveAuthorityPda || treasuryReserve
         : treasuryReserve;
+      verifiedAgainstSharedTreasury =
+        !effectiveSplitterPda || expectedOwner === treasuryReserve;
       const verified = await verifySolanaUsdcDeposit({
         txSignature: txHash,
         expectedRecipientOwner: expectedOwner,
-        expectedRecipientAta: pool.solanaSplitterPda ? derivedSol.reserveUsdcAta : null,
+        expectedRecipientAta: effectiveSplitterPda ? derivedSol.reserveUsdcAta : null,
         usdcMint: SOLANA_USDC_MINT,
       });
       if (!verified.ok) {
@@ -182,10 +214,11 @@ export async function POST(req: NextRequest) {
       poolMicroUsdc = verified.amountMicroUsdc;
     }
   } else {
+    const ethTreasury = getEthPrizeTreasuryAddress();
     const expectedEthRecipient =
-      !isBoardPool && pool.ethSplitterAddress
-        ? pool.ethVaultAddress || getEthPrizeTreasuryAddress()
-        : getEthPrizeTreasuryAddress();
+      !isBoardPool && existingPool?.ethSplitterAddress
+        ? existingPool.ethVaultAddress || ethTreasury
+        : ethTreasury;
     if (!expectedEthRecipient) {
       return withV1Cors(
         NextResponse.json(
@@ -198,6 +231,8 @@ export async function POST(req: NextRequest) {
         origin
       );
     }
+    verifiedAgainstSharedTreasury =
+      !ethTreasury || expectedEthRecipient.toLowerCase() === ethTreasury.toLowerCase();
     const verified = await verifyEthUsdcDeposit({
       txHash,
       expectedRecipientAddress: expectedEthRecipient,
@@ -217,7 +252,18 @@ export async function POST(req: NextRequest) {
     }
   }
 
+  // C-9: Shared-treasury deposits MUST be authenticated and proven to originate from a wallet
+  // owned by the caller so unauthenticated attackers cannot front-run/hijack another user's deposit.
   const user = await getAuthedDbUser(req.headers.get("authorization")).catch(() => null);
+  if (verifiedAgainstSharedTreasury && !user) {
+    return withV1Cors(
+      NextResponse.json(
+        { error: "Authentication is required to verify a shared-treasury prize pool donation." },
+        { status: 401 }
+      ),
+      origin
+    );
+  }
   if (user) {
     const ownsDonorWallet = await verifyUserOwnsDepositWallet(user, rawChain, donorAddress);
     if (!ownsDonorWallet) {

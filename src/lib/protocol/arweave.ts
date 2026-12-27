@@ -222,6 +222,91 @@ export async function uploadJsonToArweave(
   };
 }
 
+export type ArweaveFetchResult<T = unknown> =
+  | { status: "ok"; data: T }
+  | { status: "not_found" }
+  | { status: "transient_error" };
+
+/**
+ * Fetches a JSON artifact from the Arweave gateway while distinguishing permanent
+ * 400/404/410 / malformed responses (`not_found`) from retryable 429/5xx/network
+ * failures (`transient_error`) so force-include scans never stall on bogus IDs (H-12).
+ */
+export async function fetchJsonFromArweaveDetailed<T = unknown>(
+  txId: string,
+  maxBytes = MAX_ARWEAVE_FETCH_BYTES,
+): Promise<ArweaveFetchResult<T>> {
+  const cleanId = txId.trim();
+  if (!isValidArweaveTxId(cleanId)) {
+    return { status: "not_found" };
+  }
+  const url = `${getArweaveGatewayUrl()}/${cleanId}`;
+  try {
+    const res = await fetch(url, {
+      headers: { Accept: "application/json" },
+      redirect: "follow",
+      signal: AbortSignal.timeout(12_000),
+    });
+    if (res.status === 400 || res.status === 404 || res.status === 410) {
+      await res.body?.cancel().catch(() => {});
+      return { status: "not_found" };
+    }
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      return { status: "transient_error" };
+    }
+
+    const declared = Number(res.headers.get("content-length"));
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      await res.body?.cancel().catch(() => {});
+      return { status: "not_found" };
+    }
+
+    let text: string;
+    if (!res.body) {
+      text = await res.text();
+      if (Buffer.byteLength(text, "utf8") > maxBytes) {
+        return { status: "not_found" };
+      }
+    } else {
+      const reader = res.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            total += value.byteLength;
+            if (total > maxBytes) {
+              await reader.cancel().catch(() => {});
+              return { status: "not_found" };
+            }
+            chunks.push(value);
+          }
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      const combined = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of chunks) {
+        combined.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      text = new TextDecoder("utf-8").decode(combined);
+    }
+
+    try {
+      return { status: "ok", data: JSON.parse(text) as T };
+    } catch {
+      return { status: "not_found" };
+    }
+  } catch {
+    return { status: "transient_error" };
+  }
+}
+
 /**
  * Fetches a JSON artifact directly from Arweave gateway via `@ftdp/da-anchor`
  * with strict ID, redirect, and streaming size bounds.

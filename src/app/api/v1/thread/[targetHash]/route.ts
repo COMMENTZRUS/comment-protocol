@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { getAuthedDbUser } from "@/lib/auth-user";
-import { v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
+import { v1CorsHeaders, v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
 import { getThreadByTargetHash, type ProtocolCommentTreeNode } from "@/lib/protocol/service";
+import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 
 function collectCommentIds(nodes: ProtocolCommentTreeNode[], out: string[] = []): string[] {
   for (const n of nodes) {
@@ -26,6 +27,11 @@ export async function GET(
   context: { params: Promise<{ targetHash: string }> },
 ) {
   const origin = req.headers.get("origin");
+  // H-11: Rate-limit public thread reads so unauthenticated traffic cannot amplify DB/Privy load.
+  const rl = await checkRateLimit(`protocol-thread:${getClientIp(req)}`, 120, 60);
+  if (!rl.allowed) {
+    return rateLimitResponse(rl.retryAfterSeconds, v1CorsHeaders(origin));
+  }
   const { targetHash } = await context.params;
   const appId = req.nextUrl.searchParams.get("appId")?.trim() ?? "topnews";
   const sort = req.nextUrl.searchParams.get("sort")?.trim() ?? "reputation";

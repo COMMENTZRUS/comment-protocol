@@ -159,6 +159,81 @@ async function pinJsonString(
   return { cid, cidHash, uri: `ipfs://${cid}` };
 }
 
+export type IpfsCommentFetchResult =
+  | { status: "ok"; data: CanonicalCommentV1 }
+  | { status: "not_found" }
+  | { status: "transient_error" };
+
+/**
+ * Fetches a signed comment JSON by CID, distinguishing permanent 400/404/410 or
+ * malformed/invalid-signature payloads (`not_found`) from retryable gateway errors
+ * (`transient_error`) so force-include scans never stall on bogus CIDs (H-12).
+ */
+export async function fetchCommentObjectByCidDetailed(
+  cid: string,
+): Promise<IpfsCommentFetchResult> {
+  const row = await prisma.protocolIpfsBlob.findUnique({ where: { cid } });
+  if (row) {
+    try {
+      return { status: "ok", data: JSON.parse(row.json) as CanonicalCommentV1 };
+    } catch {
+      return { status: "not_found" };
+    }
+  }
+
+  if (isSyntheticCid(cid) || !VALID_GATEWAY_CID_RE.test(cid)) {
+    return { status: "not_found" };
+  }
+
+  let sawTransient = false;
+  for (const urlFor of IPFS_GATEWAYS) {
+    try {
+      const res = await fetch(urlFor(cid), {
+        headers: { Accept: "application/json" },
+        signal: AbortSignal.timeout(12_000),
+      });
+      if (res.status === 400 || res.status === 404 || res.status === 410) {
+        await res.body?.cancel().catch(() => {});
+        continue;
+      }
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
+        sawTransient = true;
+        continue;
+      }
+      const text = await readResponseTextWithLimit(res, MAX_COMMENT_JSON_BYTES);
+      if (!text || !text.trim()) {
+        return { status: "not_found" };
+      }
+      let parsed: CanonicalCommentV1;
+      try {
+        parsed = JSON.parse(text) as CanonicalCommentV1;
+      } catch {
+        return { status: "not_found" };
+      }
+      if (
+        !parsed ||
+        typeof parsed !== "object" ||
+        typeof parsed.author !== "string" ||
+        typeof parsed.signature !== "string" ||
+        !verifyCommentSignature(parsed)
+      ) {
+        return { status: "not_found" };
+      }
+      await prisma.protocolIpfsBlob.upsert({
+        where: { cid },
+        create: { cid, cidHash: cidHashFromCid(cid), json: text },
+        update: { cidHash: cidHashFromCid(cid), json: text },
+      });
+      return { status: "ok", data: parsed };
+    } catch {
+      sawTransient = true;
+    }
+  }
+
+  return sawTransient ? { status: "transient_error" } : { status: "not_found" };
+}
+
 export async function fetchCommentObjectByCid(cid: string): Promise<CanonicalCommentV1 | null> {
   const row = await prisma.protocolIpfsBlob.findUnique({ where: { cid } });
   if (row) {

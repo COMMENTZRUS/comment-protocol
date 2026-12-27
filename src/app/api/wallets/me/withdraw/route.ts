@@ -140,7 +140,7 @@ export async function POST(req: NextRequest) {
           amountMicroUsdc: amountMicro,
           chain,
           destinationAddress,
-          status: "pending",
+          status: "processing",
         },
       });
 
@@ -226,16 +226,22 @@ export async function POST(req: NextRequest) {
     // Only refund if the on-chain payout itself never produced a txHash (prevents double payout!)
     if (!txHash) {
       try {
-        await prisma.$transaction([
-          prisma.user.update({
+        await prisma.$transaction(async (tx) => {
+          const updated = await tx.userWithdrawalRequest.updateMany({
+            where: {
+              id: created.withdrawalId,
+              status: "processing",
+              payoutTxHash: null,
+            },
+            data: { status: "rejected" },
+          });
+          if (updated.count !== 1) return;
+
+          await tx.user.update({
             where: { id: user.id },
             data: { commentEarningsMicroUsdc: { increment: amountMicro } },
-          }),
-          prisma.userWithdrawalRequest.update({
-            where: { id: created.withdrawalId },
-            data: { status: "rejected" },
-          }),
-          prisma.userWalletLedger.create({
+          });
+          await tx.userWalletLedger.create({
             data: {
               userId: user.id,
               wallet: "comment_earnings",
@@ -244,8 +250,8 @@ export async function POST(req: NextRequest) {
               chain,
               note: "Withdrawal refunded after payout error",
             },
-          }),
-        ]);
+          });
+        });
       } catch (refundErr) {
         console.error("[api/wallets/me/withdraw] refund error:", refundErr);
       }

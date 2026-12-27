@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { Prisma } from "@prisma/client";
 import { Connection } from "@solana/web3.js";
@@ -10,14 +11,55 @@ import { isValidSolanaSignature } from "@/lib/protocol/tips";
 import {
   getSolanaSplitterProgramId,
   isValidSolanaAddress,
+  SOLANA_USDC_MINT,
 } from "@/lib/prize-pools/config";
 import { buildSolanaSplitterWithdrawTx } from "@/lib/prize-pools/multisplitter-sync";
-import { DuplicateDepositTxError, lockDepositTxHash } from "@/lib/prize-pools/service";
+import {
+  DuplicateDepositTxError,
+  lockDepositTxHash,
+  SPLITTER_SETTLED_EARNING_WHERE,
+} from "@/lib/prize-pools/service";
 import { v1CorsHeaders, v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
 
 export const dynamic = "force-dynamic";
 
 const MAX_SPLITTER_PDAS = 25;
+const MAX_CLAIM_AGE_SECONDS = 24 * 60 * 60;
+const MAX_FUTURE_SKEW_SECONDS = 300;
+const WITHDRAW_USDC_DISCRIMINATOR = crypto
+  .createHash("sha256")
+  .update("global:withdraw_usdc")
+  .digest()
+  .subarray(0, 8);
+
+type TokenBalanceLike = {
+  mint?: string;
+  owner?: string;
+  uiTokenAmount?: { amount?: string };
+};
+
+function solanaUsdcNetDeltaForOwner(
+  meta: {
+    preTokenBalances?: TokenBalanceLike[] | null;
+    postTokenBalances?: TokenBalanceLike[] | null;
+  } | null | undefined,
+  owner: string,
+  usdcMint = SOLANA_USDC_MINT
+): bigint {
+  let pre = BigInt(0);
+  let post = BigInt(0);
+  for (const b of meta?.preTokenBalances ?? []) {
+    if (b.mint === usdcMint && b.owner === owner && b.uiTokenAmount?.amount) {
+      pre += BigInt(b.uiTokenAmount.amount);
+    }
+  }
+  for (const b of meta?.postTokenBalances ?? []) {
+    if (b.mint === usdcMint && b.owner === owner && b.uiTokenAmount?.amount) {
+      post += BigInt(b.uiTokenAmount.amount);
+    }
+  }
+  return post - pre;
+}
 
 export async function OPTIONS(req: NextRequest) {
   return v1CorsPreflight(req);
@@ -66,8 +108,7 @@ export async function GET(req: NextRequest) {
     where: {
       userId: user.id,
       status: "accrued",
-      pool: { solanaSplitterPda: { not: null } },
-      distribution: { solanaTxSig: { not: null } },
+      ...SPLITTER_SETTLED_EARNING_WHERE,
     },
     include: {
       pool: { select: { topicType: true, topicKey: true, solanaSplitterPda: true } },
@@ -199,20 +240,33 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const conn = new Connection(getSolanaRpcUrl(), "confirmed");
+  const conn = new Connection(getSolanaRpcUrl(), "finalized");
   const tx = await conn.getTransaction(txSig, {
-    commitment: "confirmed",
+    commitment: "finalized",
     maxSupportedTransactionVersion: 0,
   });
   if (!tx || tx.meta?.err != null) {
     return respond(
-      { error: "Solana withdraw transaction not confirmed or failed on-chain." },
+      { error: "Solana withdraw transaction is not finalized or failed on-chain." },
+      400
+    );
+  }
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (
+    typeof tx.blockTime !== "number" ||
+    !Number.isFinite(tx.blockTime) ||
+    nowSec - tx.blockTime > MAX_CLAIM_AGE_SECONDS ||
+    tx.blockTime > nowSec + MAX_FUTURE_SKEW_SECONDS
+  ) {
+    return respond(
+      { error: "Solana withdraw transaction must be finalized within the last 24 hours." },
       400
     );
   }
 
-  // Strictly verify the transaction was signed by `wallet`, invoked the configured
-  // Multi-Splitter program, and passed `wallet` + at least one of the requested PDAs.
+  // M-15: Strictly verify the transaction was signed by `wallet`, invoked `withdraw_usdc`
+  // (exact 8-byte Anchor discriminator) with positional accounts `[0]=wallet, [1]=poolPda`,
+  // and produced positive USDC outflow from each touched PDA's `splitterVault` matching wallet inflow.
   const accountKeys = tx.transaction.message.getAccountKeys({
     accountKeysFromLookups: tx.meta?.loadedAddresses,
   });
@@ -229,35 +283,73 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const invokedPdas = new Set<string>();
-  let invokedSplitterProgram = false;
+  const touchedPdas = new Set<string>();
+  let invokedWithdrawUsdc = false;
   for (const ix of tx.transaction.message.compiledInstructions) {
     const ixProgram = accountKeys.get(ix.programIdIndex)?.toBase58();
     if (ixProgram !== programId) continue;
-    invokedSplitterProgram = true;
-    const ixAccounts = new Set<string>();
-    for (const keyIdx of ix.accountKeyIndexes) {
-      const pk = accountKeys.get(keyIdx)?.toBase58();
-      if (pk) ixAccounts.add(pk);
+    const rawData = Buffer.from(ix.data);
+    if (
+      rawData.length < 8 ||
+      !rawData.subarray(0, 8).equals(WITHDRAW_USDC_DISCRIMINATOR)
+    ) {
+      continue;
     }
-    if (!ixAccounts.has(wallet)) continue;
-    for (const pda of uniquePdas) {
-      if (ixAccounts.has(pda)) {
-        invokedPdas.add(pda);
-      }
+    // WithdrawUsdc account order: [0]=user, [1]=pool, [2]=user_share, [3]=splitter_vault, [4]=user_usdc_ata, [5]=token_program
+    if (ix.accountKeyIndexes.length < 6) continue;
+    const userAcct = accountKeys.get(ix.accountKeyIndexes[0])?.toBase58();
+    if (userAcct !== wallet) continue;
+    invokedWithdrawUsdc = true;
+    const poolPda = accountKeys.get(ix.accountKeyIndexes[1])?.toBase58();
+    if (poolPda && seenPdas.has(poolPda)) {
+      touchedPdas.add(poolPda);
     }
   }
 
-  const verifiedPdas = uniquePdas.filter((p) => invokedPdas.has(p));
-  if (!invokedSplitterProgram || verifiedPdas.length === 0) {
+  if (!invokedWithdrawUsdc || touchedPdas.size === 0) {
     return respond(
       {
         error:
-          "Solana transaction did not invoke the Multi-Splitter program for your wallet and requested vault(s).",
+          "Solana transaction did not invoke withdraw_usdc on the Multi-Splitter program for your wallet and requested vault(s).",
       },
       400
     );
   }
+
+  const netWalletDelta = solanaUsdcNetDeltaForOwner(tx.meta, wallet);
+  if (netWalletDelta <= BigInt(0)) {
+    return respond(
+      { error: "Solana splitter claim transaction did not credit USDC to the specified wallet." },
+      400
+    );
+  }
+
+  const claimedByPda = new Map<string, bigint>();
+  const verifiedPdas: string[] = [];
+  let totalVaultOutflow = BigInt(0);
+  for (const pda of uniquePdas) {
+    if (!touchedPdas.has(pda)) continue;
+    const vaultDelta = solanaUsdcNetDeltaForOwner(tx.meta, pda);
+    if (vaultDelta < BigInt(0)) {
+      const outflow = -vaultDelta;
+      claimedByPda.set(pda, outflow);
+      verifiedPdas.push(pda);
+      totalVaultOutflow += outflow;
+    }
+  }
+
+  if (totalVaultOutflow <= BigInt(0) || verifiedPdas.length === 0) {
+    return respond(
+      {
+        error:
+          "Solana splitter claim transaction had no verified USDC outflow from the claimed splitter vault(s).",
+      },
+      400
+    );
+  }
+
+  const verifiedClaimedMicroUsdc =
+    netWalletDelta < totalVaultOutflow ? netWalletDelta : totalVaultOutflow;
 
   try {
     const { claimedCount, total } = await prisma.$transaction(async (txClient) => {
@@ -279,46 +371,94 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      // Only mark earnings as claimed when their distribution was actually settled on-chain
-      // (`distribution.solanaTxSig != null`), so off-chain accrued rewards are never forfeited.
+      // M-15: Reconcile per-PDA verified USDC outflow against accrued splitter earnings
+      // oldest-first with partial `collectedMicroUsdc` tracking so partial `withdraw_usdc`
+      // never marks unclaimed balances as fully claimed or logs inflated ledger amounts.
       const rows = await txClient.prizePoolEarning.findMany({
         where: {
           userId: user.id,
           status: "accrued",
           pool: { solanaSplitterPda: { in: verifiedPdas } },
-          distribution: { solanaTxSig: { not: null } },
+          ...SPLITTER_SETTLED_EARNING_WHERE,
         },
-        select: { id: true, amountMicroUsdc: true },
+        orderBy: { createdAt: "asc" },
+        select: {
+          id: true,
+          amountMicroUsdc: true,
+          collectedMicroUsdc: true,
+          pool: { select: { solanaSplitterPda: true } },
+        },
       });
 
-      const sum = rows.reduce((acc, r) => acc + r.amountMicroUsdc, BigInt(0));
-      if (rows.length > 0) {
-        await txClient.prizePoolEarning.updateMany({
-          where: { id: { in: rows.map((r) => r.id) }, status: "accrued" },
-          data: {
-            status: "claimed",
-            payoutChain: "solana",
-            payoutAddress: wallet,
-            claimTxHash: txSig,
-            claimedAt: new Date(),
-          },
-        });
-        await txClient.userWalletLedger.create({
-          data: {
-            userId: user.id,
-            wallet: "comment_earnings",
-            kind: "prize_pool_claim",
-            amountMicroUsdc: sum,
-            chain: "solana",
-            txHash: txSig,
-            note: `Withdrew from on-chain Solana Multi-Splitter vaults (${verifiedPdas.length} ${
-              verifiedPdas.length === 1 ? "pool" : "pools"
-            })`,
-          },
-        });
+      const rowsByPda = new Map<string, typeof rows>();
+      for (const r of rows) {
+        const pda = r.pool.solanaSplitterPda;
+        if (!pda) continue;
+        const list = rowsByPda.get(pda) ?? [];
+        list.push(r);
+        rowsByPda.set(pda, list);
       }
 
-      return { claimedCount: rows.length, total: sum };
+      let globalRemaining = verifiedClaimedMicroUsdc;
+      let fullyClaimedRows = 0;
+
+      for (const pda of verifiedPdas) {
+        if (globalRemaining <= BigInt(0)) break;
+        let pdaRemaining = claimedByPda.get(pda) ?? BigInt(0);
+        if (pdaRemaining > globalRemaining) {
+          pdaRemaining = globalRemaining;
+        }
+        for (const r of rowsByPda.get(pda) ?? []) {
+          if (pdaRemaining <= BigInt(0)) break;
+          const alreadyCollected = r.collectedMicroUsdc ?? BigInt(0);
+          const uncollected = r.amountMicroUsdc - alreadyCollected;
+          if (uncollected <= BigInt(0)) continue;
+
+          if (pdaRemaining >= uncollected) {
+            await txClient.prizePoolEarning.update({
+              where: { id: r.id },
+              data: {
+                status: "claimed",
+                collectedMicroUsdc: r.amountMicroUsdc,
+                payoutChain: "solana",
+                payoutAddress: wallet,
+                claimTxHash: txSig,
+                claimedAt: new Date(),
+              },
+            });
+            pdaRemaining -= uncollected;
+            globalRemaining -= uncollected;
+            fullyClaimedRows += 1;
+          } else {
+            await txClient.prizePoolEarning.update({
+              where: { id: r.id },
+              data: {
+                collectedMicroUsdc: alreadyCollected + pdaRemaining,
+                payoutChain: "solana",
+                payoutAddress: wallet,
+              },
+            });
+            globalRemaining -= pdaRemaining;
+            pdaRemaining = BigInt(0);
+          }
+        }
+      }
+
+      await txClient.userWalletLedger.create({
+        data: {
+          userId: user.id,
+          wallet: "comment_earnings",
+          kind: "prize_pool_claim",
+          amountMicroUsdc: verifiedClaimedMicroUsdc,
+          chain: "solana",
+          txHash: txSig,
+          note: `Withdrew from on-chain Solana Multi-Splitter vaults (${verifiedPdas.length} ${
+            verifiedPdas.length === 1 ? "pool" : "pools"
+          })`,
+        },
+      });
+
+      return { claimedCount: fullyClaimedRows, total: verifiedClaimedMicroUsdc };
     });
 
     return respond({

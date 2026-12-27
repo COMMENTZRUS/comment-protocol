@@ -242,31 +242,12 @@ export async function getPrivyUserEthWallets(
 }
 
 export async function getPrivyUserSolanaWallets(
-  privyDid: string
+  privyDid: string,
+  bypassCache = false
 ): Promise<string[]> {
-  const did = privyDid.trim();
-  if (!did) return [];
-  const privy = getPrivyClient();
-  if (!privy) return [];
-  try {
-    const user = await privy.users()._get(did);
-    const linked = user?.linked_accounts;
-    if (!Array.isArray(linked)) return [];
-    const out: string[] = [];
-    for (const acc of linked) {
-      if (
-        acc.type === "wallet" &&
-        acc.chain_type === "solana" &&
-        typeof acc.address === "string" &&
-        acc.address.trim()
-      ) {
-        out.push(acc.address.trim());
-      }
-    }
-    return out;
-  } catch {
-    return [];
-  }
+  // H-11: Route through cached `fetchPrivyUserAccountsStrict` instead of uncached `_get` calls.
+  const res = await fetchPrivyUserAccountsStrict(privyDid, bypassCache);
+  return res.summary.solanaWallets;
 }
 
 export async function verifyPrivyUserOwnsSolanaWallet(

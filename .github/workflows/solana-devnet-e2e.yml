@@ -30,13 +30,37 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Install Rust + Agave Solana CLI (x86_64)
+      - name: Install Agave Solana CLI (SHA-256 verified release archive)
+        env:
+          AGAVE_VERSION: v4.4.1
+          AGAVE_ARCHIVE: solana-release-x86_64-unknown-linux-gnu.tar.bz2
+          AGAVE_EXPECTED_SHA256: ${{ vars.AGAVE_RELEASE_SHA256 }}
         run: |
-          AGAVE_VERSION="v2.1.21"
-          curl -sSfL "https://release.anza.xyz/${AGAVE_VERSION}/install" | sh
-          echo "$HOME/.local/share/solana/install/active_release/bin" >> $GITHUB_PATH
-          "$HOME/.local/share/solana/install/active_release/bin/solana" --version
-          "$HOME/.local/share/solana/install/active_release/bin/cargo-build-sbf" --version
+          set -euo pipefail
+          ARCHIVE_URL="https://github.com/anza-xyz/agave/releases/download/${AGAVE_VERSION}/${AGAVE_ARCHIVE}"
+          curl -fsSL "$ARCHIVE_URL" -o "/tmp/${AGAVE_ARCHIVE}"
+          ACTUAL_SHA256="$(sha256sum "/tmp/${AGAVE_ARCHIVE}" | awk '{print $1}')"
+          echo "Downloaded ${AGAVE_ARCHIVE} sha256=${ACTUAL_SHA256}"
+          if [ -n "${AGAVE_EXPECTED_SHA256:-}" ]; then
+            echo "${AGAVE_EXPECTED_SHA256}  /tmp/${AGAVE_ARCHIVE}" | sha256sum -c -
+          else
+            # Fail-closed SHA-256 verification against the official GitHub Release asset digest (never curl|sh).
+            API_DIGEST="$(curl -fsSL "https://api.github.com/repos/anza-xyz/agave/releases/tags/${AGAVE_VERSION}" \
+              | jq -r --arg name "${AGAVE_ARCHIVE}" '.assets[] | select(.name == $name) | .digest // empty')"
+            if [[ "${API_DIGEST}" == sha256:* ]]; then
+              EXPECTED_SHA256="${API_DIGEST#sha256:}"
+              echo "${EXPECTED_SHA256}  /tmp/${AGAVE_ARCHIVE}" | sha256sum -c -
+            else
+              echo "::error::Missing AGAVE_RELEASE_SHA256 and GitHub release asset digest for ${AGAVE_ARCHIVE}"
+              exit 1
+            fi
+          fi
+          mkdir -p "$HOME/.local/share/solana"
+          tar -xjf "/tmp/${AGAVE_ARCHIVE}" -C "$HOME/.local/share/solana"
+          rm -f "/tmp/${AGAVE_ARCHIVE}"
+          echo "$HOME/.local/share/solana/solana-release/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/share/solana/solana-release/bin/solana" --version
+          "$HOME/.local/share/solana/solana-release/bin/cargo-build-sbf" --version
 
       - name: Run Rust unit tests (usdc-prize-splitter & zk-tally)
         run: |
@@ -49,17 +73,21 @@ jobs:
           CLUSTER_MODE: ${{ inputs.cluster || 'local-validator' }}
           DEVNET_DEPLOYER_KEYPAIR: ${{ secrets.DEVNET_DEPLOYER_KEYPAIR }}
         run: |
+          set -euo pipefail
+          umask 077
           mkdir -p /tmp/devnet-keys
+          chmod 700 /tmp/devnet-keys
           if [ "$CLUSTER_MODE" = "devnet" ] && [ -n "$DEVNET_DEPLOYER_KEYPAIR" ]; then
             printf '%s' "$DEVNET_DEPLOYER_KEYPAIR" > /tmp/devnet-keys/deployer.json
           else
             solana-keygen new --no-bip39-passphrase -o /tmp/devnet-keys/deployer.json --force
           fi
           solana-keygen new --no-bip39-passphrase -o /tmp/devnet-keys/program.json --force
+          chmod 600 /tmp/devnet-keys/deployer.json /tmp/devnet-keys/program.json
           DEPLOYER=$(solana-keygen pubkey /tmp/devnet-keys/deployer.json)
           PROG_ID=$(solana-keygen pubkey /tmp/devnet-keys/program.json)
-          echo "deployer=$DEPLOYER" >> $GITHUB_OUTPUT
-          echo "program_id=$PROG_ID" >> $GITHUB_OUTPUT
+          echo "deployer=$DEPLOYER" >> "$GITHUB_OUTPUT"
+          echo "program_id=$PROG_ID" >> "$GITHUB_OUTPUT"
           echo "Ephemeral Deployer: $DEPLOYER"
           echo "Ephemeral Program:  $PROG_ID"
           # Patch ONLY in ephemeral CI workspace so live mainnet DtrDjzhj... is never touched
@@ -75,19 +103,21 @@ jobs:
       - name: Deploy SBF program & run live 10-step E2E test suite
         env:
           CLUSTER_MODE: ${{ inputs.cluster || 'local-validator' }}
+          DEVNET_DEPLOYER: ${{ steps.devnet_keys.outputs.deployer }}
           DEVNET_PROGRAM_ID: ${{ steps.devnet_keys.outputs.program_id }}
           DEVNET_KEYPAIR_PATH: /tmp/devnet-keys/deployer.json
         run: |
-          npm install --no-save @solana/web3.js@1.98.4 @solana/spl-token@0.4.14
+          set -euo pipefail
+          npm install --no-save --ignore-scripts @solana/web3.js@1.98.4 @solana/spl-token@0.4.14
           if [ "$CLUSTER_MODE" = "devnet" ]; then
             RPC_URL="https://api.devnet.solana.com"
             solana config set --url "$RPC_URL" --keypair "$DEVNET_KEYPAIR_PATH"
             solana balance
           else
             RPC_URL="http://127.0.0.1:8899"
-            solana-test-validator --reset --quiet --mint "${{ steps.devnet_keys.outputs.deployer }}" > /tmp/validator.log 2>&1 &
+            solana-test-validator --reset --quiet --mint "$DEVNET_DEPLOYER" > /tmp/validator.log 2>&1 &
             VAL_PID=$!
-            trap "kill $VAL_PID 2>/dev/null || true" EXIT
+            trap 'kill "$VAL_PID" 2>/dev/null || true; rm -rf /tmp/devnet-keys' EXIT
             for i in $(seq 1 30); do
               if curl -s -X POST "$RPC_URL" -H "Content-Type: application/json" -d '{"jsonrpc":"2.0","id":1,"method":"getHealth"}' | grep -q '"ok"'; then
                 echo "Agave local validator healthy on $RPC_URL (attempt $i)"
@@ -108,8 +138,18 @@ jobs:
 
       - name: Reclaim Devnet program SOL (public devnet cleanup)
         if: always() && (inputs.cluster == 'devnet')
+        env:
+          DEVNET_PROGRAM_ID: ${{ steps.devnet_keys.outputs.program_id }}
         run: |
-          solana program close ${{ steps.devnet_keys.outputs.program_id }} \
-            --bypass-warning \
-            --url https://api.devnet.solana.com \
-            --keypair /tmp/devnet-keys/deployer.json || true
+          trap 'rm -rf /tmp/devnet-keys' EXIT
+          if [ -n "${DEVNET_PROGRAM_ID:-}" ] && [ -f /tmp/devnet-keys/deployer.json ]; then
+            solana program close "$DEVNET_PROGRAM_ID" \
+              --bypass-warning \
+              --url https://api.devnet.solana.com \
+              --keypair /tmp/devnet-keys/deployer.json || true
+          fi
+
+      - name: Wipe ephemeral keypairs
+        if: always()
+        run: |
+          rm -rf /tmp/devnet-keys

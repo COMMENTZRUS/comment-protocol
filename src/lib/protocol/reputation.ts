@@ -10,6 +10,7 @@ import { hasActiveHumanityVerification } from "@/lib/poh/humanity-protocol";
 import { prisma } from "@/lib/prisma";
 import { canonicalizeCategoryTag, isAllowedCategoryTag } from "./category";
 import { HUMANITY_TIER_VERIFIED_HUMAN } from "./humanity";
+import { OG69_REPUTATION_BOOST_MICRO_USDC } from "./reputation-leaf";
 
 function sanitizeCategoryReputation(raw: unknown): Record<string, number> {
   const out: Record<string, number> = Object.create(null);
@@ -71,7 +72,12 @@ export async function ensureHumanityTierForAuthedUser(userId: string): Promise<v
 
 export type ReputationPassport = {
   wallet: string;
+  userId: string | null;
+  ownerId: string | null;
   username: string | null;
+  ethWalletAddress: string | null;
+  gitcoinPassportAddress: string | null;
+  humanityAppScopedUserId: string | null;
   protocolReputationScore: number;
   reputationUsdc: number;
   humanityTier: number;
@@ -79,9 +85,11 @@ export type ReputationPassport = {
   verifiedHuman: boolean;
   humanityVerified: boolean;
   humanityVerifiedAt: string | null;
+  humanityExpiresAt: string | null;
   gitcoinVerified: boolean;
   gitcoinScore: number | null;
   gitcoinVerifiedAt: string | null;
+  gitcoinExpiresAt: string | null;
   og69Verified: boolean;
   streakDays: number;
   badges: EarnedEmojiBadge[];
@@ -107,6 +115,10 @@ export async function getReputationPassport(wallet: string): Promise<ReputationP
     select: {
       id: true,
       username: true,
+      walletAddress: true,
+      ethWalletAddress: true,
+      gitcoinPassportAddress: true,
+      humanityAppScopedUserId: true,
       reputationMicroUsdc: true,
       protocolReputationScore: true,
       agentReputationScore: true,
@@ -124,8 +136,23 @@ export async function getReputationPassport(wallet: string): Promise<ReputationP
     },
   });
 
+  // M-14: Count both userId-linked comments (including delegated-session & EVM queries)
+  // AND unlinked (`userId: null`) comments authored directly by `wallet`.
+  const commentWhere = user
+    ? {
+        hidden: false,
+        OR: [
+          { userId: user.id },
+          { userId: null, authorWallet: wallet },
+          ...(user.walletAddress && user.walletAddress !== wallet
+            ? [{ userId: null, authorWallet: user.walletAddress }]
+            : []),
+        ],
+      }
+    : { authorWallet: wallet, hidden: false };
+
   const comments = await prisma.protocolComment.findMany({
-    where: { authorWallet: wallet, hidden: false },
+    where: commentWhere,
     select: { appId: true, id: true },
   });
 
@@ -134,17 +161,20 @@ export async function getReputationPassport(wallet: string): Promise<ReputationP
   const commentIds = comments.map((c) => c.id);
   const appsUsed = [...new Set(comments.map((c) => c.appId))];
   const categoryReputation = sanitizeCategoryReputation(user?.categoryReputation);
+  const tipWallets = Array.from(
+    new Set([wallet, user?.walletAddress].filter((w): w is string => Boolean(w && w.trim()))),
+  );
 
   const [tips, helpfulNotes, reportsUpheld, badgeCatalog] = await Promise.all([
     prisma.protocolCommentTip.findMany({
-      where: { toWallet: wallet },
+      where: tipWallets.length > 1 ? { toWallet: { in: tipWallets } } : { toWallet: wallet },
       select: { amountLamports: true },
     }),
     commentIds.length
       ? prisma.protocolCommunityNote.count({
           where: {
             status: "helpful",
-            comment: { authorWallet: wallet },
+            targetCommentId: { in: commentIds },
           },
         })
       : Promise.resolve(0),
@@ -176,12 +206,22 @@ export async function getReputationPassport(wallet: string): Promise<ReputationP
     gitcoinVerified ||
     humanityTier >= HUMANITY_TIER_VERIFIED_HUMAN;
   const badges = badgeCatalog ? toEarnedEmojiBadges(badgeCatalog.badges) : [];
+  const og69Verified = Boolean(user?.og69Verified);
+  // M-14: Apply OG69 $100k reputation boost consistently with `reputation-snapshot.ts` & TopNews.
+  const effectiveReputationMicro =
+    (user?.reputationMicroUsdc ?? BigInt(0)) +
+    (og69Verified ? OG69_REPUTATION_BOOST_MICRO_USDC : BigInt(0));
 
   return {
     wallet,
+    userId: user?.id ?? null,
+    ownerId: user?.id ?? null,
     username: user?.username ?? null,
+    ethWalletAddress: user?.ethWalletAddress ?? null,
+    gitcoinPassportAddress: user?.gitcoinPassportAddress ?? null,
+    humanityAppScopedUserId: user?.humanityAppScopedUserId ?? null,
     protocolReputationScore: user?.protocolReputationScore ?? 0,
-    reputationUsdc: microUsdcToUsdc(user?.reputationMicroUsdc),
+    reputationUsdc: microUsdcToUsdc(effectiveReputationMicro),
     agentReputationScore: user?.agentReputationScore ?? 0,
     humanityTier,
     verifiedHuman,
@@ -189,18 +229,24 @@ export async function getReputationPassport(wallet: string): Promise<ReputationP
     humanityVerifiedAt: user?.humanityVerifiedAt
       ? user.humanityVerifiedAt.toISOString()
       : null,
+    humanityExpiresAt: user?.humanityExpiresAt
+      ? user.humanityExpiresAt.toISOString()
+      : null,
     gitcoinVerified,
     gitcoinScore:
       typeof user?.gitcoinScore === "number" ? user.gitcoinScore : null,
     gitcoinVerifiedAt: user?.gitcoinVerifiedAt
       ? user.gitcoinVerifiedAt.toISOString()
       : null,
-    og69Verified: Boolean(user?.og69Verified),
+    gitcoinExpiresAt: user?.gitcoinExpiresAt
+      ? user.gitcoinExpiresAt.toISOString()
+      : null,
+    og69Verified,
     streakDays: badgeCatalog?.streakDays ?? 0,
     badges,
     badgeCatalog,
     categoryReputation,
-    commentCount: comments.length,
+    commentCount: Math.max(comments.length, badgeCatalog?.totalComments ?? 0),
     appsUsed,
     tipsReceived: tips.length,
     totalTipsSolLamports: totalSol.toString(),

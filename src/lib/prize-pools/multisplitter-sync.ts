@@ -32,11 +32,181 @@ import {
   isValidEpochYyyymmdd,
 } from "@/lib/protocol/reputation-leaf";
 
-/** Exact on-chain byte length of `UserShareState` in `contracts/multisplitter/solana/programs/usdc-prize-splitter/src/lib.rs`. */
+/** Exact on-chain byte length of `PrizePoolState` & `UserShareState` in `contracts/multisplitter/solana/programs/usdc-prize-splitter/src/lib.rs`. */
+const PRIZE_POOL_STATE_LEN = 8 + 32 * 4 + 2 + 8 * 2 + 16 * 6 + 8 + 1 + 1; // 260 bytes
 const USER_SHARE_STATE_LEN = 8 + 1 + 32 + 32 + 8 + 16 + 16 + 16 + 1; // 130 bytes
 const USER_SHARE_POOL_OFFSET = 9;
 const USER_SHARE_USER_OFFSET = 41;
 const USER_SHARE_SHARES_OFFSET = 73;
+const SPL_TOKEN_ACCOUNT_MIN_LEN = 165;
+const SPLITTER_RPS_SCALE = BigInt("1000000000000000000"); // 1e18
+const SPLITTER_BPS_DENOMINATOR = BigInt(10_000);
+const SPLITTER_MAX_TOP_SLOTS = BigInt(30);
+
+export interface DecodedPrizePoolState {
+  owner: string;
+  pendingOwner: string;
+  usdcMint: string;
+  dailyBps: number;
+  totalUsers: bigint;
+  totalShares: bigint;
+  totalDonated: bigint;
+  totalDistributed: bigint;
+  totalWithdrawn: bigint;
+  lastRecordedTotalReceived: bigint;
+  unallocatedUsdc: bigint;
+  lastRecordedRps: bigint;
+  lastDripTs: bigint;
+  bump: number;
+  reserveBump: number;
+}
+
+export interface DecodedUserShareState {
+  initialized: boolean;
+  pool: string;
+  user: string;
+  shares: bigint;
+  accrual: bigint;
+  withdrawn: bigint;
+  rpsAtLastChange: bigint;
+  bump: number;
+}
+
+function readU128LE(buf: Buffer, offset: number): bigint {
+  const lo = buf.readBigUInt64LE(offset);
+  const hi = buf.readBigUInt64LE(offset + 8);
+  return lo + (hi << BigInt(64));
+}
+
+export function decodePrizePoolState(data: Buffer): DecodedPrizePoolState | null {
+  if (!data || data.length < PRIZE_POOL_STATE_LEN) return null;
+  return {
+    owner: new PublicKey(data.subarray(8, 40)).toBase58(),
+    pendingOwner: new PublicKey(data.subarray(40, 72)).toBase58(),
+    usdcMint: new PublicKey(data.subarray(72, 104)).toBase58(),
+    dailyBps: data.readUInt16LE(136),
+    totalUsers: data.readBigUInt64LE(138),
+    totalShares: data.readBigUInt64LE(146),
+    totalDonated: readU128LE(data, 154),
+    totalDistributed: readU128LE(data, 170),
+    totalWithdrawn: readU128LE(data, 186),
+    lastRecordedTotalReceived: readU128LE(data, 202),
+    unallocatedUsdc: readU128LE(data, 218),
+    lastRecordedRps: readU128LE(data, 234),
+    lastDripTs: data.readBigInt64LE(250),
+    bump: data[258],
+    reserveBump: data[259],
+  };
+}
+
+export function decodeUserShareState(data: Buffer): DecodedUserShareState | null {
+  if (!data || data.length < USER_SHARE_STATE_LEN) return null;
+  return {
+    initialized: data[8] === 1,
+    pool: new PublicKey(data.subarray(9, 41)).toBase58(),
+    user: new PublicKey(data.subarray(41, 73)).toBase58(),
+    shares: data.readBigUInt64LE(73),
+    accrual: readU128LE(data, 81),
+    withdrawn: readU128LE(data, 97),
+    rpsAtLastChange: readU128LE(data, 113),
+    bump: data[129],
+  };
+}
+
+export function decodeSplTokenAccountAmount(data: Buffer): bigint | null {
+  if (!data || data.length < SPL_TOKEN_ACCOUNT_MIN_LEN) return null;
+  return data.readBigUInt64LE(64);
+}
+
+/**
+ * Exact off-chain mirror of `compute_drip_daily_amount` in `usdc-prize-splitter/src/lib.rs`:
+ * `floor(floor(onChainReserveBal * dailyBps / 10000) * min(activeSlots, 30) / 30)`.
+ */
+export function computeExpectedOnChainDrip(
+  onChainReserveBal: bigint,
+  dailyBps: number,
+  activeSlots: number
+): bigint {
+  if (onChainReserveBal <= BigInt(0) || !Number.isFinite(dailyBps) || dailyBps <= 0) {
+    return BigInt(0);
+  }
+  if (!Number.isFinite(activeSlots) || activeSlots <= 0) {
+    return BigInt(0);
+  }
+  const fullDaily =
+    (onChainReserveBal * BigInt(Math.floor(dailyBps))) / SPLITTER_BPS_DENOMINATOR;
+  const clampedSlots = BigInt(
+    Math.min(Math.floor(activeSlots), Number(SPLITTER_MAX_TOP_SLOTS))
+  );
+  if (clampedSlots >= SPLITTER_MAX_TOP_SLOTS) {
+    return fullDaily;
+  }
+  return (fullDaily * clampedSlots) / SPLITTER_MAX_TOP_SLOTS;
+}
+
+/**
+ * Exact off-chain mirror of `available_allotment` + `compute_withdraw_amount(0)` in
+ * `usdc-prize-splitter/src/lib.rs`, returning strictly withdrawable micro-USDC (`min(available, splitterBal)`).
+ */
+export function computeSplitterAvailableMicroUsdc(
+  pool: Pick<
+    DecodedPrizePoolState,
+    "totalShares" | "totalWithdrawn" | "lastRecordedTotalReceived" | "lastRecordedRps"
+  >,
+  splitterVaultBalance: bigint,
+  userShare: Pick<
+    DecodedUserShareState,
+    "initialized" | "shares" | "accrual" | "withdrawn" | "rpsAtLastChange"
+  >
+): bigint {
+  if (!userShare.initialized || splitterVaultBalance <= BigInt(0)) return BigInt(0);
+
+  let currentRps = pool.lastRecordedRps;
+  if (pool.totalShares > BigInt(0)) {
+    const totalReceived = splitterVaultBalance + pool.totalWithdrawn;
+    const unaccounted =
+      totalReceived > pool.lastRecordedTotalReceived
+        ? totalReceived - pool.lastRecordedTotalReceived
+        : BigInt(0);
+    const deltaRps = (unaccounted * SPLITTER_RPS_SCALE) / pool.totalShares;
+    currentRps = pool.lastRecordedRps + deltaRps;
+  }
+
+  const rpsDiff =
+    currentRps > userShare.rpsAtLastChange
+      ? currentRps - userShare.rpsAtLastChange
+      : BigInt(0);
+  const earned = (userShare.shares * rpsDiff) / SPLITTER_RPS_SCALE;
+  const totalAccrued = userShare.accrual + earned;
+  const available =
+    totalAccrued > userShare.withdrawn
+      ? totalAccrued - userShare.withdrawn
+      : BigInt(0);
+  if (available <= BigInt(0)) return BigInt(0);
+  return available < splitterVaultBalance ? available : splitterVaultBalance;
+}
+
+export function isSolanaSplitterOperatorConfigured(fallbackKeypair: Keypair | null): boolean {
+  return Boolean(getSolanaSplitterProgramId() && resolveSplitterOperator(fallbackKeypair));
+}
+
+/**
+ * Reads the live on-chain SPL USDC balance of a pool's Multi-Splitter `reserve_vault` ATA.
+ * Returns `0n` if the program is unconfigured or the reserve ATA does not exist yet; throws on RPC failure.
+ */
+export async function getSolanaPoolReserveVaultBalance(
+  topicType: string,
+  topicKey: string
+): Promise<bigint> {
+  const programIdStr = getSolanaSplitterProgramId();
+  if (!programIdStr) return BigInt(0);
+  const connection = new Connection(getSolanaRpcUrl(), "confirmed");
+  const programId = new PublicKey(programIdStr);
+  const { reserveVault } = derivePoolPdas(programId, topicType, topicKey);
+  const info = await connection.getAccountInfo(reserveVault);
+  if (!info) return BigInt(0);
+  return decodeSplTokenAccountAmount(info.data) ?? BigInt(0);
+}
 
 function anchorDiscriminator(name: string): Buffer {
   return crypto.createHash("sha256").update(`global:${name}`).digest().subarray(0, 8);
@@ -568,11 +738,13 @@ export async function syncSolanaMultiSplitterDaily(params: {
     targetByWallet.set(h.walletAddress, BigInt(h.shares));
   }
 
+  // C-10: Never swallow getProgramAccounts errors — proceeding with an empty map would
+  // leave yesterday's dropped commenters at shares=1 on-chain and dilute today's drip.
   const currentOnChain = await fetchActiveOnChainShareholders(
     connection,
     programId,
     poolPda
-  ).catch(() => new Map<string, bigint>());
+  );
 
   const updates: Array<{ walletAddress: string; shares: bigint }> = [];
   for (const [existingWallet] of currentOnChain.entries()) {
@@ -663,15 +835,30 @@ export async function buildSolanaSplitterWithdrawTx(params: {
   );
 
   const claimablePools: Array<{ topicType: string; topicKey: string; splitterPda: string }> = [];
+  const MAX_POOLS_PER_TX = 6;
 
-  for (const p of params.pools.slice(0, 6)) {
+  // C-10: Iterate all candidate pools, verify exact on-chain `available > 0n` via
+  // `computeSplitterAvailableMicroUsdc`, and include up to 6 genuinely withdrawable pools
+  // so already-claimed pools (whose 130B UserShareState persists) never revert InsufficientBalance.
+  for (const p of params.pools) {
+    if (claimablePools.length >= MAX_POOLS_PER_TX) break;
     const { poolPda, splitterVault } = derivePoolPdas(programId, p.topicType, p.topicKey);
     const [userSharePda] = PublicKey.findProgramAddressSync(
       [Buffer.from("user_share"), poolPda.toBuffer(), userPk.toBuffer()],
       programId
     );
-    const shareAcct = await connection.getAccountInfo(userSharePda);
-    if (!shareAcct || shareAcct.data.length < USER_SHARE_STATE_LEN) continue;
+    const [poolAcct, shareAcct, vaultAcct] = await connection.getMultipleAccountsInfo([
+      poolPda,
+      userSharePda,
+      splitterVault,
+    ]);
+    if (!poolAcct || !shareAcct || !vaultAcct) continue;
+    const decodedPool = decodePrizePoolState(poolAcct.data);
+    const decodedShare = decodeUserShareState(shareAcct.data);
+    const vaultBal = decodeSplTokenAccountAmount(vaultAcct.data);
+    if (!decodedPool || !decodedShare || vaultBal === null) continue;
+    const available = computeSplitterAvailableMicroUsdc(decodedPool, vaultBal, decodedShare);
+    if (available <= BigInt(0)) continue;
 
     tx.add(
       new TransactionInstruction({
@@ -1124,6 +1311,22 @@ function chunkSnapshotWinnerProofs(
  * Returns `null` cleanly if disabled, unconfigured, or if the deployed program is not yet upgraded,
  * allowing callers to fall back safely to `syncSolanaMultiSplitterDaily`.
  */
+export type SnapshotSplitterSyncResult =
+  | {
+      txSig: string;
+      splitterPda: string;
+      snapshotEpochPda: string;
+      mode: "snapshot";
+      alreadyDripped?: false;
+    }
+  | {
+      txSig: null;
+      splitterPda: string;
+      snapshotEpochPda: string;
+      mode: "snapshot";
+      alreadyDripped: true;
+    };
+
 export async function syncSolanaMultiSplitterFromSnapshot(params: {
   topicType: string;
   topicKey: string;
@@ -1134,12 +1337,7 @@ export async function syncSolanaMultiSplitterFromSnapshot(params: {
   leafCount: number;
   winnerProofs: SnapshotWinnerProofArg[];
   operator: Keypair | null;
-}): Promise<{
-  txSig: string;
-  splitterPda: string;
-  snapshotEpochPda: string;
-  mode: "snapshot";
-} | null> {
+}): Promise<SnapshotSplitterSyncResult | null> {
   if (process.env.SPLITTER_SNAPSHOT_MODE !== "true") {
     return null;
   }
@@ -1228,7 +1426,15 @@ export async function syncSolanaMultiSplitterFromSnapshot(params: {
       return null;
     }
     if (decodedEpoch.dripped) {
-      return null;
+      // M-10: Return explicit `{ alreadyDripped: true }` instead of `null` so callers
+      // never fall back to `syncSolanaMultiSplitterDaily` and double-drip.
+      return {
+        txSig: null,
+        splitterPda: poolPda.toBase58(),
+        snapshotEpochPda: snapshotEpochPda.toBase58(),
+        mode: "snapshot",
+        alreadyDripped: true,
+      };
     }
 
     // 3. Clear previous snapshot winners in chunks of 6 if prevEpochYyyymmdd != 0

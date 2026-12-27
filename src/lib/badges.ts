@@ -15,6 +15,7 @@ import {
   computeStreakSummaryFromTimestamps,
   computeUserStreaksBatch,
 } from "@/lib/streak";
+import { OG69_REPUTATION_BOOST_MICRO_USDC } from "@/lib/protocol/reputation-leaf";
 
 /**
  * Legacy karma-score badge shape retained for backwards compatibility with
@@ -1189,7 +1190,11 @@ export async function computeUserBadges(
   const gitcoinScore =
     typeof user.gitcoinScore === "number" ? user.gitcoinScore : null;
   const og69Verified = Boolean(user.og69Verified);
-  const reputationUsdc = microUsdcToUsdc(user.reputationMicroUsdc);
+  // M-14: Apply active OG69 $100k reputation boost consistently with TopNews & Reputation Snapshots.
+  const effectiveReputationMicro =
+    (user.reputationMicroUsdc ?? BigInt(0)) +
+    (og69Verified ? OG69_REPUTATION_BOOST_MICRO_USDC : BigInt(0));
+  const reputationUsdc = microUsdcToUsdc(effectiveReputationMicro);
   const karma = user.karma ?? 0;
 
   const metrics: UserBadgeMetrics = {
@@ -1694,7 +1699,11 @@ export async function computeAuthorBadgeSummariesBatch(
     const humanityVerified = hasActiveHumanityVerification(u);
     const gitcoinVerified = hasActiveGitcoinVerification(u);
     const og69Verified = Boolean(u.og69Verified);
-    const reputationUsdc = microUsdcToUsdc(u.reputationMicroUsdc);
+    // M-14: Apply active OG69 $100k reputation boost consistently with TopNews & Reputation Snapshots.
+    const effectiveReputationMicro =
+      (u.reputationMicroUsdc ?? BigInt(0)) +
+      (og69Verified ? OG69_REPUTATION_BOOST_MICRO_USDC : BigInt(0));
+    const reputationUsdc = microUsdcToUsdc(effectiveReputationMicro);
     const currentStreak = streak?.currentStreak ?? 0;
     const bestStreakDays = Math.max(streak?.longestStreak ?? 0, currentStreak);
 

@@ -43,7 +43,7 @@ export async function GET(req: NextRequest) {
     prisma.prizePoolEarning.groupBy({
       by: ["poolId", "status"],
       where: { userId: authed.id },
-      _sum: { amountMicroUsdc: true },
+      _sum: { amountMicroUsdc: true, collectedMicroUsdc: true },
     }),
     prisma.userWalletLedger.findMany({
       where: { userId: authed.id },
@@ -108,8 +108,14 @@ export async function GET(req: NextRequest) {
       byPool.set(row.poolId, bucket);
     }
     if (row.status === "accrued" || row.status === "claiming") {
-      prizePoolAccrued += amt;
-      bucket.accruedMicroUsdc += amt;
+      const partial = row._sum.collectedMicroUsdc ?? BigInt(0);
+      const remaining = amt > partial ? amt - partial : BigInt(0);
+      prizePoolAccrued += remaining;
+      bucket.accruedMicroUsdc += remaining;
+      if (partial > BigInt(0)) {
+        prizePoolClaimed += partial;
+        bucket.claimedMicroUsdc += partial;
+      }
     } else if (row.status === "claimed") {
       prizePoolClaimed += amt;
       bucket.claimedMicroUsdc += amt;

@@ -9,18 +9,23 @@ const BASE_SECURITY_HEADERS: Record<string, string> = {
 };
 
 const FRAME_SOURCES =
-  "'self' https://auth.privy.io https://verify.walletconnect.com https://verify.walletconnect.org https://challenges.cloudflare.com https://js.stripe.com https://hooks.stripe.com https://m.stripe.network https://id.worldcoin.org https://www.youtube.com https://www.youtube-nocookie.com https://player.vimeo.com https://open.spotify.com https://w.soundcloud.com";
+  "'self' https://auth.privy.io https://*.privy.io https://verify.walletconnect.com https://verify.walletconnect.org https://secure.walletconnect.com https://secure.walletconnect.org https://secure-mobile.walletconnect.com https://secure-mobile.walletconnect.org https://keys.coinbase.com https://challenges.cloudflare.com https://hcaptcha.com https://*.hcaptcha.com https://js.stripe.com https://hooks.stripe.com https://checkout.stripe.com https://m.stripe.network https://id.worldcoin.org https://www.youtube.com https://www.youtube-nocookie.com https://player.vimeo.com https://open.spotify.com https://w.soundcloud.com";
 
 export function buildContentSecurityPolicy(
   pathname: string,
   isProduction = process.env.NODE_ENV === "production",
 ): string {
+  // M-16: Serve a strict sandboxed CSP on JSON API endpoints instead of permissive HTML CSP.
+  if (pathname === "/api" || pathname.startsWith("/api/")) {
+    return "default-src 'none'; sandbox";
+  }
+
   const directives = [
     "default-src 'self'",
-    "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://challenges.cloudflare.com https://auth.privy.io https://maps.googleapis.com https://maps.gstatic.com https://js.stripe.com https://va.vercel-scripts.com https://vitals.vercel-insights.com https://panoramaprotocol.com",
+    "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://challenges.cloudflare.com https://auth.privy.io https://*.privy.io https://js.hcaptcha.com https://hcaptcha.com https://*.hcaptcha.com https://maps.googleapis.com https://maps.gstatic.com https://js.stripe.com https://va.vercel-scripts.com https://vitals.vercel-insights.com https://panoramaprotocol.com",
     "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
     "img-src 'self' data: blob: https:",
-    "font-src 'self' data: https://fonts.gstatic.com",
+    "font-src 'self' data: https://fonts.gstatic.com https://fonts.reown.com https://auth.privy.io https://*.privy.io",
     "connect-src 'self' https: wss:",
     `frame-src ${FRAME_SOURCES}`,
     "worker-src 'self' blob:",

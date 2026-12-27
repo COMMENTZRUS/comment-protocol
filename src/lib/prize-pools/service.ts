@@ -63,12 +63,37 @@ import {
 } from "./verify-usdc";
 import { computeTopNPoolSplit, getTopCommentersForPool } from "./ranking";
 import {
+  computeExpectedOnChainDrip,
   depositUsdcToSolanaMultiSplitterPool,
+  getSolanaPoolReserveVaultBalance,
   initializeSolanaMultiSplitterPool,
+  isSolanaSplitterOperatorConfigured,
   syncSolanaMultiSplitterDaily,
   syncSolanaMultiSplitterFromSnapshot,
   type SnapshotWinnerProofArg,
 } from "./multisplitter-sync";
+
+/**
+ * Prisma `where` filter matching `PrizePoolEarning` rows settled on-chain inside a Solana
+ * Multi-Splitter PDA vault (M-11). Uses the immutable `settledOnSolanaSplitter` flag on new rows,
+ * with a safe legacy fallback for pre-migration rows where `payoutAddress` was already recorded
+ * as a Solana wallet at distribution time (so late-linked wallets are never locked out!).
+ */
+export const SPLITTER_SETTLED_EARNING_WHERE: Prisma.PrizePoolEarningWhereInput = {
+  OR: [
+    { settledOnSolanaSplitter: true },
+    {
+      settledOnSolanaSplitter: false,
+      payoutAddress: { not: null },
+      NOT: { payoutAddress: { startsWith: "0x" } },
+      distribution: {
+        solanaTxSig: { not: null },
+        solanaDripMicroUsdc: { gt: BigInt(0) },
+      },
+      pool: { solanaSplitterPda: { not: null } },
+    },
+  ],
+};
 
 export class DuplicateDepositTxError extends Error {
   constructor(message = "This transaction has already been credited.") {
@@ -207,18 +232,28 @@ export async function ensurePrizePool(
     return existing;
   }
 
-  return prisma.prizePool.create({
-    data: {
-      topicType,
-      topicKey,
-      label: label?.trim() || topicKey,
-      dailyDistributionBps: DEFAULT_DAILY_DISTRIBUTION_BPS,
-      topN: DEFAULT_TOP_N,
-      solanaSplitterPda: derivedSol.splitterPda,
-      solanaReserveAddress: derivedSol.reserveAuthorityPda,
-      ethVaultAddress: ethTreasury,
-    },
-  });
+  try {
+    return await prisma.prizePool.create({
+      data: {
+        topicType,
+        topicKey,
+        label: label?.trim() || topicKey,
+        dailyDistributionBps: DEFAULT_DAILY_DISTRIBUTION_BPS,
+        topN: DEFAULT_TOP_N,
+        solanaSplitterPda: derivedSol.splitterPda,
+        solanaReserveAddress: derivedSol.reserveAuthorityPda,
+        ethVaultAddress: ethTreasury,
+      },
+    });
+  } catch (err) {
+    // L-4: Handle concurrent pool creation races cleanly without returning HTTP 500.
+    if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
+      return prisma.prizePool.findUniqueOrThrow({
+        where: { topicType_topicKey: { topicType, topicKey } },
+      });
+    }
+    throw err;
+  }
 }
 
 /**
@@ -845,13 +880,46 @@ export async function distributePoolForEpoch(
       rank: idx + 1,
       shareBps: perSlotBps,
     }));
-  // Each Top-30 commenter receives 1/30th of 1% daily; if < 30 commenters, unused slots stay in reserve
-  const allocations = computeTopNPoolSplit(ranked, fullDailyBudget, pool.topN);
-  const actualDailyDistribution = allocations.reduce(
-    (sum, a) => sum + a.amountMicroUsdc,
-    BigInt(0)
-  );
-  if (allocations.length === 0 || actualDailyDistribution <= BigInt(0)) {
+  // C-10: Compute Solana & Ethereum daily budgets independently so hybrid pools create
+  // a dedicated `:eth` distribution row (never locking ETH shares behind `solanaTxSig`).
+  const solDailyBudget =
+    (pool.solanaBalanceMicroUsdc * BigInt(pool.dailyDistributionBps)) / BigInt(10000);
+  const ethDailyBudget =
+    (pool.ethBalanceMicroUsdc * BigInt(pool.dailyDistributionBps)) / BigInt(10000);
+
+  let solAllocations =
+    solDailyBudget > BigInt(0)
+      ? computeTopNPoolSplit(ranked, solDailyBudget, pool.topN)
+      : [];
+  let ethAllocations =
+    ethDailyBudget > BigInt(0)
+      ? computeTopNPoolSplit(ranked, ethDailyBudget, pool.topN)
+      : [];
+
+  let solDrip = solAllocations.reduce((sum, a) => sum + a.amountMicroUsdc, BigInt(0));
+  if (solDrip > pool.solanaBalanceMicroUsdc) {
+    solAllocations = computeTopNPoolSplit(ranked, pool.solanaBalanceMicroUsdc, pool.topN);
+    solDrip = solAllocations.reduce((sum, a) => sum + a.amountMicroUsdc, BigInt(0));
+  }
+  let ethDrip = ethAllocations.reduce((sum, a) => sum + a.amountMicroUsdc, BigInt(0));
+  if (ethDrip > pool.ethBalanceMicroUsdc) {
+    ethAllocations = computeTopNPoolSplit(ranked, pool.ethBalanceMicroUsdc, pool.topN);
+    ethDrip = ethAllocations.reduce((sum, a) => sum + a.amountMicroUsdc, BigInt(0));
+  }
+
+  const isHybridPool = solDrip > BigInt(0) && ethDrip > BigInt(0);
+  const primaryAllocations = solDrip > BigInt(0) ? solAllocations : ethAllocations;
+  const combinedAllocations = isHybridPool
+    ? ranked.map((r, idx) => ({
+        ...r,
+        amountMicroUsdc:
+          (solAllocations[idx]?.amountMicroUsdc ?? BigInt(0)) +
+          (ethAllocations[idx]?.amountMicroUsdc ?? BigInt(0)),
+      }))
+    : primaryAllocations;
+
+  const actualDailyDistribution = solDrip + ethDrip;
+  if (primaryAllocations.length === 0 || actualDailyDistribution <= BigInt(0)) {
     return {
       poolId: pool.id,
       topicType: pool.topicType,
@@ -863,99 +931,300 @@ export async function distributePoolForEpoch(
     };
   }
 
-  // Deduct ONLY what is actually distributed (proportional across Solana & Ethereum reserves)
-  let solDrip =
-    totalBalance > BigInt(0)
-      ? (actualDailyDistribution * pool.solanaBalanceMicroUsdc) / totalBalance
-      : BigInt(0);
-  if (solDrip > pool.solanaBalanceMicroUsdc) solDrip = pool.solanaBalanceMicroUsdc;
-  let ethDrip = actualDailyDistribution - solDrip;
-  if (ethDrip > pool.ethBalanceMicroUsdc) {
-    ethDrip = pool.ethBalanceMicroUsdc;
-    solDrip = actualDailyDistribution - ethDrip;
+  // C-10: Gate on-chain Solana Multi-Splitter sync strictly on `solDrip > 0n`, valid
+  // Solana winner wallets, configured operator/program, AND verified on-chain reserve
+  // solvency (`expectedOnChainDrip >= solDrip`) so ETH-only or underfunded pools never drip 0.
+  const operator = loadSolanaOperatorKeypair();
+  const seenSolWallets = new Set<string>();
+  const solHolders: typeof primaryAllocations = [];
+  if (solDrip > BigInt(0)) {
+    for (const a of solAllocations) {
+      const w = a.walletAddress?.trim();
+      if (!w || !isValidSolanaAddress(w) || seenSolWallets.has(w)) continue;
+      seenSolWallets.add(w);
+      solHolders.push(a);
+    }
   }
 
-  // If the on-chain Solana Multi-Splitter program + operator key are configured:
-  // - When `SPLITTER_SNAPSHOT_MODE === "true"` and anchored Merkle proofs exist for winners,
-  //   settle trustlessly via `syncSolanaMultiSplitterFromSnapshot` (on-chain Merkle + PoH + share math).
-  // - Otherwise (or if snapshot mode falls back cleanly), sync via `syncSolanaMultiSplitterDaily`.
-  let solanaOnChainTxSig: string | null = null;
-  let solanaSplitterPda: string | null = pool.solanaSplitterPda;
-  try {
-    const operator = loadSolanaOperatorKeypair();
-    let syncRes: { txSig: string; splitterPda: string } | null = null;
+  let canAttemptSolanaSync = false;
+  if (
+    solDrip > BigInt(0) &&
+    solHolders.length > 0 &&
+    isSolanaSplitterOperatorConfigured(operator)
+  ) {
+    try {
+      const onChainReserveBal = await getSolanaPoolReserveVaultBalance(
+        pool.topicType,
+        pool.topicKey
+      );
+      const expectedForAll = computeExpectedOnChainDrip(
+        onChainReserveBal,
+        pool.dailyDistributionBps,
+        solAllocations.length
+      );
+      const expectedForHolders = computeExpectedOnChainDrip(
+        onChainReserveBal,
+        pool.dailyDistributionBps,
+        solHolders.length
+      );
+      const solHoldersTarget = solHolders.reduce(
+        (sum, a) => sum + a.amountMicroUsdc,
+        BigInt(0)
+      );
+      if (
+        expectedForHolders > BigInt(0) &&
+        expectedForAll >= solDrip &&
+        expectedForHolders >= solHoldersTarget
+      ) {
+        canAttemptSolanaSync = true;
+      } else {
+        console.warn(
+          `[prize-pools] skipping Solana splitter sync for ${pool.topicType}:${pool.topicKey} (${epochDate}): onChainReserve=${onChainReserveBal} expectedAll=${expectedForAll} solDrip=${solDrip} expectedHolders=${expectedForHolders} holdersTarget=${solHoldersTarget}`
+        );
+      }
+    } catch (reserveErr) {
+      console.warn(
+        `[prize-pools] Solana reserve vault check failed for ${pool.topicType}:${pool.topicKey}; falling back off-chain:`,
+        reserveErr instanceof Error ? reserveErr.message : String(reserveErr)
+      );
+    }
+  }
 
-    if (
-      process.env.SPLITTER_SNAPSHOT_MODE === "true" &&
-      epochSnapshot &&
-      epochSnapshot.manifestCidHash &&
-      epochSnapshot.leafCount > 0
-    ) {
-      const winnerProofs: SnapshotWinnerProofArg[] = [];
-      for (const alloc of allocations) {
-        const wallet = alloc.walletAddress?.trim();
-        if (!wallet) continue;
-        const snapEntry = snapshotEntryByWallet.get(wallet);
-        if (!snapEntry || !snapEntry.pohEligible) continue;
-        const proofArr = Array.isArray(snapEntry.merkleProof)
-          ? snapEntry.merkleProof.filter((x): x is string => typeof x === "string")
-          : null;
-        if (!proofArr) continue;
-        winnerProofs.push({
-          walletAddress: wallet,
-          leafBytes: snapEntry.leafHex,
-          leafIndex: snapEntry.leafIndex,
-          merkleProof: proofArr,
+  // C-10: Commit DB `pending_sync` (and separate `:eth` row if hybrid) BEFORE any Solana RPC
+  // or RISC Zero / IPFS / Memo call so a serverless timeout can never drop DB state and double-drip.
+  let primaryDistId = "";
+  let updatedPool: Awaited<ReturnType<typeof prisma.prizePool.update>>;
+  try {
+    const committed = await prisma.$transaction(async (tx) => {
+      const primaryDist = await tx.prizePoolDistribution.create({
+        data: {
+          poolId: pool.id,
+          epochDate,
+          poolBalanceMicroUsdc: totalBalance,
+          distributedMicroUsdc: isHybridPool ? solDrip : actualDailyDistribution,
+          solanaDripMicroUsdc: solDrip,
+          ethDripMicroUsdc: isHybridPool ? BigInt(0) : ethDrip,
+          recipientCount: primaryAllocations.length,
+          solanaTxSig: null,
+          reputationSnapshotId: epochSnapshot?.id ?? null,
+          reputationRoot: epochSnapshot?.reputationRoot ?? null,
+          status: canAttemptSolanaSync ? "pending_sync" : "completed",
+        },
+      });
+
+      await tx.prizePoolEarning.createMany({
+        data: primaryAllocations.map((a) => ({
+          distributionId: primaryDist.id,
+          poolId: pool.id,
+          userId: a.userId,
+          rank: a.rank,
+          scoreWeight: a.score,
+          amountMicroUsdc: a.amountMicroUsdc,
+          payoutChain: solDrip > BigInt(0) ? "solana" : a.preferredPayoutChain,
+          payoutAddress:
+            solDrip > BigInt(0)
+              ? a.walletAddress
+              : a.preferredPayoutChain === "ethereum"
+                ? a.ethWalletAddress
+                : a.walletAddress,
+          settledOnSolanaSplitter: false,
+          status: "accrued",
+        })),
+      });
+
+      if (isHybridPool && ethAllocations.length > 0 && ethDrip > BigInt(0)) {
+        const ethDist = await tx.prizePoolDistribution.create({
+          data: {
+            poolId: pool.id,
+            epochDate: `${epochDate}:eth`,
+            poolBalanceMicroUsdc: pool.ethBalanceMicroUsdc,
+            distributedMicroUsdc: ethDrip,
+            solanaDripMicroUsdc: BigInt(0),
+            ethDripMicroUsdc: ethDrip,
+            recipientCount: ethAllocations.length,
+            solanaTxSig: null,
+            reputationSnapshotId: epochSnapshot?.id ?? null,
+            reputationRoot: epochSnapshot?.reputationRoot ?? null,
+            status: "completed",
+          },
+        });
+
+        await tx.prizePoolEarning.createMany({
+          data: ethAllocations.map((a) => ({
+            distributionId: ethDist.id,
+            poolId: pool.id,
+            userId: a.userId,
+            rank: a.rank,
+            scoreWeight: a.score,
+            amountMicroUsdc: a.amountMicroUsdc,
+            payoutChain: "ethereum",
+            payoutAddress: a.ethWalletAddress,
+            settledOnSolanaSplitter: false,
+            status: "accrued",
+          })),
         });
       }
 
-      if (winnerProofs.length > 0) {
-        syncRes = await syncSolanaMultiSplitterFromSnapshot({
+      const nextPool = await tx.prizePool.update({
+        where: { id: pool.id },
+        data: {
+          solanaBalanceMicroUsdc: { decrement: solDrip },
+          ethBalanceMicroUsdc: { decrement: ethDrip },
+          totalDistributedMicroUsdc: { increment: actualDailyDistribution },
+          lastDistributedAt: new Date(),
+        },
+      });
+
+      return { primaryDistId: primaryDist.id, nextPool };
+    });
+    primaryDistId = committed.primaryDistId;
+    updatedPool = committed.nextPool;
+  } catch (err) {
+    if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
+      const existingDist = await prisma.prizePoolDistribution.findUnique({
+        where: { poolId_epochDate: { poolId: pool.id, epochDate } },
+      });
+      return {
+        poolId: pool.id,
+        topicType: pool.topicType,
+        topicKey: pool.topicKey,
+        epochDate,
+        status: "skipped_already_done",
+        distributedMicroUsdc: existingDist?.distributedMicroUsdc.toString() ?? "0",
+        recipientCount: existingDist?.recipientCount ?? 0,
+      };
+    }
+    throw err;
+  }
+
+  // Step 2 (post-commit): Execute on-chain Solana Multi-Splitter sync ONLY when gated above.
+  if (canAttemptSolanaSync) {
+    let solanaOnChainTxSig: string | null = null;
+    let solanaSplitterPda: string | null = pool.solanaSplitterPda;
+    let syncedUserIds: string[] = [];
+    let settledOnChain = false;
+    let syncThrew = false;
+
+    try {
+      let skipLegacyFallback = false;
+
+      if (
+        process.env.SPLITTER_SNAPSHOT_MODE === "true" &&
+        epochSnapshot &&
+        epochSnapshot.manifestCidHash &&
+        epochSnapshot.leafCount > 0
+      ) {
+        const winnerProofs: SnapshotWinnerProofArg[] = [];
+        const proofUserIds: string[] = [];
+        for (const alloc of solHolders) {
+          const wallet = alloc.walletAddress?.trim();
+          if (!wallet) continue;
+          const snapEntry = snapshotEntryByWallet.get(wallet);
+          if (!snapEntry || !snapEntry.pohEligible) continue;
+          const proofArr = Array.isArray(snapEntry.merkleProof)
+            ? snapEntry.merkleProof.filter((x): x is string => typeof x === "string")
+            : null;
+          if (!proofArr) continue;
+          winnerProofs.push({
+            walletAddress: wallet,
+            leafBytes: snapEntry.leafHex,
+            leafIndex: snapEntry.leafIndex,
+            merkleProof: proofArr,
+          });
+          proofUserIds.push(alloc.userId);
+        }
+
+        if (winnerProofs.length > 0) {
+          const snapRes = await syncSolanaMultiSplitterFromSnapshot({
+            topicType: pool.topicType,
+            topicKey: pool.topicKey,
+            dailyBps: pool.dailyDistributionBps,
+            epochYyyymmdd: epochSnapshot.epochYyyymmdd,
+            reputationRoot: epochSnapshot.reputationRoot,
+            manifestCidHash: epochSnapshot.manifestCidHash,
+            leafCount: epochSnapshot.leafCount,
+            winnerProofs,
+            operator,
+          });
+          if (snapRes) {
+            skipLegacyFallback = true;
+            solanaSplitterPda = snapRes.splitterPda;
+            syncedUserIds = proofUserIds;
+            settledOnChain = true;
+            if (!snapRes.alreadyDripped) {
+              solanaOnChainTxSig = snapRes.txSig;
+            }
+          }
+        }
+      }
+
+      if (!skipLegacyFallback) {
+        const dailyRes = await syncSolanaMultiSplitterDaily({
           topicType: pool.topicType,
           topicKey: pool.topicKey,
           dailyBps: pool.dailyDistributionBps,
-          epochYyyymmdd: epochSnapshot.epochYyyymmdd,
-          reputationRoot: epochSnapshot.reputationRoot,
-          manifestCidHash: epochSnapshot.manifestCidHash,
-          leafCount: epochSnapshot.leafCount,
-          winnerProofs,
-          operator,
-        });
-      }
-    }
-
-    if (!syncRes) {
-      syncRes = await syncSolanaMultiSplitterDaily({
-        topicType: pool.topicType,
-        topicKey: pool.topicKey,
-        dailyBps: pool.dailyDistributionBps,
-        topShareholders: allocations
-          .filter((a) => Boolean(a.walletAddress))
-          .map((a) => ({
+          topShareholders: solHolders.map((a) => ({
             walletAddress: a.walletAddress as string,
             shares: 1,
           })),
-        operator,
-      });
+          operator,
+        });
+        if (dailyRes) {
+          solanaOnChainTxSig = dailyRes.txSig;
+          solanaSplitterPda = dailyRes.splitterPda;
+          syncedUserIds = solHolders.map((a) => a.userId);
+          settledOnChain = true;
+        }
+      }
+    } catch (err) {
+      syncThrew = true;
+      console.error("[prize-pools] on-chain Solana splitter sync error:", err);
     }
 
-    if (syncRes) {
-      solanaOnChainTxSig = syncRes.txSig;
-      solanaSplitterPda = syncRes.splitterPda;
+    try {
+      if (settledOnChain) {
+        await prisma.$transaction(async (tx) => {
+          await tx.prizePoolDistribution.update({
+            where: { id: primaryDistId },
+            data: {
+              ...(solanaOnChainTxSig ? { solanaTxSig: solanaOnChainTxSig } : {}),
+              status: "completed",
+            },
+          });
+          if (syncedUserIds.length > 0) {
+            // M-11: Stamp immutable `settledOnSolanaSplitter: true` ONLY on earnings whose
+            // wallet actually received shares on-chain in this epoch.
+            await tx.prizePoolEarning.updateMany({
+              where: {
+                distributionId: primaryDistId,
+                userId: { in: syncedUserIds },
+              },
+              data: {
+                settledOnSolanaSplitter: true,
+                payoutChain: "solana",
+              },
+            });
+          }
+          if (solanaSplitterPda && solanaSplitterPda !== pool.solanaSplitterPda) {
+            await tx.prizePool.update({
+              where: { id: pool.id },
+              data: { solanaSplitterPda },
+            });
+          }
+        });
+      } else {
+        await prisma.prizePoolDistribution.update({
+          where: { id: primaryDistId },
+          data: { status: syncThrew ? "sync_failed" : "completed" },
+        });
+      }
+    } catch (finalizeErr) {
+      console.error("[prize-pools] post-sync distribution DB update failed:", finalizeErr);
     }
-  } catch (err) {
-    console.error("[prize-pools] on-chain Solana splitter sync error:", err);
   }
 
-  // Pin & anchor an auditable daily Top-30 tally receipt (IPFS + Solana Memo v2)
-  // referencing the epoch's anchored comment & signed-action batches so anyone
-  // (and Phase 2 Option 2A's ZK prover) can independently verify the Top-30 winners.
-  let dailyVoteRoot: string | null = null;
-  let tallyReceiptCid: string | null = null;
-  let tallyArweaveTxId: string | null = null;
-  let tallyTxSignature: string | null = null;
-  let proofCid: string | null = null;
-  let proofArweaveTxId: string | null = null;
+  // Step 3 (best-effort post-commit): Pin & anchor auditable daily Top-30 tally receipt
+  // (IPFS + optional RISC Zero receipt + Solana Memo v2) and attach pointers to primaryDist.
   try {
     const [commentBatches, actionBatches] = await Promise.all([
       prisma.protocolBatch.findMany({
@@ -984,9 +1253,6 @@ export async function distributePoolForEpoch(
       }),
     ]);
 
-    // Optional Option 2A: if self-hosted Railway RISC Zero prover (`RISC0_PROVER_URL`) is configured,
-    // generate a real cryptographic RISC Zero receipt (STARK on CPU today, Groth16 later) and attach
-    // its IPFS + Arweave proof pointers directly to the Daily Tally Receipt & Solana Memo v2 anchor.
     let zkProof: {
       proofCid: string;
       proofArweaveTxId: string | null;
@@ -997,6 +1263,9 @@ export async function distributePoolForEpoch(
       dailyVoteRoot?: string;
       winnerCount?: number;
     } | null = null;
+    let proofCid: string | null = null;
+    let proofArweaveTxId: string | null = null;
+
     if (isRisc0ProverConfigured()) {
       try {
         const witness = await buildPoolTallyWitness({
@@ -1009,15 +1278,15 @@ export async function distributePoolForEpoch(
         if (witness) {
           const proven = await proveDailyTallyViaRailway(witness);
           if (proven) {
-            const expectedWallets = allocations.map((a) => a.walletAddress ?? null);
+            const expectedWallets = combinedAllocations.map((a) => a.walletAddress ?? null);
             const provenWallets = (proven.winners ?? []).map((w) => w.wallet);
             const winnersMatch =
-              proven.winnerCount === allocations.length &&
-              provenWallets.length === allocations.length &&
+              proven.winnerCount === combinedAllocations.length &&
+              provenWallets.length === combinedAllocations.length &&
               provenWallets.every((w, idx) => expectedWallets[idx] === w);
             if (!winnersMatch) {
               console.warn(
-                `[prize-pools] ZK witness winners diverge from DB payout allocations for ${pool.topicType}:${pool.topicKey} (${epochDate}): zkWinnerCount=${proven.winnerCount} dbAllocations=${allocations.length} — omitting divergent zkProof`,
+                `[prize-pools] ZK witness winners diverge from DB payout allocations for ${pool.topicType}:${pool.topicKey} (${epochDate}): zkWinnerCount=${proven.winnerCount} dbAllocations=${combinedAllocations.length} — omitting divergent zkProof`,
               );
             } else {
               zkProof = {
@@ -1048,7 +1317,7 @@ export async function distributePoolForEpoch(
       windowEndIso: dayWindow.until.toISOString(),
       commentBatches,
       actionBatches,
-      top30: allocations.map((a) => ({
+      top30: combinedAllocations.map((a) => ({
         rank: a.rank,
         wallet: a.walletAddress,
         ethWallet: a.ethWalletAddress,
@@ -1059,65 +1328,21 @@ export async function distributePoolForEpoch(
       })),
       zkProof,
     });
-    dailyVoteRoot = tallyRes.dailyVoteRoot;
-    tallyReceiptCid = tallyRes.receiptCid;
-    tallyArweaveTxId = tallyRes.receiptArweaveTxId;
-    tallyTxSignature = tallyRes.txSignature;
+
+    await prisma.prizePoolDistribution.update({
+      where: { id: primaryDistId },
+      data: {
+        dailyVoteRoot: tallyRes.dailyVoteRoot,
+        tallyReceiptCid: tallyRes.receiptCid,
+        tallyArweaveTxId: tallyRes.receiptArweaveTxId,
+        tallyTxSignature: tallyRes.txSignature,
+        proofCid,
+        proofArweaveTxId,
+      },
+    });
   } catch (err) {
     console.error("[prize-pools] daily tally receipt anchor error:", err);
   }
-
-  const updatedPool = await prisma.$transaction(async (tx) => {
-    const dist = await tx.prizePoolDistribution.create({
-      data: {
-        poolId: pool.id,
-        epochDate,
-        poolBalanceMicroUsdc: totalBalance,
-        distributedMicroUsdc: actualDailyDistribution,
-        solanaDripMicroUsdc: solDrip,
-        ethDripMicroUsdc: ethDrip,
-        recipientCount: allocations.length,
-        solanaTxSig: solanaOnChainTxSig,
-        dailyVoteRoot,
-        tallyReceiptCid,
-        tallyArweaveTxId,
-        tallyTxSignature,
-        proofCid,
-        proofArweaveTxId,
-        reputationSnapshotId: epochSnapshot?.id ?? null,
-        reputationRoot: epochSnapshot?.reputationRoot ?? null,
-        status: "completed",
-      },
-    });
-
-    await tx.prizePoolEarning.createMany({
-      data: allocations.map((a) => ({
-        distributionId: dist.id,
-        poolId: pool.id,
-        userId: a.userId,
-        rank: a.rank,
-        scoreWeight: a.score,
-        amountMicroUsdc: a.amountMicroUsdc,
-        payoutChain: a.preferredPayoutChain,
-        payoutAddress:
-          a.preferredPayoutChain === "ethereum"
-            ? a.ethWalletAddress
-            : a.walletAddress,
-        status: "accrued",
-      })),
-    });
-
-    return tx.prizePool.update({
-      where: { id: pool.id },
-      data: {
-        solanaSplitterPda,
-        solanaBalanceMicroUsdc: { decrement: solDrip },
-        ethBalanceMicroUsdc: { decrement: ethDrip },
-        totalDistributedMicroUsdc: { increment: actualDailyDistribution },
-        lastDistributedAt: new Date(),
-      },
-    });
-  });
 
   const remaining =
     updatedPool.solanaBalanceMicroUsdc + updatedPool.ethBalanceMicroUsdc;
@@ -1130,7 +1355,7 @@ export async function distributePoolForEpoch(
     epochDate,
     status: "distributed",
     distributedMicroUsdc: actualDailyDistribution.toString(),
-    recipientCount: allocations.length,
+    recipientCount: combinedAllocations.length,
   };
 }
 
@@ -1256,28 +1481,26 @@ export async function claimUserRewards(params: {
       : MIN_CLAIM_SOLANA_MICRO_USDC;
 
   // Atomically lock accrued earnings so concurrent requests cannot double-spend.
-  // Exclude earnings already dripped into an on-chain Solana Multi-Splitter PDA vault
-  // (`distribution.solanaTxSig != null` when the user has a Solana wallet) so they can
-  // only be claimed trustlessly via `withdraw_usdc` on-chain — preventing cross-chain double-claims.
+  // M-11: Exclude earnings settled on-chain (`SPLITTER_SETTLED_EARNING_WHERE`) or in-flight
+  // (`pending_sync` / `sync_failed`) so late-linked Solana wallets can still claim earlier
+  // off-chain earnings while preventing cross-chain double-claims.
   const locked = await prisma.$transaction(async (tx) => {
     const rows = await tx.prizePoolEarning.findMany({
       where: {
         userId: params.userId,
         status: "accrued",
         ...(params.poolId ? { poolId: params.poolId } : {}),
-        NOT: {
-          AND: [
-            { distribution: { solanaTxSig: { not: null } } },
-            { pool: { solanaSplitterPda: { not: null } } },
-            { user: { walletAddress: { not: null } } },
-          ],
-        },
+        distribution: { status: { notIn: ["pending_sync", "sync_failed"] } },
+        NOT: SPLITTER_SETTLED_EARNING_WHERE,
       },
-      select: { id: true, amountMicroUsdc: true },
+      select: { id: true, amountMicroUsdc: true, collectedMicroUsdc: true },
     });
     if (rows.length === 0) return { ids: [] as string[], total: BigInt(0) };
 
-    const total = rows.reduce((sum, r) => sum + r.amountMicroUsdc, BigInt(0));
+    const total = rows.reduce((sum, r) => {
+      const rem = r.amountMicroUsdc - (r.collectedMicroUsdc ?? BigInt(0));
+      return sum + (rem > BigInt(0) ? rem : BigInt(0));
+    }, BigInt(0));
     if (total < minClaimMicro) {
       const minUsd = params.chain === "ethereum" ? "$10.00" : "$1.00";
       throw new Error(
@@ -1415,22 +1638,20 @@ export async function collectUserRewardsToWallet(params: {
         userId: params.userId,
         status: "accrued",
         ...(params.poolId ? { poolId: params.poolId } : {}),
-        NOT: {
-          AND: [
-            { distribution: { solanaTxSig: { not: null } } },
-            { pool: { solanaSplitterPda: { not: null } } },
-            { user: { walletAddress: { not: null } } },
-          ],
-        },
+        distribution: { status: { notIn: ["pending_sync", "sync_failed"] } },
+        NOT: SPLITTER_SETTLED_EARNING_WHERE,
       },
-      select: { id: true, amountMicroUsdc: true },
+      select: { id: true, amountMicroUsdc: true, collectedMicroUsdc: true },
     });
 
     if (rows.length === 0) {
       throw new Error("No accrued off-chain USDC rewards available to collect yet.");
     }
 
-    const total = rows.reduce((sum, r) => sum + r.amountMicroUsdc, BigInt(0));
+    const total = rows.reduce((sum, r) => {
+      const rem = r.amountMicroUsdc - (r.collectedMicroUsdc ?? BigInt(0));
+      return sum + (rem > BigInt(0) ? rem : BigInt(0));
+    }, BigInt(0));
     if (total <= BigInt(0)) {
       throw new Error("No accrued off-chain USDC rewards available to collect yet.");
     }

@@ -108,6 +108,19 @@ export async function getOrCreateWebDelegatedSession(
   const pubkey = bs58.encode(kp.publicKey);
   const secretKeyBase64 = bytesToBase64(kp.secretKey);
 
+  const popTimestamp = new Date().toISOString();
+  const popNonce = generateNonce();
+  const popMessage = [
+    "COMMENT_PROTOCOL_EXT_SESSION_V1",
+    pubkey,
+    ownerId,
+    popTimestamp,
+    popNonce,
+  ].join("\n");
+  const popSignature = bs58.encode(
+    nacl.sign.detached(new TextEncoder().encode(popMessage), kp.secretKey)
+  );
+
   try {
     const res = await fetch("/api/v1/extension/session", {
       method: "POST",
@@ -115,7 +128,13 @@ export async function getOrCreateWebDelegatedSession(
         Authorization: `Bearer ${privyToken}`,
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({ extPubkey: pubkey }),
+      body: JSON.stringify({
+        extPubkey: pubkey,
+        popSignature,
+        popTimestamp,
+        popNonce,
+        popSubject: ownerId,
+      }),
     });
     if (!res.ok) return null;
     const data = (await res.json()) as {

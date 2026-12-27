@@ -118,11 +118,21 @@ export async function getTopCommentersForPool(
         const wallets = Array.from(
           new Set(rawEntries.map((e) => e.walletAddress?.trim()).filter((v): v is string => Boolean(v)))
         );
+        const ethWallets = Array.from(
+          new Set(
+            rawEntries
+              .map((e) => e.ethWalletAddress?.trim().toLowerCase())
+              .filter((v): v is string => Boolean(v))
+          )
+        );
 
         const orFilters: Array<Record<string, unknown>> = [];
         if (userIds.length > 0) orFilters.push({ id: { in: userIds } });
         if (privyDids.length > 0) orFilters.push({ privyDid: { in: privyDids } });
         if (wallets.length > 0) orFilters.push({ walletAddress: { in: wallets } });
+        if (ethWallets.length > 0) {
+          orFilters.push({ ethWalletAddress: { in: ethWallets } });
+        }
 
         const matchedUsers =
           orFilters.length > 0
@@ -146,17 +156,25 @@ export async function getTopCommentersForPool(
             .filter((u) => Boolean(u.walletAddress))
             .map((u) => [u.walletAddress as string, u])
         );
+        const byEthWallet = new Map(
+          matchedUsers
+            .filter((u) => Boolean(u.ethWalletAddress))
+            .map((u) => [(u.ethWalletAddress as string).toLowerCase(), u])
+        );
 
         for (const entry of rawEntries) {
           const score = Number(entry.score);
           if (!Number.isFinite(score) || score <= 0) continue;
 
-          // Resolve payouts strictly by verified identity (userId, privyDid, or walletAddress);
-          // never fall back to mutable cross-app username matching (M-2).
+          // Resolve payouts strictly by verified identity (userId, privyDid, walletAddress, or ethWalletAddress);
+          // never fall back to mutable cross-app username matching (M-2, L-5).
           const resolvedUser =
             (entry.userId ? byId.get(entry.userId.trim()) : undefined) ??
             (entry.privyDid ? byPrivy.get(entry.privyDid.trim()) : undefined) ??
-            (entry.walletAddress ? byWallet.get(entry.walletAddress.trim()) : undefined);
+            (entry.walletAddress ? byWallet.get(entry.walletAddress.trim()) : undefined) ??
+            (entry.ethWalletAddress
+              ? byEthWallet.get(entry.ethWalletAddress.trim().toLowerCase())
+              : undefined);
 
           if (!resolvedUser) continue;
 

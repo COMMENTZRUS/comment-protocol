@@ -81,9 +81,23 @@ async function resolveTreasuryWallet(appId: string): Promise<string | null> {
 export async function getCommentTipInfo(commentId: string): Promise<CommentTipInfo | null> {
   const comment = await prisma.protocolComment.findUnique({
     where: { id: commentId, hidden: false },
-    select: { id: true, appId: true, authorWallet: true, app: true },
+    select: {
+      id: true,
+      appId: true,
+      authorWallet: true,
+      user: { select: { walletAddress: true } },
+      app: true,
+    },
   });
   if (!comment) return null;
+
+  // M-13: Route tips to the commenter's canonical `user.walletAddress` instead of an
+  // ephemeral delegated session key (`authorWallet`), preventing stranded SOL/USDC tips.
+  const canonicalWallet = comment.user?.walletAddress?.trim() || null;
+  const recipientWallet =
+    canonicalWallet && isValidSolanaPubkey(canonicalWallet)
+      ? canonicalWallet
+      : comment.authorWallet;
 
   const tips = await prisma.protocolCommentTip.findMany({
     where: { commentId },
@@ -102,7 +116,7 @@ export async function getCommentTipInfo(commentId: string): Promise<CommentTipIn
   return {
     commentId: comment.id,
     appId: comment.appId,
-    recipientWallet: comment.authorWallet,
+    recipientWallet,
     tippingEnabled: comment.app.tippingEnabled,
     tipFeeBps: comment.app.tipFeeBps,
     treasuryWallet,
@@ -246,7 +260,10 @@ export async function confirmCommentTip(input: {
   }
 
   if (input.mint === "SOL") {
-    const { recipient: expectedRecipient } = splitAmount(lamports!, effectiveFeeBps);
+    const { recipient: expectedRecipient, fee: expectedFee } = splitAmount(
+      lamports!,
+      effectiveFeeBps,
+    );
     const recipientIdx = accountKeys.findIndex(
       (k) => k.pubkey.toBase58() === info.recipientWallet,
     );
@@ -256,25 +273,69 @@ export async function confirmCommentTip(input: {
     const preBal = BigInt(tx.meta.preBalances[recipientIdx] ?? 0);
     const postBal = BigInt(tx.meta.postBalances[recipientIdx] ?? 0);
     const delta = postBal - preBal;
-    if (delta < expectedRecipient) {
+
+    // M-13: Verify the treasury fee leg balance delta whenever `effectiveFeeBps > 0`.
+    if (effectiveFeeBps > 0 && expectedFee > BigInt(0) && info.treasuryWallet) {
+      if (info.treasuryWallet === info.recipientWallet) {
+        if (delta < expectedRecipient + expectedFee) {
+          throw new TipError("On-chain SOL transfer and treasury fee could not be verified", 400);
+        }
+      } else {
+        if (delta < expectedRecipient) {
+          throw new TipError("On-chain SOL transfer could not be verified", 400);
+        }
+        const treasuryIdx = accountKeys.findIndex(
+          (k) => k.pubkey.toBase58() === info.treasuryWallet,
+        );
+        if (treasuryIdx < 0) {
+          throw new TipError("Treasury fee wallet not found in transaction", 400);
+        }
+        const preTreasury = BigInt(tx.meta.preBalances[treasuryIdx] ?? 0);
+        const postTreasury = BigInt(tx.meta.postBalances[treasuryIdx] ?? 0);
+        if (postTreasury - preTreasury < expectedFee) {
+          throw new TipError("On-chain SOL treasury fee transfer could not be verified", 400);
+        }
+      }
+    } else if (delta < expectedRecipient) {
       throw new TipError("On-chain SOL transfer could not be verified", 400);
     }
   } else {
-    const { recipient: expectedRecipient } = splitAmount(microUsdc!, effectiveFeeBps);
-    let preTotal = BigInt(0);
-    for (const b of tx.meta.preTokenBalances ?? []) {
-      if (b.mint === USDC_MINT_MAINNET && b.owner === info.recipientWallet) {
-        preTotal += BigInt(b.uiTokenAmount.amount);
+    const { recipient: expectedRecipient, fee: expectedFee } = splitAmount(
+      microUsdc!,
+      effectiveFeeBps,
+    );
+    const sumUsdcDelta = (owner: string): bigint => {
+      let preTotal = BigInt(0);
+      for (const b of tx.meta?.preTokenBalances ?? []) {
+        if (b.mint === USDC_MINT_MAINNET && b.owner === owner) {
+          preTotal += BigInt(b.uiTokenAmount.amount);
+        }
       }
-    }
-    let postTotal = BigInt(0);
-    for (const b of tx.meta.postTokenBalances ?? []) {
-      if (b.mint === USDC_MINT_MAINNET && b.owner === info.recipientWallet) {
-        postTotal += BigInt(b.uiTokenAmount.amount);
+      let postTotal = BigInt(0);
+      for (const b of tx.meta?.postTokenBalances ?? []) {
+        if (b.mint === USDC_MINT_MAINNET && b.owner === owner) {
+          postTotal += BigInt(b.uiTokenAmount.amount);
+        }
       }
-    }
-    const delta = postTotal - preTotal;
-    if (delta < expectedRecipient) {
+      return postTotal - preTotal;
+    };
+
+    const delta = sumUsdcDelta(info.recipientWallet);
+    if (effectiveFeeBps > 0 && expectedFee > BigInt(0) && info.treasuryWallet) {
+      if (info.treasuryWallet === info.recipientWallet) {
+        if (delta < expectedRecipient + expectedFee) {
+          throw new TipError("On-chain USDC transfer and treasury fee could not be verified", 400);
+        }
+      } else {
+        if (delta < expectedRecipient) {
+          throw new TipError("On-chain USDC transfer could not be verified", 400);
+        }
+        const treasuryDelta = sumUsdcDelta(info.treasuryWallet);
+        if (treasuryDelta < expectedFee) {
+          throw new TipError("On-chain USDC treasury fee transfer could not be verified", 400);
+        }
+      }
+    } else if (delta < expectedRecipient) {
       throw new TipError("On-chain USDC transfer could not be verified", 400);
     }
   }

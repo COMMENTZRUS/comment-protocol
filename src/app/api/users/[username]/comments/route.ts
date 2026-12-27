@@ -26,5 +26,6 @@ export async function GET(
   return NextResponse.json({
     ...profile,
     totalComments: profile.badgeCatalog.totalComments,
+    commentCount: profile.badgeCatalog.totalComments,
   });
 }

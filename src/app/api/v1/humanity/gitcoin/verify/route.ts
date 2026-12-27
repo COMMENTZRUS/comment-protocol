@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthedDbUser } from "@/lib/auth-user";
+import { invalidateUserBadgeCache } from "@/lib/badges";
 import {
   GitcoinPassportError,
   verifyGitcoinPassportForUser,
@@ -42,6 +43,7 @@ export async function POST(req: NextRequest) {
 
   try {
     const result = await verifyGitcoinPassportForUser(user.id, address);
+    invalidateUserBadgeCache(user.id);
     const humanVerification = await getHumanVerificationStatus(user.id);
     return withV1Cors(
       NextResponse.json({

@@ -7,7 +7,10 @@ import {
 } from "@/lib/cron-auth";
 import { getUtcEpochDate } from "@/lib/prize-pools/config";
 import { epochDateToYyyymmdd } from "@/lib/protocol/reputation-leaf";
-import { createAndAnchorReputationSnapshot } from "@/lib/protocol/reputation-snapshot";
+import {
+  createAndAnchorReputationSnapshot,
+  SnapshotRootConflictError,
+} from "@/lib/protocol/reputation-snapshot";
 
 export const dynamic = "force-dynamic";
 
@@ -60,6 +63,9 @@ export async function GET(req: Request) {
   } catch (err) {
     const message =
       err instanceof Error ? err.message : "Failed to anchor reputation snapshot";
+    if (err instanceof SnapshotRootConflictError) {
+      return NextResponse.json({ ok: false, error: message }, { status: 409 });
+    }
     console.error("[cron/reputation-snapshot] failed:", message);
     return NextResponse.json({ ok: false, error: message }, { status: 500 });
   }

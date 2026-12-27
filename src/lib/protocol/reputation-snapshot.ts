@@ -537,11 +537,24 @@ function buildCompactReputationMemoPayload(params: {
  * Activated ONLY when `REPUTATION_PDA_SYNC_ENABLED === "true"`. Fails gracefully if the
  * program is not upgraded yet or admin signer is unavailable.
  */
+export class SnapshotRootConflictError extends Error {
+  readonly status = 409;
+  constructor(message: string) {
+    super(message);
+    this.name = "SnapshotRootConflictError";
+  }
+}
+
+/** Offset of `reputation_root: [u8; 32]` in `comment-protocol` `ReputationSnapshot` PDA:
+ *  8 (Anchor disc) + 32 (config Pubkey) + 4 (epoch_yyyymmdd u32) = 44. */
+const ONCHAIN_SNAPSHOT_ROOT_OFFSET = 44;
+
 async function maybeRecordOnChainCommentProtocolSnapshotPda(params: {
   epochYyyymmdd: number;
   reputationRootHex: string;
   manifestCidHashHex: string;
   leafCount: number;
+  force?: boolean;
 }): Promise<string | null> {
   if (process.env.REPUTATION_PDA_SYNC_ENABLED !== "true") {
     return null;
@@ -567,6 +580,27 @@ async function maybeRecordOnChainCommentProtocolSnapshotPda(params: {
     const connection = new Connection(getSolanaRpcUrl(), "confirmed");
     const existing = await connection.getAccountInfo(snapshotPda);
     if (existing && existing.owner.equals(programId)) {
+      // M-10: Refuse force-overwriting DB when the immutable on-chain PDA already exists
+      // with a different reputation root (would break all Merkle proofs against the PDA).
+      if (existing.data.length >= ONCHAIN_SNAPSHOT_ROOT_OFFSET + 32) {
+        const onChainRootHex = Buffer.from(
+          existing.data.subarray(
+            ONCHAIN_SNAPSHOT_ROOT_OFFSET,
+            ONCHAIN_SNAPSHOT_ROOT_OFFSET + 32,
+          ),
+        )
+          .toString("hex")
+          .toLowerCase();
+        if (onChainRootHex !== params.reputationRootHex.toLowerCase()) {
+          throw new SnapshotRootConflictError(
+            `Immutable on-chain ReputationSnapshot PDA (${snapshotPda.toBase58()}) already exists for epoch ${params.epochYyyymmdd} with root ${onChainRootHex}, refusing overwrite with mismatched root ${params.reputationRootHex}`,
+          );
+        }
+      } else if (params.force) {
+        throw new SnapshotRootConflictError(
+          `Immutable on-chain ReputationSnapshot PDA (${snapshotPda.toBase58()}) already exists for epoch ${params.epochYyyymmdd}; refusing force overwrite`,
+        );
+      }
       return snapshotPda.toBase58();
     }
 
@@ -609,6 +643,9 @@ async function maybeRecordOnChainCommentProtocolSnapshotPda(params: {
 
     return snapshotPda.toBase58();
   } catch (err) {
+    if (err instanceof SnapshotRootConflictError) {
+      throw err;
+    }
     console.warn(
       "[reputation-snapshot] record_reputation_snapshot PDA sync skipped (program may not be upgraded yet):",
       err instanceof Error ? err.message : String(err),
@@ -629,13 +666,11 @@ export async function createAndAnchorReputationSnapshot(
   const epochYyyymmdd = epochDateToYyyymmdd(epochDate);
   const force = opts?.force === true;
 
-  if (!force) {
-    const existing = await prisma.reputationSnapshot.findUnique({
-      where: { epochDate },
-    });
-    if (existing) {
-      return serializeSnapshotSummary(existing, { alreadyExisted: true });
-    }
+  const existingBeforeBuild = await prisma.reputationSnapshot.findUnique({
+    where: { epochDate },
+  });
+  if (!force && existingBeforeBuild) {
+    return serializeSnapshotSummary(existingBeforeBuild, { alreadyExisted: true });
   }
 
   // 1. Load all Comment Protocol users with a Solana wallet + TopNews feed in parallel
@@ -689,16 +724,17 @@ export async function createAndAnchorReputationSnapshot(
             _count: { _all: true },
             _sum: { score: true },
           }),
+          // M-14: Align PoH comment counting with `human-verification.ts` (count ALL protocol
+          // comments including hidden ones, and exclude memes from commentCount).
           prisma.protocolComment.groupBy({
             by: ["userId"],
-            where: { hidden: false, userId: { in: cpUserIds } },
+            where: { userId: { in: cpUserIds } },
             _count: { _all: true },
             _sum: { upvotes: true, downvotes: true },
           }),
           prisma.protocolComment.groupBy({
             by: ["authorWallet"],
             where: {
-              hidden: false,
               userId: null,
               authorWallet: { in: cpWallets },
             },
@@ -806,7 +842,8 @@ export async function createAndAnchorReputationSnapshot(
     const cpWebCount = webStats?.count ?? 0;
     const cpMemeCount = memeStats?.count ?? 0;
     const cpProtoCount = (protoStats?.count ?? 0) + (unlinkedStats?.count ?? 0);
-    const cpTotalComments = cpWebCount + cpMemeCount + cpProtoCount;
+    // M-14: Align with `human-verification.ts` (web + protocol comments; memes are not comments).
+    const cpTotalComments = cpWebCount + cpProtoCount;
 
     const cpWebUpvotes = Math.max(0, (webStats?.scoreSum ?? 0) - cpWebCount);
     const cpMemeUpvotes = Math.max(0, (memeStats?.scoreSum ?? 0) - cpMemeCount);
@@ -1033,6 +1070,18 @@ export async function createAndAnchorReputationSnapshot(
     );
   }
 
+  // M-10: Refuse `force=true` before anchoring/overwriting if DB already records an
+  // immutable on-chain PDA with a mismatched reputation root.
+  if (
+    force &&
+    existingBeforeBuild?.onChainSnapshotPda &&
+    existingBeforeBuild.reputationRoot.toLowerCase() !== reputationRoot.toLowerCase()
+  ) {
+    throw new SnapshotRootConflictError(
+      `Cannot force-overwrite ReputationSnapshot for ${epochDate}: immutable on-chain PDA ${existingBeforeBuild.onChainSnapshotPda} is bound to root ${existingBeforeBuild.reputationRoot} (new root ${reputationRoot})`,
+    );
+  }
+
   // 8. Optional on-chain `comment-protocol` PDA write when REPUTATION_PDA_SYNC_ENABLED === "true"
   const onChainSnapshotPda = manifestCidHash
     ? await maybeRecordOnChainCommentProtocolSnapshotPda({
@@ -1040,69 +1089,105 @@ export async function createAndAnchorReputationSnapshot(
         reputationRootHex: reputationRoot,
         manifestCidHashHex: manifestCidHash,
         leafCount: builtEntries.length,
+        force,
       })
     : null;
 
   const status = solanaTxSig || onChainSnapshotPda ? "anchored" : "indexed";
 
-  // 9. Persist snapshot + entries atomically in Prisma
-  const savedSnapshot = await prisma.$transaction(async (tx) => {
-    if (force) {
-      await tx.reputationSnapshot.deleteMany({ where: { epochDate } });
-    }
+  // 9. Persist snapshot + entries atomically in Prisma with Postgres advisory lock + P2002 recovery (M-10)
+  try {
+    const persisted = await prisma.$transaction(async (tx) => {
+      if (typeof tx.$executeRaw === "function") {
+        const lockKey = `reputation-snapshot:${epochDate}`;
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`;
+      }
 
-    const created = await tx.reputationSnapshot.create({
-      data: {
-        epochDate,
-        epochYyyymmdd,
-        reputationRoot,
-        leafCount: builtEntries.length,
-        totalKarma,
-        totalReputationMicroUsdc,
-        manifestCid,
-        manifestCidHash,
-        arweaveTxId,
-        solanaTxSig,
-        solanaSlot,
-        onChainSnapshotPda,
-        status,
-      },
+      const existingInTx = await tx.reputationSnapshot.findUnique({
+        where: { epochDate },
+      });
+      if (!force && existingInTx) {
+        return { snapshot: existingInTx, alreadyExisted: true };
+      }
+      if (
+        force &&
+        existingInTx?.onChainSnapshotPda &&
+        existingInTx.reputationRoot.toLowerCase() !== reputationRoot.toLowerCase()
+      ) {
+        throw new SnapshotRootConflictError(
+          `Cannot force-overwrite ReputationSnapshot for ${epochDate}: immutable on-chain PDA ${existingInTx.onChainSnapshotPda} is bound to root ${existingInTx.reputationRoot}`,
+        );
+      }
+
+      if (force) {
+        await tx.reputationSnapshot.deleteMany({ where: { epochDate } });
+      }
+
+      const created = await tx.reputationSnapshot.create({
+        data: {
+          epochDate,
+          epochYyyymmdd,
+          reputationRoot,
+          leafCount: builtEntries.length,
+          totalKarma,
+          totalReputationMicroUsdc,
+          manifestCid,
+          manifestCidHash,
+          arweaveTxId,
+          solanaTxSig,
+          solanaSlot,
+          onChainSnapshotPda,
+          status,
+        },
+      });
+
+      const BATCH_SIZE = 500;
+      for (let i = 0; i < builtEntries.length; i += BATCH_SIZE) {
+        const slice = builtEntries.slice(i, i + BATCH_SIZE);
+        await tx.reputationSnapshotEntry.createMany({
+          data: slice.map((e) => ({
+            snapshotId: created.id,
+            leafIndex: e.leafIndex,
+            walletAddress: e.walletAddress,
+            ethWalletAddress: e.ethWalletAddress,
+            userId: e.userId,
+            username: e.username,
+            karma: e.karma,
+            protocolReputationScore: e.protocolReputationScore,
+            reputationMicroUsdc: e.reputationMicroUsdc,
+            commentCount: e.commentCount,
+            upvotesReceived: e.upvotesReceived,
+            downvotesReceived: e.downvotesReceived,
+            streakDays: e.streakDays,
+            flags: e.flags,
+            humanityVerified: e.humanityVerified,
+            gitcoinVerified: e.gitcoinVerified,
+            og69Verified: e.og69Verified,
+            pohEligible: e.pohEligible,
+            leafHex: e.leafHex,
+            leafHash: e.leafHash,
+            merkleProof: e.merkleProof,
+          })),
+        });
+      }
+
+      return { snapshot: created, alreadyExisted: false };
     });
 
-    const BATCH_SIZE = 500;
-    for (let i = 0; i < builtEntries.length; i += BATCH_SIZE) {
-      const slice = builtEntries.slice(i, i + BATCH_SIZE);
-      await tx.reputationSnapshotEntry.createMany({
-        data: slice.map((e) => ({
-          snapshotId: created.id,
-          leafIndex: e.leafIndex,
-          walletAddress: e.walletAddress,
-          ethWalletAddress: e.ethWalletAddress,
-          userId: e.userId,
-          username: e.username,
-          karma: e.karma,
-          protocolReputationScore: e.protocolReputationScore,
-          reputationMicroUsdc: e.reputationMicroUsdc,
-          commentCount: e.commentCount,
-          upvotesReceived: e.upvotesReceived,
-          downvotesReceived: e.downvotesReceived,
-          streakDays: e.streakDays,
-          flags: e.flags,
-          humanityVerified: e.humanityVerified,
-          gitcoinVerified: e.gitcoinVerified,
-          og69Verified: e.og69Verified,
-          pohEligible: e.pohEligible,
-          leafHex: e.leafHex,
-          leafHash: e.leafHash,
-          merkleProof: e.merkleProof,
-        })),
+    return serializeSnapshotSummary(persisted.snapshot, {
+      alreadyExisted: persisted.alreadyExisted,
+    });
+  } catch (err) {
+    if (!force && (err as { code?: string })?.code === "P2002") {
+      const winner = await prisma.reputationSnapshot.findUnique({
+        where: { epochDate },
       });
+      if (winner) {
+        return serializeSnapshotSummary(winner, { alreadyExisted: true });
+      }
     }
-
-    return created;
-  });
-
-  return serializeSnapshotSummary(savedSnapshot, { alreadyExisted: false });
+    throw err;
+  }
 }
 
 /**

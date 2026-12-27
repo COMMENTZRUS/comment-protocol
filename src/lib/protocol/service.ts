@@ -40,6 +40,7 @@ import {
   isTopNewsHeadlineTarget,
   parseTopNewsTargetUrl,
   PRIVATE_TOPNEWS_BOARDS,
+  resolveTopNewsBoardInfo,
 } from "./category";
 
 import { bumpReputationOnComment } from "./reputation";
@@ -259,7 +260,7 @@ const FORCE_INCLUDE_DID_PREFIX = "did:solana:force:";
  * still has their canonical Solana / EVM owner wallet linked on `User` so `authorOwnerWallet` is
  * never `null` on public feeds and L2 prize pools never drop delegated-session commenters.
  */
-async function syncMissingUserWalletsFromPrivy(
+export async function syncMissingUserWalletsFromPrivy(
   userId: string,
   privyDid: string | null | undefined,
   existingSol?: string | null,
@@ -282,18 +283,25 @@ async function syncMissingUserWalletsFromPrivy(
     const sol = res.summary.solanaWallets[0]?.trim() || null;
     const evm = res.summary.evmWallets[0]?.trim() || null;
 
+    // H-11: Only emit/return sol/evm when the DB write actually succeeds (`linked === true` / `count > 0`)
+    // and normalize `ethWalletAddress` to lowercase so tips and unique indexes stay canonical.
     if (!walletAddress && sol) {
-      await linkWalletToUser(userId, sol).catch(() => false);
-      walletAddress = sol;
+      const linked = await linkWalletToUser(userId, sol).catch(() => false);
+      if (linked) {
+        walletAddress = sol;
+      }
     }
     if (!ethWalletAddress && evm) {
-      await prisma.user
+      const evmLower = evm.toLowerCase();
+      const updated = await prisma.user
         .updateMany({
           where: { id: userId, ethWalletAddress: null },
-          data: { ethWalletAddress: evm },
+          data: { ethWalletAddress: evmLower },
         })
-        .catch(() => undefined);
-      ethWalletAddress = evm;
+        .catch(() => ({ count: 0 }));
+      if (updated.count > 0) {
+        ethWalletAddress = evmLower;
+      }
     }
   } catch {
     /* non-blocking fallback */
@@ -301,54 +309,20 @@ async function syncMissingUserWalletsFromPrivy(
   return { walletAddress, ethWalletAddress };
 }
 
-async function resolveMissingOwnerWalletsBatch(
-  rows: ReadonlyArray<{
-    userId?: string | null;
-    user?: {
-      privyDid?: string | null;
-      walletAddress?: string | null;
-      ethWalletAddress?: string | null;
-    } | null;
-  }>,
-): Promise<Map<string, string>> {
-  const out = new Map<string, string>();
-  const toResolve = new Map<string, string>();
-  for (const r of rows) {
-    if (!r.userId || !r.user) continue;
-    if (r.user.walletAddress || r.user.ethWalletAddress) continue;
-    const did = (r.user.privyDid || "").trim();
-    if (!did || did.startsWith(FORCE_INCLUDE_DID_PREFIX)) continue;
-    if (!toResolve.has(r.userId)) {
-      toResolve.set(r.userId, did);
-    }
-  }
-  if (toResolve.size === 0) return out;
-
-  const entries = Array.from(toResolve.entries()).slice(0, 15);
-  await Promise.allSettled(
-    entries.map(async ([uid, did]) => {
-      const synced = await syncMissingUserWalletsFromPrivy(uid, did, null, null);
-      const owner = synced.walletAddress ?? synced.ethWalletAddress;
-      if (owner) out.set(uid, owner);
-    }),
-  );
-  return out;
-}
-
-
-
 function resolveBadgeSummary(
   badgeMap: Map<string, CommenterBadgeSummary> | undefined,
   userId: string | null | undefined,
   authorWallet: string,
-  authorUsername: string,
+  authorUsername: string | null,
+  authorOwnerWallet?: string | null,
 ): CommenterBadgeSummary | undefined {
   if (!badgeMap || badgeMap.size === 0) return undefined;
   return (
     (userId ? badgeMap.get(userId) : undefined) ??
+    (authorOwnerWallet ? badgeMap.get(authorOwnerWallet) ?? badgeMap.get(authorOwnerWallet.toLowerCase()) : undefined) ??
     badgeMap.get(authorWallet) ??
     badgeMap.get(authorWallet.toLowerCase()) ??
-    badgeMap.get(authorUsername.toLowerCase())
+    (authorUsername ? badgeMap.get(authorUsername.toLowerCase()) : undefined)
   );
 }
 
@@ -358,16 +332,21 @@ function rowToNodeSync(
   stakedIds?: Set<string>,
   signedCreatedAtByCid?: Map<string, string>,
   badgeMap?: Map<string, CommenterBadgeSummary>,
-  ownerWalletMap?: Map<string, string>,
 ): ProtocolCommentTreeNode {
+  const authorOwnerWallet =
+    row.user?.walletAddress ??
+    row.user?.ethWalletAddress ??
+    null;
+  // H-11: Return `null` for canonical `authorUsername` when no username is set (never fabricate
+  // an ephemeral 8-char wallet prefix as a canonical username).
   const authorUsername =
-    authorMap.get(authorDisplayKey(row.authorWallet, row.userId)) ??
-    row.authorWallet.slice(0, 8);
+    authorMap.get(authorDisplayKey(row.authorWallet, row.userId)) ?? null;
   const badgeSummary = resolveBadgeSummary(
     badgeMap,
     row.userId,
     row.authorWallet,
     authorUsername,
+    authorOwnerWallet,
   );
   const baseTier = row.user?.humanityTier ?? 0;
   const authorHumanityTier =
@@ -377,10 +356,6 @@ function rowToNodeSync(
   const merkleProof = Array.isArray(row.merkleProof)
     ? (row.merkleProof.filter((x): x is string => typeof x === "string"))
     : null;
-  const authorOwnerWallet =
-    row.user?.walletAddress ??
-    row.user?.ethWalletAddress ??
-    (row.userId ? ownerWalletMap?.get(row.userId) ?? null : null);
   return {
     id: row.id,
     appId: row.appId,
@@ -456,20 +431,20 @@ async function resolveSignedCreatedAtByCid(rows: CommentRow[]): Promise<Map<stri
 }
 
 async function buildTree(rows: CommentRow[], stakedIds?: Set<string>): Promise<ProtocolCommentTreeNode[]> {
-  const [authorMap, signedCreatedAtByCid, badgeMap, ownerWalletMap] = await Promise.all([
+  // H-11: Public GET reads must never trigger write-on-read Privy lookups.
+  const [authorMap, signedCreatedAtByCid, badgeMap] = await Promise.all([
     resolveAuthorDisplaysBatch(rows),
     resolveSignedCreatedAtByCid(rows),
     computeAuthorBadgeSummariesBatch(
       rows.map((r) => ({ userId: r.userId, walletAddress: r.authorWallet })),
     ),
-    resolveMissingOwnerWalletsBatch(rows),
   ]);
   const map = new Map<string, ProtocolCommentTreeNode>();
 
   for (const row of rows) {
     map.set(
       row.id,
-      rowToNodeSync(row, authorMap, stakedIds, signedCreatedAtByCid, badgeMap, ownerWalletMap),
+      rowToNodeSync(row, authorMap, stakedIds, signedCreatedAtByCid, badgeMap),
     );
   }
 
@@ -633,6 +608,19 @@ export async function ingestSignedComment(
 
     throw new PermanentValidationError("Invalid signature");
 
+  }
+
+  // H-13: Reject private TopNews boards (`a-rich-mans-news`) unconditionally for ALL `url`
+  // targets matching `categoryTagFromTargetId(signed.target.id)` regardless of `appId`.
+  if (signed.target.type === "url") {
+    const urlCategoryTag = categoryTagFromTargetId(signed.target.id);
+    const urlBoardInfo = urlCategoryTag ? resolveTopNewsBoardInfo(urlCategoryTag) : null;
+    if (
+      (urlCategoryTag && PRIVATE_TOPNEWS_BOARDS.has(urlCategoryTag.toLowerCase())) ||
+      (urlBoardInfo && PRIVATE_TOPNEWS_BOARDS.has(urlBoardInfo.slug))
+    ) {
+      throw new PermanentValidationError("Private board comments are not permitted on public protocol");
+    }
   }
 
   // Enforce TopNews app target structure, private-board block (C-1), and headline anti-spoofing (C-2, H-V3-5).
@@ -1006,13 +994,12 @@ export async function getCommentById(commentId: string): Promise<ProtocolComment
   });
 
   const allRows = [row as CommentRow, ...(children as CommentRow[])];
-  const [authorMap, signedCreatedAtByCid, badgeMap, ownerWalletMap] = await Promise.all([
+  const [authorMap, signedCreatedAtByCid, badgeMap] = await Promise.all([
     resolveAuthorDisplaysBatch(allRows),
     resolveSignedCreatedAtByCid(allRows),
     computeAuthorBadgeSummariesBatch(
       allRows.map((r) => ({ userId: r.userId, walletAddress: r.authorWallet })),
     ),
-    resolveMissingOwnerWalletsBatch(allRows),
   ]);
   const node = rowToNodeSync(
     row as CommentRow,
@@ -1020,10 +1007,9 @@ export async function getCommentById(commentId: string): Promise<ProtocolComment
     undefined,
     signedCreatedAtByCid,
     badgeMap,
-    ownerWalletMap,
   );
   node.replies = (children as CommentRow[]).map((c) =>
-    rowToNodeSync(c, authorMap, undefined, signedCreatedAtByCid, badgeMap, ownerWalletMap),
+    rowToNodeSync(c, authorMap, undefined, signedCreatedAtByCid, badgeMap),
   );
 
   return node;
@@ -1344,12 +1330,13 @@ export async function deleteProtocolCommentByAuthor(
     if (user?.walletAddress) allowedKeys.add(user.walletAddress);
     if (verifiedExtPubkey) allowedKeys.add(verifiedExtPubkey);
 
-    const isOwner =
-      comment.userId === userId ||
-      (user?.walletAddress && user.walletAddress === comment.authorWallet) ||
-      (verifiedExtPubkey && verifiedExtPubkey === comment.authorWallet);
+    // C-7: Require `signedDelete.author === comment.authorWallet` unless ownership is
+    // proven in DB via `comment.userId === userId`. Never let `verifiedExtPubkey` alone
+    // satisfy ownership when the delete payload is signed by a different key (`user.walletAddress`).
+    const isOwnerByUserId = comment.userId !== null && comment.userId === userId;
+    const isDirectAuthorSigner = signedDelete.author === comment.authorWallet;
 
-    if (!isOwner || !allowedKeys.has(signedDelete.author)) {
+    if (!allowedKeys.has(signedDelete.author) || (!isOwnerByUserId && !isDirectAuthorSigner)) {
       throw new Error("Not authorized to delete this comment");
     }
 
@@ -1442,6 +1429,8 @@ export async function getRecentComments(input: {
   limit?: number;
   sort?: "newest" | "reputation";
   includeReplies?: boolean;
+  since?: Date | string | null;
+  until?: Date | string | null;
 }) {
   const rawPage =
     typeof input.page === "number" && Number.isFinite(input.page)
@@ -1461,6 +1450,21 @@ export async function getRecentComments(input: {
     ? (canonicalizeCategoryTag(input.category) ?? input.category.trim())
     : null;
 
+  const parseOptionalDate = (val: Date | string | null | undefined): Date | undefined => {
+    if (!val) return undefined;
+    const d = val instanceof Date ? val : new Date(val);
+    return Number.isNaN(d.getTime()) ? undefined : d;
+  };
+  const sinceDate = parseOptionalDate(input.since);
+  const untilDate = parseOptionalDate(input.until);
+  const createdAtFilter =
+    sinceDate || untilDate
+      ? {
+          ...(sinceDate ? { gte: sinceDate } : {}),
+          ...(untilDate ? { lt: untilDate } : {}),
+        }
+      : undefined;
+
   const where = {
     appId: input.appId,
     hidden: false,
@@ -1469,6 +1473,7 @@ export async function getRecentComments(input: {
     ...(canonicalCategory
       ? { categoryTag: { equals: canonicalCategory, mode: "insensitive" as const } }
       : {}),
+    ...(createdAtFilter ? { createdAt: createdAtFilter } : {}),
   };
 
   const fetchLimit = sort === "reputation" ? Math.min(limit * 4, 200) : limit;
@@ -1484,7 +1489,7 @@ export async function getRecentComments(input: {
   });
 
   const rowIds = rows.map((r) => r.id);
-  const [authorMap, replyRows, badgeMap, ownerWalletMap] = await Promise.all([
+  const [authorMap, replyRows, badgeMap] = await Promise.all([
     resolveAuthorDisplaysBatch(rows),
     rowIds.length > 0
       ? prisma.protocolComment.findMany({
@@ -1495,7 +1500,6 @@ export async function getRecentComments(input: {
     computeAuthorBadgeSummariesBatch(
       rows.map((r) => ({ userId: r.userId, walletAddress: r.authorWallet })),
     ),
-    resolveMissingOwnerWalletsBatch(rows),
   ]);
 
   const repliesByParent = new Map<string, string[]>();
@@ -1507,27 +1511,31 @@ export async function getRecentComments(input: {
   }
 
   const mapped = rows.map((row) => {
+    const authorOwnerWallet =
+      row.user?.walletAddress ??
+      row.user?.ethWalletAddress ??
+      null;
+    const authorUsername =
+      authorMap.get(authorDisplayKey(row.authorWallet, row.userId)) ?? null;
+    // Non-canonical display falls back to canonical owner wallet prefix before ephemeral signer key
     const author =
-      authorMap.get(authorDisplayKey(row.authorWallet, row.userId)) ??
-      row.authorWallet.slice(0, 8);
+      authorUsername ?? (authorOwnerWallet ?? row.authorWallet).slice(0, 8);
     const badgeSummary = resolveBadgeSummary(
       badgeMap,
       row.userId,
       row.authorWallet,
-      author,
+      authorUsername,
+      authorOwnerWallet,
     );
     const baseTier = row.user?.humanityTier ?? 0;
     const humanityTier =
       badgeSummary?.humanityVerified || badgeSummary?.gitcoinVerified
         ? Math.max(baseTier, HUMANITY_TIER_VERIFIED_HUMAN)
         : baseTier;
-    const authorOwnerWallet =
-      row.user?.walletAddress ??
-      row.user?.ethWalletAddress ??
-      (row.userId ? ownerWalletMap.get(row.userId) ?? null : null);
     return {
       _id: row.id,
       author,
+      authorUsername,
       authorWallet: row.authorWallet,
       authorOwnerWallet,
       parentId: row.parentId,

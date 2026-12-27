@@ -2,6 +2,23 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 
 const TOKEN_PREFIX = "ext_v1.";
 const DEFAULT_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+export const EXT_SESSION_POP_DOMAIN = "COMMENT_PROTOCOL_EXT_SESSION_V1";
+export const EXT_SESSION_POP_WINDOW_MS = 5 * 60 * 1000; // ±5 minutes
+
+export function buildExtensionSessionPopMessage(input: {
+  extPubkey: string;
+  subject: string;
+  timestamp: string;
+  nonce: string;
+}): string {
+  return [
+    EXT_SESSION_POP_DOMAIN,
+    input.extPubkey,
+    input.subject,
+    input.timestamp,
+    input.nonce,
+  ].join("\n");
+}
 
 export type ExtensionSessionPayload = {
   v: 1;

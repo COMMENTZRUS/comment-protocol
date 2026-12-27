@@ -1409,6 +1409,8 @@ fn execute_drip_daily<'info>(
 
     // SC-03: If funds were parked while total_shares == 0, release them across all active holders.
     if drip_amount == 0 {
+        // C-4: Never succeed with a no-op drip when nothing moved from reserve or unallocated_usdc.
+        require!(pool.unallocated_usdc > 0, PrizeSplitterError::ZeroAmount);
         let cur_splitter_bal = splitter_vault.amount;
         release_unallocated_internal(pool, cur_splitter_bal)?;
         // SC-06: Do NOT advance `last_drip_ts` when nothing was dripped from reserve.

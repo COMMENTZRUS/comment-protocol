@@ -42,8 +42,13 @@ const poolServiceMocks = vi.hoisted(() => ({
   ensurePrizePool: vi.fn(),
 }));
 
+const identityMocks = vi.hoisted(() => ({
+  linkWalletToUser: vi.fn(),
+}));
+
 vi.mock("@/lib/prisma", () => ({ prisma: prismaMocks }));
 vi.mock("@/lib/protocol/service", () => serviceMocks);
+vi.mock("@/lib/protocol/identity", () => identityMocks);
 vi.mock("@/lib/auth-user", () => authMocks);
 vi.mock("@/lib/privy", () => privyMocks);
 vi.mock("@/lib/prize-pools/service", () => poolServiceMocks);
@@ -174,11 +179,11 @@ describe("v3 audit fixes — CSP middleware & v1 API routes", () => {
         ethWalletAddress: null,
       },
     ]);
-    // Simulate username collision P2002 on first update, while wallet update succeeds
-    prismaMocks.user.update
-      .mockRejectedValueOnce(Object.assign(new Error("Unique username"), { code: "P2002" }))
-      .mockResolvedValueOnce({ id: "u-1", walletAddress: solWallet });
-    privyMocks.verifyPrivyUserOwnsSolanaWallet.mockResolvedValueOnce(true);
+    // Simulate username collision P2002 on first update, while linkWalletToUser (L-5) succeeds
+    prismaMocks.user.update.mockRejectedValueOnce(
+      Object.assign(new Error("Unique username"), { code: "P2002" }),
+    );
+    identityMocks.linkWalletToUser.mockResolvedValueOnce(true);
     poolServiceMocks.ensurePrizePool.mockResolvedValueOnce({ id: "pool-podcasts" });
     prismaMocks.poolExternalRanking.upsert.mockResolvedValueOnce({});
 
@@ -211,16 +216,14 @@ describe("v3 audit fixes — CSP middleware & v1 API routes", () => {
     const res = await syncRankingsRoute(req);
     expect(res.status).toBe(200);
 
-    // Verified wallet update STILL ran despite username P2002!
-    expect(prismaMocks.user.update).toHaveBeenCalledTimes(2);
+    // Verified wallet link via linkWalletToUser STILL ran despite username P2002!
+    expect(prismaMocks.user.update).toHaveBeenCalledTimes(1);
     expect(prismaMocks.user.update).toHaveBeenNthCalledWith(1, {
       where: { id: "u-1" },
       data: { username: "taken_handle" },
     });
-    expect(prismaMocks.user.update).toHaveBeenNthCalledWith(2, {
-      where: { id: "u-1" },
-      data: { walletAddress: solWallet },
-    });
+    expect(identityMocks.linkWalletToUser).toHaveBeenCalledTimes(1);
+    expect(identityMocks.linkWalletToUser).toHaveBeenCalledWith("u-1", solWallet);
 
     // Alias topnews:depin canonicalized to topnews:podcasts (label "Podcasts")
     expect(poolServiceMocks.ensurePrizePool).toHaveBeenCalledWith(

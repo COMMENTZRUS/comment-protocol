@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { getCronSecrets } from "@/lib/cron-auth";
-import { getPrivyUserEthWallets, verifyPrivyUserOwnsSolanaWallet } from "@/lib/privy";
+import { getPrivyUserEthWallets } from "@/lib/privy";
 import { createHash, timingSafeEqual } from "node:crypto";
 import {
   getDailyWindowForEpochDate,
@@ -13,6 +13,7 @@ import {
 import { ensurePrizePool } from "@/lib/prize-pools/service";
 import type { ExternalRankingEntry } from "@/lib/prize-pools/ranking";
 import { resolveTopNewsBoardInfo } from "@/lib/protocol/category";
+import { linkWalletToUser } from "@/lib/protocol/identity";
 import { HUMANITY_TIER_PRIVY_AUTH } from "@/lib/protocol/reputation";
 
 export const dynamic = "force-dynamic";
@@ -158,14 +159,10 @@ export async function POST(req: NextRequest) {
             .update({ where: { id: existing.id }, data: { username: meta.username } })
             .catch(() => null);
         }
-        if (
-          !existing.walletAddress &&
-          meta.walletAddress &&
-          (await verifyPrivyUserOwnsSolanaWallet(privyDid, meta.walletAddress).catch(() => false))
-        ) {
-          await prisma.user
-            .update({ where: { id: existing.id }, data: { walletAddress: meta.walletAddress } })
-            .catch(() => null);
+        // L-5: Use `linkWalletToUser` so Privy ownership is verified AND force-include
+        // placeholder users holding `meta.walletAddress` are atomically merged instead of P2002 failing.
+        if (!existing.walletAddress && meta.walletAddress) {
+          await linkWalletToUser(existing.id, meta.walletAddress).catch(() => false);
         }
         if (!existing.ethWalletAddress && meta.ethWalletAddress) {
           const ownedEth = await getPrivyUserEthWallets(privyDid).catch(() => []);
@@ -195,13 +192,8 @@ export async function POST(req: NextRequest) {
             .update({ where: { id: created.id }, data: { username: meta.username } })
             .catch(() => null);
         }
-        if (
-          meta.walletAddress &&
-          (await verifyPrivyUserOwnsSolanaWallet(privyDid, meta.walletAddress).catch(() => false))
-        ) {
-          await prisma.user
-            .update({ where: { id: created.id }, data: { walletAddress: meta.walletAddress } })
-            .catch(() => null);
+        if (meta.walletAddress) {
+          await linkWalletToUser(created.id, meta.walletAddress).catch(() => false);
         }
         if (meta.ethWalletAddress) {
           const ownedEth = await getPrivyUserEthWallets(privyDid).catch(() => []);
@@ -274,7 +266,9 @@ export async function POST(req: NextRequest) {
             ? `p:${privyDid}`
             : walletAddress
               ? `w:${walletAddress}`
-              : null;
+              : ethWalletAddress
+                ? `e:${ethWalletAddress}`
+                : null;
         if (!identityKey) continue;
 
         const candidate: ExternalRankingEntry = {

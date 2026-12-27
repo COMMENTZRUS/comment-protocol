@@ -15,10 +15,15 @@ import {
 } from "@/lib/protocol/solana-priority-fee";
 import { SOLANA_MEMO_PROGRAM_ID } from "@/lib/protocol/committer";
 import {
-  fetchJsonFromArweave,
+  fetchJsonFromArweaveDetailed,
   isValidArweaveTxId,
   uploadJsonToArweave,
 } from "@/lib/protocol/arweave";
+import {
+  categoryTagFromTargetId,
+  PRIVATE_TOPNEWS_BOARDS,
+  resolveTopNewsBoardInfo,
+} from "@/lib/protocol/category";
 import {
   canonicalActionJson,
   compareRfc3339Utc,
@@ -36,7 +41,7 @@ import {
   MAX_COMMENT_JSON_BYTES,
   type CanonicalCommentV1,
 } from "@/lib/protocol/constants";
-import { fetchCommentObjectByCid, pinCommentObject } from "@/lib/protocol/ipfs";
+import { fetchCommentObjectByCidDetailed, pinCommentObject } from "@/lib/protocol/ipfs";
 import {
   DuplicateCommentError,
   ingestSignedComment,
@@ -59,10 +64,54 @@ export const DEFAULT_FORCE_INCLUDE_INBOX =
 
 const MAX_SOLANA_MEMO_BYTES = 566;
 const FORCE_INCLUDE_CURSOR_ID = "solana-mainnet-force-include";
+const FORCE_INCLUDE_RETRY_PREFIX = "force-include-retry:";
+const MAX_FORCE_INCLUDE_RETRIES = 3;
 const FORCE_INCLUDE_CLOCK_WINDOW_MS = 7 * 24 * 60 * 60 * 1000; // 7 days for delayed scans
 const FORCE_INCLUDE_SCAN_PAGE_LIMIT = 100;
 const FORCE_INCLUDE_SCAN_MAX_PAGES = 5;
 const FORCE_INCLUDE_SCAN_MAX_TXS = FORCE_INCLUDE_SCAN_PAGE_LIMIT * FORCE_INCLUDE_SCAN_MAX_PAGES;
+
+const inMemoryRetryCounts = new Map<string, number>();
+
+async function incrementForceIncludeRetryCount(txSig: string): Promise<number> {
+  const retryId = `${FORCE_INCLUDE_RETRY_PREFIX}${txSig}`;
+  const memNext = (inMemoryRetryCounts.get(txSig) ?? 0) + 1;
+  try {
+    const existing = await prisma.protocolForceIncludeCursor.findUnique({
+      where: { id: retryId },
+    });
+    const prev = existing?.lastScannedTxSig ? Number(existing.lastScannedTxSig) : 0;
+    const next = (Number.isFinite(prev) && prev > 0 ? prev : 0) + 1;
+    await prisma.protocolForceIncludeCursor.upsert({
+      where: { id: retryId },
+      create: {
+        id: retryId,
+        lastScannedTxSig: String(next),
+        lastScannedAt: new Date(),
+      },
+      update: {
+        lastScannedTxSig: String(next),
+        lastScannedAt: new Date(),
+      },
+    });
+    inMemoryRetryCounts.set(txSig, next);
+    return next;
+  } catch {
+    inMemoryRetryCounts.set(txSig, memNext);
+    return memNext;
+  }
+}
+
+async function clearForceIncludeRetryCount(txSig: string): Promise<void> {
+  inMemoryRetryCounts.delete(txSig);
+  try {
+    await prisma.protocolForceIncludeCursor.deleteMany({
+      where: { id: `${FORCE_INCLUDE_RETRY_PREFIX}${txSig}` },
+    });
+  } catch {
+    /* ignore */
+  }
+}
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 
 export function getForceIncludeInboxAddress(): string {
@@ -262,6 +311,19 @@ export async function prepareForceIncludePayload(params: {
     }
     if (!verifyCommentSignature(comment)) {
       throw new Error("Invalid Ed25519 comment signature");
+    }
+
+    // H-13: Reject private TopNews boards (`a-rich-mans-news`) unconditionally for ALL url
+    // targets regardless of `appId`, BEFORE pinning to public IPFS or uploading to Arweave.
+    if (comment.target.type === "url") {
+      const urlCategoryTag = categoryTagFromTargetId(comment.target.id);
+      const urlBoardInfo = urlCategoryTag ? resolveTopNewsBoardInfo(urlCategoryTag) : null;
+      if (
+        (urlCategoryTag && PRIVATE_TOPNEWS_BOARDS.has(urlCategoryTag.toLowerCase())) ||
+        (urlBoardInfo && PRIVATE_TOPNEWS_BOARDS.has(urlBoardInfo.slug))
+      ) {
+        throw new Error("Private board comments are not permitted on public protocol");
+      }
     }
 
     const appId = (params.appId || "extension").trim();
@@ -570,6 +632,23 @@ export async function ingestForceIncludeTxSignature(
   let skipped = 0;
   let transientFailures = 0;
 
+  // H-12: Skip memos older than FORCE_INCLUDE_CLOCK_WINDOW_MS BEFORE any DA fetch so
+  // expired historical txs can never stall the force-include scanner.
+  if (
+    typeof tx.blockTime === "number" &&
+    Number.isFinite(tx.blockTime) &&
+    Date.now() - tx.blockTime * 1000 > FORCE_INCLUDE_CLOCK_WINDOW_MS
+  ) {
+    return {
+      txSignature: trimmedSig,
+      slot: tx.slot,
+      ingestedComments,
+      ingestedVotes,
+      skipped: memoStrings.length,
+      transientFailures: 0,
+    };
+  }
+
   for (const raw of memoStrings) {
     try {
       const parsed = parseForceIncludeMemo(raw);
@@ -580,17 +659,32 @@ export async function ingestForceIncludeTxSignature(
 
       if (parsed.t === "fc") {
         let rawObj: unknown = null;
+        let sawTransientDaError = false;
         if (parsed.ar) {
-          rawObj = await fetchJsonFromArweave<unknown>(
+          const arRes = await fetchJsonFromArweaveDetailed<unknown>(
             parsed.ar,
             MAX_COMMENT_JSON_BYTES,
           );
+          if (arRes.status === "ok") {
+            rawObj = arRes.data;
+          } else if (arRes.status === "transient_error") {
+            sawTransientDaError = true;
+          }
         }
         if (!rawObj && parsed.cid) {
-          rawObj = await fetchCommentObjectByCid(parsed.cid);
+          const ipfsRes = await fetchCommentObjectByCidDetailed(parsed.cid);
+          if (ipfsRes.status === "ok") {
+            rawObj = ipfsRes.data;
+          } else if (ipfsRes.status === "transient_error") {
+            sawTransientDaError = true;
+          }
         }
         if (!rawObj) {
-          transientFailures += 1;
+          // H-12: Only count genuine transient 429/5xx/network errors as transientFailures.
+          // Permanent 400/404/410 or malformed payloads are skipped cleanly without stalling.
+          if (sawTransientDaError) {
+            transientFailures += 1;
+          }
           skipped += 1;
           continue;
         }
@@ -687,10 +781,12 @@ export async function ingestForceIncludeTxSignature(
           where: { id: vote.comment_id },
           select: {
             id: true,
+            userId: true,
             cidHash: true,
             authorWallet: true,
             hidden: true,
             authorDeletedAt: true,
+            user: { select: { walletAddress: true } },
           },
         });
         if (
@@ -698,13 +794,19 @@ export async function ingestForceIncludeTxSignature(
           comment.hidden ||
           comment.authorDeletedAt !== null ||
           comment.cidHash !== vote.comment_cid_hash ||
-          comment.authorWallet === vote.voter
+          comment.authorWallet === vote.voter ||
+          comment.user?.walletAddress === vote.voter
         ) {
           skipped += 1;
           continue;
         }
 
         const voterUserId = await ensureUserForForceWallet(vote.voter);
+        // M-12: Reject self-votes when comment.userId matches voterUserId (blocks delegated-session self-votes).
+        if (comment.userId !== null && comment.userId === voterUserId) {
+          skipped += 1;
+          continue;
+        }
         const signedJson = canonicalActionJson(vote);
 
         const applied = await prisma.$transaction(async (txDb) => {
@@ -928,6 +1030,16 @@ export async function scanRecentForceIncludeMemos(
       lastContiguousSuccessSig = info.signature;
       continue;
     }
+    // H-12: Skip txs older than FORCE_INCLUDE_CLOCK_WINDOW_MS before RPC/DA fetch
+    if (
+      typeof info.blockTime === "number" &&
+      Number.isFinite(info.blockTime) &&
+      Date.now() - info.blockTime * 1000 > FORCE_INCLUDE_CLOCK_WINDOW_MS
+    ) {
+      await clearForceIncludeRetryCount(info.signature);
+      lastContiguousSuccessSig = info.signature;
+      continue;
+    }
     try {
       const res = await ingestForceIncludeTxSignature(info.signature, {
         commitment: "finalized",
@@ -935,12 +1047,30 @@ export async function scanRecentForceIncludeMemos(
       ingestedComments += res.ingestedComments.length;
       ingestedVotes += res.ingestedVotes.length;
       if ((res.transientFailures ?? 0) > 0) {
-        // Stop advancing cursor at the first transient DA/DB failure so no tx is skipped
+        const attempts = await incrementForceIncludeRetryCount(info.signature);
+        if (attempts >= MAX_FORCE_INCLUDE_RETRIES) {
+          // H-12: Dead-letter poison signature after bounded retries so one bad memo can never stall forever
+          console.warn(
+            `[force-include] dead-lettering poison signature ${info.signature} after ${attempts} transient DA failures`
+          );
+          await clearForceIncludeRetryCount(info.signature);
+          lastContiguousSuccessSig = info.signature;
+          continue;
+        }
         break;
       }
+      await clearForceIncludeRetryCount(info.signature);
       lastContiguousSuccessSig = info.signature;
     } catch {
-      // Stop advancing cursor at the first transient RPC failure so no tx is skipped
+      const attempts = await incrementForceIncludeRetryCount(info.signature);
+      if (attempts >= MAX_FORCE_INCLUDE_RETRIES) {
+        console.warn(
+          `[force-include] dead-lettering poison signature ${info.signature} after ${attempts} scan failures`
+        );
+        await clearForceIncludeRetryCount(info.signature);
+        lastContiguousSuccessSig = info.signature;
+        continue;
+      }
       break;
     }
   }

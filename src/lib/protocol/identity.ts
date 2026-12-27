@@ -296,13 +296,16 @@ export async function resolveAuthorDisplaysBatch(
     }
   }
 
+  // H-11: Only record canonical usernames in the map — never fabricate an 8-char wallet
+  // prefix as a canonical username when the user has not set one.
   for (const item of items) {
     const key = authorDisplayKey(item.authorWallet, item.userId);
-    const display =
+    const username =
       (item.userId ? nameById.get(item.userId) : undefined) ??
-      nameByWallet.get(item.authorWallet) ??
-      item.authorWallet.slice(0, 8);
-    out.set(key, display);
+      nameByWallet.get(item.authorWallet);
+    if (username) {
+      out.set(key, username);
+    }
   }
   return out;
 }

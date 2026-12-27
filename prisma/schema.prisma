@@ -721,6 +721,11 @@ model PrizePoolEarning {
   /// User's chosen payout chain ("solana" | "ethereum") at claim or distribution time.
   payoutChain     String                @default("solana")
   payoutAddress   String?
+  /// Immutable flag set at distribution time ONLY when this earning was actually dripped
+  /// on-chain into the pool's Solana Multi-Splitter PDA for `payoutAddress` (M-11).
+  settledOnSolanaSplitter Boolean       @default(false)
+  /// Partial micro-USDC already reconciled via on-chain `withdraw_usdc` claims (M-15).
+  collectedMicroUsdc      BigInt        @default(0)
   /// "accrued" | "claiming" | "claimed"
   status          String                @default("accrued")
   claimTxHash     String?
@@ -763,7 +768,7 @@ model UserWithdrawalRequest {
   /// "solana" | "ethereum"
   chain              String
   destinationAddress String
-  /// "pending" | "completed" | "rejected"
+  /// "pending" | "processing" | "completed" | "rejected"
   status             String   @default("pending")
   payoutTxHash       String?
   createdAt          DateTime @default(now())

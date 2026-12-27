@@ -3,6 +3,8 @@ import { prisma } from "@/lib/prisma";
 import { getAuthedDbUser } from "@/lib/auth-user";
 import { v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
 import {
+  DEFAULT_DAILY_DISTRIBUTION_BPS,
+  DEFAULT_TOP_N,
   deriveSolanaPoolAddresses,
   ETH_PRIZE_CHAIN_ID,
   ETH_USDC_ADDRESS,
@@ -23,7 +25,6 @@ import {
   computeTopNPoolSplit,
   getTopCommentersForPool,
 } from "@/lib/prize-pools/ranking";
-import { ensurePrizePool } from "@/lib/prize-pools/service";
 
 export const dynamic = "force-dynamic";
 
@@ -57,7 +58,30 @@ export async function GET(
   const label = searchParams.get("label")?.trim() || undefined;
   const topicKey = normalizeTopicKey(topicType, decodedKey);
 
-  const pool = await ensurePrizePool(topicType, topicKey, label);
+  // L-4: Never write a new PrizePool row on public GET — return a virtual $0 pool when missing.
+  const derivedSol = deriveSolanaPoolAddresses(topicType, topicKey);
+  const ethTreasury = getEthPrizeTreasuryAddress();
+  const existingPool = await prisma.prizePool.findUnique({
+    where: { topicType_topicKey: { topicType, topicKey } },
+  });
+  const isVirtual = !existingPool;
+  const pool = existingPool ?? {
+    id: `virtual:${topicType}:${topicKey}`,
+    topicType,
+    topicKey,
+    label: label || topicKey,
+    dailyDistributionBps: DEFAULT_DAILY_DISTRIBUTION_BPS,
+    topN: DEFAULT_TOP_N,
+    solanaSplitterPda: derivedSol.splitterPda,
+    solanaReserveAddress: derivedSol.reserveAuthorityPda,
+    solanaBalanceMicroUsdc: BigInt(0),
+    ethSplitterAddress: null as string | null,
+    ethVaultAddress: ethTreasury,
+    ethBalanceMicroUsdc: BigInt(0),
+    totalDonatedMicroUsdc: BigInt(0),
+    totalDistributedMicroUsdc: BigInt(0),
+    lastDistributedAt: null as Date | null,
+  };
   const totalBalance = pool.solanaBalanceMicroUsdc + pool.ethBalanceMicroUsdc;
   const dailyPayout = (totalBalance * BigInt(pool.dailyDistributionBps)) / BigInt(10000);
 
@@ -73,32 +97,40 @@ export async function GET(
       since: todayWindow.since,
       until: todayWindow.until,
     }),
-    prisma.prizePoolDonation.findMany({
-      where: { poolId: pool.id },
-      orderBy: { createdAt: "desc" },
-      take: 15,
-      include: {
-        user: { select: { username: true } },
-      },
-    }),
-    prisma.prizePoolDistribution.findMany({
-      where: { poolId: pool.id },
-      orderBy: { createdAt: "desc" },
-      take: 10,
-    }),
-    prisma.prizePoolEarning.groupBy({
-      by: ["userId"],
-      where: { poolId: pool.id, status: "claimed" },
-      _sum: { amountMicroUsdc: true },
-      _count: { _all: true },
-      _max: { claimedAt: true },
-      orderBy: [{ _sum: { amountMicroUsdc: "desc" } }],
-      take: pool.topN,
-    }),
-    prisma.prizePoolEarning.aggregate({
-      where: { poolId: pool.id, status: "claimed" },
-      _sum: { amountMicroUsdc: true },
-    }),
+    isVirtual
+      ? Promise.resolve([])
+      : prisma.prizePoolDonation.findMany({
+          where: { poolId: pool.id },
+          orderBy: { createdAt: "desc" },
+          take: 15,
+          include: {
+            user: { select: { username: true } },
+          },
+        }),
+    isVirtual
+      ? Promise.resolve([])
+      : prisma.prizePoolDistribution.findMany({
+          where: { poolId: pool.id },
+          orderBy: { createdAt: "desc" },
+          take: 10,
+        }),
+    isVirtual
+      ? Promise.resolve([])
+      : prisma.prizePoolEarning.groupBy({
+          by: ["userId"],
+          where: { poolId: pool.id, status: "claimed" },
+          _sum: { amountMicroUsdc: true },
+          _count: { _all: true },
+          _max: { claimedAt: true },
+          orderBy: [{ _sum: { amountMicroUsdc: "desc" } }],
+          take: pool.topN,
+        }),
+    isVirtual
+      ? Promise.resolve({ _sum: { amountMicroUsdc: null as bigint | null } })
+      : prisma.prizePoolEarning.aggregate({
+          where: { poolId: pool.id, status: "claimed" },
+          _sum: { amountMicroUsdc: true },
+        }),
   ]);
 
   const collectorUserIds = allTimeCollectorGroups.map((g) => g.userId);
@@ -140,7 +172,6 @@ export async function GET(
     projected.map((p) => [p.userId, p.amountMicroUsdc.toString()])
   );
 
-  const derivedSol = deriveSolanaPoolAddresses(topicType, topicKey);
   const solanaDepositOwner = pool.solanaSplitterPda
     ? pool.solanaReserveAddress ||
       derivedSol.reserveAuthorityPda ||
@@ -166,13 +197,15 @@ export async function GET(
     const user = await getAuthedDbUser(authHeader).catch(() => null);
     if (user) {
       const [poolEarnings, globalAccruedRows] = await Promise.all([
-        prisma.prizePoolEarning.findMany({
-          where: { userId: user.id, poolId: pool.id },
-          select: { status: true, amountMicroUsdc: true },
-        }),
+        isVirtual
+          ? Promise.resolve([])
+          : prisma.prizePoolEarning.findMany({
+              where: { userId: user.id, poolId: pool.id },
+              select: { status: true, amountMicroUsdc: true, collectedMicroUsdc: true },
+            }),
         prisma.prizePoolEarning.findMany({
           where: { userId: user.id, status: { in: ["accrued", "claiming"] } },
-          select: { amountMicroUsdc: true },
+          select: { amountMicroUsdc: true, collectedMicroUsdc: true },
         }),
       ]);
 
@@ -180,15 +213,17 @@ export async function GET(
       let poolClaimed = BigInt(0);
       for (const e of poolEarnings) {
         if (e.status === "accrued" || e.status === "claiming") {
-          poolAccrued += e.amountMicroUsdc;
+          const partial = e.collectedMicroUsdc ?? BigInt(0);
+          poolAccrued += e.amountMicroUsdc > partial ? e.amountMicroUsdc - partial : BigInt(0);
+          poolClaimed += partial;
         } else if (e.status === "claimed") {
           poolClaimed += e.amountMicroUsdc;
         }
       }
-      const globalAccrued = globalAccruedRows.reduce(
-        (sum, r) => sum + r.amountMicroUsdc,
-        BigInt(0)
-      );
+      const globalAccrued = globalAccruedRows.reduce((sum, r) => {
+        const partial = r.collectedMicroUsdc ?? BigInt(0);
+        return sum + (r.amountMicroUsdc > partial ? r.amountMicroUsdc - partial : BigInt(0));
+      }, BigInt(0));
       const myEntry = ranked.find((r) => r.userId === user.id);
 
       me = {

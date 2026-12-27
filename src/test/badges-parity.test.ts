@@ -391,7 +391,8 @@ describe("Unified TopNews-parity streaks, badges, passport & v1 user badges APIs
     expect(byId!.humanityVerified).toBe(true);
     expect(byId!.gitcoinVerified).toBe(true);
     expect(byId!.og69Verified).toBe(true);
-    expect(byId!.reputationUsdc).toBe(150);
+    // M-14: OG69 verified users receive +$100,000 ($100k) reputation boost on top of $150 funded.
+    expect(byId!.reputationUsdc).toBe(100150);
     expect(byId!.streakDays).toBe(2);
     expect(byId!.badges.some((b) => b.id === "verified_human")).toBe(true);
     expect(byId!.badges.some((b) => b.id === "gitcoin_passport")).toBe(true);
@@ -418,7 +419,7 @@ describe("Unified TopNews-parity streaks, badges, passport & v1 user badges APIs
     expect(tree[0].authorGitcoinVerified).toBe(true);
     expect(tree[0].authorOg69Verified).toBe(true);
     expect(tree[0].authorStreakDays).toBe(2);
-    expect(tree[0].authorReputationUsdc).toBe(150);
+    expect(tree[0].authorReputationUsdc).toBe(100150);
     expect(tree[0].humanityTier).toBe(3);
 
     // Second call hits 60s TTL cache (no new groupBy calls)

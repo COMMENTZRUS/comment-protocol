@@ -23,11 +23,35 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
-      - name: Install Agave / Solana CLI (cargo-build-sbf)
+      - name: Install Agave / Solana CLI (SHA-256 verified release archive)
+        env:
+          AGAVE_VERSION: v4.4.1
+          AGAVE_ARCHIVE: solana-release-x86_64-unknown-linux-gnu.tar.bz2
+          AGAVE_EXPECTED_SHA256: ${{ vars.AGAVE_RELEASE_SHA256 }}
         run: |
-          AGAVE_VERSION="v4.4.1"
-          sh -c "$(curl -sSfL "https://release.anza.xyz/${AGAVE_VERSION}/install")"
-          echo "$HOME/.local/share/solana/install/active_release/bin" >> "$GITHUB_PATH"
+          set -euo pipefail
+          ARCHIVE_URL="https://github.com/anza-xyz/agave/releases/download/${AGAVE_VERSION}/${AGAVE_ARCHIVE}"
+          curl -fsSL "$ARCHIVE_URL" -o "/tmp/${AGAVE_ARCHIVE}"
+          ACTUAL_SHA256="$(sha256sum "/tmp/${AGAVE_ARCHIVE}" | awk '{print $1}')"
+          echo "Downloaded ${AGAVE_ARCHIVE} sha256=${ACTUAL_SHA256}"
+          if [ -n "${AGAVE_EXPECTED_SHA256:-}" ]; then
+            echo "${AGAVE_EXPECTED_SHA256}  /tmp/${AGAVE_ARCHIVE}" | sha256sum -c -
+          else
+            # Fail-closed SHA-256 verification against the official GitHub Release asset digest (never curl|sh).
+            API_DIGEST="$(curl -fsSL "https://api.github.com/repos/anza-xyz/agave/releases/tags/${AGAVE_VERSION}" \
+              | jq -r --arg name "${AGAVE_ARCHIVE}" '.assets[] | select(.name == $name) | .digest // empty')"
+            if [[ "${API_DIGEST}" == sha256:* ]]; then
+              EXPECTED_SHA256="${API_DIGEST#sha256:}"
+              echo "${EXPECTED_SHA256}  /tmp/${AGAVE_ARCHIVE}" | sha256sum -c -
+            else
+              echo "::error::Missing AGAVE_RELEASE_SHA256 and GitHub release asset digest for ${AGAVE_ARCHIVE}"
+              exit 1
+            fi
+          fi
+          mkdir -p "$HOME/.local/share/solana"
+          tar -xjf "/tmp/${AGAVE_ARCHIVE}" -C "$HOME/.local/share/solana"
+          rm -f "/tmp/${AGAVE_ARCHIVE}"
+          echo "$HOME/.local/share/solana/solana-release/bin" >> "$GITHUB_PATH"
 
       - name: Run Rust unit tests (usdc-prize-splitter)
         working-directory: contracts/multisplitter/solana

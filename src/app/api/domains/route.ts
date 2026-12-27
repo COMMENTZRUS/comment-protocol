@@ -6,7 +6,6 @@ import { parseJsonObject } from "@/lib/api-helpers";
 import { getUniqueMemberCountsByDomain } from "@/lib/domain-members";
 import { normalizeHostnameInput, stripWww } from "@/lib/hostname";
 import { getTopNewsBoardPoolsTotalMicroUsdc } from "@/lib/prize-pools/topnews-aggregate";
-import { verifyPrivyUserOwnsSolanaWallet } from "@/lib/privy";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 import {
   ETH_PRIZE_CHAIN_ID,
@@ -20,9 +19,13 @@ import {
   type PayoutChain,
 } from "@/lib/prize-pools/config";
 import {
+  DuplicateDepositTxError,
+  isDepositTxAlreadyUsed,
+  lockDepositTxHash,
   provisionPrizePoolWithSplitter,
   seedPoolsFromDomainMint,
   verifyDomainMintUsdcPayment,
+  verifyUserOwnsDepositWallet,
 } from "@/lib/prize-pools/service";
 import {
   DOMAIN_MINT_FEE_MICRO_USDC,
@@ -174,27 +177,8 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Domain already exists" }, { status: 409 });
   }
 
-  // Prevent tx replay across Domain mints, PrizePoolDonations, and UserWalletLedger
-  const [reusedDomainTx, reusedDonationTx, reusedWalletTx] = await Promise.all([
-    prisma.domain.findFirst({
-      where: { creationTxSignature: paymentSignature },
-      select: { id: true },
-    }),
-    prisma.prizePoolDonation.findFirst({
-      where: {
-        OR: [
-          { txHash: paymentSignature },
-          { txHash: `${paymentSignature}:domain-seed` },
-        ],
-      },
-      select: { id: true },
-    }),
-    prisma.userWalletLedger.findUnique({
-      where: { txHash: paymentSignature },
-      select: { id: true },
-    }),
-  ]);
-  if (reusedDomainTx || reusedDonationTx || reusedWalletTx) {
+  // Fast pre-check across ALL 4 deposit tables (re-checked atomically under advisory lock below)
+  if (await isDepositTxAlreadyUsed(prisma, paymentSignature)) {
     return NextResponse.json(
       { error: "Payment transaction has already been used." },
       { status: 409 }
@@ -224,52 +208,84 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  // Only persist a Solana wallet onto User if currently unset AND verified as owned by this Privy user.
-  // Never overwrite an already-bound address or bind an unverified donor address.
+  // C-9: Unconditionally require the authenticated user to own the on-chain donor wallet
+  // so no third party can front-run or hijack another user's shared-treasury USDC deposit.
+  const ownsDonor = await verifyUserOwnsDepositWallet(
+    user,
+    paymentChain,
+    verification.donorAddress
+  ).catch(() => false);
+  if (!ownsDonor) {
+    return NextResponse.json(
+      { error: "This payment transaction was sent from a wallet that is not linked to your account." },
+      { status: 403 }
+    );
+  }
+
+  // Only persist a Solana wallet onto User if currently unset AND verified as owned above.
   if (paymentChain === "solana" && !user.walletAddress && verification.donorAddress) {
-    const ownsDonor = await verifyPrivyUserOwnsSolanaWallet(
-      user.privyDid,
-      verification.donorAddress
-    ).catch(() => false);
-    if (ownsDonor) {
-      await prisma.user
-        .updateMany({
-          where: { id: user.id, walletAddress: null },
-          data: { walletAddress: verification.donorAddress },
-        })
-        .catch(() => {});
+    await prisma.user
+      .updateMany({
+        where: { id: user.id, walletAddress: null },
+        data: { walletAddress: verification.donorAddress },
+      })
+      .catch(() => {});
+  }
+
+  class DomainAlreadyExistsError extends Error {
+    constructor() {
+      super("Domain already exists");
+      this.name = "DomainAlreadyExistsError";
     }
   }
 
+  // H-10: Serialize Domain creation/claim with `lockDepositTxHash` + `isDepositTxAlreadyUsed`
+  // inside a single transaction so concurrent calls to `/api/wallets/me/fund/crypto` or
+  // `/api/pools/donate` with the same txHash can never double-credit.
   let domain;
   try {
-    if (existing) {
-      const claimed = await prisma.domain.updateMany({
-        where: { id: existing.id, creationTxSignature: null },
-        data: { creationTxSignature: paymentSignature },
-      });
-      if (claimed.count === 0) {
-        return NextResponse.json({ error: "Domain already exists" }, { status: 409 });
+    domain = await prisma.$transaction(async (tx) => {
+      await lockDepositTxHash(tx, paymentSignature);
+      if (await isDepositTxAlreadyUsed(tx, paymentSignature)) {
+        throw new DuplicateDepositTxError("Payment transaction has already been used.");
       }
-      if (!existing.pool) {
-        await prisma.rewardPool
-          .create({
-            data: {
-              domainId: existing.id,
+
+      const existingInTx = await tx.domain.findUnique({
+        where: { hostname: host },
+        include: { pool: true },
+      });
+      if (existingInTx?.creationTxSignature) {
+        throw new DomainAlreadyExistsError();
+      }
+
+      if (existingInTx) {
+        const claimed = await tx.domain.updateMany({
+          where: { id: existingInTx.id, creationTxSignature: null },
+          data: { creationTxSignature: paymentSignature },
+        });
+        if (claimed.count === 0) {
+          throw new DomainAlreadyExistsError();
+        }
+        if (!existingInTx.pool) {
+          await tx.rewardPool.upsert({
+            where: { domainId: existingInTx.id },
+            create: {
+              domainId: existingInTx.id,
               memberCount: 0,
               commentCount: 0,
               dailyDistributionBps: 100,
               prizePoolCents: 0,
             },
-          })
-          .catch(() => {});
+            update: {},
+          });
+        }
+        return tx.domain.findUniqueOrThrow({
+          where: { id: existingInTx.id },
+          include: { pool: true },
+        });
       }
-      domain = await prisma.domain.findUniqueOrThrow({
-        where: { id: existing.id },
-        include: { pool: true },
-      });
-    } else {
-      domain = await prisma.domain.create({
+
+      return tx.domain.create({
         data: {
           hostname: host,
           creationTxSignature: paymentSignature,
@@ -284,8 +300,17 @@ export async function POST(req: NextRequest) {
         },
         include: { pool: true },
       });
-    }
+    });
   } catch (err) {
+    if (err instanceof DuplicateDepositTxError) {
+      return NextResponse.json(
+        { error: "Payment transaction has already been used." },
+        { status: 409 }
+      );
+    }
+    if (err instanceof DomainAlreadyExistsError) {
+      return NextResponse.json({ error: "Domain already exists" }, { status: 409 });
+    }
     if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
       return NextResponse.json(
         { error: "Domain or payment transaction already exists" },
