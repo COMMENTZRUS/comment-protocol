@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { applyEdgeCacheHeaders } from "@/lib/api-helpers";
 import { geocodeSearch } from "@/lib/geocode";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 
@@ -12,14 +13,22 @@ export async function GET(req: NextRequest) {
 
   const q = (req.nextUrl.searchParams.get("q") ?? "").trim();
   if (!q) {
-    return NextResponse.json({ results: [] });
+    return applyEdgeCacheHeaders(
+      NextResponse.json({ results: [] }),
+      req,
+      "public, s-maxage=3600, stale-while-revalidate=86400"
+    );
   }
   if (q.length > 200) {
     return NextResponse.json({ error: "Query too long" }, { status: 400 });
   }
   try {
     const results = await geocodeSearch(q);
-    return NextResponse.json({ results });
+    return applyEdgeCacheHeaders(
+      NextResponse.json({ results }),
+      req,
+      "public, s-maxage=3600, stale-while-revalidate=86400"
+    );
   } catch {
     return NextResponse.json(
       { error: "Geocoding failed. Try again or paste lat,lng." },

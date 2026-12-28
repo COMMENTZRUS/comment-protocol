@@ -5,7 +5,45 @@ import { getSolanaRpcUrl } from "@/lib/solana-json-rpc";
 export const MAX_PRIORITY_FEE_MICRO_LAMPORTS = 250_000;
 /** Default compute unit budget (strictly <= 400k CU client validator cap). */
 export const DEFAULT_COMPUTE_UNIT_LIMIT = 200_000;
+/** Default upper bound for user-signed client-validated transactions. */
 export const MAX_COMPUTE_UNIT_LIMIT = 400_000;
+/** Absolute Solana transaction CU ceiling for server-signed multi-instruction batches (H-V4-06). */
+export const MAX_SERVER_COMPUTE_UNIT_LIMIT = 1_400_000;
+
+function resolveFeeHardCap(rawMax?: number): number {
+  if (typeof rawMax !== "number" || !Number.isFinite(rawMax)) {
+    return MAX_PRIORITY_FEE_MICRO_LAMPORTS;
+  }
+  return Math.max(
+    0,
+    Math.min(MAX_PRIORITY_FEE_MICRO_LAMPORTS, Math.trunc(rawMax)),
+  );
+}
+
+function resolveComputeUnitLimit(
+  rawLimit?: number,
+  rawMaxLimit?: number,
+): number {
+  const upperBound =
+    typeof rawMaxLimit === "number" && Number.isFinite(rawMaxLimit)
+      ? Math.max(
+          1_000,
+          Math.min(MAX_SERVER_COMPUTE_UNIT_LIMIT, Math.trunc(rawMaxLimit)),
+        )
+      : MAX_COMPUTE_UNIT_LIMIT;
+  const requested =
+    typeof rawLimit === "number" && Number.isFinite(rawLimit)
+      ? Math.trunc(rawLimit)
+      : DEFAULT_COMPUTE_UNIT_LIMIT;
+  return Math.max(1_000, Math.min(upperBound, requested));
+}
+
+function resolveTimeoutMs(rawTimeout?: number, fallback = 4_000): number {
+  if (typeof rawTimeout !== "number" || !Number.isFinite(rawTimeout) || rawTimeout <= 0) {
+    return fallback;
+  }
+  return Math.min(30_000, Math.max(250, Math.trunc(rawTimeout)));
+}
 
 export type HeliusPriorityLevel =
   | "Min"
@@ -76,13 +114,7 @@ export async function getPriorityFeeEstimate(params: {
   ).slice(0, 64);
   if (accountKeys.length === 0) return null;
 
-  const hardCap = Math.max(
-    0,
-    Math.min(
-      MAX_PRIORITY_FEE_MICRO_LAMPORTS,
-      Math.trunc(params.maxMicroLamports ?? MAX_PRIORITY_FEE_MICRO_LAMPORTS),
-    ),
-  );
+  const hardCap = resolveFeeHardCap(params.maxMicroLamports);
 
   try {
     const res = await fetch(rpcUrl, {
@@ -103,7 +135,7 @@ export async function getPriorityFeeEstimate(params: {
         ],
       }),
       cache: "no-store",
-      signal: AbortSignal.timeout(params.timeoutMs ?? 4_000),
+      signal: AbortSignal.timeout(resolveTimeoutMs(params.timeoutMs, 4_000)),
     });
     if (!res.ok) return null;
     const body = (await res.json()) as PriorityFeeRpcResponse;
@@ -126,12 +158,14 @@ export type PrependPriorityFeeResult = {
 
 /**
  * Prepends `ComputeBudgetProgram.setComputeUnitLimit` + `ComputeBudgetProgram.setComputeUnitPrice`
- * to a Solana `Transaction` when Helius `getPriorityFeeEstimate` returns an estimate (or when
- * an explicit `fallbackMicroLamports` is supplied).
+ * to a Solana `Transaction` when Helius `getPriorityFeeEstimate` returns a positive estimate
+ * (or when a positive `fallbackMicroLamports` is supplied).
  *
  * Safe & idempotent:
  * - No-ops if the transaction already has any ComputeBudget instruction (never exceeds <=2 ixs).
- * - Clamps CU limit <= 400,000 and priority fee <= MAX_PRIORITY_FEE_MICRO_LAMPORTS (250,000).
+ * - No-ops when the chosen priority fee is `0` (avoids 2-ix overhead for zero priority fee).
+ * - Clamps CU limit <= `maxComputeUnitLimit` (default 400k for client-signed txs, up to 1.4M for
+ *   server-signed multi-ix txs) and priority fee <= MAX_PRIORITY_FEE_MICRO_LAMPORTS (250,000).
  * - Silently no-ops on non-Helius RPCs that don't support `getPriorityFeeEstimate`.
  */
 export async function prependPriorityFeeInstructions(
@@ -140,6 +174,8 @@ export async function prependPriorityFeeInstructions(
     rpcUrl?: string;
     feePayer?: PublicKey | null;
     computeUnitLimit?: number;
+    /** Optional CU ceiling override (defaults to 400k; capped at 1.4M for server-signed txs). */
+    maxComputeUnitLimit?: number;
     priorityLevel?: HeliusPriorityLevel;
     maxMicroLamports?: number;
     fallbackMicroLamports?: number | null;
@@ -162,13 +198,7 @@ export async function prependPriorityFeeInstructions(
     timeoutMs: opts?.timeoutMs,
   });
 
-  const hardCap = Math.max(
-    0,
-    Math.min(
-      MAX_PRIORITY_FEE_MICRO_LAMPORTS,
-      Math.trunc(opts?.maxMicroLamports ?? MAX_PRIORITY_FEE_MICRO_LAMPORTS),
-    ),
-  );
+  const hardCap = resolveFeeHardCap(opts?.maxMicroLamports);
 
   const chosenFee =
     estimate !== null
@@ -179,16 +209,13 @@ export async function prependPriorityFeeInstructions(
         ? Math.min(Math.ceil(opts.fallbackMicroLamports), hardCap)
         : null;
 
-  if (chosenFee === null) {
+  if (chosenFee === null || chosenFee <= 0) {
     return { applied: false, microLamports: null, computeUnitLimit: null };
   }
 
-  const units = Math.max(
-    1_000,
-    Math.min(
-      MAX_COMPUTE_UNIT_LIMIT,
-      Math.trunc(opts?.computeUnitLimit ?? DEFAULT_COMPUTE_UNIT_LIMIT),
-    ),
+  const units = resolveComputeUnitLimit(
+    opts?.computeUnitLimit,
+    opts?.maxComputeUnitLimit,
   );
 
   const limitIx = ComputeBudgetProgram.setComputeUnitLimit({ units });

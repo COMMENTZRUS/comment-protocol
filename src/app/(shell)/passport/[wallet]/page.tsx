@@ -13,7 +13,7 @@ import Link from "next/link";
 import { getReputationPassport } from "@/lib/protocol/reputation";
 import { notFound } from "next/navigation";
 
-export const dynamic = "force-dynamic";
+export const revalidate = 30;
 
 type Props = { params: Promise<{ wallet: string }> };
 
@@ -62,10 +62,46 @@ function buildFallbackBadgesPayload(
 
 export default async function PassportPage({ params }: Props) {
   const { wallet: raw } = await params;
-  const wallet = decodeURIComponent(raw);
+  let wallet: string;
+  try {
+    wallet = decodeURIComponent(raw);
+  } catch {
+    notFound();
+  }
   if (wallet.length < 32) notFound();
 
-  const passport = await getReputationPassport(wallet);
+  let passport: Awaited<ReturnType<typeof getReputationPassport>> = null;
+  let dbUnavailable = false;
+  try {
+    passport = await getReputationPassport(wallet);
+  } catch (e) {
+    console.error("[PassportPage] Failed to load reputation passport:", e);
+    dbUnavailable = true;
+  }
+
+  if (dbUnavailable) {
+    return (
+      <AppShell wide>
+        <SiteHeader bottomPrivacy={false} />
+        <NavPills active="domains" />
+        <div className="mx-auto max-w-3xl">
+          <div className="card card-warn text-center">
+            <p className="font-semibold text-zinc-900">
+              Reputation passport is temporarily unavailable.
+            </p>
+            <p className="mt-1 text-xs text-zinc-700">
+              The database is briefly unreachable. Please refresh in a moment.
+            </p>
+            <p className="mt-3 text-xs">
+              <Link href="/" className="font-semibold underline">
+                ← Back to Home
+              </Link>
+            </p>
+          </div>
+        </div>
+      </AppShell>
+    );
+  }
   if (!passport) notFound();
 
   const extra = passport as typeof passport & PassportExtraFields;
@@ -260,12 +296,14 @@ export default async function PassportPage({ params }: Props) {
 
           <p className="mt-4 text-[11px] text-zinc-500">
             JSON:{" "}
-            <Link
+            <a
               href={`/api/v1/reputation/${encodeURIComponent(wallet)}`}
+              target="_blank"
+              rel="noopener noreferrer"
               className="underline hover:text-zinc-900"
             >
               /api/v1/reputation/{wallet.slice(0, 8)}…
-            </Link>
+            </a>
           </p>
         </div>
 

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useAppAuth } from "@/components/app-auth-context";
 
@@ -11,9 +11,11 @@ export function PodcastsSubmit() {
   const [title, setTitle] = useState("");
   const [pending, setPending] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
+  const submittingRef = useRef(false);
 
   async function onSubmit(e: React.FormEvent) {
     e.preventDefault();
+    if (submittingRef.current) return;
     setMsg(null);
     const t = url.trim();
     if (!t) return;
@@ -21,6 +23,7 @@ export function PodcastsSubmit() {
       login();
       return;
     }
+    submittingRef.current = true;
     setPending(true);
     try {
       const token = await getAccessToken();
@@ -47,7 +50,10 @@ export function PodcastsSubmit() {
       setTitle("");
       router.push(`/podcasts?id=${encodeURIComponent(j.podcast.id)}`);
       router.refresh();
+    } catch {
+      setMsg("Network error while submitting podcast link. Please try again.");
     } finally {
+      submittingRef.current = false;
       setPending(false);
     }
   }

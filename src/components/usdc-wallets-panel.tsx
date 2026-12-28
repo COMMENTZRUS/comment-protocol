@@ -90,6 +90,7 @@ export function UsdcWalletsPanel() {
     login,
     getAccessToken,
     solanaWalletAddress,
+    isExternalSolanaWallet,
     ethWalletAddress,
     sendPrivySolanaTransaction,
     sendPrivyEthTransaction,
@@ -325,11 +326,29 @@ export function UsdcWalletsPanel() {
             const tx = Transaction.from(raw);
             let sig: string;
             const injectedSol = getInjectedSolanaProvider();
-            if (sendPrivySolanaTransaction && solanaWalletAddress === dest) {
+            if (sendPrivySolanaTransaction && solanaWalletAddress === dest && isExternalSolanaWallet) {
               sig = await sendPrivySolanaTransaction(tx, connection);
             } else if (injectedSol) {
-              const sent = await injectedSol.signAndSendTransaction(tx);
-              sig = typeof sent === "string" ? sent : sent.signature;
+              const connected = injectedSol.publicKey
+                ? { publicKey: injectedSol.publicKey }
+                : await injectedSol.connect();
+              const injectedPk =
+                connected?.publicKey?.toBase58?.() ??
+                connected?.publicKey?.toString?.() ??
+                injectedSol.publicKey?.toBase58?.() ??
+                injectedSol.publicKey?.toString?.() ??
+                null;
+              if (injectedPk === dest) {
+                const sent = await injectedSol.signAndSendTransaction(tx);
+                sig = typeof sent === "string" ? sent : sent.signature;
+              } else if (sendPrivySolanaTransaction && solanaWalletAddress === dest) {
+                sig = await sendPrivySolanaTransaction(tx, connection);
+              } else {
+                const sent = await injectedSol.signAndSendTransaction(tx);
+                sig = typeof sent === "string" ? sent : sent.signature;
+              }
+            } else if (sendPrivySolanaTransaction && solanaWalletAddress === dest) {
+              sig = await sendPrivySolanaTransaction(tx, connection);
             } else {
               throw new Error(
                 "Connect your Solana wallet (Phantom or Privy) matching your payout address to withdraw directly from the on-chain splitter vaults."
@@ -536,45 +555,51 @@ export function UsdcWalletsPanel() {
         } = await import("@solana/spl-token");
 
         const connection = new Connection(getBrowserSolanaRpcUrl(), "confirmed");
-
-        let senderPubkeyStr: string | null = solanaWalletAddress;
-        const injected = getInjectedSolanaProvider();
-
-        if (!senderPubkeyStr && injected) {
-          const connected = await injected.connect();
-          senderPubkeyStr =
-            connected?.publicKey?.toString() ?? injected.publicKey?.toString() ?? null;
-        }
-        if (!senderPubkeyStr) {
-          throw new Error(
-            "Connect a Solana wallet (Phantom/Solflare or Privy) or send USDC to the treasury address below and paste the signature."
-          );
-        }
-
-        const fromPk = new PublicKey(senderPubkeyStr);
         const toPk = new PublicKey(treasury);
         const mintPk = new PublicKey(CANONICAL_SOLANA_USDC_MINT);
-        const fromAta = getAssociatedTokenAddressSync(mintPk, fromPk, false);
-        const toAta = getAssociatedTokenAddressSync(mintPk, toPk, true);
+        const injected = getInjectedSolanaProvider();
 
-        const tx = new Transaction().add(
-          createAssociatedTokenAccountIdempotentInstruction(fromPk, toAta, toPk, mintPk),
-          createTransferInstruction(fromAta, toAta, fromPk, amountMicro)
-        );
-        const { blockhash } =
-          await connection.getLatestBlockhash("confirmed");
-        tx.recentBlockhash = blockhash;
-        tx.feePayer = fromPk;
+        const buildFundingTx = async (fromPk: InstanceType<typeof PublicKey>) => {
+          const fromAta = getAssociatedTokenAddressSync(mintPk, fromPk, false);
+          const toAta = getAssociatedTokenAddressSync(mintPk, toPk, true);
+          const tx = new Transaction().add(
+            createAssociatedTokenAccountIdempotentInstruction(fromPk, toAta, toPk, mintPk),
+            createTransferInstruction(fromAta, toAta, fromPk, amountMicro)
+          );
+          const { blockhash } = await connection.getLatestBlockhash("confirmed");
+          tx.recentBlockhash = blockhash;
+          tx.feePayer = fromPk;
+          return tx;
+        };
 
         setFundStatus("Approve the USDC transfer in your Solana wallet…");
         let sig: string;
-        if (sendPrivySolanaTransaction && solanaWalletAddress === senderPubkeyStr) {
+        if (sendPrivySolanaTransaction && solanaWalletAddress && isExternalSolanaWallet) {
+          const tx = await buildFundingTx(new PublicKey(solanaWalletAddress));
           sig = await sendPrivySolanaTransaction(tx, connection);
         } else if (injected) {
+          const connected = injected.publicKey
+            ? { publicKey: injected.publicKey }
+            : await injected.connect();
+          const senderPubkeyStr =
+            connected?.publicKey?.toBase58?.() ??
+            connected?.publicKey?.toString?.() ??
+            injected.publicKey?.toBase58?.() ??
+            injected.publicKey?.toString?.() ??
+            null;
+          if (!senderPubkeyStr) {
+            throw new Error("Could not read Solana wallet address.");
+          }
+          const tx = await buildFundingTx(new PublicKey(senderPubkeyStr));
           const res = await injected.signAndSendTransaction(tx);
           sig = typeof res === "string" ? res : res.signature;
+        } else if (sendPrivySolanaTransaction && solanaWalletAddress) {
+          const tx = await buildFundingTx(new PublicKey(solanaWalletAddress));
+          sig = await sendPrivySolanaTransaction(tx, connection);
         } else {
-          throw new Error("No Solana transaction signer available.");
+          throw new Error(
+            "Connect a Solana wallet (Phantom/Solflare or Privy) or send USDC to the treasury address below and paste the signature."
+          );
         }
 
         setManualTxHash(sig);
@@ -627,10 +652,27 @@ export function UsdcWalletsPanel() {
 
         setManualTxHash(txHash);
         setFundStatus(
-          "Transaction sent! Waiting for confirmation, then verifying on-chain…"
+          `Transaction sent (${txHash.slice(0, 14)}…)! Waiting for Ethereum confirmation…`
         );
-        await new Promise((r) => setTimeout(r, 8000));
-        await verifyCryptoDeposit(targetWallet, "ethereum", txHash);
+        let lastVerifyErr: unknown = null;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          await new Promise((r) => setTimeout(r, 5_000));
+          try {
+            await verifyCryptoDeposit(targetWallet, "ethereum", txHash);
+            lastVerifyErr = null;
+            break;
+          } catch (verifyErr) {
+            lastVerifyErr = verifyErr;
+            if (attempt < 2) {
+              setFundStatus(
+                `Waiting for Ethereum confirmation (${attempt + 2}/3)… tx ${txHash.slice(0, 14)}…`
+              );
+            }
+          }
+        }
+        if (lastVerifyErr) {
+          throw lastVerifyErr;
+        }
       }
     } catch (err) {
       setFundError(err instanceof Error ? err.message : "USDC funding failed.");
@@ -919,7 +961,7 @@ export function UsdcWalletsPanel() {
                   ? "Your Ethereum 0x... wallet address"
                   : "Your Solana wallet address"
               }
-              className="min-w-[260px] flex-1 rounded border-2 border-zinc-900 bg-white px-2.5 py-1.5 font-mono text-[11px] text-zinc-900"
+              className="min-w-0 w-full flex-1 rounded border-2 border-zinc-900 bg-white px-2.5 py-1.5 font-mono text-[11px] text-zinc-900 sm:min-w-[240px]"
             />
             <button
               type="button"
@@ -1182,7 +1224,7 @@ export function UsdcWalletsPanel() {
                   ? "Or paste confirmed Solana signature to verify…"
                   : "Or paste confirmed Ethereum 0x tx hash to verify…"
               }
-              className="min-w-[240px] flex-1 rounded border border-zinc-300 bg-white px-2.5 py-1 font-mono text-[11px] text-zinc-900"
+              className="min-w-0 w-full flex-1 rounded border border-zinc-300 bg-white px-2.5 py-1 font-mono text-[11px] text-zinc-900 sm:min-w-[240px]"
             />
             <button
               type="button"

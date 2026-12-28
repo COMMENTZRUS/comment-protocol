@@ -9,7 +9,7 @@ description = "RISC Zero zkVM guest program producing dual-chain (Ethereum + Sol
 
 [dependencies]
 comment-protocol-zk-tally = { path = "../.." }
-risc0-zkvm = { version = "3.1.0", default-features = false, features = ["std"] }
+risc0-zkvm = { version = "=3.1.0", default-features = false, features = ["std"] }
 sha2 = "=0.10.9"
 curve25519-dalek = "=4.1.3"
 

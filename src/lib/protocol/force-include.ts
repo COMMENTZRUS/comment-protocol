@@ -1,14 +1,14 @@
 import { Prisma } from "@prisma/client";
 import {
   type ConfirmedSignatureInfo,
-  Connection,
+  type Connection,
   PublicKey,
   Transaction,
   TransactionInstruction,
 } from "@solana/web3.js";
 import bs58 from "bs58";
 import { prisma } from "@/lib/prisma";
-import { getSolanaRpcUrl } from "@/lib/solana-json-rpc";
+import { createSolanaConnection } from "@/lib/protocol/rpc";
 import {
   MAX_PRIORITY_FEE_MICRO_LAMPORTS,
   prependPriorityFeeInstructions,
@@ -19,8 +19,12 @@ import {
   isValidArweaveTxId,
   uploadJsonToArweave,
 } from "@/lib/protocol/arweave";
+import { getAppPolicy } from "@/lib/protocol/app-policy";
 import {
   categoryTagFromTargetId,
+  isPrivateTopNewsBoardTarget,
+  isTopNewsHeadlineTarget,
+  parseTopNewsTargetUrl,
   PRIVATE_TOPNEWS_BOARDS,
   resolveTopNewsBoardInfo,
 } from "@/lib/protocol/category";
@@ -33,6 +37,7 @@ import {
   type CanonicalVoteV1,
 } from "@/lib/protocol/canonical-action";
 import {
+  canonicalJson,
   computeContentAddressedCommentId,
   isContentAddressedCommentId,
 } from "@/lib/protocol/canonical-comment";
@@ -41,7 +46,7 @@ import {
   MAX_COMMENT_JSON_BYTES,
   type CanonicalCommentV1,
 } from "@/lib/protocol/constants";
-import { fetchCommentObjectByCidDetailed, pinCommentObject } from "@/lib/protocol/ipfs";
+import * as ipfs from "@/lib/protocol/ipfs";
 import {
   DuplicateCommentError,
   ingestSignedComment,
@@ -51,7 +56,7 @@ import {
   WalletOwnershipError,
 } from "@/lib/protocol/service";
 import { isValidSolanaPubkey, verifyCommentSignature } from "@/lib/protocol/signature";
-import { targetHash } from "@/lib/protocol/target";
+import { normalizeTargetId, sha256Hex, targetHash } from "@/lib/protocol/target";
 
 /**
  * Default permissionless Force-Include Solana inbox address.
@@ -63,47 +68,124 @@ export const DEFAULT_FORCE_INCLUDE_INBOX =
   "4gABtW8PD8chWvGgW32KxHMPF3L4rv2qqSRUFY96XSet";
 
 const MAX_SOLANA_MEMO_BYTES = 566;
+const MAX_MEMOS_PER_TX = 10;
 const FORCE_INCLUDE_CURSOR_ID = "solana-mainnet-force-include";
 const FORCE_INCLUDE_RETRY_PREFIX = "force-include-retry:";
 const MAX_FORCE_INCLUDE_RETRIES = 3;
+/** Minimum elapsed time before dead-lettering a tx on transient DA errors (24h, M-V4-15). */
+const FORCE_INCLUDE_DEAD_LETTER_MS = 24 * 60 * 60 * 1000;
 const FORCE_INCLUDE_CLOCK_WINDOW_MS = 7 * 24 * 60 * 60 * 1000; // 7 days for delayed scans
 const FORCE_INCLUDE_SCAN_PAGE_LIMIT = 100;
 const FORCE_INCLUDE_SCAN_MAX_PAGES = 5;
 const FORCE_INCLUDE_SCAN_MAX_TXS = FORCE_INCLUDE_SCAN_PAGE_LIMIT * FORCE_INCLUDE_SCAN_MAX_PAGES;
+const FORCE_INCLUDE_SIG_WALK_PAGE_LIMIT = 1_000;
+const FORCE_INCLUDE_SIG_WALK_MAX_PAGES = 20;
+const FORCE_INCLUDE_SIG_WALK_BUDGET_MS = 10_000;
+const FORCE_INCLUDE_SCAN_TIME_BUDGET_MS = 45_000;
+const FORCE_INCLUDE_CURSOR_CHECKPOINT_INTERVAL = 10;
 
-const inMemoryRetryCounts = new Map<string, number>();
+type RetryTrackerRecord = {
+  firstFailedAt: number;
+  attempts: number;
+};
 
-async function incrementForceIncludeRetryCount(txSig: string): Promise<number> {
+const inMemoryRetryTrackers = new Map<string, RetryTrackerRecord>();
+
+/** Strictly validates a Solana transaction signature (Base58 decoding to exact 64 bytes, L-V4-04). */
+export function isValidSolanaSignature(sig: string): boolean {
+  if (typeof sig !== "string") return false;
+  const trimmed = sig.trim();
+  if (!/^[1-9A-HJ-NP-Za-km-z]{64,96}$/.test(trimmed)) return false;
+  try {
+    return bs58.decode(trimmed).length === 64;
+  } catch {
+    return false;
+  }
+}
+
+function parseRetryTracker(raw: string | null | undefined, fallbackTimeMs: number): RetryTrackerRecord | null {
+  if (!raw) return null;
+  if (raw.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(raw) as { firstFailedAt?: unknown; attempts?: unknown };
+      if (
+        typeof parsed.firstFailedAt === "number" &&
+        Number.isFinite(parsed.firstFailedAt) &&
+        parsed.firstFailedAt > 0 &&
+        typeof parsed.attempts === "number" &&
+        Number.isFinite(parsed.attempts) &&
+        parsed.attempts >= 0
+      ) {
+        return { firstFailedAt: parsed.firstFailedAt, attempts: Math.trunc(parsed.attempts) };
+      }
+    } catch {
+      /* fall through to legacy numeric format */
+    }
+  }
+  const legacyAttempts = Number(raw);
+  if (Number.isFinite(legacyAttempts) && legacyAttempts > 0) {
+    return { firstFailedAt: fallbackTimeMs, attempts: Math.trunc(legacyAttempts) };
+  }
+  return null;
+}
+
+/**
+ * Records a transient DA failure for `txSig` and returns whether >= 24h have elapsed
+ * alongside >= MAX_FORCE_INCLUDE_RETRIES attempts (M-V4-15).
+ * Never called on infrastructure RPC/DB exceptions so outages cannot drop valid txs.
+ */
+async function recordForceIncludeDaFailure(txSig: string): Promise<{
+  attempts: number;
+  elapsedMs: number;
+  shouldDeadLetter: boolean;
+}> {
   const retryId = `${FORCE_INCLUDE_RETRY_PREFIX}${txSig}`;
-  const memNext = (inMemoryRetryCounts.get(txSig) ?? 0) + 1;
+  const nowMs = Date.now();
+  const memPrev = inMemoryRetryTrackers.get(txSig);
+  let firstFailedAt = memPrev?.firstFailedAt ?? nowMs;
+  let attempts = (memPrev?.attempts ?? 0) + 1;
+
   try {
     const existing = await prisma.protocolForceIncludeCursor.findUnique({
       where: { id: retryId },
     });
-    const prev = existing?.lastScannedTxSig ? Number(existing.lastScannedTxSig) : 0;
-    const next = (Number.isFinite(prev) && prev > 0 ? prev : 0) + 1;
+    const parsed = parseRetryTracker(
+      existing?.lastScannedTxSig,
+      existing?.lastScannedAt?.getTime() ?? nowMs,
+    );
+    if (parsed) {
+      firstFailedAt = Math.min(firstFailedAt, parsed.firstFailedAt);
+      attempts = Math.max(attempts, parsed.attempts + 1);
+    }
+    const payload = JSON.stringify({ firstFailedAt, attempts });
     await prisma.protocolForceIncludeCursor.upsert({
       where: { id: retryId },
       create: {
         id: retryId,
-        lastScannedTxSig: String(next),
-        lastScannedAt: new Date(),
+        lastScannedTxSig: payload,
+        lastScannedAt: new Date(nowMs),
       },
       update: {
-        lastScannedTxSig: String(next),
-        lastScannedAt: new Date(),
+        lastScannedTxSig: payload,
+        lastScannedAt: new Date(nowMs),
       },
     });
-    inMemoryRetryCounts.set(txSig, next);
-    return next;
   } catch {
-    inMemoryRetryCounts.set(txSig, memNext);
-    return memNext;
+    /* keep in-memory fallback */
   }
+
+  inMemoryRetryTrackers.set(txSig, { firstFailedAt, attempts });
+  const elapsedMs = Math.max(0, nowMs - firstFailedAt);
+  return {
+    attempts,
+    elapsedMs,
+    shouldDeadLetter:
+      attempts >= MAX_FORCE_INCLUDE_RETRIES && elapsedMs >= FORCE_INCLUDE_DEAD_LETTER_MS,
+  };
 }
 
 async function clearForceIncludeRetryCount(txSig: string): Promise<void> {
-  inMemoryRetryCounts.delete(txSig);
+  inMemoryRetryTrackers.delete(txSig);
   try {
     await prisma.protocolForceIncludeCursor.deleteMany({
       where: { id: `${FORCE_INCLUDE_RETRY_PREFIX}${txSig}` },
@@ -298,6 +380,10 @@ export async function prepareForceIncludePayload(params: {
     if (comment.body.length === 0 || comment.body.length > MAX_BODY_LENGTH) {
       throw new Error(`Body must be 1–${MAX_BODY_LENGTH} characters`);
     }
+    const normalizedTarget = normalizeTargetId(comment.target.type, comment.target.id);
+    if (comment.target.id !== normalizedTarget) {
+      throw new Error("Target ID must be normalized");
+    }
     const parsedCreated = parseStrictRfc3339Utc(comment.created_at);
     if (
       !parsedCreated ||
@@ -313,9 +399,12 @@ export async function prepareForceIncludePayload(params: {
       throw new Error("Invalid Ed25519 comment signature");
     }
 
-    // H-13: Reject private TopNews boards (`a-rich-mans-news`) unconditionally for ALL url
-    // targets regardless of `appId`, BEFORE pinning to public IPFS or uploading to Arweave.
+    // H-13 / H-V4-10: Reject private TopNews boards (`a-rich-mans-news`) unconditionally for ALL url
+    // targets regardless of `appId`, and reject TopNews headline roots BEFORE pinning to IPFS/Arweave.
     if (comment.target.type === "url") {
+      if (isPrivateTopNewsBoardTarget(comment.target.id)) {
+        throw new Error("Private board comments are not permitted on public protocol");
+      }
       const urlCategoryTag = categoryTagFromTargetId(comment.target.id);
       const urlBoardInfo = urlCategoryTag ? resolveTopNewsBoardInfo(urlCategoryTag) : null;
       if (
@@ -330,6 +419,24 @@ export async function prepareForceIncludePayload(params: {
     if (!appId || appId.length > 64 || CONTROL_CHAR_RE.test(appId)) {
       throw new Error("Invalid appId");
     }
+
+    const isHeadlineMirror = isTopNewsHeadlineTarget(comment.target.id, comment.client);
+    if (isHeadlineMirror) {
+      throw new Error("Headline root comments are not permitted via force-include");
+    }
+    if (appId === "topnews") {
+      if (comment.target.type !== "url") {
+        throw new Error("Invalid TopNews target URL");
+      }
+      const parsedTopNews = parseTopNewsTargetUrl(comment.target.id);
+      if (!parsedTopNews) {
+        throw new Error("Invalid TopNews target URL");
+      }
+      if (PRIVATE_TOPNEWS_BOARDS.has(parsedTopNews.boardSlug)) {
+        throw new Error("Private board comments are not permitted on public protocol");
+      }
+    }
+
     const app = await prisma.protocolApp.findUnique({
       where: { id: appId },
       select: { id: true },
@@ -338,29 +445,64 @@ export async function prepareForceIncludePayload(params: {
       throw new Error("Unknown appId");
     }
 
+    const commentKind = comment.comment_kind ?? "human";
+    if (commentKind === "agent") {
+      if (!comment.agent_did?.trim()) {
+        throw new Error("agent_did required for agent comments");
+      }
+      const policy = await getAppPolicy(appId);
+      if (!policy?.allowAgents) {
+        throw new Error("Agent comments not allowed for this app");
+      }
+    } else if (commentKind !== "human") {
+      throw new Error("Invalid comment_kind");
+    }
+
     commentId = computeContentAddressedCommentId(comment);
 
-    // Dry-run 566-byte Solana Memo limit BEFORE uploading to Pinata/Arweave
+    // H-V4-10: Check duplicates BEFORE spending Pinata/Arweave upload quota.
+    const existingDuplicate = await prisma.protocolComment.findFirst({
+      where: {
+        OR: [
+          { id: commentId },
+          { signature: comment.signature },
+          { authorWallet: comment.author, nonce: comment.nonce },
+        ],
+      },
+      select: { id: true },
+    });
+    if (existingDuplicate) {
+      throw new DuplicateCommentError("Duplicate comment signature or nonce");
+    }
+
+    // Dry-run 566-byte Solana Memo limit BEFORE uploading to Arweave
     buildForceCommentMemo({
       appId,
       commentId,
       arweaveTxId: "A".repeat(43),
-      cid: "b".repeat(64),
+      cid: `cpv1_${"0".repeat(64)}`,
     });
 
-    const [pinned, arUploaded] = await Promise.all([
-      pinCommentObject(comment),
-      uploadJsonToArweave(
-        "comment-protocol-force-comment.v1",
-        comment as unknown as Record<string, unknown>,
-        [
-          { name: "Protocol-App", value: appId },
-          { name: "Comment-Id", value: commentId },
-          { name: "Target-Hash", value: comment.target_hash },
-        ],
-      ),
-    ]);
-    cid = pinned.cid;
+    // Compute local deterministic CID synchronously with zero Pinata HTTP call and
+    // zero `ProtocolIpfsBlob` dual-write; durable DA is anchored on Arweave (and
+    // batch-pinned to Pinata once ingested by `committer.ts`).
+    let localPin: { cid: string; cidHash: string };
+    try {
+      localPin = ipfs.computeLocalCommentCid(comment);
+    } catch {
+      const localCid = `cpv1_${sha256Hex(canonicalJson(comment))}`;
+      localPin = { cid: localCid, cidHash: sha256Hex(localCid) };
+    }
+    const arUploaded = await uploadJsonToArweave(
+      "comment-protocol-force-comment.v1",
+      comment as unknown as Record<string, unknown>,
+      [
+        { name: "Protocol-App", value: appId },
+        { name: "Comment-Id", value: commentId },
+        { name: "Target-Hash", value: comment.target_hash },
+      ],
+    );
+    cid = localPin.cid;
     arweaveTxId = arUploaded?.arweaveTxId ?? null;
     memoText = buildForceCommentMemo({
       appId,
@@ -393,8 +535,7 @@ export async function prepareForceIncludePayload(params: {
   let unsignedTxBase64: string | null = null;
   if (params.feePayer && isValidSolanaPubkey(params.feePayer)) {
     try {
-      const connection = new Connection(getSolanaRpcUrl(), "confirmed");
-      const { blockhash } = await connection.getLatestBlockhash("confirmed");
+      const connection = createSolanaConnection("confirmed", 15_000);
       const payerKey = new PublicKey(params.feePayer);
       const inboxKey = new PublicKey(inboxAddress);
       const keys = [{ pubkey: payerKey, isSigner: true, isWritable: false }];
@@ -406,15 +547,16 @@ export async function prepareForceIncludePayload(params: {
         keys,
         data: Buffer.from(memoText, "utf8"),
       });
-      const tx = new Transaction({ feePayer: payerKey, recentBlockhash: blockhash }).add(
-        ix,
-      );
+      const tx = new Transaction({ feePayer: payerKey }).add(ix);
+      // L-V4-02: Fetch priority fees BEFORE fetching recent blockhash so blockhash freshness is preserved.
       await prependPriorityFeeInstructions(tx, {
         rpcUrl: connection.rpcEndpoint,
         feePayer: payerKey,
         computeUnitLimit: 100_000,
         maxMicroLamports: MAX_PRIORITY_FEE_MICRO_LAMPORTS,
       });
+      const { blockhash } = await connection.getLatestBlockhash("confirmed");
+      tx.recentBlockhash = blockhash;
       unsignedTxBase64 = tx
         .serialize({ requireAllSignatures: false, verifySignatures: false })
         .toString("base64");
@@ -455,6 +597,27 @@ function decodeMemoInstructionData(data: unknown): string | null {
   }
 }
 
+function txContainsAccountKey(
+  tx: Awaited<ReturnType<Connection["getTransaction"]>>,
+  targetAddress: string,
+): boolean {
+  if (!tx || !tx.transaction?.message) return false;
+  try {
+    const accountKeys = tx.transaction.message.getAccountKeys({
+      accountKeysFromLookups: tx.meta?.loadedAddresses,
+    });
+    for (let i = 0; i < accountKeys.length; i += 1) {
+      const key = accountKeys.get(i);
+      if (key && key.toBase58() === targetAddress) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 function extractMemoStringsFromTx(
   tx: Awaited<ReturnType<Connection["getTransaction"]>>,
 ): string[] {
@@ -480,32 +643,35 @@ function extractMemoStringsFromTx(
     innerByIndex.set(group.index, existing);
   }
 
-  const pushIfMemo = (programIdIndex: number, data: unknown) => {
+  const pushIfMemo = (programIdIndex: number, data: unknown): boolean => {
+    if (out.length >= MAX_MEMOS_PER_TX) return false;
     const progKey = accountKeys.get(programIdIndex);
-    if (!progKey || progKey.toBase58() !== SOLANA_MEMO_PROGRAM_ID) return;
+    if (!progKey || progKey.toBase58() !== SOLANA_MEMO_PROGRAM_ID) return true;
     const text = decodeMemoInstructionData(data);
     if (text) out.push(text);
+    return out.length < MAX_MEMOS_PER_TX;
   };
 
   const compiledIxs = msg.compiledInstructions;
   const visitedInner = new Set<number>();
-  for (let i = 0; i < compiledIxs.length; i += 1) {
+  for (let i = 0; i < compiledIxs.length && out.length < MAX_MEMOS_PER_TX; i += 1) {
     const ix = compiledIxs[i];
-    pushIfMemo(ix.programIdIndex, ix.data);
+    if (!pushIfMemo(ix.programIdIndex, ix.data)) break;
     const inners = innerByIndex.get(i);
     if (inners) {
       visitedInner.add(i);
       for (const innerIx of inners) {
-        pushIfMemo(innerIx.programIdIndex, innerIx.data);
+        if (!pushIfMemo(innerIx.programIdIndex, innerIx.data)) break;
       }
     }
   }
 
   // Defensively capture any inner instruction groups whose index did not match
   for (const [idx, inners] of innerByIndex.entries()) {
+    if (out.length >= MAX_MEMOS_PER_TX) break;
     if (visitedInner.has(idx)) continue;
     for (const innerIx of inners) {
-      pushIfMemo(innerIx.programIdIndex, innerIx.data);
+      if (!pushIfMemo(innerIx.programIdIndex, innerIx.data)) break;
     }
   }
 
@@ -608,12 +774,12 @@ export async function ingestForceIncludeTxSignature(
   opts?: { commitment?: "confirmed" | "finalized" },
 ): Promise<ForceIncludeIngestResult> {
   const trimmedSig = txSignature.trim();
-  if (!/^[1-9A-HJ-NP-Za-km-z]{64,96}$/.test(trimmedSig)) {
+  if (!isValidSolanaSignature(trimmedSig)) {
     throw new Error("Invalid Solana transaction signature");
   }
 
   const commitment = opts?.commitment ?? "confirmed";
-  const connection = new Connection(getSolanaRpcUrl(), commitment);
+  const connection = createSolanaConnection(commitment, 15_000);
   const tx = await connection.getTransaction(trimmedSig, {
     commitment,
     maxSupportedTransactionVersion: 0,
@@ -624,6 +790,12 @@ export async function ingestForceIncludeTxSignature(
   }
   if (tx.meta?.err) {
     throw new Error("Solana transaction failed on-chain");
+  }
+
+  // H-V4-10: Require the configured force-include inbox pubkey in the tx account keys.
+  const inboxAddress = getForceIncludeInboxAddress();
+  if (!txContainsAccountKey(tx, inboxAddress)) {
+    throw new Error("Transaction does not reference the force-include inbox address");
   }
 
   const memoStrings = extractMemoStringsFromTx(tx);
@@ -672,7 +844,7 @@ export async function ingestForceIncludeTxSignature(
           }
         }
         if (!rawObj && parsed.cid) {
-          const ipfsRes = await fetchCommentObjectByCidDetailed(parsed.cid);
+          const ipfsRes = await ipfs.fetchCommentObjectByCidDetailed(parsed.cid);
           if (ipfsRes.status === "ok") {
             rawObj = ipfsRes.data;
           } else if (ipfsRes.status === "transient_error") {
@@ -878,6 +1050,13 @@ export async function ingestForceIncludeTxSignature(
               ? 0
               : existing.value
             : 0;
+
+          // M-V4-15: Skip same-value force-include vote replays on already-signed/committed votes
+          // so committed Merkle vote proofs (actionBatchId, leafIndex, leafHash) are never erased.
+          if (existing && prevVal === nextVal && existing.commitmentStatus !== "legacy") {
+            return false;
+          }
+
           const scoreDelta = nextVal - prevVal;
           const upDelta = (nextVal === 1 ? 1 : 0) - (prevVal === 1 ? 1 : 0);
           const downDelta = (nextVal === -1 ? 1 : 0) - (prevVal === -1 ? 1 : 0);
@@ -894,6 +1073,7 @@ export async function ingestForceIncludeTxSignature(
                 signature: vote.signature,
                 nonce: vote.nonce,
                 commitmentStatus: "pending",
+                committingAt: null,
                 actionBatchId: null,
                 leafIndex: null,
                 leafHash: null,
@@ -914,6 +1094,7 @@ export async function ingestForceIncludeTxSignature(
                 signature: vote.signature,
                 nonce: vote.nonce,
                 commitmentStatus: "pending",
+                committingAt: null,
                 actionBatchId: null,
                 leafIndex: null,
                 leafHash: null,
@@ -965,9 +1146,10 @@ export async function ingestForceIncludeTxSignature(
 
 /**
  * Scans finalized Solana transactions referencing `FORCE_INCLUDE_INBOX_PUBKEY` since the
- * last stored cursor, paginating backward via `before` (100/page, up to 5 pages / 500 txs),
- * processing strictly oldest-to-newest, and advancing `lastScannedTxSig` ONLY across the
- * contiguous oldest prefix where every transaction succeeded.
+ * last stored cursor. Walks lightweight signatures backward to `until` (or the 7-day
+ * ingestible window cutoff), processes the oldest contiguous slice first under a 45s
+ * soft time budget, checkpoints `lastScannedTxSig` every 10 txs + `finally`, and NEVER
+ * advances `lastScannedTxSig` past an unscanned gap (C-V4-11, M-V4-15).
  */
 export async function scanRecentForceIncludeMemos(
   limit = FORCE_INCLUDE_SCAN_MAX_TXS,
@@ -980,23 +1162,29 @@ export async function scanRecentForceIncludeMemos(
     return { scanned: 0, ingestedComments: 0, ingestedVotes: 0 };
   }
 
+  const startedAt = Date.now();
   const inbox = new PublicKey(getForceIncludeInboxAddress());
   const cursor = await prisma.protocolForceIncludeCursor.findUnique({
     where: { id: FORCE_INCLUDE_CURSOR_ID },
   });
 
-  const connection = new Connection(getSolanaRpcUrl(), "finalized");
-  const maxTxs = Math.max(1, Math.min(FORCE_INCLUDE_SCAN_MAX_TXS, limit));
-  const maxPages = Math.min(
-    FORCE_INCLUDE_SCAN_MAX_PAGES,
-    Math.ceil(maxTxs / FORCE_INCLUDE_SCAN_PAGE_LIMIT),
-  );
+  const connection = createSolanaConnection("finalized", 15_000);
+  const maxTxsToProcess = Math.max(1, Math.min(FORCE_INCLUDE_SCAN_MAX_TXS, limit));
 
+  // Lightweight signature-only walk backward to `until` (or 7-day ingestible edge)
+  // so >500-tx bursts never create a skipped gap and permanently censor older txs (C-V4-11).
   const collected: ConfirmedSignatureInfo[] = [];
   let before: string | undefined;
+  let reachedUntil = false;
+  const minIngestibleBlockTimeSec = Math.floor(
+    (startedAt - FORCE_INCLUDE_CLOCK_WINDOW_MS) / 1000,
+  );
 
-  for (let page = 0; page < maxPages && collected.length < maxTxs; page += 1) {
-    const pageLimit = Math.min(FORCE_INCLUDE_SCAN_PAGE_LIMIT, maxTxs - collected.length);
+  for (let page = 0; page < FORCE_INCLUDE_SIG_WALK_MAX_PAGES; page += 1) {
+    if (page > 0 && Date.now() - startedAt >= FORCE_INCLUDE_SIG_WALK_BUDGET_MS) {
+      break;
+    }
+    const pageLimit = FORCE_INCLUDE_SIG_WALK_PAGE_LIMIT;
     const batch = await connection.getSignaturesForAddress(
       inbox,
       {
@@ -1006,10 +1194,27 @@ export async function scanRecentForceIncludeMemos(
       },
       "finalized",
     );
-    if (batch.length === 0) break;
+    if (batch.length === 0) {
+      reachedUntil = true;
+      break;
+    }
     collected.push(...batch);
-    if (batch.length < pageLimit) break;
-    before = batch[batch.length - 1].signature;
+    if (batch.length < pageLimit) {
+      reachedUntil = true;
+      break;
+    }
+    const oldestInBatch = batch[batch.length - 1];
+    if (
+      typeof oldestInBatch.blockTime === "number" &&
+      Number.isFinite(oldestInBatch.blockTime) &&
+      oldestInBatch.blockTime > 0 &&
+      oldestInBatch.blockTime < minIngestibleBlockTimeSec
+    ) {
+      // Everything strictly older than this tx is outside FORCE_INCLUDE_CLOCK_WINDOW_MS anyway.
+      reachedUntil = true;
+      break;
+    }
+    before = oldestInBatch.signature;
   }
 
   if (collected.length === 0) {
@@ -1020,74 +1225,107 @@ export async function scanRecentForceIncludeMemos(
   let ingestedVotes = 0;
   let scanned = 0;
   let lastContiguousSuccessSig: string | null = null;
+  let lastPersistedCursorSig: string | null = cursor?.lastScannedTxSig ?? null;
 
-  // Process oldest -> newest so replies after parent comments ingest in order
-  const chronological = [...collected].reverse();
-  for (const info of chronological) {
-    scanned += 1;
-    if (info.err) {
-      // Permanently failed on-chain transaction — safe to advance cursor past it
-      lastContiguousSuccessSig = info.signature;
-      continue;
-    }
-    // H-12: Skip txs older than FORCE_INCLUDE_CLOCK_WINDOW_MS before RPC/DA fetch
-    if (
-      typeof info.blockTime === "number" &&
-      Number.isFinite(info.blockTime) &&
-      Date.now() - info.blockTime * 1000 > FORCE_INCLUDE_CLOCK_WINDOW_MS
-    ) {
-      await clearForceIncludeRetryCount(info.signature);
-      lastContiguousSuccessSig = info.signature;
-      continue;
-    }
-    try {
-      const res = await ingestForceIncludeTxSignature(info.signature, {
-        commitment: "finalized",
-      });
-      ingestedComments += res.ingestedComments.length;
-      ingestedVotes += res.ingestedVotes.length;
-      if ((res.transientFailures ?? 0) > 0) {
-        const attempts = await incrementForceIncludeRetryCount(info.signature);
-        if (attempts >= MAX_FORCE_INCLUDE_RETRIES) {
-          // H-12: Dead-letter poison signature after bounded retries so one bad memo can never stall forever
-          console.warn(
-            `[force-include] dead-lettering poison signature ${info.signature} after ${attempts} transient DA failures`
-          );
-          await clearForceIncludeRetryCount(info.signature);
-          lastContiguousSuccessSig = info.signature;
-          continue;
-        }
-        break;
-      }
-      await clearForceIncludeRetryCount(info.signature);
-      lastContiguousSuccessSig = info.signature;
-    } catch {
-      const attempts = await incrementForceIncludeRetryCount(info.signature);
-      if (attempts >= MAX_FORCE_INCLUDE_RETRIES) {
-        console.warn(
-          `[force-include] dead-lettering poison signature ${info.signature} after ${attempts} scan failures`
-        );
-        await clearForceIncludeRetryCount(info.signature);
-        lastContiguousSuccessSig = info.signature;
-        continue;
-      }
-      break;
-    }
-  }
+  // NEVER advance `lastScannedTxSig` past an unscanned gap when `!reachedUntil` (C-V4-11).
+  const canAdvanceCursor = reachedUntil;
 
-  if (lastContiguousSuccessSig) {
+  const persistCursor = async (sig: string) => {
+    if (!canAdvanceCursor || !sig || sig === lastPersistedCursorSig) return;
     await prisma.protocolForceIncludeCursor.upsert({
       where: { id: FORCE_INCLUDE_CURSOR_ID },
       create: {
         id: FORCE_INCLUDE_CURSOR_ID,
-        lastScannedTxSig: lastContiguousSuccessSig,
+        lastScannedTxSig: sig,
         lastScannedAt: new Date(),
       },
       update: {
-        lastScannedTxSig: lastContiguousSuccessSig,
+        lastScannedTxSig: sig,
         lastScannedAt: new Date(),
       },
     });
+    lastPersistedCursorSig = sig;
+  };
+
+  // Process oldest contiguous slice first (oldest -> newest) so replies follow parents
+  // and advancing the cursor leaves newer slices intact for the next cron tick.
+  const chronological = [...collected].reverse().slice(0, maxTxsToProcess);
+  let sinceCheckpoint = 0;
+
+  try {
+    for (const info of chronological) {
+      if (Date.now() - startedAt >= FORCE_INCLUDE_SCAN_TIME_BUDGET_MS) {
+        break;
+      }
+      scanned += 1;
+      if (info.err) {
+        // Permanently failed on-chain transaction — safe to advance cursor past it
+        lastContiguousSuccessSig = info.signature;
+        sinceCheckpoint += 1;
+        if (sinceCheckpoint >= FORCE_INCLUDE_CURSOR_CHECKPOINT_INTERVAL && lastContiguousSuccessSig) {
+          await persistCursor(lastContiguousSuccessSig);
+          sinceCheckpoint = 0;
+        }
+        continue;
+      }
+      // H-12: Skip txs older than FORCE_INCLUDE_CLOCK_WINDOW_MS before RPC/DA fetch
+      if (
+        typeof info.blockTime === "number" &&
+        Number.isFinite(info.blockTime) &&
+        Date.now() - info.blockTime * 1000 > FORCE_INCLUDE_CLOCK_WINDOW_MS
+      ) {
+        await clearForceIncludeRetryCount(info.signature);
+        lastContiguousSuccessSig = info.signature;
+        sinceCheckpoint += 1;
+        if (sinceCheckpoint >= FORCE_INCLUDE_CURSOR_CHECKPOINT_INTERVAL && lastContiguousSuccessSig) {
+          await persistCursor(lastContiguousSuccessSig);
+          sinceCheckpoint = 0;
+        }
+        continue;
+      }
+      try {
+        const res = await ingestForceIncludeTxSignature(info.signature, {
+          commitment: "finalized",
+        });
+        ingestedComments += res.ingestedComments.length;
+        ingestedVotes += res.ingestedVotes.length;
+        if ((res.transientFailures ?? 0) > 0) {
+          const tracker = await recordForceIncludeDaFailure(info.signature);
+          if (tracker.shouldDeadLetter) {
+            // M-V4-15: Dead-letter only after >=24h elapsed AND >=3 transient DA failures.
+            console.warn(
+              `[force-include] dead-lettering poison signature ${info.signature} after ${tracker.attempts} DA failures over ${Math.round(tracker.elapsedMs / 3_600_000)}h`,
+            );
+            await clearForceIncludeRetryCount(info.signature);
+            lastContiguousSuccessSig = info.signature;
+            sinceCheckpoint += 1;
+            continue;
+          }
+          break;
+        }
+        await clearForceIncludeRetryCount(info.signature);
+        lastContiguousSuccessSig = info.signature;
+        sinceCheckpoint += 1;
+        if (sinceCheckpoint >= FORCE_INCLUDE_CURSOR_CHECKPOINT_INTERVAL && lastContiguousSuccessSig) {
+          await persistCursor(lastContiguousSuccessSig);
+          sinceCheckpoint = 0;
+        }
+      } catch (err) {
+        // M-V4-15: Never increment poison retry count on infrastructure RPC/DB exceptions!
+        // Stop cleanly and let the next cron tick retry from the last checkpointed cursor.
+        if (isPermanentMemoValidationError(err)) {
+          await clearForceIncludeRetryCount(info.signature);
+          lastContiguousSuccessSig = info.signature;
+          sinceCheckpoint += 1;
+          continue;
+        }
+        break;
+      }
+    }
+  } finally {
+    if (canAdvanceCursor && lastContiguousSuccessSig && lastContiguousSuccessSig !== lastPersistedCursorSig) {
+      await persistCursor(lastContiguousSuccessSig).catch(() => {});
+    }
   }
 
   return {

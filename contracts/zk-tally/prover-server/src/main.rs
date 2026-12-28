@@ -14,7 +14,11 @@ use std::{
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::{io::AsyncWriteExt, process::Command, sync::Semaphore};
+use tokio::{
+    io::AsyncWriteExt,
+    process::Command,
+    sync::{Semaphore, TryAcquireError},
+};
 
 const MAX_HTTP_BODY_BYTES: usize = 20 * 1024 * 1024; // 20 MiB for large daily witness batches
 const DEFAULT_IMAGE_ID_FILE: &str = "/etc/comment-protocol/guest-image-id";
@@ -27,7 +31,8 @@ struct AppState {
     prover_cmd: Option<String>,
     service_tokens: Vec<String>,
     cmd_timeout: Duration,
-    concurrency: Arc<Semaphore>,
+    prove_concurrency: Arc<Semaphore>,
+    verify_concurrency: Arc<Semaphore>,
 }
 
 #[derive(Serialize)]
@@ -137,7 +142,7 @@ struct VerifyResponse {
     winner_count: Option<usize>,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 struct ErrorResponse {
     error: String,
 }
@@ -174,12 +179,58 @@ fn resolve_service_tokens_from_raw(raw: &str) -> Vec<String> {
 }
 
 fn resolve_service_tokens() -> Vec<String> {
+    // H-V4-29 / M-V4-30: Never fall back to CRON_SECRET (segregate trust boundaries).
     let raw = env::var("RISC0_PROVER_TOKENS")
         .or_else(|_| env::var("RISC0_PROVER_TOKEN"))
         .or_else(|_| env::var("RISC0_PROVER_API_KEY"))
-        .or_else(|_| env::var("CRON_SECRET"))
         .unwrap_or_default();
     resolve_service_tokens_from_raw(&raw)
+}
+
+/// Enforces server-configured `RISC0_PROOF_MODE` policy and rejects client overrides
+/// that do not match the server's allowed mode (M-V4-30).
+fn validate_requested_proof_mode(
+    requested: Option<&str>,
+    server_policy: &str,
+) -> Result<String, String> {
+    let policy = server_policy.trim().to_ascii_lowercase();
+    let canonical_policy = match policy.as_str() {
+        "stark" | "succinct" | "groth16" => policy,
+        _ => {
+            return Err(format!(
+                "invalid server RISC0_PROOF_MODE policy: {server_policy}"
+            ))
+        }
+    };
+    if let Some(req_mode) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        let normalized = req_mode.to_ascii_lowercase();
+        if normalized != canonical_policy {
+            return Err(format!(
+                "requested proofMode '{normalized}' does not match server policy '{canonical_policy}'"
+            ));
+        }
+    }
+    Ok(canonical_policy)
+}
+
+fn acquire_slot_nonblocking<'a>(
+    semaphore: &'a Semaphore,
+    label: &str,
+) -> Result<tokio::sync::SemaphorePermit<'a>, (StatusCode, Json<ErrorResponse>)> {
+    semaphore.try_acquire().map_err(|err| match err {
+        TryAcquireError::NoPermits => (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(ErrorResponse {
+                error: format!("{label} busy: all concurrency slots are in use"),
+            }),
+        ),
+        TryAcquireError::Closed => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ErrorResponse {
+                error: format!("{label} concurrency semaphore closed"),
+            }),
+        ),
+    })
 }
 
 fn resolve_image_id() -> String {
@@ -298,15 +349,6 @@ async fn run_host_prover_cmd(
         ));
     }
 
-    let _permit = state.concurrency.acquire().await.map_err(|_| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(ErrorResponse {
-                error: "prover concurrency semaphore closed".to_string(),
-            }),
-        )
-    })?;
-
     let mut child = Command::new(cmd_path)
         .args(extra_args)
         .stdin(Stdio::piped())
@@ -323,39 +365,36 @@ async fn run_host_prover_cmd(
             )
         })?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(stdin_payload).await.map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    error: format!("failed to write witness to host prover: {e}"),
-                }),
-            )
-        })?;
-        drop(stdin);
-    }
-
-    let output = tokio::time::timeout(state.cmd_timeout, child.wait_with_output())
-        .await
-        .map_err(|_| {
-            (
-                StatusCode::GATEWAY_TIMEOUT,
-                Json(ErrorResponse {
-                    error: format!(
-                        "host prover timed out after {}s",
-                        state.cmd_timeout.as_secs()
-                    ),
-                }),
-            )
-        })?
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    error: format!("host prover wait failed: {e}"),
-                }),
-            )
-        })?;
+    // H-V4-28: Wrap BOTH `stdin.write_all` AND `wait_with_output` inside the timeout so a
+    // stalled child pipe can never hang a worker indefinitely or hold a semaphore slot forever.
+    let output = tokio::time::timeout(state.cmd_timeout, async {
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(stdin_payload).await?;
+            stdin.shutdown().await?;
+            drop(stdin);
+        }
+        child.wait_with_output().await
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(ErrorResponse {
+                error: format!(
+                    "host prover timed out after {}s",
+                    state.cmd_timeout.as_secs()
+                ),
+            }),
+        )
+    })?
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                error: format!("host prover I/O or wait failed: {e}"),
+            }),
+        )
+    })?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -409,13 +448,14 @@ async fn prove_handler(
     }
 
     let started = Instant::now();
-    let proof_mode = req
-        .proof_mode
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&state.proof_mode)
-        .to_ascii_lowercase();
+    let proof_mode =
+        validate_requested_proof_mode(req.proof_mode.as_deref(), &state.proof_mode).map_err(
+            |e| (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: e })),
+        )?;
+
+    // H-V4-28: Acquire dedicated prove permit non-blockingly BEFORE serializing `stdin_bytes`
+    // so excess load returns 429 immediately without retaining 20+ MiB buffers in memory.
+    let _permit = acquire_slot_nonblocking(&state.prove_concurrency, "prover")?;
 
     let payload = ExternalProveInput {
         witness: req.witness,
@@ -480,6 +520,10 @@ async fn verify_handler(
         }));
     }
 
+    // H-V4-28: Use a dedicated verify semaphore isolated from `/prove`, acquired non-blockingly
+    // BEFORE serializing `stdin_bytes` so verify floods can never starve proving or OOM the container.
+    let _permit = acquire_slot_nonblocking(&state.verify_concurrency, "verifier")?;
+
     let stdin_bytes = serde_json::to_vec(&req).map_err(|e| {
         (
             StatusCode::BAD_REQUEST,
@@ -532,11 +576,21 @@ async fn main() {
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|&v| v >= 10)
         .unwrap_or(300);
-    let max_concurrency = env::var("RISC0_PROVER_CONCURRENCY")
+    let max_prove_concurrency = env::var("RISC0_PROVER_CONCURRENCY")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&v| v >= 1)
         .unwrap_or(1);
+    let max_verify_concurrency = env::var("RISC0_VERIFY_CONCURRENCY")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&v| v >= 1)
+        .unwrap_or(2);
+
+    if let Err(err) = validate_requested_proof_mode(None, &proof_mode) {
+        eprintln!("[comment-protocol-risc0-prover] fatal config error: {err}");
+        std::process::exit(1);
+    }
 
     if let Err(err) = validate_production_config(
         is_prod,
@@ -557,13 +611,14 @@ async fn main() {
         prover_cmd,
         service_tokens,
         cmd_timeout: Duration::from_secs(timeout_secs),
-        concurrency: Arc::new(Semaphore::new(max_concurrency)),
+        prove_concurrency: Arc::new(Semaphore::new(max_prove_concurrency)),
+        verify_concurrency: Arc::new(Semaphore::new(max_verify_concurrency)),
     };
 
     let app = build_router(state);
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     println!(
-        "[comment-protocol-risc0-prover] listening on http://{addr} (mode={proving_mode}, proof_mode={proof_mode}, image_id={image_id}, concurrency={max_concurrency}, timeout={}s)",
+        "[comment-protocol-risc0-prover] listening on http://{addr} (mode={proving_mode}, proof_mode={proof_mode}, image_id={image_id}, prove_concurrency={max_prove_concurrency}, verify_concurrency={max_verify_concurrency}, timeout={}s)",
         timeout_secs
     );
 
@@ -603,7 +658,8 @@ mod tests {
             prover_cmd: None,
             service_tokens: vec!["my-prod-prover-secret-9999".to_string()],
             cmd_timeout: Duration::from_secs(60),
-            concurrency: Arc::new(Semaphore::new(1)),
+            prove_concurrency: Arc::new(Semaphore::new(1)),
+            verify_concurrency: Arc::new(Semaphore::new(2)),
         };
 
         let empty = HeaderMap::new();
@@ -620,5 +676,44 @@ mod tests {
         let mut custom = HeaderMap::new();
         custom.insert("x-comment-protocol-prover-token", "my-prod-prover-secret-9999".parse().unwrap());
         assert!(verify_service_auth(&custom, &state).is_ok());
+    }
+
+    #[test]
+    fn h_v4_28_and_m_v4_30_split_semaphores_proof_mode_policy_and_no_cron_secret_fallback() {
+        // M-V4-30: Reject client proofMode overrides that do not match server policy
+        assert_eq!(validate_requested_proof_mode(None, "stark").unwrap(), "stark");
+        assert_eq!(validate_requested_proof_mode(Some(""), "stark").unwrap(), "stark");
+        assert_eq!(validate_requested_proof_mode(Some("STARK"), "stark").unwrap(), "stark");
+        assert_eq!(validate_requested_proof_mode(Some("groth16"), "groth16").unwrap(), "groth16");
+        assert!(validate_requested_proof_mode(Some("groth16"), "stark").is_err());
+        assert!(validate_requested_proof_mode(Some("succinct"), "stark").is_err());
+        assert!(validate_requested_proof_mode(Some("fake"), "stark").is_err());
+        assert!(validate_requested_proof_mode(None, "invalid").is_err());
+
+        // H-V4-28: Verify saturation returns 429 immediately and NEVER starves prove_concurrency
+        let prove_sem = Semaphore::new(1);
+        let verify_sem = Semaphore::new(1);
+        let _v_hold = acquire_slot_nonblocking(&verify_sem, "verifier").expect("first verify slot");
+        let v_err = acquire_slot_nonblocking(&verify_sem, "verifier").unwrap_err();
+        assert_eq!(v_err.0, StatusCode::TOO_MANY_REQUESTS);
+
+        // Prove slot remains completely available even while verify is saturated!
+        let _p_hold = acquire_slot_nonblocking(&prove_sem, "prover").expect("prove slot unblocked");
+        let p_err = acquire_slot_nonblocking(&prove_sem, "prover").unwrap_err();
+        assert_eq!(p_err.0, StatusCode::TOO_MANY_REQUESTS);
+
+        // Closed semaphore returns 503 Service Unavailable
+        let closed_sem = Semaphore::new(1);
+        closed_sem.close();
+        let closed_err = acquire_slot_nonblocking(&closed_sem, "prover").unwrap_err();
+        assert_eq!(closed_err.0, StatusCode::SERVICE_UNAVAILABLE);
+
+        // H-V4-29: CRON_SECRET must NOT be accepted by resolve_service_tokens
+        env::remove_var("RISC0_PROVER_TOKENS");
+        env::remove_var("RISC0_PROVER_TOKEN");
+        env::remove_var("RISC0_PROVER_API_KEY");
+        env::set_var("CRON_SECRET", "cron-secret-should-never-work-for-prover");
+        assert!(resolve_service_tokens().is_empty());
+        env::remove_var("CRON_SECRET");
     }
 }

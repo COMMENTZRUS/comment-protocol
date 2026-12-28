@@ -2,7 +2,8 @@ FROM node:22-alpine
 WORKDIR /app
 COPY package.json ./
 COPY src ./src
-RUN mkdir -p /data && chown -R node:node /app /data
+RUN node -e "import('node:sqlite').then(m => { if (!m.DatabaseSync) process.exit(1); })" \
+  && mkdir -p /data && chown -R node:node /app /data
 ENV PORT=8787
 ENV DATA_DIR=/data
 EXPOSE 8787

@@ -342,11 +342,11 @@ contract AuditFixesTest {
             address(template)
         );
 
-        (address vaultAddr, address splitterAddr) = factory.createPool("coindesk.com", address(this));
+        (address vaultAddr, address splitterAddr) = factory.createPool("domain", "coindesk.com", address(this));
         PrizePoolVault vault = PrizePoolVault(vaultAddr);
         FtdpAdminSplitter splitter = FtdpAdminSplitter(payable(splitterAddr));
 
-        // Pre-fund cloned splitter with 30 USDC before shares exist (tests CP-M1 via vault)
+        // Pre-fund cloned splitter with 30 USDC before shares exist (tests M-V4-29 sweep to reserve)
         usdc.mint(splitterAddr, 30e6);
 
         // Fund vault with 30,000 USDC (1% full daily = 300 USDC)
@@ -354,57 +354,70 @@ contract AuditFixesTest {
         usdc.approve(vaultAddr, 30_000e6);
         vault.deposit(30_000e6);
 
-        // Empty sync before any shareholders exist drips 0 and does NOT advance lastDripAt
+        // Empty sync before any shareholders exist sweeps parked 30 USDC to reserve, drips 0,
+        // and does NOT advance lastDripAt (reserve is now 30,030 USDC)
         FtdpAdminSplitter.HolderAndShares[] memory empty = new FtdpAdminSplitter.HolderAndShares[](0);
         vault.syncSharesAndDrip(empty);
         _assertEq(vault.lastDripAt(), 0, "drip==0 must not advance lastDripAt");
+        _assertEq(splitter.unallocated(address(usdc)), 0, "pre-funded unallocated swept back to reserve");
+        _assertEq(usdc.balanceOf(vaultAddr), 30_030e6, "swept 30 USDC joined vault reserve");
 
         // Day 1: 30 active commenters (10 shares each)
-        FtdpAdminSplitter.HolderAndShares[] memory day1 = new FtdpAdminSplitter.HolderAndShares[](30);
-        for (uint256 i = 0; i < 30; i++) {
-            day1[i] = FtdpAdminSplitter.HolderAndShares({
-                shareholder: address(uint160(0x1000 + i)),
-                shares: 10
-            });
-        }
-        vault.syncSharesAndDrip(day1);
+        {
+            FtdpAdminSplitter.HolderAndShares[] memory day1 = new FtdpAdminSplitter.HolderAndShares[](30);
+            for (uint256 i = 0; i < 30; i++) {
+                day1[i] = FtdpAdminSplitter.HolderAndShares({
+                    shareholder: address(uint160(0x1000 + i)),
+                    shares: 10
+                });
+            }
+            vault.syncSharesAndDrip(day1);
 
-        _assertEq(splitter.activeShareholders(), 30, "30 active shareholders");
-        _assertEq(splitter.unallocated(address(usdc)), 0, "pre-funded unallocated released");
-        _assertEq(vault.totalDistributed(), 300e6, "day 1 dripped full 300 USDC");
-        // Each commenter gets 1 USDC (from 30 pre-funded) + 10 USDC (from 300 drip) = 11 USDC
-        _assertEq(
-            splitter.availableAllotment(address(uint160(0x1000)), address(usdc)),
-            11e6,
-            "commenter 0 has 11 USDC"
-        );
+            _assertEq(splitter.activeShareholders(), 30, "30 active shareholders");
+            _assertEq(splitter.unallocated(address(usdc)), 0, "no unallocated remains on splitter");
+            // 1% of 30,030 USDC = 300.30 USDC (300_300_000 micro-USDC), 10.01 USDC per commenter
+            _assertEq(vault.totalDistributed(), 300_300_000, "day 1 dripped full 300.30 USDC");
+            _assertEq(
+                splitter.availableAllotment(address(uint160(0x1000)), address(usdc)),
+                10_010_000,
+                "commenter 0 has 10.01 USDC"
+            );
+        }
 
         // Day 2 (+24h): pass ONLY 2 updated commenters (partial diff!)
-        vm.warp(block.timestamp + 24 hours);
-        FtdpAdminSplitter.HolderAndShares[] memory partialDiff = new FtdpAdminSplitter.HolderAndShares[](2);
-        partialDiff[0] = FtdpAdminSplitter.HolderAndShares({shareholder: address(uint160(0x1000)), shares: 15});
-        partialDiff[1] = FtdpAdminSplitter.HolderAndShares({shareholder: address(uint160(0x1001)), shares: 5});
-        vault.syncSharesAndDrip(partialDiff);
+        uint256 expectedDay2 = (29_729_700_000 * 100) / 10_000;
+        {
+            vm.warp(block.timestamp + 24 hours);
+            FtdpAdminSplitter.HolderAndShares[] memory partialDiff = new FtdpAdminSplitter.HolderAndShares[](2);
+            partialDiff[0] = FtdpAdminSplitter.HolderAndShares({shareholder: address(uint160(0x1000)), shares: 15});
+            partialDiff[1] = FtdpAdminSplitter.HolderAndShares({shareholder: address(uint160(0x1001)), shares: 5});
+            vault.syncSharesAndDrip(partialDiff);
 
-        // Remaining reserve was 29,700 USDC -> 1% = 297 USDC (full 30/30, NOT 2/30!)
-        _assertEq(splitter.activeShareholders(), 30, "still 30 active shareholders");
-        _assertEq(vault.totalDistributed(), 597e6, "day 2 dripped full 297 USDC");
+            // Remaining reserve was 29,729.70 USDC -> 1% = 297.297 USDC (full 30/30, NOT 2/30!)
+            _assertEq(splitter.activeShareholders(), 30, "still 30 active shareholders");
+            _assertEq(vault.totalDistributed(), 300_300_000 + expectedDay2, "day 2 dripped full 30/30");
+        }
 
         // Day 3 (+24h): pass empty array (no rank changes) -> still drips full 30/30!
-        vm.warp(block.timestamp + 24 hours);
-        vault.syncSharesAndDrip(empty);
-        uint256 expectedDay3 = (29_403e6 * 100) / 10_000; // 294.03 USDC
-        _assertEq(
-            vault.totalDistributed(),
-            597e6 + expectedDay3,
-            "day 3 empty diff dripped full 30/30"
-        );
+        {
+            vm.warp(block.timestamp + 24 hours);
+            uint256 reserveBeforeDay3 = usdc.balanceOf(vaultAddr);
+            vault.syncSharesAndDrip(empty);
+            uint256 expectedDay3 = (reserveBeforeDay3 * 100) / 10_000;
+            _assertEq(
+                vault.totalDistributed(),
+                300_300_000 + expectedDay2 + expectedDay3,
+                "day 3 empty diff dripped full 30/30"
+            );
+        }
 
         // Verify cloned splitter withdrawal works cleanly under ReentrancyGuard
-        address c0 = address(uint160(0x1000));
-        uint256 c0Claimed = splitter.withdrawAll(c0, address(usdc));
-        require(c0Claimed > 11e6, "commenter 0 claimed accrued rewards from clone");
-        _assertEq(usdc.balanceOf(c0), c0Claimed, "commenter 0 USDC balance matches");
+        {
+            address c0 = address(uint160(0x1000));
+            uint256 c0Claimed = splitter.withdrawAll(c0, address(usdc));
+            require(c0Claimed > 10_010_000, "commenter 0 claimed accrued rewards from clone");
+            _assertEq(usdc.balanceOf(c0), c0Claimed, "commenter 0 USDC balance matches");
+        }
     }
 
     function test_CPL4_MultiplyBeforeDividePrecision() public {
@@ -415,6 +428,7 @@ contract AuditFixesTest {
             address(this),
             address(usdc),
             payable(address(splitter)),
+            "domain",
             "precision.test",
             100
         );
@@ -436,7 +450,7 @@ contract AuditFixesTest {
             address(template)
         );
 
-        (address vaultAddr, address splitterAddr) = factory.createPool("dripdaily.test", address(this));
+        (address vaultAddr, address splitterAddr) = factory.createPool("domain", "dripdaily.test", address(this));
         PrizePoolVault vault = PrizePoolVault(vaultAddr);
         FtdpAdminSplitter splitter = FtdpAdminSplitter(payable(splitterAddr));
 
@@ -537,7 +551,7 @@ contract AuditFixesTest {
         MockUSDC usdc = new MockUSDC();
         FtdpAdminSplitter template = new FtdpAdminSplitter(true, "CommentProtocolPrizePool");
         PrizePoolFactory factory = new PrizePoolFactory(address(this), address(usdc), address(template));
-        (address vaultAddr, ) = factory.createPool("gov.test", address(this));
+        (address vaultAddr, ) = factory.createPool("domain", "gov.test", address(this));
         PrizePoolVault vault = PrizePoolVault(vaultAddr);
 
         // renounceOwnership disabled on both Factory and Vault
@@ -583,7 +597,7 @@ contract AuditFixesTest {
         NonStandardERC20 stray = new NonStandardERC20();
         FtdpAdminSplitter template = new FtdpAdminSplitter(true, "CommentProtocolPrizePool");
         PrizePoolFactory factory = new PrizePoolFactory(address(this), address(usdc), address(template));
-        (address vaultAddr, address splitterAddr) = factory.createPool("stray.test", address(this));
+        (address vaultAddr, address splitterAddr) = factory.createPool("domain", "stray.test", address(this));
         PrizePoolVault vault = PrizePoolVault(vaultAddr);
         FtdpAdminSplitter splitter = FtdpAdminSplitter(payable(splitterAddr));
 
@@ -634,13 +648,34 @@ contract AuditFixesTest {
         buf[off + 63] = bytes1(uint8(1));
     }
 
+    function _buildTwoEvmJournal(
+        uint32 epoch,
+        bytes32 poolHash,
+        bytes32 voteRoot,
+        bytes32 solPk0,
+        address evmAddr0,
+        uint64 score0,
+        bytes32 solPk1,
+        address evmAddr1,
+        uint64 score1
+    ) internal pure returns (bytes memory buf) {
+        buf = _buildSingleEvmJournal(epoch, poolHash, voteRoot, solPk0, evmAddr0, score0);
+        buf[68] = bytes1(uint8(2));
+        uint256 off = 69 + 64;
+        for (uint256 i = 0; i < 32; i++) buf[off + i] = solPk1[i];
+        bytes20 ab = bytes20(evmAddr1);
+        for (uint256 i = 0; i < 20; i++) buf[off + 32 + i] = ab[i];
+        for (uint256 i = 0; i < 8; i++) buf[off + 52 + i] = bytes1(uint8(score1 >> (56 - i * 8)));
+        buf[off + 63] = bytes1(uint8(1));
+    }
+
     function test_M5_ZkEnforcedPermissionlessSettlementAndPriorWinnerZeroing() public {
         // 2026-12-15T12:00:00Z
         vm.warp(1_797_336_000);
         MockUSDC usdc = new MockUSDC();
         FtdpAdminSplitter template = new FtdpAdminSplitter(true, "CommentProtocolPrizePool");
         PrizePoolFactory factory = new PrizePoolFactory(address(this), address(usdc), address(template));
-        (address vaultAddr, address splitterAddr) = factory.createPool("domain:zk.test", address(this));
+        (address vaultAddr, address splitterAddr) = factory.createPool("domain", "zk.test", address(this));
         PrizePoolVault vault = PrizePoolVault(vaultAddr);
         FtdpAdminSplitter splitter = FtdpAdminSplitter(payable(splitterAddr));
 
@@ -683,7 +718,8 @@ contract AuditFixesTest {
         vm.prank(BOB);
         uint256 drip1 = vault.settleProvenEpoch(20261213);
         _assertEq(splitter.activeShareholders(), 1, "day 1 has 1 winner (ALICE)");
-        _assertEq(splitter.shares(ALICE), 100, "alice has 100 shares");
+        // L-V4-16: Equal Top-30 split assigns shares = 1 matching Solana & DB
+        _assertEq(splitter.shares(ALICE), 1, "alice has 1 equal share");
         _assertEq(drip1, 10e6, "1/30 of 300 USDC = 10 USDC");
 
         // Day 2 (+24h, 2026-12-14): BOB replaces ALICE; ALICE must be auto-zeroed!
@@ -699,7 +735,7 @@ contract AuditFixesTest {
         vault.settleProvenEpoch(20261214);
         _assertEq(splitter.activeShareholders(), 1, "day 2 has 1 winner (BOB)");
         _assertEq(splitter.shares(ALICE), 0, "alice auto-zeroed");
-        _assertEq(splitter.shares(BOB), 200, "bob has 200 shares");
+        _assertEq(splitter.shares(BOB), 1, "bob has 1 equal share");
     }
 
     function test_PostAudit_H2_M4_M7_ZkTransitionZombieGuardDripDailyBlockAndEoaVerifier() public {
@@ -707,7 +743,7 @@ contract AuditFixesTest {
         MockUSDC usdc = new MockUSDC();
         FtdpAdminSplitter template = new FtdpAdminSplitter(true, "CommentProtocolPrizePool");
         PrizePoolFactory factory = new PrizePoolFactory(address(this), address(usdc), address(template));
-        (address vaultAddr, address splitterAddr) = factory.createPool("domain:h2m4m7.test", address(this));
+        (address vaultAddr, address splitterAddr) = factory.createPool("domain", "h2m4m7.test", address(this));
         PrizePoolVault vault = PrizePoolVault(vaultAddr);
         FtdpAdminSplitter splitter = FtdpAdminSplitter(payable(splitterAddr));
 
@@ -769,5 +805,163 @@ contract AuditFixesTest {
             !dripOk && bytes4(dripRet) == PrizePoolVault.ZkEnforcedModeActive.selector,
             "dripDaily disabled in zkEnforced mode"
         );
+    }
+
+    // -------------------------------------------------------------------------
+    // C-V4-07: Cross-system SHA-256 topicHash parity with contracts/zk-tally
+    //          compute_pool_topic_hash("domain", "example.com")
+    // -------------------------------------------------------------------------
+
+    function test_CV407_CrossSystemTopicHashParityWithZkTallyGuest() public {
+        // Exact SHA-256("comment-protocol:pool:v1:domain:example.com") from Rust zk-tally
+        bytes32 expectedRustHash =
+            0xf2c8245fa66ff7643d4271d315ecd7b7eacd32bcbbb5be2dcd1b88f07db4dc26;
+
+        MockUSDC usdc = new MockUSDC();
+        FtdpAdminSplitter template = new FtdpAdminSplitter(true, "CommentProtocolPrizePool");
+        PrizePoolFactory factory = new PrizePoolFactory(address(this), address(usdc), address(template));
+
+        bytes32 factoryHash = factory.computeTopicHash("domain", "example.com");
+        require(factoryHash == expectedRustHash, "factory topicHash must match zk-tally SHA-256");
+
+        (address vaultAddr, ) = factory.createPool("domain", "example.com", address(this));
+        PrizePoolVault vault = PrizePoolVault(vaultAddr);
+        require(vault.topicHash() == expectedRustHash, "vault topicHash must match zk-tally SHA-256");
+        require(
+            keccak256(bytes(vault.topicType())) == keccak256(bytes("domain")),
+            "vault topicType stored"
+        );
+        require(
+            keccak256(bytes(vault.topicKey())) == keccak256(bytes("example.com")),
+            "vault topicKey stored"
+        );
+
+        (address lookedUpVault, , bool exists) = factory.getPool("domain", "example.com");
+        require(exists && lookedUpVault == vaultAddr, "getPool resolves via (topicType, topicKey)");
+    }
+
+    // -------------------------------------------------------------------------
+    // M-V4-28 + M-V4-29 + L-V4-16: Out-of-order epoch catch-up, equal Top-30
+    //   split, unallocated USDC swept back to reserve, and 30-shareholder cap.
+    // -------------------------------------------------------------------------
+
+    function test_MV428_MV429_LV416_OutOfOrderSettlementEqualSplitSweepUnallocatedAnd30Cap() public {
+        // 2026-12-16T12:00:00Z -> both 2026-12-13 and 2026-12-14 are closed (past 08:00 UTC)
+        vm.warp(1_797_422_400);
+        MockUSDC usdc = new MockUSDC();
+        FtdpAdminSplitter template = new FtdpAdminSplitter(true, "CommentProtocolPrizePool");
+        PrizePoolFactory factory = new PrizePoolFactory(address(this), address(usdc), address(template));
+        (address vaultAddr, address splitterAddr) = factory.createPool("domain", "example.com", address(this));
+        PrizePoolVault vault = PrizePoolVault(vaultAddr);
+        FtdpAdminSplitter splitter = FtdpAdminSplitter(payable(splitterAddr));
+
+        // L-V4-16: Pre-zkEnforced syncSharesOnly / syncSharesAndDrip cap active shareholders at 30
+        {
+            FtdpAdminSplitter.HolderAndShares[] memory thirtyOne = new FtdpAdminSplitter.HolderAndShares[](31);
+            for (uint256 i = 0; i < 31; i++) {
+                thirtyOne[i] = FtdpAdminSplitter.HolderAndShares({
+                    shareholder: address(uint160(0x5000 + i)),
+                    shares: 1
+                });
+            }
+            (bool capOnlyOk, bytes memory capOnlyRet) = address(vault).call(
+                abi.encodeWithSelector(PrizePoolVault.syncSharesOnly.selector, thirtyOne)
+            );
+            require(
+                !capOnlyOk && bytes4(capOnlyRet) == PrizePoolVault.TooManyActiveShareholders.selector,
+                "syncSharesOnly must reject > 30 active shareholders"
+            );
+            (bool capDripOk, bytes memory capDripRet) = address(vault).call(
+                abi.encodeWithSelector(PrizePoolVault.syncSharesAndDrip.selector, thirtyOne)
+            );
+            require(
+                !capDripOk && bytes4(capDripRet) == PrizePoolVault.TooManyActiveShareholders.selector,
+                "syncSharesAndDrip must reject > 30 active shareholders"
+            );
+        }
+
+        // Configure ZK verifier & enforce ZK
+        RiscZeroTallyVerifier zkVerifier = new RiscZeroTallyVerifier(
+            address(this),
+            address(new MockVerifierRouterForVault()),
+            keccak256("guest-v1")
+        );
+        vault.setZkVerifier(address(zkVerifier));
+        vault.enableZkEnforced();
+
+        // Fund vault with 30,000 USDC AND accidentally send 600 USDC directly to splitter while 0 shares exist
+        usdc.mint(address(this), 30_000e6);
+        usdc.approve(vaultAddr, 30_000e6);
+        vault.deposit(30_000e6);
+        usdc.mint(splitterAddr, 600e6);
+
+        bytes32 pHash = vault.topicHash();
+        zkVerifier.recordDailyVoteRoot(pHash, 20261213, keccak256("root-13"));
+        zkVerifier.recordDailyVoteRoot(pHash, 20261214, keccak256("root-14"));
+
+        // M-V4-28: Prove Day 2 (20261214) FIRST (out of order!) with 1 single winner (ALICE)
+        {
+            zkVerifier.verifyAndRecordTally(
+                hex"deadbeef",
+                _buildSingleEvmJournal(20261214, pHash, keccak256("root-14"), bytes32(uint256(1)), ALICE, 999)
+            );
+            // Settle Day 2 first: M-V4-29 sweeps 600 USDC back to vault reserve (total reserve = 30,600 USDC),
+            // so ALICE only gets 1/30 of 1% of 30,600 = 10.20 USDC (NOT 610 USDC!)
+            uint256 drip14 = vault.settleProvenEpoch(20261214);
+            _assertEq(splitter.unallocated(address(usdc)), 0, "parked USDC swept back to reserve");
+            _assertEq(drip14, 10_200_000, "single winner gets 10.20 USDC (1/30 of 1% of 30,600)");
+            _assertEq(splitter.availableAllotment(ALICE, address(usdc)), 10_200_000, "alice did NOT capture 600 USDC");
+            require(vault.settledZkEpochs(20261214), "20261214 marked settled");
+
+            // Re-settling 20261214 MUST revert with EpochAlreadySettled
+            vm.warp(block.timestamp + 24 hours);
+            (bool dupSettleOk, bytes memory dupSettleRet) = address(vault).call(
+                abi.encodeWithSelector(PrizePoolVault.settleProvenEpoch.selector, uint32(20261214))
+            );
+            require(
+                !dupSettleOk && bytes4(dupSettleRet) == PrizePoolVault.EpochAlreadySettled.selector,
+                "duplicate epoch settlement must revert"
+            );
+        }
+
+        // M-V4-28: Now prove & settle EARLIER Day 1 (20261213) out-of-order (within 30-day catch-up window)!
+        // L-V4-16: ALICE has score 500 and BOB has score 10 -> BOTH receive equal shares = 1!
+        {
+            zkVerifier.verifyAndRecordTally(
+                hex"deadbeef",
+                _buildTwoEvmJournal(
+                    20261213,
+                    pHash,
+                    keccak256("root-13"),
+                    bytes32(uint256(1)),
+                    ALICE,
+                    500,
+                    bytes32(uint256(2)),
+                    BOB,
+                    10
+                )
+            );
+            uint256 aliceBefore = splitter.availableAllotment(ALICE, address(usdc));
+            uint256 drip13 = vault.settleProvenEpoch(20261213);
+            require(drip13 > 0, "delayed Day 1 settled cleanly");
+            require(vault.settledZkEpochs(20261213), "20261213 marked settled");
+            _assertEq(splitter.shares(ALICE), 1, "alice equal share = 1");
+            _assertEq(splitter.shares(BOB), 1, "bob equal share = 1");
+            uint256 aliceGain = splitter.availableAllotment(ALICE, address(usdc)) - aliceBefore;
+            uint256 bobGain = splitter.availableAllotment(BOB, address(usdc));
+            _assertEq(aliceGain, bobGain, "equal Top-30 split regardless of score 500 vs 10");
+        }
+
+        // M-V4-28: Settling an epoch expired past MAX_CATCHUP_DAYS (30 days) reverts with EpochExpired
+        {
+            vm.warp(block.timestamp + 35 days);
+            (bool expiredSettleOk, bytes memory expiredRet) = address(vault).call(
+                abi.encodeWithSelector(PrizePoolVault.settleProvenEpoch.selector, uint32(20261212))
+            );
+            require(
+                !expiredSettleOk && bytes4(expiredRet) == PrizePoolVault.EpochExpired.selector,
+                "expired epoch must revert with EpochExpired"
+            );
+        }
     }
 }

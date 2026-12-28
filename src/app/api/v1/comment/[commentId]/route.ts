@@ -45,13 +45,20 @@ export async function GET(
     return withV1Cors(NextResponse.json({ error: "Not found" }, { status: 404 }), origin);
   }
 
-  return withV1Cors(
+  const hasAuth = Boolean(req.headers.get("authorization"));
+  const res = withV1Cors(
     NextResponse.json({
       ...comment,
       author: comment.authorUsername,
     }),
     origin,
   );
+  res.headers.set(
+    "Cache-Control",
+    hasAuth ? "private, no-store" : "public, s-maxage=30, stale-while-revalidate=300",
+  );
+  res.headers.set("Vary", "Origin, Authorization");
+  return res;
 }
 
 /**

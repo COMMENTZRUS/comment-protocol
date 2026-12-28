@@ -1,9 +1,15 @@
 import { NextRequest, NextResponse } from "next/server";
 import { Prisma } from "@prisma/client";
-import { PrivyClient } from "@privy-io/node";
 import { prisma } from "@/lib/prisma";
-import { getAuthedDbUser } from "@/lib/auth-user";
-import { verifyPrivyUserOwnsSolanaWallet } from "@/lib/privy";
+import {
+  extensionBearerRejectedResponse,
+  getAuthedPrivyUser,
+  isExtensionBearerRejected,
+} from "@/lib/auth-user";
+import {
+  getPrivyUserEthWallets,
+  verifyPrivyUserOwnsSolanaWallet,
+} from "@/lib/privy";
 import { parseJsonObject } from "@/lib/api-helpers";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 import {
@@ -19,33 +25,22 @@ async function verifyPrivyUserOwnsEthWallet(
   const did = privyDid.trim();
   const target = ethAddress.trim().toLowerCase();
   if (!did || !target) return false;
-  const appId = process.env.NEXT_PUBLIC_PRIVY_APP_ID;
-  const appSecret = process.env.PRIVY_APP_SECRET;
-  if (!appId || !appSecret) return false;
-  const jwtVerificationKey = process.env.PRIVY_JWT_VERIFICATION_KEY;
-  try {
-    const privy = new PrivyClient({
-      appId,
-      appSecret,
-      ...(jwtVerificationKey ? { jwtVerificationKey } : {}),
-    });
-    const user = await privy.users()._get(did);
-    const linked = user?.linked_accounts;
-    if (!Array.isArray(linked)) return false;
-    return linked.some(
-      (acc) =>
-        acc.type === "wallet" &&
-        acc.chain_type === "ethereum" &&
-        typeof acc.address === "string" &&
-        acc.address.trim().toLowerCase() === target
-    );
-  } catch {
-    return false;
-  }
+  // L-V4-08: Reuse singleton PrivyClient via getPrivyUserEthWallets (bypassCache=true for fresh unlink checks).
+  const wallets = await getPrivyUserEthWallets(did, true);
+  return wallets.some((w) => w.trim().toLowerCase() === target);
 }
 
 export async function GET(req: NextRequest) {
-  const user = await getAuthedDbUser(req.headers.get("authorization"));
+  const rl = await checkRateLimit(`payout-pref:get:${getClientIp(req)}`, 60, 60);
+  if (!rl.allowed) {
+    return rateLimitResponse(rl.retryAfterSeconds);
+  }
+
+  const authHeader = req.headers.get("authorization");
+  if (isExtensionBearerRejected(authHeader)) {
+    return extensionBearerRejectedResponse();
+  }
+  const user = await getAuthedPrivyUser(authHeader);
   if (!user) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
@@ -62,7 +57,11 @@ export async function PATCH(req: NextRequest) {
     return rateLimitResponse(rl.retryAfterSeconds);
   }
 
-  const user = await getAuthedDbUser(req.headers.get("authorization"));
+  const authHeader = req.headers.get("authorization");
+  if (isExtensionBearerRejected(authHeader)) {
+    return extensionBearerRejectedResponse();
+  }
+  const user = await getAuthedPrivyUser(authHeader);
   if (!user) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }

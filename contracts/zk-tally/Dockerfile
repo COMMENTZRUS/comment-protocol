@@ -31,12 +31,13 @@ COPY host-prover ./host-prover
 COPY prover-server ./prover-server
 
 # 1. Build RISC Zero host prover + compiled zkVM guest ELF
+# Uses `--locked` automatically whenever `Cargo.lock` is committed alongside `host-prover`.
 WORKDIR /build/zk-tally/host-prover
-RUN cargo build --release
+RUN if [ -f Cargo.lock ]; then cargo build --release --locked; else cargo build --release; fi
 
-# 2. Build Axum HTTP prover server
+# 2. Build Axum HTTP prover server (`prover-server/Cargo.lock` is committed; enforce `--locked`)
 WORKDIR /build/zk-tally/prover-server
-RUN cargo build --release
+RUN cargo build --release --locked
 
 FROM debian:bookworm-slim
 
@@ -59,6 +60,7 @@ ENV RISC0_PROVING_MODE=exec
 ENV RISC0_PROOF_MODE=stark
 ENV RISC0_PROVER_CMD=/usr/local/bin/comment-protocol-host-prover
 ENV RISC0_PROVER_CONCURRENCY=1
+ENV RISC0_VERIFY_CONCURRENCY=2
 ENV RISC0_PROVER_TIMEOUT_SECS=300
 EXPOSE 4020
 

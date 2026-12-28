@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import {
+  applyEdgeCacheHeaders,
   commentScopeData,
   fetchScopedComments,
   parseCommentPostRequest,
@@ -47,15 +48,19 @@ export async function GET(req: NextRequest) {
 
   const { tree } = await fetchScopedComments("chainTransactionId", row.id);
 
-  return NextResponse.json({
-    chainTx: {
-      id: row.id,
-      chainId: row.chainId,
-      txHash: row.txHash,
-      label: row.label,
-    },
-    comments: tree,
-  });
+  return applyEdgeCacheHeaders(
+    NextResponse.json({
+      chainTx: {
+        id: row.id,
+        chainId: row.chainId,
+        txHash: row.txHash,
+        label: row.label,
+      },
+      comments: tree,
+    }),
+    req,
+    "public, s-maxage=30, stale-while-revalidate=300"
+  );
 }
 
 export async function POST(req: NextRequest) {

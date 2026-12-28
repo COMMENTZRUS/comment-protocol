@@ -25,14 +25,76 @@ async function fetchValidJpeg(
       signal: AbortSignal.timeout(candidate.timeoutMs),
     });
 
-    if (!res.ok) return null;
-
-    const contentLength = Number(res.headers.get("content-length") ?? "0");
-    if (Number.isFinite(contentLength) && contentLength > MAX_IMAGE_BYTES) {
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
       return null;
     }
 
-    const buf = new Uint8Array(await res.arrayBuffer());
+    const contentLength = Number(res.headers.get("content-length") ?? "0");
+    if (Number.isFinite(contentLength) && contentLength > MAX_IMAGE_BYTES) {
+      await res.body?.cancel().catch(() => {});
+      return null;
+    }
+
+    // L-V4-08: Stream-read response body chunk-by-chunk enforcing MAX_IMAGE_BYTES
+    // (and JPEG SOI magic header early) before buffering into memory.
+    let buf: Uint8Array;
+    if (res.body && typeof res.body.getReader === "function") {
+      const reader = res.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let totalBytes = 0;
+      let headerByte0: number | null = null;
+      let headerByte1: number | null = null;
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value || value.byteLength === 0) continue;
+
+          if (headerByte0 === null) {
+            headerByte0 = value[0];
+            if (value.byteLength >= 2) {
+              headerByte1 = value[1];
+            }
+          } else if (headerByte1 === null) {
+            headerByte1 = value[0];
+          }
+          if (
+            headerByte0 !== null &&
+            headerByte1 !== null &&
+            (headerByte0 !== 0xff || headerByte1 !== 0xd8)
+          ) {
+            await reader.cancel().catch(() => {});
+            return null;
+          }
+
+          totalBytes += value.byteLength;
+          if (totalBytes > MAX_IMAGE_BYTES) {
+            await reader.cancel().catch(() => {});
+            return null;
+          }
+          chunks.push(value);
+        }
+      } finally {
+        try {
+          reader.releaseLock();
+        } catch {
+          /* ignore */
+        }
+      }
+      if (totalBytes < 1024 || totalBytes > MAX_IMAGE_BYTES) {
+        return null;
+      }
+      buf = new Uint8Array(totalBytes);
+      let offset = 0;
+      for (const chunk of chunks) {
+        buf.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+    } else {
+      buf = new Uint8Array(await res.arrayBuffer());
+    }
+
     // Verify JPEG SOI marker (0xFF 0xD8) and reasonable payload size.
     if (
       buf.byteLength < 1024 ||

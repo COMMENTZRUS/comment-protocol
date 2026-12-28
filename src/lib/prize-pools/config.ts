@@ -48,6 +48,10 @@ export function splitPrizePoolContribution(totalMicroUsdc: bigint): {
 
 /** Minimum pool balance ($1.00 USDC) required before daily 1% payouts activate. */
 export const MIN_POOL_DISTRIBUTION_MICRO_USDC = BigInt(1_000_000);
+/** Minimum donation ($0.01 USDC) to prevent dust spam (M-V4-22). */
+export const MIN_DONATION_MICRO_USDC = BigInt(10_000);
+/** Minimum Solana donation ($1.00 USDC) before server-paid on-chain vault forwarding triggers (M-V4-22). */
+export const MIN_SOLANA_VAULT_FORWARD_MICRO_USDC = BigInt(1_000_000);
 /** Minimum user claim threshold ($1 USDC on Solana, $10 USDC on Ethereum) to avoid dust gas waste. */
 export const MIN_CLAIM_SOLANA_MICRO_USDC = BigInt(1_000_000);
 export const MIN_CLAIM_ETH_MICRO_USDC = BigInt(10_000_000);
@@ -130,7 +134,8 @@ export function isValidSolanaAddress(addr: string): boolean {
 
 export function normalizeTopicKey(topicType: PrizePoolTopicType, rawKey: string): string {
   const trimmed = rawKey.trim();
-  if (topicType === "domain" || topicType === "board") return trimmed.toLowerCase();
+  if (topicType === "domain") return trimmed.toLowerCase().replace(/^www\./, "");
+  if (topicType === "board") return trimmed.toLowerCase();
   return trimmed;
 }
 

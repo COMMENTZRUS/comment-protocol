@@ -1,10 +1,18 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getAuthedDbUser } from "@/lib/auth-user";
+import {
+  extensionBearerRejectedResponse,
+  getAuthedPrivyUser,
+  isExtensionBearerRejected,
+} from "@/lib/auth-user";
 import {
   HumanityError,
   startHumanityVerification,
 } from "@/lib/poh/humanity-protocol";
-import { v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
+import {
+  firstPartyCorsHeaders,
+  firstPartyCorsPreflight,
+  withFirstPartyCors,
+} from "@/lib/protocol/cors";
 import {
   checkRateLimit,
   getClientIp,
@@ -12,37 +20,42 @@ import {
 } from "@/lib/rate-limit";
 
 export async function OPTIONS(req: NextRequest) {
-  return v1CorsPreflight(req);
+  return firstPartyCorsPreflight(req);
 }
 
 export async function POST(req: NextRequest) {
   const origin = req.headers.get("origin");
-  const ip = getClientIp(req);
-  const rl = await checkRateLimit(`humanity-start:${ip}`, 15, 60);
-  if (!rl.allowed) {
-    return withV1Cors(rateLimitResponse(rl.retryAfterSeconds), origin);
-  }
-
-  const user = await getAuthedDbUser(req.headers.get("authorization"));
-  if (!user) {
-    return withV1Cors(
-      NextResponse.json({ error: "Unauthorized" }, { status: 401 }),
-      origin
-    );
-  }
-
-  const body = (await req.json().catch(() => null)) as {
-    returnTo?: unknown;
-  } | null;
-  const returnTo =
-    typeof body?.returnTo === "string" ? body.returnTo : undefined;
-
   try {
+    const ip = getClientIp(req);
+    const rl = await checkRateLimit(`humanity-start:${ip}`, 15, 60);
+    if (!rl.allowed) {
+      return rateLimitResponse(rl.retryAfterSeconds, firstPartyCorsHeaders(origin));
+    }
+
+    const authHeader = req.headers.get("authorization");
+    if (isExtensionBearerRejected(authHeader)) {
+      return extensionBearerRejectedResponse(firstPartyCorsHeaders(origin));
+    }
+
+    const user = await getAuthedPrivyUser(authHeader);
+    if (!user) {
+      return withFirstPartyCors(
+        NextResponse.json({ error: "Unauthorized" }, { status: 401 }),
+        origin
+      );
+    }
+
+    const body = (await req.json().catch(() => null)) as {
+      returnTo?: unknown;
+    } | null;
+    const returnTo =
+      typeof body?.returnTo === "string" ? body.returnTo : undefined;
+
     const result = await startHumanityVerification(user.id, returnTo);
-    return withV1Cors(NextResponse.json(result), origin);
+    return withFirstPartyCors(NextResponse.json(result), origin);
   } catch (err) {
     if (err instanceof HumanityError) {
-      return withV1Cors(
+      return withFirstPartyCors(
         NextResponse.json(
           {
             error: err.message,
@@ -54,6 +67,13 @@ export async function POST(req: NextRequest) {
         origin
       );
     }
-    throw err;
+    console.error("[api/v1/humanity/start] unexpected error:", err);
+    return withFirstPartyCors(
+      NextResponse.json(
+        { error: "Could not start Humanity Protocol verification." },
+        { status: 500 }
+      ),
+      origin
+    );
   }
 }

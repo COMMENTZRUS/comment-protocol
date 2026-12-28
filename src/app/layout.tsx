@@ -1,7 +1,5 @@
 import type { Metadata } from "next";
 import localFont from "next/font/local";
-import { Analytics } from "@vercel/analytics/next";
-import { Providers } from "@/components/providers";
 import "./globals.css";
 
 const comicRelief = localFont({
@@ -24,7 +22,7 @@ const comicRelief = localFont({
 export const metadata: Metadata = {
   title: "Comment Protocol – A Universal Comment Layer for the Universe",
   description:
-    "Comment Protocol landing with Privy authentication, deployable on Vercel.",
+    "A universal, censorship-resistant comment layer for any website, place, market, podcast, or transaction — with daily USDC prize pools and cryptographic receipts.",
   icons: {
     icon: [{ url: "/comment-icon.svg", type: "image/svg+xml" }],
     shortcut: ["/comment-icon.svg"],
@@ -39,10 +37,7 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en" className={`h-full antialiased ${comicRelief.variable}`}>
-      <body className="min-h-full font-sans">
-        <Providers>{children}</Providers>
-        <Analytics />
-      </body>
+      <body className="min-h-full font-sans">{children}</body>
     </html>
   );
 }

@@ -78,11 +78,27 @@ export function isHumanityConfigured(): boolean {
   return getHumanityConfig().configured;
 }
 
+export function isHumanityVerificationExpired(
+  user?: {
+    humanityVerified?: boolean | null;
+    humanityExpiresAt?: Date | string | null;
+  } | null,
+  nowMs = Date.now()
+): boolean {
+  if (!user?.humanityVerified || !user.humanityExpiresAt) return false;
+  const expiresMs =
+    user.humanityExpiresAt instanceof Date
+      ? user.humanityExpiresAt.getTime()
+      : new Date(user.humanityExpiresAt).getTime();
+  return !Number.isFinite(expiresMs) || expiresMs <= nowMs;
+}
+
 export function hasActiveHumanityVerification(
   user?: {
     humanityVerified?: boolean | null;
     humanityExpiresAt?: Date | string | null;
-  } | null
+  } | null,
+  nowMs = Date.now()
 ): boolean {
   if (!user?.humanityVerified) return false;
   if (user.humanityExpiresAt) {
@@ -90,7 +106,7 @@ export function hasActiveHumanityVerification(
       user.humanityExpiresAt instanceof Date
         ? user.humanityExpiresAt.getTime()
         : new Date(user.humanityExpiresAt).getTime();
-    if (!Number.isFinite(expiresMs) || expiresMs <= Date.now()) {
+    if (!Number.isFinite(expiresMs) || expiresMs <= nowMs) {
       return false;
     }
   }
@@ -541,7 +557,7 @@ export async function completeHumanityVerification(
     }),
     prisma.user.findUnique({
       where: { id: userId },
-      select: { humanityTier: true },
+      select: { humanityTier: true, humanityAppScopedUserId: true },
     }),
   ]);
 
@@ -550,6 +566,19 @@ export async function completeHumanityVerification(
       409,
       "This Humanity Protocol palm scan is already linked to another account.",
       { code: "HUMANITY_ALREADY_LINKED" }
+    );
+  }
+
+  // M-V4-16: Prevent overwriting an already-bound Humanity Protocol identity with a different one
+  // (closes credential churn / Sybil recycling across accounts).
+  if (
+    currentUser?.humanityAppScopedUserId &&
+    currentUser.humanityAppScopedUserId !== appScopedUserId
+  ) {
+    throw new HumanityError(
+      409,
+      "Your account is already verified with a different Humanity Protocol identity.",
+      { code: "HUMANITY_IDENTITY_IMMUTABLE" }
     );
   }
 

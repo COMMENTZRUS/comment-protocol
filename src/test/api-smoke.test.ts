@@ -81,10 +81,14 @@ vi.mock("@/lib/rate-limit", () => ({
 vi.mock("@/lib/prize-pools/service", () => ({
   ensurePrizePool: mocks.ensurePrizePool,
 }));
-vi.mock("@/lib/api-helpers", () => ({
-  findDomainAndPoolByApex: mocks.findDomainAndPoolByApex,
-  fetchScopedComments: mocks.fetchScopedComments,
-}));
+vi.mock("@/lib/api-helpers", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/api-helpers")>();
+  return {
+    ...actual,
+    findDomainAndPoolByApex: mocks.findDomainAndPoolByApex,
+    fetchScopedComments: mocks.fetchScopedComments,
+  };
+});
 vi.mock("@/lib/protocol/service", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/protocol/service")>();
   return {
@@ -164,10 +168,30 @@ describe("Comment Protocol Wave 2 API & Crypto Smoke Suite", () => {
       targetHash: signed.target_hash,
     });
 
+    // M-V4-31: Unauthenticated requests MUST NOT honor unsigned x-ftdp-consent-flags headers
+    const unauthReq = new NextRequest("https://www.commentprotocol.com/api/v1/comments", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-ftdp-consent-flags": String(FTDP_CONSENT_BIT_KARMA_REPUTATION),
+      },
+      body: JSON.stringify({ appId: "topnews", comment: signed }),
+    });
+    const unauthRes = await postComments(unauthReq);
+    expect(unauthRes.status).toBe(201);
+    expect(mocks.afterCallbacks.length).toBe(0);
+    expect(mocks.emitFtdpCommentEvent).not.toHaveBeenCalled();
+
+    // Authenticated request emits consented FTDP event via Promise-returning after() callback
+    mocks.getAuthedDbUserWithMeta.mockResolvedValueOnce({
+      user: { id: "u-smoke", walletAddress: author },
+      verifiedExtPubkey: null,
+    });
     const req = new NextRequest("https://www.commentprotocol.com/api/v1/comments", {
       method: "POST",
       headers: {
         "content-type": "application/json",
+        authorization: "Bearer valid_token",
         "x-ftdp-consent-flags": String(FTDP_CONSENT_BIT_KARMA_REPUTATION),
       },
       body: JSON.stringify({ appId: "topnews", comment: signed }),
@@ -181,7 +205,7 @@ describe("Comment Protocol Wave 2 API & Crypto Smoke Suite", () => {
       targetHash: signed.target_hash,
       commitmentStatus: "pending",
     });
-    expect(mocks.ingestSignedComment).toHaveBeenCalledTimes(1);
+    expect(mocks.ingestSignedComment).toHaveBeenCalledTimes(2);
     // H-1: Next.js after() callback MUST return a Promise so Vercel waitUntil stays open
     expect(mocks.afterCallbacks.length).toBe(1);
     const afterRet = mocks.afterCallbacks[0]();
@@ -514,12 +538,13 @@ describe("Comment Protocol Wave 2 API & Crypto Smoke Suite", () => {
     );
     expect(getFtdpBaseUrl("https://fdroid.org")).toBe("https://fdroid.org");
 
-    // Low #7: Dedicated FTDP_UID_HMAC_SECRET required (never falls back to FTDP_AGENT_KEY)
+    // Low #7 / M-V4-31: Dedicated >=32-char FTDP_UID_HMAC_SECRET required (never falls back to FTDP_AGENT_KEY)
     process.env.FTDP_AGENT_KEY = "ftdp_agt_only";
     expect(hashPseudonymousContributor("wallet1")).toBeUndefined();
     delete process.env.FTDP_AGENT_KEY;
-    const h1 = hashPseudonymousContributor("wallet1", "secret_a");
-    const h2 = hashPseudonymousContributor("wallet1", "secret_b");
+    expect(hashPseudonymousContributor("wallet1", "short_secret_under_32_chars")).toBeUndefined();
+    const h1 = hashPseudonymousContributor("wallet1", "secret_a_012345678901234567890123");
+    const h2 = hashPseudonymousContributor("wallet1", "secret_b_012345678901234567890123");
     expect(h1).toMatch(/^[a-f0-9]{64}$/);
     expect(h1).not.toBe(h2);
 

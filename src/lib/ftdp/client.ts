@@ -1,4 +1,6 @@
 import { createHmac } from "node:crypto";
+import { lookup as dnsLookup } from "node:dns/promises";
+import { isIP } from "node:net";
 import { isValidArweaveTxId } from "@ftdp/da-anchor";
 import { isPrivateHostname } from "@commentzrus/protocol-sdk";
 
@@ -251,29 +253,31 @@ export function hasKarmaReputationConsent(
   return (parsed & FTDP_CONSENT_BIT_KARMA_REPUTATION) !== BigInt(0);
 }
 
+export const MIN_FTDP_UID_HMAC_SECRET_LENGTH = 32;
+
 /**
- * Resolves effective consent flags from an explicit caller bitmask (e.g. `x-ftdp-consent-flags`)
- * or optional server default (`FTDP_DEFAULT_CONSENT_FLAGS`). Defaults to `0n` (fail-closed).
+ * Resolves effective consent flags strictly from an explicit caller bitmask
+ * (e.g. `x-ftdp-consent-flags`). Always defaults to `0n` (fail-closed) when omitted
+ * or blank — never falls back to a server-wide opt-in env variable (M-V4-31).
  */
 export function resolveEffectiveConsentFlags(
   explicitFlags?: bigint | number | string | null,
 ): bigint {
-  if (explicitFlags !== undefined && explicitFlags !== null) {
-    if (typeof explicitFlags === "string") {
-      const trimmed = explicitFlags.trim();
-      if (trimmed.length > 0) return parseFtdpConsentFlags(trimmed);
-    } else {
-      return parseFtdpConsentFlags(explicitFlags);
-    }
+  if (explicitFlags === undefined || explicitFlags === null) {
+    return BigInt(0);
   }
-  return parseFtdpConsentFlags(process.env.FTDP_DEFAULT_CONSENT_FLAGS);
+  if (typeof explicitFlags === "string") {
+    const trimmed = explicitFlags.trim();
+    return trimmed.length > 0 ? parseFtdpConsentFlags(trimmed) : BigInt(0);
+  }
+  return parseFtdpConsentFlags(explicitFlags);
 }
 
 /**
  * Derives a keyed HMAC-SHA256 pseudonymous hash of a contributor identifier (e.g. Solana pubkey)
- * strictly using the dedicated `FTDP_UID_HMAC_SECRET` (or explicit `hmacSecret` argument) —
- * NEVER falling back to outbound API keys shared with `ftdp-node` so neither `ftdp-node` nor
- * key rotation can reverse or fragment contributor hashes. Returns `undefined` if unconfigured.
+ * strictly using the dedicated `FTDP_UID_HMAC_SECRET` (or explicit `hmacSecret` argument) of at
+ * least 32 characters — NEVER falling back to outbound API keys shared with `ftdp-node`.
+ * Fails closed (`undefined`) when unconfigured or shorter than 32 characters (M-V4-31).
  */
 export function hashPseudonymousContributor(
   subject: string,
@@ -281,7 +285,9 @@ export function hashPseudonymousContributor(
 ): string | undefined {
   const secret = String(hmacSecret ?? process.env.FTDP_UID_HMAC_SECRET ?? "").trim();
   const cleanSubject = subject.trim();
-  if (!secret || !cleanSubject) return undefined;
+  if (secret.length < MIN_FTDP_UID_HMAC_SECRET_LENGTH || !cleanSubject) {
+    return undefined;
+  }
   return createHmac("sha256", secret)
     .update(`ftdp:comment-protocol:uid:${cleanSubject}`, "utf8")
     .digest("hex");
@@ -302,6 +308,107 @@ function sanitizeArweaveTxId(raw: unknown): string | null {
 function sanitizeNonNegativeInt(raw: unknown): number {
   const n = Number(raw);
   return Number.isSafeInteger(n) && n >= 0 ? n : 0;
+}
+
+function isPrivateOrReservedIpv4(ip: string): boolean {
+  const parts = ip.split(".").map((p) => Number.parseInt(p, 10));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return true;
+  }
+  const [a, b, c] = parts;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
+  if (a === 169 && b === 254) return true; // Link-local / cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true; // RFC 1918
+  if (a === 192 && b === 168) return true; // RFC 1918
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true; // IETF / TEST-NET-1
+  if (a === 198 && (b === 18 || b === 19)) return true; // Benchmarking
+  if (a === 198 && b === 51 && c === 100) return true; // TEST-NET-2
+  if (a === 203 && b === 0 && c === 113) return true; // TEST-NET-3
+  if (a >= 224) return true; // Multicast & reserved
+  return false;
+}
+
+function expandIpv6Hextets(ip: string): number[] | null {
+  const lower = ip.toLowerCase();
+  // Convert trailing embedded IPv4 (e.g. ::ffff:127.0.0.1) into two 16-bit hextets
+  let normalized = lower;
+  const lastColon = normalized.lastIndexOf(":");
+  if (lastColon !== -1 && normalized.slice(lastColon + 1).includes(".")) {
+    const v4Part = normalized.slice(lastColon + 1);
+    if (isIP(v4Part) !== 4) return null;
+    const octets = v4Part.split(".").map((n) => Number.parseInt(n, 10));
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    normalized = `${normalized.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+  const halves = normalized.split("::");
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(":").filter(Boolean) : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(":").filter(Boolean) : [];
+  if (halves.length === 1 && left.length !== 8) return null;
+  if (halves.length === 2 && left.length + right.length >= 8) return null;
+  const missing = halves.length === 2 ? 8 - (left.length + right.length) : 0;
+  const all = [...left, ...Array<string>(missing).fill("0"), ...right];
+  if (all.length !== 8) return null;
+  const nums = all.map((h) => (/^[0-9a-f]{1,4}$/.test(h) ? Number.parseInt(h, 16) : -1));
+  return nums.some((n) => n < 0 || n > 0xffff) ? null : nums;
+}
+
+export function isPrivateOrReservedIp(rawIp: string): boolean {
+  const cleaned = rawIp
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .split("%")[0];
+  const family = isIP(cleaned);
+  if (family === 4) {
+    return isPrivateOrReservedIpv4(cleaned);
+  }
+  if (family === 6) {
+    const hextets = expandIpv6Hextets(cleaned);
+    if (!hextets) return true;
+    const isAllZeroExceptLast = hextets.slice(0, 7).every((h) => h === 0);
+    // Unspecified :: and loopback ::1
+    if (isAllZeroExceptLast && (hextets[7] === 0 || hextets[7] === 1)) return true;
+    // IPv4-mapped ::ffff:0:0/96 or IPv4-compatible ::/96
+    const isIpv4Mapped =
+      hextets[0] === 0 &&
+      hextets[1] === 0 &&
+      hextets[2] === 0 &&
+      hextets[3] === 0 &&
+      hextets[4] === 0 &&
+      (hextets[5] === 0xffff || hextets[5] === 0);
+    if (isIpv4Mapped) {
+      const a = (hextets[6] >> 8) & 0xff;
+      const b = hextets[6] & 0xff;
+      const c = (hextets[7] >> 8) & 0xff;
+      const d = hextets[7] & 0xff;
+      return isPrivateOrReservedIpv4(`${a}.${b}.${c}.${d}`);
+    }
+    const first = hextets[0];
+    if ((first & 0xfe00) === 0xfc00) return true; // fc00::/7 unique local
+    if ((first & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+    if ((first & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+    if (first === 0x0064 && hextets[1] === 0xff9b) return true; // NAT64 64:ff9b::/96
+    if (first === 0x0100 && hextets[1] === 0 && hextets[2] === 0 && hextets[3] === 0) return true; // 100::/64 discard
+    if (first === 0x2001 && hextets[1] === 0x0db8) return true; // Documentation
+    if (first === 0x2002) return true; // 6to4 (can encapsulate private IPv4)
+    return false;
+  }
+  return true;
+}
+
+function isAllowedDevLocalHttpUrl(parsed: URL): boolean {
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  const isProd =
+    String(process.env.NODE_ENV || "").toLowerCase() === "production" ||
+    String(process.env.APP_ENV || "").toLowerCase() === "production";
+  return (
+    parsed.protocol === "http:" &&
+    !isProd &&
+    (host === "localhost" || host === "127.0.0.1" || host === "::1")
+  );
 }
 
 export function getFtdpBaseUrl(overrideUrl?: string): string {
@@ -328,23 +435,86 @@ export function getFtdpBaseUrl(overrideUrl?: string): string {
     throw new Error("invalid_ftdp_base_url");
   }
   const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
-  const isProd =
-    String(process.env.NODE_ENV || "").toLowerCase() === "production" ||
-    String(process.env.APP_ENV || "").toLowerCase() === "production";
-  const isLocalHttp =
-    parsed.protocol === "http:" &&
-    !isProd &&
-    (host === "localhost" || host === "127.0.0.1" || host === "::1");
-  if (isLocalHttp) {
+  if (isAllowedDevLocalHttpUrl(parsed)) {
     return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, "");
   }
   if (parsed.protocol !== "https:") {
     throw new Error(`FTDP_API_BASE_URL must use https:// (got ${parsed.protocol})`);
   }
-  if (isPrivateHostname(host)) {
+  if (isPrivateHostname(host) || (isIP(host) !== 0 && isPrivateOrReservedIp(host))) {
     throw new Error("blocked_ftdp_base_url");
   }
   return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, "");
+}
+
+const DNS_LOOKUP_TIMEOUT_MS = 3_000;
+
+/**
+ * Resolves all DNS A/AAAA records via `dns.lookup(host, { all: true })` and verifies that
+ * every resolved IP address is globally routable (blocking DNS-rebinding & private-IP SSRF) (M-V4-31).
+ */
+export async function validateFtdpBaseUrlDns(
+  resolvedBaseUrl: string,
+  lookupImpl: typeof dnsLookup = dnsLookup,
+): Promise<void> {
+  let parsed: URL;
+  try {
+    parsed = new URL(resolvedBaseUrl);
+  } catch {
+    throw new Error("invalid_ftdp_base_url");
+  }
+  if (isAllowedDevLocalHttpUrl(parsed)) {
+    return;
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (!host || isPrivateHostname(host)) {
+    throw new Error("blocked_ftdp_base_url");
+  }
+  if (isIP(host) !== 0) {
+    if (isPrivateOrReservedIp(host)) {
+      throw new Error("blocked_ftdp_base_url");
+    }
+    return;
+  }
+
+  let timer: NodeJS.Timeout | undefined;
+  let records: Array<{ address: string; family: number }>;
+  try {
+    records = await Promise.race([
+      lookupImpl(host, { all: true }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("blocked_ftdp_base_url")), DNS_LOOKUP_TIMEOUT_MS);
+      }),
+    ]);
+  } catch {
+    throw new Error("blocked_ftdp_base_url");
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+
+  if (!Array.isArray(records) || records.length === 0) {
+    throw new Error("blocked_ftdp_base_url");
+  }
+  for (const record of records) {
+    if (!record?.address || isPrivateOrReservedIp(record.address)) {
+      throw new Error("blocked_ftdp_base_url");
+    }
+  }
+}
+
+/**
+ * Validates both syntax/hostname rules (`getFtdpBaseUrl`) and DNS IP resolution
+ * (`validateFtdpBaseUrlDns`) for an FTDP base URL.
+ */
+export async function resolveValidatedFtdpBaseUrl(
+  overrideUrl?: string,
+  options?: { skipDns?: boolean; lookupImpl?: typeof dnsLookup },
+): Promise<string> {
+  const base = getFtdpBaseUrl(overrideUrl);
+  if (!options?.skipDns) {
+    await validateFtdpBaseUrlDns(base, options?.lookupImpl);
+  }
+  return base;
 }
 
 export function sanitizeArweaveUrl(raw: unknown): string | null {
@@ -549,6 +719,10 @@ export async function forwardCommentSignalToFtdp(
       uidHash,
     });
     targetBase = getFtdpBaseUrl(input.baseUrl);
+    const isBuiltInDefault = targetBase === DEFAULT_FTDP_API_BASE_URL;
+    if (!isBuiltInDefault || !hasExplicitFetch) {
+      await validateFtdpBaseUrlDns(targetBase);
+    }
   } catch (err) {
     return {
       forwarded: false,
@@ -693,6 +867,10 @@ export async function fetchFtdpZkReceipt(
   let resolvedBase: string;
   try {
     resolvedBase = getFtdpBaseUrl(options.baseUrl);
+    const hasExplicitFetch = typeof options.fetchImpl === "function";
+    if (resolvedBase !== DEFAULT_FTDP_API_BASE_URL || !hasExplicitFetch) {
+      await validateFtdpBaseUrlDns(resolvedBase);
+    }
   } catch {
     return {
       ok: false,
@@ -836,6 +1014,10 @@ export async function fetchFtdpConsentRevocations(
   let resolvedBase: string;
   try {
     resolvedBase = getFtdpBaseUrl(options.baseUrl);
+    const hasExplicitFetch = typeof options.fetchImpl === "function";
+    if (resolvedBase !== DEFAULT_FTDP_API_BASE_URL || !hasExplicitFetch) {
+      await validateFtdpBaseUrlDns(resolvedBase);
+    }
   } catch {
     return {
       ok: false,

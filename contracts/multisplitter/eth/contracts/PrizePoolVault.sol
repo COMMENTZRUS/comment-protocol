@@ -31,10 +31,13 @@ contract PrizePoolVault is Ownable2Step, ReentrancyGuard {
     uint256 public constant MAX_TOP_SLOTS = 30;
     uint256 public constant MIN_DRIP_INTERVAL = 23 hours;
     uint64 public constant BPS_INCREASE_TIMELOCK = 48 hours;
+    /// @notice Bounded catch-up window matching RiscZeroTallyVerifier.MAX_CATCHUP_DAYS.
+    uint256 public constant MAX_CATCHUP_DAYS = 30;
 
     IERC20 public immutable usdc;
     FtdpAdminSplitter public immutable splitter;
     bytes32 public immutable topicHash;
+    string public topicType;
     string public topicKey;
     uint16 public dailyDistributionBps;
     uint64 public lastDripAt;
@@ -47,10 +50,12 @@ contract PrizePoolVault is Ownable2Step, ReentrancyGuard {
     RiscZeroTallyVerifier public zkVerifier;
     bool public zkEnforced;
     uint32 public lastSettledZkEpoch;
+    mapping(uint32 => bool) public settledZkEpochs;
     address[] private _lastZkWinners;
 
     event Deposited(address indexed donor, uint256 amount, uint256 newReserveBalance);
     event DailyDrip(uint256 amount, uint256 remainingReserve, uint64 timestamp);
+    event UnallocatedSweptToReserve(uint256 amount);
     event DailyBpsProposed(uint16 proposedBps, uint64 executableAt);
     event DailyBpsProposalCancelled(uint16 cancelledBps);
     event DailyBpsUpdated(uint16 oldBps, uint16 newBps);
@@ -62,6 +67,8 @@ contract PrizePoolVault is Ownable2Step, ReentrancyGuard {
     error ZeroAddress();
     error ZeroAmount();
     error InvalidBps();
+    error EmptyTopicType();
+    error EmptyTopicKey();
     error BpsIncreaseRequiresTimelock();
     error NoPendingBpsProposal();
     error TimelockNotElapsed(uint64 executableAt);
@@ -74,23 +81,31 @@ contract PrizePoolVault is Ownable2Step, ReentrancyGuard {
     error InvalidVerifierContract();
     error ZkEnforcedModeActive();
     error ActiveLegacyShareholdersRemain(uint256 remaining);
+    error TooManyActiveShareholders(uint256 active, uint256 maxAllowed);
     error NotAuthorizedToSettle();
     error EpochNotProven(uint32 epochYyyymmdd);
+    error EpochAlreadySettled(uint32 epochYyyymmdd);
+    error EpochExpired(uint32 epochYyyymmdd, uint256 deadline);
     error StaleZkEpoch(uint32 epochYyyymmdd, uint32 lastSettled);
 
     constructor(
         address initialOwner,
         address usdcToken,
         address payable splitterAddress,
+        string memory topicType_,
         string memory topicKey_,
         uint16 dailyBps_
     ) Ownable(initialOwner) {
         if (usdcToken == address(0) || splitterAddress == address(0)) revert ZeroAddress();
+        if (bytes(topicType_).length == 0) revert EmptyTopicType();
+        if (bytes(topicKey_).length == 0) revert EmptyTopicKey();
         if (dailyBps_ == 0 || dailyBps_ > 2_000) revert InvalidBps();
         usdc = IERC20(usdcToken);
         splitter = FtdpAdminSplitter(splitterAddress);
+        topicType = topicType_;
         topicKey = topicKey_;
-        topicHash = keccak256(abi.encodePacked(topicKey_));
+        // C-V4-07: Match RISC Zero guest & Solana canonical SHA-256 pool topic hash
+        topicHash = sha256(abi.encodePacked("comment-protocol:pool:v1:", topicType_, ":", topicKey_));
         dailyDistributionBps = dailyBps_;
     }
 
@@ -126,7 +141,7 @@ contract PrizePoolVault is Ownable2Step, ReentrancyGuard {
 
     /**
      * @notice Atomically updates Top 30 commenter shares on the paired FtdpAdminSplitter,
-     *         releases any pre-funded unallocated USDC once active shareholders exist,
+     *         sweeps any pre-funded unallocated USDC safely back into the vault reserve,
      *         and drips up to `dailyDistributionBps` of the USDC reserve into the splitter
      *         scaled by the splitter's true `activeShareholders()` count (capped at 30).
      */
@@ -142,6 +157,10 @@ contract PrizePoolVault is Ownable2Step, ReentrancyGuard {
 
         if (topCommenters.length > 0) {
             splitter.setSharesMulti(topCommenters);
+        }
+        uint256 activeAfter = splitter.activeShareholders();
+        if (activeAfter > MAX_TOP_SLOTS) {
+            revert TooManyActiveShareholders(activeAfter, MAX_TOP_SLOTS);
         }
 
         _drip();
@@ -159,6 +178,10 @@ contract PrizePoolVault is Ownable2Step, ReentrancyGuard {
         if (zkEnforced) revert ZkEnforcedModeActive();
         if (updates.length > 0) {
             splitter.setSharesMulti(updates);
+        }
+        uint256 activeAfter = splitter.activeShareholders();
+        if (activeAfter > MAX_TOP_SLOTS) {
+            revert TooManyActiveShareholders(activeAfter, MAX_TOP_SLOTS);
         }
     }
 
@@ -244,8 +267,14 @@ contract PrizePoolVault is Ownable2Step, ReentrancyGuard {
         if (!zkEnforced && msg.sender != owner()) revert NotAuthorizedToSettle();
         RiscZeroTallyVerifier verifier = zkVerifier;
         if (address(verifier) == address(0)) revert ZkVerifierNotConfigured();
-        if (epochYyyymmdd <= lastSettledZkEpoch) {
-            revert StaleZkEpoch(epochYyyymmdd, lastSettledZkEpoch);
+        // M-V4-28: Deduplicate per-epoch within a bounded 30-day catch-up window instead of
+        // using a scalar monotonic watermark that lets out-of-order settlement forfeit earlier days.
+        if (settledZkEpochs[epochYyyymmdd]) {
+            revert EpochAlreadySettled(epochYyyymmdd);
+        }
+        uint256 deadline = verifier.epochCloseTimestamp(epochYyyymmdd) + MAX_CATCHUP_DAYS * 1 days;
+        if (block.timestamp > deadline) {
+            revert EpochExpired(epochYyyymmdd, deadline);
         }
         if (lastDripAt != 0 && block.timestamp < uint256(lastDripAt) + MIN_DRIP_INTERVAL) {
             revert TooSoonToDrip(uint64(uint256(lastDripAt) + MIN_DRIP_INTERVAL));
@@ -289,10 +318,11 @@ contract PrizePoolVault is Ownable2Step, ReentrancyGuard {
                     });
                 }
             }
+            // L-V4-16: Equal Top-30 split (shares: 1) matching Solana splitter & DB ranking spec
             for (uint256 i = 0; i < newLen; i++) {
                 updates[idx++] = FtdpAdminSplitter.HolderAndShares({
                     shareholder: winners[i].evmAddress,
-                    shares: uint256(winners[i].score)
+                    shares: 1
                 });
             }
             splitter.setSharesMulti(updates);
@@ -302,16 +332,42 @@ contract PrizePoolVault is Ownable2Step, ReentrancyGuard {
         for (uint256 i = 0; i < newLen; i++) {
             _lastZkWinners.push(winners[i].evmAddress);
         }
-        lastSettledZkEpoch = epochYyyymmdd;
+        settledZkEpochs[epochYyyymmdd] = true;
+        if (epochYyyymmdd > lastSettledZkEpoch) {
+            lastSettledZkEpoch = epochYyyymmdd;
+        }
 
         dripAmount = _drip();
         emit ProvenEpochSettled(epochYyyymmdd, newLen, dripAmount);
     }
 
+    /**
+     * @notice Sweeps any unallocated USDC parked on the paired splitter back into this vault's
+     *         main reserve so it drips safely under `dailyDistributionBps * slots / 30`.
+     *         Safe even under `zkEnforced` because funds only return to `address(this)`.
+     */
+    function sweepSplitterUnallocated() external onlyOwner nonReentrant returns (uint256 swept) {
+        if (splitter.activeShareholders() == 0) {
+            splitter.saveRPS();
+        }
+        swept = splitter.unallocated(address(usdc));
+        if (swept > 0) {
+            splitter.sweepUnallocated(address(usdc), address(this), swept);
+            emit UnallocatedSweptToReserve(swept);
+        }
+    }
+
     function _drip() internal returns (uint256 drip) {
         uint256 activeSlots = splitter.activeShareholders();
-        if (activeSlots > 0 && splitter.unallocated(address(usdc)) > 0) {
-            splitter.releaseUnallocated(address(usdc));
+        // M-V4-29: Sweep parked unallocated USDC back into the vault reserve instead of
+        // calling releaseUnallocated (which would dump 100% of parked USDC to a single winner).
+        if (activeSlots == 0) {
+            splitter.saveRPS();
+        }
+        uint256 parked = splitter.unallocated(address(usdc));
+        if (parked > 0) {
+            splitter.sweepUnallocated(address(usdc), address(this), parked);
+            emit UnallocatedSweptToReserve(parked);
         }
 
         drip = nextDripAmount(activeSlots);

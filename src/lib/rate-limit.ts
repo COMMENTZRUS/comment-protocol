@@ -1,12 +1,29 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { isIP } from "node:net";
 import { NextRequest, NextResponse } from "next/server";
 import { getRedis } from "@/lib/redis";
 
 const MAX_MEMORY_ENTRIES = 5_000;
+const MAX_KEY_LENGTH = 128;
+let warnedMissingDistributedStore = false;
 
 type MemoryBucket = {
   timestamps: number[];
   expiresAt: number;
+};
+
+export type RateLimitOptions = {
+  /**
+   * When true in production, fail closed (allowed: false) if the configured distributed
+   * Redis/Upstash backend errors or is unavailable (or if RATE_LIMIT_REQUIRE_DISTRIBUTED=true).
+   */
+  failClosed?: boolean;
+};
+
+export type RateLimitResult = {
+  allowed: boolean;
+  remaining: number;
+  retryAfterSeconds: number;
 };
 
 const memoryStore = new Map<string, MemoryBucket>();
@@ -43,15 +60,67 @@ end
 return {1, remaining, 0}
 `;
 
-export function getClientIp(req: NextRequest): string {
-  const forwarded = req.headers.get("x-forwarded-for");
-  if (forwarded) {
-    const first = forwarded.split(",")[0]?.trim();
-    if (first) return first;
+function parseTrustedProxyHops(): number {
+  const raw = process.env.TRUSTED_PROXY_HOPS?.trim();
+  if (!raw) return 1;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed < 1) return 1;
+  return Math.min(parsed, 10);
+}
+
+function normalizeValidIp(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  let candidate = raw.trim();
+  if (!candidate || candidate.length > 64) return null;
+  // Strip optional brackets around IPv6 literal (e.g. "[::1]")
+  if (candidate.startsWith("[") && candidate.endsWith("]")) {
+    candidate = candidate.slice(1, -1);
   }
-  const realIp = req.headers.get("x-real-ip")?.trim();
+  return isIP(candidate) !== 0 ? candidate : null;
+}
+
+function extractRightmostTrustedHop(headerValue: string | null, trustedHops: number): string | null {
+  if (!headerValue) return null;
+  const parts = headerValue
+    .split(",")
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (parts.length === 0) return null;
+  const targetIdx = Math.max(0, parts.length - trustedHops);
+  return normalizeValidIp(parts[targetIdx]);
+}
+
+export function getClientIp(req: NextRequest | Request): string {
+  const trustedHops = parseTrustedProxyHops();
+
+  // 1. Platform-injected headers (overwritten by Vercel / Cloudflare edge proxies).
+  const vercelIp = extractRightmostTrustedHop(
+    req.headers.get("x-vercel-forwarded-for"),
+    trustedHops,
+  );
+  if (vercelIp) return vercelIp;
+
+  const cfIp = normalizeValidIp(req.headers.get("cf-connecting-ip"));
+  if (cfIp) return cfIp;
+
+  const realIp = normalizeValidIp(req.headers.get("x-real-ip"));
   if (realIp) return realIp;
+
+  // 2. Standard x-forwarded-for: trust rightmost proxy-appended hop (never spoofable leftmost).
+  const xffIp = extractRightmostTrustedHop(
+    req.headers.get("x-forwarded-for"),
+    trustedHops,
+  );
+  if (xffIp) return xffIp;
+
   return "unknown";
+}
+
+function normalizeRateLimitKey(rawKey: string): string {
+  const trimmed = rawKey.trim();
+  if (trimmed.length <= MAX_KEY_LENGTH) return trimmed;
+  const digest = createHash("sha256").update(trimmed, "utf8").digest("hex").slice(0, 32);
+  return `${trimmed.slice(0, MAX_KEY_LENGTH - 33)}:${digest}`;
 }
 
 function pruneMemoryStore(now: number): void {
@@ -71,7 +140,7 @@ function checkMemoryRateLimit(
   key: string,
   limit: number,
   windowSeconds: number,
-): { allowed: boolean; remaining: number; retryAfterSeconds: number } {
+): RateLimitResult {
   const now = Date.now();
   const windowMs = windowSeconds * 1000;
   const windowStart = now - windowMs;
@@ -107,23 +176,31 @@ export async function checkRateLimit(
   key: string,
   limit: number,
   windowSeconds: number,
-): Promise<{ allowed: boolean; remaining: number; retryAfterSeconds: number }> {
+  options?: RateLimitOptions,
+): Promise<RateLimitResult> {
+  const safeKey = normalizeRateLimitKey(key);
   const safeWindow = Math.max(1, Math.trunc(windowSeconds));
   const safeLimit = Math.trunc(limit);
   if (safeLimit <= 0) {
     return { allowed: false, remaining: 0, retryAfterSeconds: safeWindow };
   }
 
+  const now = Date.now();
+  const windowMs = safeWindow * 1000;
+  const member = `${now}:${randomUUID()}`;
+  const redisKey = `rl:${safeKey}`;
+
+  let distributedConfigured = false;
+  let distributedFailed = false;
+
   const redis = getRedis();
   if (redis) {
+    distributedConfigured = true;
     try {
-      const now = Date.now();
-      const windowMs = safeWindow * 1000;
-      const member = `${now}:${randomUUID()}`;
       const result = (await redis.eval(
         SLIDING_WINDOW_LUA,
         1,
-        `rl:${key}`,
+        redisKey,
         String(now),
         String(windowMs),
         String(safeLimit),
@@ -137,12 +214,39 @@ export async function checkRateLimit(
           retryAfterSeconds: Math.max(0, Number(result[2]) || 0),
         };
       }
+      distributedFailed = true;
     } catch {
-      /* fall through to bounded in-memory fallback */
+      distributedFailed = true;
     }
   }
 
-  return checkMemoryRateLimit(key, safeLimit, safeWindow);
+  const isProd = process.env.NODE_ENV === "production";
+  if (options?.failClosed && isProd) {
+    if (distributedFailed) {
+      return {
+        allowed: false,
+        remaining: 0,
+        retryAfterSeconds: Math.min(safeWindow, 30),
+      };
+    }
+    if (!distributedConfigured) {
+      if (process.env.RATE_LIMIT_REQUIRE_DISTRIBUTED === "true") {
+        return {
+          allowed: false,
+          remaining: 0,
+          retryAfterSeconds: Math.min(safeWindow, 30),
+        };
+      }
+      if (!warnedMissingDistributedStore) {
+        warnedMissingDistributedStore = true;
+        console.warn(
+          "[rate-limit] failClosed requested in production without REDIS_URL or UPSTASH_REDIS_REST_URL; falling back to per-isolate memory store.",
+        );
+      }
+    }
+  }
+
+  return checkMemoryRateLimit(safeKey, safeLimit, safeWindow);
 }
 
 export function rateLimitResponse(

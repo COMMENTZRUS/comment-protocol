@@ -60,9 +60,12 @@ export async function POST(req: NextRequest) {
     return withV1Cors(NextResponse.json({ error: "Invalid targetHash" }, { status: 400 }), origin);
   }
 
-  if (body?.requiredTokenMint && !isValidSolanaPubkey(body.requiredTokenMint)) {
+  const requiredTokenMintRaw =
+    typeof body?.requiredTokenMint === "string" ? body.requiredTokenMint.trim() : "";
+  if (requiredTokenMintRaw && !isValidSolanaPubkey(requiredTokenMintRaw)) {
     return withV1Cors(NextResponse.json({ error: "Invalid token mint" }, { status: 400 }), origin);
   }
+  const requiredTokenMint = requiredTokenMintRaw || null;
 
   const minHumanityTier = body?.minHumanityTier ?? 0;
   if (
@@ -120,6 +123,17 @@ export async function POST(req: NextRequest) {
         origin,
       );
     }
+    if (requiredTokenMint && minTokenBalance < BigInt(1)) {
+      return withV1Cors(
+        NextResponse.json(
+          { error: "minTokenBalance must be at least 1 when requiredTokenMint is set" },
+          { status: 400 },
+        ),
+        origin,
+      );
+    }
+  } else if (requiredTokenMint) {
+    minTokenBalance = BigInt(1);
   }
 
   const gate = await upsertThreadGate({
@@ -127,7 +141,7 @@ export async function POST(req: NextRequest) {
     targetHash,
     minHumanityTier,
     minReputation,
-    requiredTokenMint: body?.requiredTokenMint ?? null,
+    requiredTokenMint,
     minTokenBalance,
     enabled: body?.enabled ?? true,
   });

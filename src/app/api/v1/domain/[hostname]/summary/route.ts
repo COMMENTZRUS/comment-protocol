@@ -1,11 +1,16 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
+import { v1CorsHeaders, v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
 import { normalizeTargetId, targetHash } from "@/lib/protocol/target";
 import type { CommentNode } from "@/lib/comments";
 import { cleanHostParam } from "@/lib/hostname";
 import { normalizePageUrl } from "@/lib/page-url";
-import { fetchScopedComments, findDomainAndPoolByApex } from "@/lib/api-helpers";
+import {
+  applyEdgeCacheHeaders,
+  fetchScopedComments,
+  findDomainAndPoolByApex,
+} from "@/lib/api-helpers";
+import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 
 export const dynamic = "force-dynamic";
 
@@ -23,6 +28,10 @@ export async function GET(
   context: { params: Promise<{ hostname: string }> }
 ) {
   const origin = req.headers.get("origin");
+  const rl = await checkRateLimit(`v1:domain:summary:${getClientIp(req)}`, 120, 60);
+  if (!rl.allowed) {
+    return rateLimitResponse(rl.retryAfterSeconds, v1CorsHeaders(origin));
+  }
   let rawHost = "";
   try {
     rawHost = (await context.params).hostname;
@@ -79,7 +88,7 @@ export async function GET(
     ? `https://www.commentprotocol.com/thread/${encodeURIComponent(domain.hostname)}`
     : null;
 
-  return withV1Cors(
+  const res = withV1Cors(
     NextResponse.json({
       hostname: canonicalHost,
       apex,
@@ -122,5 +131,10 @@ export async function GET(
       domainComments,
     }),
     origin
+  );
+  return applyEdgeCacheHeaders(
+    res,
+    req,
+    "public, s-maxage=30, stale-while-revalidate=300"
   );
 }

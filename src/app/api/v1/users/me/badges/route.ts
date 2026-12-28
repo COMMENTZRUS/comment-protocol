@@ -28,12 +28,23 @@ export async function GET(req: NextRequest) {
   }
 
   const bypassCache = req.nextUrl.searchParams.get("refresh") === "1";
+  if (bypassCache) {
+    // M-V4-10: Tighter rate limit on forced cache-bust refreshes (5 req / 60s per user+IP).
+    const refreshRl = await checkRateLimit(
+      `v1:users-me-badges:refresh:${user.id}:${getClientIp(req)}`,
+      5,
+      60,
+    );
+    if (!refreshRl.allowed) {
+      return rateLimitResponse(refreshRl.retryAfterSeconds, v1CorsHeaders(origin));
+    }
+  }
   const payload = await computeUserBadges(user.id, {
     includePrivy: true,
     bypassCache,
   });
 
   const res = NextResponse.json(payload);
-  res.headers.set("Cache-Control", "no-store");
+  res.headers.set("Cache-Control", "private, no-store");
   return withV1Cors(res, origin);
 }

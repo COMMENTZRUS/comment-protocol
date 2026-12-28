@@ -64,6 +64,16 @@ function HumanityCallbackContent() {
   const submittedRef = useRef(false);
   const mountedRef = useRef(true);
   const redirectTimerRef = useRef<number | null>(null);
+  const getAccessTokenRef = useRef(getAccessToken);
+  const routerRef = useRef(router);
+
+  useEffect(() => {
+    getAccessTokenRef.current = getAccessToken;
+  }, [getAccessToken]);
+
+  useEffect(() => {
+    routerRef.current = router;
+  }, [router]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -107,12 +117,10 @@ function HumanityCallbackContent() {
     submittedRef.current = true;
     setStatus("loading");
 
-    let cancelled = false;
-
     void (async () => {
       try {
-        const token = await getAccessToken();
-        if (cancelled || !mountedRef.current) return;
+        const token = await getAccessTokenRef.current();
+        if (!mountedRef.current) return;
         if (!token) {
           submittedRef.current = false;
           setStatus("auth_required");
@@ -132,7 +140,7 @@ function HumanityCallbackContent() {
           | (CallbackResult & { error?: string; code?: string })
           | null;
 
-        if (cancelled || !mountedRef.current) return;
+        if (!mountedRef.current) return;
 
         if (!res.ok || !data?.ok) {
           setStatus("error");
@@ -162,12 +170,12 @@ function HumanityCallbackContent() {
         }
         redirectTimerRef.current = window.setTimeout(() => {
           redirectTimerRef.current = null;
-          if (!cancelled && mountedRef.current) {
-            router.replace(dest);
+          if (mountedRef.current) {
+            routerRef.current.replace(dest);
           }
         }, 1800);
       } catch (err) {
-        if (cancelled || !mountedRef.current) return;
+        if (!mountedRef.current) return;
         setStatus("error");
         setErrorMessage(
           err instanceof Error
@@ -176,14 +184,6 @@ function HumanityCallbackContent() {
         );
       }
     })();
-
-    return () => {
-      cancelled = true;
-      if (redirectTimerRef.current !== null) {
-        window.clearTimeout(redirectTimerRef.current);
-        redirectTimerRef.current = null;
-      }
-    };
   }, [
     ready,
     authenticated,
@@ -191,8 +191,6 @@ function HumanityCallbackContent() {
     state,
     oauthError,
     oauthErrorDesc,
-    getAccessToken,
-    router,
   ]);
 
   const safeDest = sanitizeRelativeReturnTo(result?.returnTo);

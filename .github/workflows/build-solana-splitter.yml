@@ -30,24 +30,18 @@ jobs:
           AGAVE_EXPECTED_SHA256: ${{ vars.AGAVE_RELEASE_SHA256 }}
         run: |
           set -euo pipefail
+          # Fail closed: require an explicitly pinned 64-hex SHA-256 in vars.AGAVE_RELEASE_SHA256
+          # for anza-xyz/agave ${AGAVE_VERSION}/${AGAVE_ARCHIVE} (never trust a self-referential unauthenticated GitHub API digest).
+          if [[ ! "${AGAVE_EXPECTED_SHA256:-}" =~ ^[a-fA-F0-9]{64}$ ]]; then
+            echo "::error::Missing or invalid vars.AGAVE_RELEASE_SHA256 (must be a 64-char hex SHA-256 for anza-xyz/agave ${AGAVE_VERSION} ${AGAVE_ARCHIVE})."
+            exit 1
+          fi
+          EXPECTED_SHA256="$(printf '%s' "${AGAVE_EXPECTED_SHA256}" | tr '[:upper:]' '[:lower:]')"
           ARCHIVE_URL="https://github.com/anza-xyz/agave/releases/download/${AGAVE_VERSION}/${AGAVE_ARCHIVE}"
           curl -fsSL "$ARCHIVE_URL" -o "/tmp/${AGAVE_ARCHIVE}"
           ACTUAL_SHA256="$(sha256sum "/tmp/${AGAVE_ARCHIVE}" | awk '{print $1}')"
           echo "Downloaded ${AGAVE_ARCHIVE} sha256=${ACTUAL_SHA256}"
-          if [ -n "${AGAVE_EXPECTED_SHA256:-}" ]; then
-            echo "${AGAVE_EXPECTED_SHA256}  /tmp/${AGAVE_ARCHIVE}" | sha256sum -c -
-          else
-            # Fail-closed SHA-256 verification against the official GitHub Release asset digest (never curl|sh).
-            API_DIGEST="$(curl -fsSL "https://api.github.com/repos/anza-xyz/agave/releases/tags/${AGAVE_VERSION}" \
-              | jq -r --arg name "${AGAVE_ARCHIVE}" '.assets[] | select(.name == $name) | .digest // empty')"
-            if [[ "${API_DIGEST}" == sha256:* ]]; then
-              EXPECTED_SHA256="${API_DIGEST#sha256:}"
-              echo "${EXPECTED_SHA256}  /tmp/${AGAVE_ARCHIVE}" | sha256sum -c -
-            else
-              echo "::error::Missing AGAVE_RELEASE_SHA256 and GitHub release asset digest for ${AGAVE_ARCHIVE}"
-              exit 1
-            fi
-          fi
+          echo "${EXPECTED_SHA256}  /tmp/${AGAVE_ARCHIVE}" | sha256sum -c -
           mkdir -p "$HOME/.local/share/solana"
           tar -xjf "/tmp/${AGAVE_ARCHIVE}" -C "$HOME/.local/share/solana"
           rm -f "/tmp/${AGAVE_ARCHIVE}"

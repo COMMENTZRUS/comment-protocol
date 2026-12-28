@@ -13,7 +13,11 @@ import { normalizeUsername } from "@/lib/username";
 
 export function UsernameOnboardingGate() {
   const pathname = usePathname();
-  const isEmbedRoute = Boolean(pathname?.startsWith("/embed"));
+  const isSuppressedRoute = Boolean(
+    pathname?.startsWith("/embed") ||
+      pathname?.startsWith("/extension-auth") ||
+      pathname?.startsWith("/humanity/callback")
+  );
   const {
     ready,
     authenticated,
@@ -52,41 +56,67 @@ export function UsernameOnboardingGate() {
   }, [authenticated, ready]);
 
   useEffect(() => {
-    if (isEmbedRoute || !hydrated || !privyClientConfigured || !ready || !authenticated) {
+    if (
+      isSuppressedRoute ||
+      !hydrated ||
+      !privyClientConfigured ||
+      !ready ||
+      !authenticated
+    ) {
       return;
     }
     let active = true;
     void (async () => {
-      const token = await getAccessToken();
-      if (!token || !active) return;
-      const res = await fetch("/api/me", {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (!active) return;
-      if (!res.ok) {
-        setDbUsername(null);
-        return;
+      try {
+        const token = await getAccessToken();
+        if (!token || !active) return;
+        const res = await fetch("/api/me", {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!active) return;
+        if (!res.ok) {
+          // Keep dbUsername undefined on 5xx/429/transient errors so modal never spuriously opens.
+          return;
+        }
+        const j = (await res.json().catch(() => null)) as {
+          username?: string | null;
+        } | null;
+        if (!active || !j) return;
+        setDbUsername(j.username ?? null);
+      } catch {
+        /* ignore transient network error */
       }
-      const j = (await res.json()) as { username: string | null };
-      if (!active) return;
-      setDbUsername(j.username ?? null);
     })();
     return () => {
       active = false;
     };
-  }, [isEmbedRoute, hydrated, privyClientConfigured, ready, authenticated, getAccessToken]);
+  }, [
+    isSuppressedRoute,
+    hydrated,
+    privyClientConfigured,
+    ready,
+    authenticated,
+    getAccessToken,
+  ]);
 
   useEffect(() => {
     function onUsernameUpdated() {
       void (async () => {
-        const token = await getAccessToken();
-        if (!token) return;
-        const res = await fetch("/api/me", {
-          headers: { Authorization: `Bearer ${token}` },
-        });
-        if (!res.ok) return;
-        const j = (await res.json()) as { username: string | null };
-        setDbUsername(j.username ?? null);
+        try {
+          const token = await getAccessToken();
+          if (!token) return;
+          const res = await fetch("/api/me", {
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          if (!res.ok) return;
+          const j = (await res.json().catch(() => null)) as {
+            username?: string | null;
+          } | null;
+          if (!j) return;
+          setDbUsername(j.username ?? null);
+        } catch {
+          /* ignore transient network error */
+        }
       })();
     }
     window.addEventListener("cp-username-updated", onUsernameUpdated);
@@ -94,7 +124,7 @@ export function UsernameOnboardingGate() {
   }, [getAccessToken]);
 
   const showModal =
-    !isEmbedRoute &&
+    !isSuppressedRoute &&
     hydrated &&
     privyClientConfigured &&
     ready &&
@@ -113,7 +143,7 @@ export function UsernameOnboardingGate() {
     setMsg(null);
   }, [showModal, user]);
 
-  if (isEmbedRoute || !showModal) return null;
+  if (isSuppressedRoute || !showModal) return null;
 
   async function onSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -145,6 +175,8 @@ export function UsernameOnboardingGate() {
         setDbUsername(j.username);
         window.dispatchEvent(new Event("cp-username-updated"));
       }
+    } catch {
+      setMsg("Network error while saving username. Please try again.");
     } finally {
       setPending(false);
     }

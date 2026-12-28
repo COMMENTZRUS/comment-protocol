@@ -11,8 +11,10 @@ import {
   createAndAnchorReputationSnapshot,
   SnapshotRootConflictError,
 } from "@/lib/protocol/reputation-snapshot";
+import { redactRpcError } from "@/lib/protocol/rpc";
 
 export const dynamic = "force-dynamic";
+export const maxDuration = 300;
 
 /**
  * Resolves the target daily epoch date for the `55 7 * * *` (07:55 UTC) cron:
@@ -24,6 +26,7 @@ function resolveDefaultSnapshotEpochDate(): string {
 }
 
 export async function GET(req: Request) {
+  const startedAt = Date.now();
   const secrets = getCronSecrets();
   if (secrets.length === 0) {
     return cronNotConfiguredResponse();
@@ -33,9 +36,31 @@ export async function GET(req: Request) {
   }
 
   const url = new URL(req.url);
-  const rawEpoch = url.searchParams.get("epochDate")?.trim();
+  let bodyParams: { epochDate?: unknown; force?: unknown } | null = null;
+  if (req.method === "POST") {
+    try {
+      const text = await req.text();
+      if (text.trim()) {
+        const parsed = JSON.parse(text);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          bodyParams = parsed as { epochDate?: unknown; force?: unknown };
+        }
+      }
+    } catch {
+      // Ignore empty/non-JSON POST bodies so zero-arg Vercel Cron POST works cleanly.
+    }
+  }
+
+  const rawEpoch =
+    url.searchParams.get("epochDate")?.trim() ||
+    (typeof bodyParams?.epochDate === "string" ? bodyParams.epochDate.trim() : "");
   const forceParam = (url.searchParams.get("force") ?? "").trim().toLowerCase();
-  const force = forceParam === "1" || forceParam === "true";
+  const force =
+    forceParam === "1" ||
+    forceParam === "true" ||
+    bodyParams?.force === true ||
+    bodyParams?.force === "1" ||
+    bodyParams?.force === "true";
 
   let epochDate: string;
   if (rawEpoch) {
@@ -58,11 +83,11 @@ export async function GET(req: Request) {
       ok: true,
       epochDate,
       force,
+      durationMs: Date.now() - startedAt,
       snapshot,
     });
   } catch (err) {
-    const message =
-      err instanceof Error ? err.message : "Failed to anchor reputation snapshot";
+    const message = redactRpcError(err) || "Failed to anchor reputation snapshot";
     if (err instanceof SnapshotRootConflictError) {
       return NextResponse.json({ ok: false, error: message }, { status: 409 });
     }

@@ -1,4 +1,5 @@
-import { generateKeyPairSync, sign as ed25519Sign } from "node:crypto";
+import { createHash, generateKeyPairSync, sign as ed25519Sign } from "node:crypto";
+import bs58 from "bs58";
 import {
   ComputeBudgetProgram,
   Connection,
@@ -69,7 +70,16 @@ vi.mock("@/lib/protocol/force-include", () => ({
 }));
 
 import { POST as heliusForceIncludeWebhookPOST } from "@/app/api/webhooks/helius/force-include/route";
-import { prepareCommentTipTransaction } from "@/lib/protocol/tips";
+import {
+  ESTIMATED_ATA_RENT_LAMPORTS,
+  prepareCommentTipTransaction,
+} from "@/lib/protocol/tips";
+
+const USER_SHARE_STATE_DISC = createHash("sha256")
+  .update("account:UserShareState")
+  .digest()
+  .subarray(0, 8);
+const USER_SHARE_STATE_DISC_B58 = bs58.encode(USER_SHARE_STATE_DISC);
 
 function makeJsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -85,6 +95,7 @@ function encodeUserShareStateAccount(params: {
   shares: bigint;
 }): Buffer {
   const buf = Buffer.alloc(130, 0);
+  USER_SHARE_STATE_DISC.copy(buf, 0);
   buf[8] = params.initialized ? 1 : 0;
   params.pool.toBuffer().copy(buf, 9);
   params.user.toBuffer().copy(buf, 41);
@@ -106,7 +117,8 @@ describe("Helius RPC Upgrades & Fallbacks", () => {
   });
 
   describe("1. RPC URL & Error Redaction + Community Indexer /health", () => {
-    it("redacts query strings, api-key params, hashes, and credentials from URLs and errors", () => {
+    it("redacts query strings, api-key params, path tokens, wss:// URLs, hashes, credentials, and err.cause chains", () => {
+      // H-V4-05: redactRpcUrl returns strictly origin-only (strips path tokens, query, hash, credentials)
       expect(
         redactRpcUrl("https://mainnet.helius-rpc.com/?api-key=secret-12345"),
       ).toBe("https://mainnet.helius-rpc.com");
@@ -114,10 +126,21 @@ describe("Helius RPC Upgrades & Fallbacks", () => {
         redactRpcUrl(
           "https://user:pass@mainnet.helius-rpc.com/v0/rpc?api-key=secret#frag",
         ),
-      ).toBe("https://mainnet.helius-rpc.com/v0/rpc");
+      ).toBe("https://mainnet.helius-rpc.com");
       expect(redactRpcUrl("https://api.devnet.solana.com")).toBe(
         "https://api.devnet.solana.com",
       );
+      // QuickNode / Alchemy path-token URLs stripped to origin-only
+      expect(
+        redactRpcUrl("https://eth-mainnet.g.alchemy.com/v2/alchemy_secret_key_999"),
+      ).toBe("https://eth-mainnet.g.alchemy.com");
+      expect(
+        redactRpcUrl("https://my-node.solana-mainnet.quiknode.pro/deadbeef1234567890/"),
+      ).toBe("https://my-node.solana-mainnet.quiknode.pro");
+      // wss:// endpoint redaction
+      expect(
+        redactRpcUrl("wss://user:pass@mainnet.helius-rpc.com/ws/secretpath?api-key=ws-secret"),
+      ).toBe("wss://mainnet.helius-rpc.com");
 
       const redactedErr = redactRpcError(
         new Error(
@@ -127,6 +150,23 @@ describe("Helius RPC Upgrades & Fallbacks", () => {
       expect(redactedErr).not.toContain("topsecret999");
       expect(redactedErr).not.toContain("u:p@");
       expect(redactedErr).toContain("https://mainnet.helius-rpc.com/?[REDACTED]");
+
+      // Nested err.cause with QuickNode path token and wss:// URL
+      const nestedErr = new Error(
+        "RPC request failed against https://eth-mainnet.g.alchemy.com/v2/secret_alchemy_token",
+        {
+          cause: new Error(
+            "socket closed on wss://my-node.quiknode.pro/secret_qn_path?api-key=qn_key_777",
+          ),
+        },
+      );
+      const redactedNested = redactRpcError(nestedErr);
+      expect(redactedNested).not.toContain("secret_alchemy_token");
+      expect(redactedNested).not.toContain("secret_qn_path");
+      expect(redactedNested).not.toContain("qn_key_777");
+      expect(redactedNested).toContain("https://eth-mainnet.g.alchemy.com/[REDACTED]");
+      expect(redactedNested).toContain("wss://my-node.quiknode.pro/[REDACTED]?[REDACTED]");
+      expect(redactedNested).toContain("cause:");
     });
 
     it("never exposes Helius ?api-key=... on indexer GET /health or GET /api/v1/stats", async () => {
@@ -177,7 +217,13 @@ describe("Helius RPC Upgrades & Fallbacks", () => {
         expect(reqBody.method).toBe("getTransactionsForAddress");
         expect(reqBody.params).toEqual([
           testWallet,
-          { sortOrder: "asc", limit: 1, transactionDetails: "signatures" },
+          {
+            sortOrder: "asc",
+            limit: 1,
+            transactionDetails: "signatures",
+            commitment: "confirmed",
+            filters: { status: "succeeded" },
+          },
         ]);
         return makeJsonResponse({
           jsonrpc: "2.0",
@@ -270,6 +316,56 @@ describe("Helius RPC Upgrades & Fallbacks", () => {
       );
       expect(aged).toBe(true);
       expect(getSigsSpy).toHaveBeenCalledTimes(2);
+    });
+
+    it("H-V4-03: returns false on fallback for fresh wallets spamming 1,000 or 3,000 recent transactions", async () => {
+      const recentBlockTime = Math.floor((Date.now() - 2 * 86_400_000) / 1000);
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () =>
+          makeJsonResponse({
+            jsonrpc: "2.0",
+            id: 1,
+            error: { code: -32601, message: "Method not found" },
+          }),
+        ),
+      );
+
+      // Case 1: Exactly 1,000 recent transactions (page 1 = 1000 recent, page 2 = [])
+      let calls1k = 0;
+      const spy1k = vi
+        .spyOn(Connection.prototype, "getSignaturesForAddress")
+        .mockImplementation(async () => {
+          calls1k += 1;
+          if (calls1k === 1) {
+            return Array.from({ length: 1000 }, (_, i) => ({
+              signature: `spam1k_${i}`,
+              slot: 310_000_000 - i,
+              err: null,
+              memo: null,
+              blockTime: recentBlockTime,
+            }));
+          }
+          return [];
+        });
+      expect(await isWalletAgedOnChain(testWallet, "https://api.devnet.solana.com")).toBe(false);
+      expect(spy1k).toHaveBeenCalledTimes(2);
+
+      // Case 2: 3,000 recent transactions across all 3 fallback pages -> fail closed (false)
+      spy1k.mockClear();
+      let pageIdx = 0;
+      spy1k.mockImplementation(async () => {
+        pageIdx += 1;
+        return Array.from({ length: 1000 }, (_, i) => ({
+          signature: `spam3k_p${pageIdx}_${i}`,
+          slot: 320_000_000 - pageIdx * 1000 - i,
+          err: null,
+          memo: null,
+          blockTime: recentBlockTime,
+        }));
+      });
+      expect(await isWalletAgedOnChain(testWallet, "https://api.devnet.solana.com")).toBe(false);
+      expect(spy1k).toHaveBeenCalledTimes(3);
     });
   });
 
@@ -393,16 +489,29 @@ describe("Helius RPC Upgrades & Fallbacks", () => {
         blockhash: dummyBlockhash,
         lastValidBlockHeight: 999,
       });
+      let sawGetMultipleAccounts = false;
+      let sawPriorityFee = false;
       vi.stubGlobal(
         "fetch",
         vi.fn(async (_url: string, init?: RequestInit) => {
           const reqBody = JSON.parse(String(init?.body));
-          expect(reqBody.method).toBe("getPriorityFeeEstimate");
-          return makeJsonResponse({
-            jsonrpc: "2.0",
-            id: reqBody.id,
-            result: { priorityFeeEstimate: 15_000 },
-          });
+          if (reqBody.method === "getMultipleAccounts") {
+            sawGetMultipleAccounts = true;
+            return makeJsonResponse({
+              jsonrpc: "2.0",
+              id: reqBody.id,
+              result: { context: { slot: 1 }, value: [null] },
+            });
+          }
+          if (reqBody.method === "getPriorityFeeEstimate") {
+            sawPriorityFee = true;
+            return makeJsonResponse({
+              jsonrpc: "2.0",
+              id: reqBody.id,
+              result: { priorityFeeEstimate: 15_000 },
+            });
+          }
+          throw new Error(`Unexpected RPC method: ${reqBody.method}`);
         }),
       );
 
@@ -412,6 +521,12 @@ describe("Helius RPC Upgrades & Fallbacks", () => {
         mint: "USDC",
         amount: 2.5,
       });
+
+      expect(sawGetMultipleAccounts).toBe(true);
+      expect(sawPriorityFee).toBe(true);
+      expect(prepared.createsRecipientAta).toBe(true);
+      expect(prepared.createsTreasuryAta).toBe(false);
+      expect(prepared.estimatedRentLamports).toBe(ESTIMATED_ATA_RENT_LAMPORTS);
 
       const tx = Transaction.from(Buffer.from(prepared.transaction, "base64"));
       // Expect: [setComputeUnitLimit, setComputeUnitPrice, createATAIdempotent, splTransfer]
@@ -509,10 +624,12 @@ describe("Helius RPC Upgrades & Fallbacks", () => {
           body: JSON.stringify(payload),
         });
 
+      // H-V4-02: Retryable RPC failure returns HTTP 503 so Helius retries the batch
       const res1 = await heliusForceIncludeWebhookPOST(makeReq());
-      expect(res1.status).toBe(200);
+      expect(res1.status).toBe(503);
       const body1 = await res1.json();
-      expect(body1.ok).toBe(true);
+      expect(body1.ok).toBe(false);
+      expect(body1.retryable).toBe(true);
       expect(body1.uniqueSignatures).toBe(2);
       expect(body1.processed).toBe(1);
       expect(body1.ingestedComments).toEqual(["cmt_abc"]);
@@ -526,9 +643,22 @@ describe("Helius RPC Upgrades & Fallbacks", () => {
         commitment: "confirmed",
       });
 
-      // Replaying the exact same webhook delivery remains idempotent (HTTP 200)
+      // When all unique signatures succeed, webhook returns HTTP 200 idempotently
+      mockIngestForceIncludeTxSignature.mockImplementation(async (sig: string) => ({
+        ok: true,
+        txSignature: sig,
+        ingestedComments: sig === validSigA ? ["cmt_abc"] : [],
+        ingestedVotes: [],
+        skipped: sig === validSigA ? 0 : 1,
+        transientFailures: 0,
+      }));
       const res2 = await heliusForceIncludeWebhookPOST(makeReq());
       expect(res2.status).toBe(200);
+      const body2 = await res2.json();
+      expect(body2.ok).toBe(true);
+      expect(body2.retryable).toBe(false);
+      expect(body2.processed).toBe(2);
+      expect(body2.errors).toHaveLength(0);
     });
   });
 
@@ -564,12 +694,31 @@ describe("Helius RPC Upgrades & Fallbacks", () => {
             expect(reqBody.params).toEqual({
               ownerAddress: wallet,
               grouping: ["collection", collectionMint],
+              burnt: false,
+              page: 1,
               limit: 1,
+              options: { showUnverifiedCollections: false },
             });
             return makeJsonResponse({
               jsonrpc: "2.0",
               id: reqBody.id,
-              result: { items: [{ id: "cnft_1", burnt: false }], total: 1 },
+              result: {
+                items: [
+                  {
+                    id: "cnft_1",
+                    burnt: false,
+                    ownership: { owner: wallet },
+                    grouping: [
+                      {
+                        group_key: "collection",
+                        group_value: collectionMint,
+                        verified: true,
+                      },
+                    ],
+                  },
+                ],
+                total: 1,
+              },
             });
           }
           throw new Error(`Unexpected RPC method: ${reqBody.method}`);
@@ -663,6 +812,43 @@ describe("Helius RPC Upgrades & Fallbacks", () => {
         ),
       ).toBeNull();
     });
+
+    it("H-V4-04: disabled DB gate with matching requiredTokenMint does NOT bypass explicit requiredCollection", async () => {
+      process.env.SOLANA_RPC_URL = "https://mainnet.helius-rpc.com/?api-key=test";
+      mockProtocolThreadGateFindUnique.mockResolvedValue({
+        enabled: false,
+        minHumanityTier: 0,
+        minReputation: 0,
+        requiredTokenMint: collectionMint,
+        minTokenBalance: BigInt(1),
+      });
+
+      let sawSearchAssets = false;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (_url: string, init?: RequestInit) => {
+          const reqBody = JSON.parse(String(init?.body));
+          if (reqBody.method === "searchAssets") {
+            sawSearchAssets = true;
+            return makeJsonResponse({
+              jsonrpc: "2.0",
+              id: reqBody.id,
+              result: { items: [], total: 0 },
+            });
+          }
+          throw new Error(`Unexpected RPC method: ${reqBody.method}`);
+        }),
+      );
+
+      const res = await checkThreadGate({
+        appId: "topnews",
+        targetHash: "c".repeat(64),
+        authorWallet: wallet,
+        requiredCollection: collectionMint,
+      });
+      expect(sawSearchAssets).toBe(true);
+      expect(res.allowed).toBe(false);
+    });
   });
 
   describe("6. Multi-Splitter Sync (getProgramAccountsV2 Pagination + Fallback)", () => {
@@ -750,10 +936,12 @@ describe("Helius RPC Upgrades & Fallbacks", () => {
       expect(seenRequests[0].method).toBe("getProgramAccountsV2");
       expect(seenRequests[0].params[0]).toBe(programId.toBase58());
       expect(seenRequests[0].params[1]).toEqual({
+        commitment: "confirmed",
         encoding: "base64",
         limit: 1000,
         filters: [
           { dataSize: 130 },
+          { memcmp: { offset: 0, bytes: USER_SHARE_STATE_DISC_B58 } },
           { memcmp: { offset: 9, bytes: poolPda.toBase58() } },
         ],
       });
@@ -761,6 +949,63 @@ describe("Helius RPC Upgrades & Fallbacks", () => {
       expect(shareholders.size).toBe(2);
       expect(shareholders.get(user1.toBase58())).toBe(BigInt(10));
       expect(shareholders.get(user2.toBase58())).toBe(BigInt(25));
+    });
+
+    it("C-V4-04: continues cleanly across empty filtered getProgramAccountsV2 pages when paginationKey is non-null", async () => {
+      const page2Acct = encodeUserShareStateAccount({
+        initialized: true,
+        pool: poolPda,
+        user: user2,
+        shares: BigInt(42),
+      });
+
+      const cursors: Array<unknown> = [];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (_url: string, init?: RequestInit) => {
+          const reqBody = JSON.parse(String(init?.body));
+          const cfg = reqBody.params[1] as Record<string, unknown>;
+          cursors.push(cfg.paginationKey ?? null);
+          if (!cfg.paginationKey) {
+            return makeJsonResponse({
+              jsonrpc: "2.0",
+              id: reqBody.id,
+              result: {
+                accounts: [],
+                paginationKey: "cursor_2",
+              },
+            });
+          }
+          expect(cfg.paginationKey).toBe("cursor_2");
+          return makeJsonResponse({
+            jsonrpc: "2.0",
+            id: reqBody.id,
+            result: {
+              accounts: [
+                { pubkey: "acct2", account: { data: [page2Acct.toString("base64"), "base64"] } },
+              ],
+              paginationKey: null,
+            },
+          });
+        }),
+      );
+
+      const getProgramAccountsSpy = vi.fn();
+      const fakeConnection = {
+        rpcEndpoint: "https://mainnet.helius-rpc.com/?api-key=test",
+        getProgramAccounts: getProgramAccountsSpy,
+      } as unknown as import("@solana/web3.js").Connection;
+
+      const shareholders = await fetchActiveOnChainShareholders(
+        fakeConnection,
+        programId,
+        poolPda,
+      );
+
+      expect(cursors).toEqual([null, "cursor_2"]);
+      expect(getProgramAccountsSpy).not.toHaveBeenCalled();
+      expect(shareholders.size).toBe(1);
+      expect(shareholders.get(user2.toBase58())).toBe(BigInt(42));
     });
 
     it("falls back to connection.getProgramAccounts when getProgramAccountsV2 is unsupported", async () => {

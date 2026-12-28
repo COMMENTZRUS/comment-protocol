@@ -21,6 +21,17 @@ export function ServerPrivyBanner() {
 
   if (!visible) return null;
 
+  if (process.env.NODE_ENV === "production") {
+    return (
+      <div className="card card-warn text-left text-sm">
+        <strong className="font-bold text-zinc-900">
+          Authentication is temporarily unavailable.
+        </strong>{" "}
+        Please try again shortly.
+      </div>
+    );
+  }
+
   return (
     <div className="card card-warn text-left text-sm">
       <strong className="font-bold text-zinc-900">Server auth incomplete.</strong>{" "}

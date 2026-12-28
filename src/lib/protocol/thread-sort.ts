@@ -1,3 +1,4 @@
+import { HUMANITY_TIER_VERIFIED_HUMAN } from "./humanity";
 import type { ProtocolCommentTreeNode } from "./service";
 
 export type ThreadSort = "newest" | "oldest" | "reputation" | "verified_human_first" | "controversial";
@@ -28,11 +29,11 @@ function nodeSortScore(node: TrustEnrichedNode, sort: ThreadSort): number {
     return Math.min(node.upvotes, node.downvotes) / total;
   }
   if (sort === "verified_human_first") {
-    const human = node.authorHumanityTier >= 1 ? 1000 : 0;
+    const human = node.authorHumanityTier >= HUMANITY_TIER_VERIFIED_HUMAN ? 1000 : 0;
     return human + node.authorReputation + freshnessScore(node.createdAt) * 10;
   }
   // reputation (default)
-  const humanBoost = node.authorHumanityTier >= 1 ? 50 : 0;
+  const humanBoost = node.authorHumanityTier >= HUMANITY_TIER_VERIFIED_HUMAN ? 50 : 0;
   const voteWeight = Math.max(0, node.upvotes - node.downvotes);
   const chainBoost = node.verifiedOnChain ? 25 : 0;
   return node.authorReputation * 2 + humanBoost + voteWeight * 3 + chainBoost + freshnessScore(node.createdAt) * 5;
@@ -60,38 +61,55 @@ export function sortCommentTree(nodes: TrustEnrichedNode[], sort: ThreadSort): v
   }
 }
 
+export type ThreadTreeFilterOptions = {
+  minHumanityTier?: number | null;
+  minReputation?: number | null;
+  excludedIds?: ReadonlySet<string> | null;
+};
+
 export function filterCommentTree(
   nodes: TrustEnrichedNode[],
   filter: ThreadFilter,
+  opts?: ThreadTreeFilterOptions,
 ): TrustEnrichedNode[] {
-  if (filter === "all") return nodes;
+  const minTierFromFilter = filter === "verified_human" ? HUMANITY_TIER_VERIFIED_HUMAN : 0;
+  const minTierFromLens =
+    typeof opts?.minHumanityTier === "number" && opts.minHumanityTier > 0
+      ? opts.minHumanityTier
+      : 0;
+  const effectiveMinTier = Math.max(minTierFromFilter, minTierFromLens);
 
-  if (filter === "verified_human") {
-    return nodes
-      .filter((n) => n.authorHumanityTier >= 1)
-      .map((n) => ({
-        ...n,
-        replies: filterCommentTree(n.replies as TrustEnrichedNode[], filter),
-      }));
+  const minRepFromFilter = filter === "high_reputation" ? HIGH_REPUTATION_THRESHOLD : 0;
+  const minRepFromLens =
+    typeof opts?.minReputation === "number" && opts.minReputation > 0
+      ? opts.minReputation
+      : 0;
+  const effectiveMinRep = Math.max(minRepFromFilter, minRepFromLens);
+
+  const requireStake = filter === "staked_claims";
+  const excludedIds = opts?.excludedIds ?? null;
+
+  if (
+    effectiveMinTier <= 0 &&
+    effectiveMinRep <= 0 &&
+    !requireStake &&
+    (!excludedIds || excludedIds.size === 0)
+  ) {
+    return nodes;
   }
 
-  if (filter === "high_reputation") {
-    return nodes
-      .filter((n) => n.authorReputation >= HIGH_REPUTATION_THRESHOLD)
-      .map((n) => ({
-        ...n,
-        replies: filterCommentTree(n.replies as TrustEnrichedNode[], filter),
-      }));
-  }
-
-  if (filter === "staked_claims") {
-    return nodes
-      .filter((n) => n.hasActiveStake === true)
-      .map((n) => ({
-        ...n,
-        replies: filterCommentTree(n.replies as TrustEnrichedNode[], filter),
-      }));
-  }
-
-  return nodes;
+  // Pruning in tree order guarantees replies to lens-filtered parents are pruned
+  // cleanly rather than promoted to top-level roots (M-V4-14, L-V4-26).
+  return nodes
+    .filter((n) => {
+      if (excludedIds && excludedIds.has(n.id)) return false;
+      if (effectiveMinTier > 0 && n.authorHumanityTier < effectiveMinTier) return false;
+      if (effectiveMinRep > 0 && n.authorReputation < effectiveMinRep) return false;
+      if (requireStake && n.hasActiveStake !== true) return false;
+      return true;
+    })
+    .map((n) => ({
+      ...n,
+      replies: filterCommentTree(n.replies as TrustEnrichedNode[], filter, opts),
+    }));
 }

@@ -18,7 +18,7 @@ export default function PrivacyPage() {
           <br />
           Site: <a href="https://commentprotocol.com">https://commentprotocol.com</a>
           <br />
-          Last updated: <time dateTime="2026-12-15">15 December 2026</time>
+          Last updated: <time dateTime="2026-12-28">28 December 2026</time>
         </p>
 
         <h1>Privacy Policy</h1>
@@ -99,10 +99,35 @@ export default function PrivacyPage() {
             <strong>Prize Pools, on-chain anchoring &amp; tax compliance.</strong> When you fund a
             Prize Pool, mint a domain, tip, or claim USDC rewards, we record public Solana and/or
             Ethereum wallet addresses, transaction hashes, and payout history. Comments, signed
-            actions, and daily Top-30 tally receipts may be anchored to <strong>IPFS</strong> and
-            public blockchains (such as Solana). Where required for legal, sanctions (OFAC), or tax
-            compliance (such as IRS Form W-9 / W-8BEN and Form 1099-MISC reporting), we may request
-            and retain identity and tax documentation.
+            actions, reputation snapshots, and daily Top-30 tally receipts are archived permanently
+            to <strong>Arweave</strong> (via ArDrive Turbo) alongside <strong>IPFS</strong> and
+            anchored to public blockchains (such as Solana). Where required for legal, sanctions
+            (OFAC), or tax compliance (such as IRS Form W-9 / W-8BEN and Form 1099-MISC reporting),
+            we may request and retain identity and tax documentation.
+          </li>
+          <li>
+            <strong>Proof of Humanity verification (Humanity Protocol &amp; Gitcoin Passport).</strong>{" "}
+            If you choose to verify uniqueness for Prize Pool eligibility or profile badges:
+            <ul>
+              <li>
+                <strong>Humanity Protocol:</strong> Verification uses OAuth with{" "}
+                <a href="https://www.humanity.org/" rel="noopener noreferrer">
+                  Humanity Protocol
+                </a>
+                . We store only the verification outcome (such as verified status, an app-scoped
+                pseudonymous identifier, and verification/expiration timestamps). We never receive
+                or store raw biometric palm images; biometric processing is handled solely by
+                Humanity Protocol under their privacy policy.
+              </li>
+              <li>
+                <strong>Gitcoin Passport:</strong> Verification checks your linked Ethereum wallet
+                address against the{" "}
+                <a href="https://passport.xyz/" rel="noopener noreferrer">
+                  Gitcoin Passport
+                </a>{" "}
+                API to record your uniqueness score, pass status, and expiration timestamp.
+              </li>
+            </ul>
           </li>
         </ul>
 
@@ -170,11 +195,16 @@ export default function PrivacyPage() {
 
         <h2>6. Sharing and subprocessors</h2>
         <p>
-          We share information with <strong>service providers</strong> who help us run the
-          Services—for example <strong>Privy</strong> (authentication), <strong>Vercel</strong> (or
-          comparable hosting for the Site and APIs), and <strong>database</strong> and{" "}
-          <strong>caching</strong> vendors configured in our deployment. They process data on our
-          instructions and under contractual obligations appropriate to their role.
+          We share information with <strong>service providers</strong> and decentralized
+          infrastructure networks that help us run the Services—for example <strong>Privy</strong>{" "}
+          (authentication), <strong>Vercel</strong> (or comparable hosting for the Site and APIs),{" "}
+          <strong>database</strong> and <strong>caching</strong> vendors, permanent storage and
+          anchoring networks (<strong>Arweave / ArDrive Turbo</strong>, <strong>IPFS / Pinata</strong>,
+          and <strong>Solana</strong> / <strong>Ethereum</strong> RPC providers), and optional
+          Proof of Humanity providers you invoke (<strong>Humanity Protocol</strong> and{" "}
+          <strong>Gitcoin Passport</strong>). Service providers process data on our instructions
+          and under contractual obligations appropriate to their role; decentralized storage and
+          blockchains are public networks.
         </p>
         <p>
           <strong>Public content</strong> you post is visible to other users and may be accessed
@@ -193,8 +223,9 @@ export default function PrivacyPage() {
           off-chain personal data where applicable law gives you that right, subject to legal
           exceptions.{" "}
           <strong>
-            Please note that public blockchain transactions, wallet addresses, Merkle roots, and
-            IPFS-pinned records are permanent by design and cannot be erased or modified
+            Please note that public blockchain transactions, wallet addresses, Merkle roots,
+            Arweave permanent archives, and IPFS-pinned records are permanent by design and cannot
+            be erased or modified
           </strong>{" "}
           even if content is hidden in our interface.
         </p>

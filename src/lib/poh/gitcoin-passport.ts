@@ -74,11 +74,27 @@ export function isGitcoinPassportConfigured(): boolean {
   return getGitcoinPassportConfig().configured;
 }
 
+export function isGitcoinVerificationExpired(
+  user?: {
+    gitcoinVerified?: boolean | null;
+    gitcoinExpiresAt?: Date | string | null;
+  } | null,
+  nowMs = Date.now()
+): boolean {
+  if (!user?.gitcoinVerified || !user.gitcoinExpiresAt) return false;
+  const expiresMs =
+    user.gitcoinExpiresAt instanceof Date
+      ? user.gitcoinExpiresAt.getTime()
+      : new Date(user.gitcoinExpiresAt).getTime();
+  return !Number.isFinite(expiresMs) || expiresMs <= nowMs;
+}
+
 export function hasActiveGitcoinVerification(
   user?: {
     gitcoinVerified?: boolean | null;
     gitcoinExpiresAt?: Date | string | null;
-  } | null
+  } | null,
+  nowMs = Date.now()
 ): boolean {
   if (!user?.gitcoinVerified) return false;
   if (user.gitcoinExpiresAt) {
@@ -86,7 +102,7 @@ export function hasActiveGitcoinVerification(
       user.gitcoinExpiresAt instanceof Date
         ? user.gitcoinExpiresAt.getTime()
         : new Date(user.gitcoinExpiresAt).getTime();
-    if (!Number.isFinite(expiresMs) || expiresMs <= Date.now()) {
+    if (!Number.isFinite(expiresMs) || expiresMs <= nowMs) {
       return false;
     }
   }
@@ -231,6 +247,7 @@ export async function verifyGitcoinPassportForUser(
       privyDid: true,
       ethWalletAddress: true,
       humanityTier: true,
+      gitcoinPassportAddress: true,
     },
   });
   if (!user) {
@@ -238,6 +255,9 @@ export async function verifyGitcoinPassportForUser(
       code: "USER_NOT_FOUND",
     });
   }
+
+  const existingBoundAddress =
+    user.gitcoinPassportAddress?.trim().toLowerCase() || null;
 
   // Never trust client-supplied wallets; verify ownership strictly via Privy's linked accounts API
   // plus the user's already-verified DB ethWalletAddress.
@@ -279,6 +299,13 @@ export async function verifyGitcoinPassportForUser(
         403,
         "The requested Ethereum wallet is not linked to your account.",
         { code: "GITCOIN_WALLET_NOT_OWNED" }
+      );
+    }
+    if (existingBoundAddress && existingBoundAddress !== cleanPreferred) {
+      throw new GitcoinPassportError(
+        409,
+        "Your account is already verified with a different Gitcoin Passport address.",
+        { code: "GITCOIN_ADDRESS_IMMUTABLE" }
       );
     }
     preferredLower = cleanPreferred;
@@ -403,7 +430,20 @@ export async function verifyGitcoinPassportForUser(
     HUMANITY_TIER_VERIFIED_HUMAN
   );
 
-  for (const candidate of activePassing) {
+  // M-V4-16: Prevent overwriting an already-bound Gitcoin Passport address with a different address.
+  const eligibleCandidates = existingBoundAddress
+    ? activePassing.filter((c) => c.address === existingBoundAddress)
+    : activePassing;
+
+  if (existingBoundAddress && eligibleCandidates.length === 0) {
+    throw new GitcoinPassportError(
+      409,
+      "Your account is already verified with a different Gitcoin Passport address.",
+      { code: "GITCOIN_ADDRESS_IMMUTABLE" }
+    );
+  }
+
+  for (const candidate of eligibleCandidates) {
     const existingOwner = await prisma.user.findUnique({
       where: { gitcoinPassportAddress: candidate.address },
       select: { id: true },

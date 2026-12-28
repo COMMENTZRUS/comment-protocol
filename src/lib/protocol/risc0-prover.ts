@@ -1,7 +1,10 @@
 import crypto from "node:crypto";
+import { lookup as dnsLookup } from "node:dns/promises";
 import net from "node:net";
 import { encodeBase58 } from "@commentzrus/protocol-sdk";
+import { isPrivateOrReservedIp } from "@/lib/ftdp/client";
 import { prisma } from "@/lib/prisma";
+import { redactRpcError } from "@/lib/protocol/rpc";
 import {
   apexHostCandidates,
   hostMatchesDomain,
@@ -351,6 +354,17 @@ export function parseAndVerifyTallyJournal(
   };
 }
 
+const PROVER_DNS_LOOKUP_TIMEOUT_MS = 3_000;
+
+class ProverSecurityError extends Error {
+  readonly reason: string;
+  constructor(message: string, reason: string) {
+    super(message);
+    this.name = "ProverSecurityError";
+    this.reason = reason;
+  }
+}
+
 function isBlockedPrivateOrLoopbackHost(hostname: string): boolean {
   const clean = hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
   if (!clean) return true;
@@ -365,26 +379,108 @@ function isBlockedPrivateOrLoopbackHost(hostname: string): boolean {
   }
 
   const ipVersion = net.isIP(clean);
-  if (ipVersion === 6) {
-    // Block all IPv6 literals (loopback ::1, link-local fe80::/10, ULA fc00::/7, IPv4-mapped ::ffff:*)
-    return true;
-  }
-  if (ipVersion === 4) {
-    const parts = clean.split(".").map((p) => Number(p));
-    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
-      return true;
-    }
-    const [a, b] = parts;
-    if (a === 0) return true; // 0.0.0.0/8
-    if (a === 127) return true; // 127.0.0.0/8 loopback
-    if (a === 10) return true; // 10.0.0.0/8 RFC1918
-    if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 RFC1918
-    if (a === 192 && b === 168) return true; // 192.168.0.0/16 RFC1918
-    if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / cloud metadata
-    if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 shared/CGNAT
-    if (a >= 224) return true; // multicast / reserved
+  if (ipVersion !== 0) {
+    return isPrivateOrReservedIp(clean);
   }
   return false;
+}
+
+/**
+ * Resolves all DNS A/AAAA records for `RISC0_PROVER_URL` and blocks any private,
+ * loopback, link-local, CGNAT, ULA, or IPv4-mapped IPv6 targets (M-V4-31).
+ */
+export async function validateProverBaseUrlDns(
+  baseUrl: string,
+  lookupImpl: typeof dnsLookup = dnsLookup,
+): Promise<void> {
+  let parsed: URL;
+  try {
+    parsed = new URL(baseUrl);
+  } catch {
+    throw new ProverSecurityError("Invalid RISC0_PROVER_URL", "invalid_prover_url");
+  }
+  const host = parsed.hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
+  if (!host || isBlockedPrivateOrLoopbackHost(host)) {
+    throw new ProverSecurityError(
+      "Blocked private or loopback RISC0_PROVER_URL host",
+      "blocked_prover_url",
+    );
+  }
+  if (net.isIP(host) !== 0) {
+    if (isPrivateOrReservedIp(host)) {
+      throw new ProverSecurityError(
+        "Blocked private or reserved RISC0_PROVER_URL IP",
+        "blocked_prover_url",
+      );
+    }
+    return;
+  }
+
+  let timer: NodeJS.Timeout | undefined;
+  let records: Array<{ address: string; family: number }>;
+  try {
+    records = await Promise.race([
+      lookupImpl(host, { all: true }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new ProverSecurityError("RISC0_PROVER_URL DNS lookup timed out", "blocked_prover_url")),
+          PROVER_DNS_LOOKUP_TIMEOUT_MS,
+        );
+      }),
+    ]);
+  } catch (err) {
+    if (err instanceof ProverSecurityError) throw err;
+    throw new ProverSecurityError(
+      "Failed to resolve RISC0_PROVER_URL hostname",
+      "blocked_prover_url",
+    );
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+
+  if (!Array.isArray(records) || records.length === 0) {
+    throw new ProverSecurityError(
+      "RISC0_PROVER_URL resolved to no IP addresses",
+      "blocked_prover_url",
+    );
+  }
+  for (const record of records) {
+    if (!record?.address || isPrivateOrReservedIp(record.address)) {
+      throw new ProverSecurityError(
+        "Blocked RISC0_PROVER_URL resolving to private or reserved IP address",
+        "blocked_prover_url",
+      );
+    }
+  }
+}
+
+/**
+ * Resolves `RISC0_EXPECTED_IMAGE_ID` and fails closed in production when unset or malformed (M-V4-30).
+ */
+function resolveExpectedImageId(): {
+  expectedImageId: string | null;
+  error?: string;
+  reason?: string;
+} {
+  const raw = process.env.RISC0_EXPECTED_IMAGE_ID?.trim().toLowerCase() ?? "";
+  if (!raw) {
+    if (process.env.NODE_ENV === "production") {
+      return {
+        expectedImageId: null,
+        error: "RISC0_EXPECTED_IMAGE_ID is required in production",
+        reason: "risc0_expected_image_id_not_configured",
+      };
+    }
+    return { expectedImageId: null };
+  }
+  if (!HEX_64_RE.test(raw)) {
+    return {
+      expectedImageId: null,
+      error: "RISC0_EXPECTED_IMAGE_ID must be a 64-character hex digest",
+      reason: "risc0_expected_image_id_invalid",
+    };
+  }
+  return { expectedImageId: raw };
 }
 
 function getProverBaseUrl(): string | null {
@@ -551,15 +647,36 @@ export async function buildPoolTallyWitness(params: {
               visibilityWhere,
               {
                 createdAt: { gte: dbSince, lt: dbUntil },
+                // H-V4-28: Query indexed `targetDomain` + exact domain targets (plus narrow
+                // legacy fallback for pre-backfill rows with `targetDomain: null`) so unrelated
+                // URLs containing `normDomain` in query/path strings cannot exhaust MAX_SCANNED.
                 OR: [
+                  { targetDomain: normDomain },
+                  { targetDomain: { endsWith: `.${normDomain}` } },
                   { targetType: "domain", targetId: { in: domainCandidates } },
                   {
                     targetType: "domain",
                     targetId: { endsWith: `.${normDomain}`, mode: "insensitive" as const },
                   },
                   {
+                    targetDomain: null,
                     targetType: "url",
-                    targetId: { contains: normDomain, mode: "insensitive" as const },
+                    targetId: { startsWith: `https://${normDomain}`, mode: "insensitive" as const },
+                  },
+                  {
+                    targetDomain: null,
+                    targetType: "url",
+                    targetId: { startsWith: `https://www.${normDomain}`, mode: "insensitive" as const },
+                  },
+                  {
+                    targetDomain: null,
+                    targetType: "url",
+                    targetId: { startsWith: `http://${normDomain}`, mode: "insensitive" as const },
+                  },
+                  {
+                    targetDomain: null,
+                    targetType: "url",
+                    targetId: { startsWith: `http://www.${normDomain}`, mode: "insensitive" as const },
                   },
                 ],
               },
@@ -605,9 +722,10 @@ export async function buildPoolTallyWitness(params: {
     cursorId = rawBatch[rawBatch.length - 1].id;
   }
 
+  // H-V4-28: Fail closed instead of silently emitting truncated ZK tally witnesses.
   if (scanned >= MAX_SCANNED) {
-    console.warn(
-      `[risc0-prover] Witness scan hit MAX_SCANNED=${MAX_SCANNED} for ${topicType}:${normalizedScopeKey} (${epochDate}); epoch may be truncated.`,
+    throw new Error(
+      `[risc0-prover] Witness scan reached MAX_SCANNED=${MAX_SCANNED} for ${topicType}:${normalizedScopeKey} (${epochDate}); refusing to emit truncated ZK tally witness.`,
     );
   }
 
@@ -615,8 +733,12 @@ export async function buildPoolTallyWitness(params: {
     return null;
   }
 
-  // Hydrate exact original signed canonical fields (created_at / parent) from ProtocolIpfsBlob when cached
-  const cids = matchingComments.map((c) => c.cid).filter(Boolean);
+  // Hydrate exact original signed canonical fields (created_at / parent) from ProtocolIpfsBlob
+  // only for legacy non-`cpv1_` CIDs; local `cpv1_` comments persist `signedCreatedAt` directly
+  // on `ProtocolComment` and never write per-comment `ProtocolIpfsBlob` rows.
+  const cids = matchingComments
+    .map((c) => c.cid)
+    .filter((cid): cid is string => Boolean(cid) && !cid.startsWith("cpv1_"));
   const blobs =
     cids.length > 0
       ? await prisma.protocolIpfsBlob.findMany({
@@ -871,18 +993,42 @@ export async function buildPoolTallyWitness(params: {
  */
 export async function proveDailyTallyViaRailway(
   witness: Risc0TallyWitness,
+  opts?: { timeoutMs?: number; maxAttempts?: number },
 ): Promise<Risc0AnchoredProofSummary | null> {
   const baseUrl = getProverBaseUrl();
   if (!baseUrl) return null;
 
-  const timeoutMs = Math.max(
-    15_000,
-    Number(process.env.RISC0_PROVER_TIMEOUT_MS || 180_000) || 180_000,
-  );
-  const maxAttempts = Math.max(
-    1,
-    Math.min(3, Number(process.env.RISC0_PROVER_MAX_ATTEMPTS || 2) || 2),
-  );
+  // M-V4-30: Fail closed in production when RISC0_EXPECTED_IMAGE_ID is unset or malformed.
+  const imageIdConfig = resolveExpectedImageId();
+  if (imageIdConfig.error) {
+    throw new ProverSecurityError(
+      imageIdConfig.error,
+      imageIdConfig.reason || "risc0_expected_image_id_not_configured",
+    );
+  }
+  const expectedImageId = imageIdConfig.expectedImageId;
+
+  // M-V4-31: Validate resolved DNS records against private/reserved IP ranges before fetching.
+  await validateProverBaseUrlDns(baseUrl);
+
+  // C-V4-11: Allow multi-pool callers (e.g. distribute-pools cron) to bound prove wait & retries.
+  const rawTimeout =
+    opts?.timeoutMs !== undefined
+      ? opts.timeoutMs
+      : Number(process.env.RISC0_PROVER_TIMEOUT_MS || 180_000);
+  const timeoutMs =
+    typeof rawTimeout === "number" && Number.isFinite(rawTimeout) && rawTimeout > 0
+      ? Math.max(5_000, Math.min(300_000, Math.trunc(rawTimeout)))
+      : 180_000;
+
+  const rawAttempts =
+    opts?.maxAttempts !== undefined
+      ? opts.maxAttempts
+      : Number(process.env.RISC0_PROVER_MAX_ATTEMPTS || 2);
+  const maxAttempts =
+    typeof rawAttempts === "number" && Number.isFinite(rawAttempts) && rawAttempts >= 1
+      ? Math.max(1, Math.min(3, Math.trunc(rawAttempts)))
+      : 2;
 
   let lastErr: unknown = null;
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
@@ -897,7 +1043,7 @@ export async function proveDailyTallyViaRailway(
 
       if (!res.ok) {
         const errText = await res.text().catch(() => "");
-        throw new Error(`RISC Zero prover HTTP ${res.status}: ${errText.slice(0, 200)}`);
+        throw new Error(`RISC Zero prover HTTP ${res.status}: ${redactRpcError(errText.slice(0, 200))}`);
       }
 
       const data = (await res.json()) as {
@@ -943,18 +1089,42 @@ export async function proveDailyTallyViaRailway(
 
       const proofMode = (r.proofMode || "stark").trim().toLowerCase();
       if (process.env.NODE_ENV === "production" && proofMode === "dev") {
-        throw new Error("Refusing dev-mode RISC Zero proof in production");
-      }
-
-      const expectedImageId = process.env.RISC0_EXPECTED_IMAGE_ID?.trim();
-      if (
-        expectedImageId &&
-        r.imageId.trim().toLowerCase() !== expectedImageId.toLowerCase()
-      ) {
-        throw new Error(
-          `RISC Zero imageId mismatch: expected=${expectedImageId} got=${r.imageId}`,
+        throw new ProverSecurityError(
+          "Refusing dev-mode RISC Zero proof in production",
+          "dev_proof_rejected",
         );
       }
+
+      const normalizedImageId = r.imageId.trim().toLowerCase();
+      if (!HEX_64_RE.test(normalizedImageId)) {
+        throw new ProverSecurityError(
+          "Invalid RISC Zero imageId format returned by prover",
+          "risc0_image_id_invalid",
+        );
+      }
+
+      if (expectedImageId && normalizedImageId !== expectedImageId) {
+        throw new ProverSecurityError(
+          `RISC Zero imageId mismatch: expected=${expectedImageId} got=${normalizedImageId}`,
+          "risc0_image_id_mismatch",
+        );
+      }
+
+      const rawClaimDigest =
+        typeof r.claimDigest === "string" ? r.claimDigest.trim().toLowerCase() : "";
+      if (rawClaimDigest && !HEX_64_RE.test(rawClaimDigest)) {
+        throw new ProverSecurityError(
+          "Invalid claimDigest format returned by comment-protocol-risc0-prover",
+          "invalid_claim_digest",
+        );
+      }
+      if (!rawClaimDigest && process.env.NODE_ENV === "production") {
+        throw new ProverSecurityError(
+          "Missing claimDigest in RISC Zero prover receipt",
+          "missing_claim_digest",
+        );
+      }
+      const claimDigest = rawClaimDigest || r.journalHash.toLowerCase();
 
       // Sanity-check journalHash AND parse/verify canonical binary journal fields locally (L-V3-5)
       const computedHash = crypto
@@ -978,12 +1148,12 @@ export async function proveDailyTallyViaRailway(
         schema: "comment-protocol-risc0-proof.v1",
         system: "risc0",
         proofMode,
-        imageId: r.imageId,
+        imageId: normalizedImageId,
         epochDate: decodedJournal.epochDate,
         dailyVoteRoot: decodedJournal.dailyVoteRoot,
         winnerCount: decodedJournal.winnerCount,
         journalHash: r.journalHash.toLowerCase(),
-        claimDigest: r.claimDigest || r.journalHash.toLowerCase(),
+        claimDigest,
         journalHex: r.journalHex,
         seal: r.seal,
         provingMs: data.provingMs ?? 0,
@@ -1001,16 +1171,19 @@ export async function proveDailyTallyViaRailway(
       return {
         proofCid,
         proofArweaveTxId: proofArweave?.arweaveTxId ?? null,
-        imageId: r.imageId,
+        imageId: normalizedImageId,
         proofMode,
         journalHash: r.journalHash.toLowerCase(),
-        claimDigest: r.claimDigest || r.journalHash.toLowerCase(),
+        claimDigest,
         dailyVoteRoot: decodedJournal.dailyVoteRoot,
         winnerCount: decodedJournal.winnerCount,
         winners: decodedJournal.winners,
         provingMs: data.provingMs ?? 0,
       };
     } catch (err) {
+      if (err instanceof ProverSecurityError) {
+        throw err;
+      }
       lastErr = err;
       if (attempt < maxAttempts) {
         await new Promise((resolve) => setTimeout(resolve, 1_000 * attempt));
@@ -1018,7 +1191,10 @@ export async function proveDailyTallyViaRailway(
     }
   }
 
-  console.error("[risc0-prover] Daily tally proof failed (continuing Option 3 anchor):", lastErr);
+  console.error(
+    "[risc0-prover] Daily tally proof failed (continuing Option 3 anchor):",
+    redactRpcError(lastErr),
+  );
   return null;
 }
 
@@ -1038,6 +1214,41 @@ export async function verifyDailyTallyProofViaRailway(params: {
     };
   }
 
+  // M-V4-30: Require RISC0_EXPECTED_IMAGE_ID in production and enforce exact match on /verify.
+  const imageIdConfig = resolveExpectedImageId();
+  if (imageIdConfig.error) {
+    return {
+      verified: false,
+      reason: imageIdConfig.reason || "risc0_expected_image_id_not_configured",
+    };
+  }
+  const expectedImageId = imageIdConfig.expectedImageId;
+  const requestedImageId = params.imageId?.trim().toLowerCase() || undefined;
+  if (requestedImageId && !HEX_64_RE.test(requestedImageId)) {
+    return {
+      verified: false,
+      reason: "risc0_image_id_invalid",
+    };
+  }
+  if (expectedImageId && requestedImageId && requestedImageId !== expectedImageId) {
+    return {
+      verified: false,
+      reason: "risc0_image_id_mismatch",
+    };
+  }
+
+  // M-V4-31: Validate resolved DNS records against private/reserved IP ranges before fetching.
+  try {
+    await validateProverBaseUrlDns(baseUrl);
+  } catch (err) {
+    return {
+      verified: false,
+      reason: err instanceof ProverSecurityError ? err.reason : "blocked_prover_url",
+    };
+  }
+
+  const effectiveImageId = expectedImageId ?? requestedImageId;
+
   try {
     const res = await fetch(`${baseUrl}/verify`, {
       method: "POST",
@@ -1045,7 +1256,7 @@ export async function verifyDailyTallyProofViaRailway(params: {
       body: JSON.stringify({
         seal: params.seal,
         ...(params.journalHex ? { journalHex: params.journalHex } : {}),
-        ...(params.imageId ? { imageId: params.imageId } : {}),
+        ...(effectiveImageId ? { imageId: effectiveImageId } : {}),
       }),
       redirect: "error",
       signal: AbortSignal.timeout(30_000),
@@ -1059,10 +1270,32 @@ export async function verifyDailyTallyProofViaRailway(params: {
     }
 
     const data = (await res.json()) as Risc0VerifyResult;
+    const returnedImageId =
+      typeof data.imageId === "string" && data.imageId.trim()
+        ? data.imageId.trim().toLowerCase()
+        : undefined;
+
+    if (Boolean(data.verified)) {
+      if (expectedImageId && returnedImageId !== expectedImageId) {
+        return {
+          verified: false,
+          reason: "risc0_image_id_mismatch",
+          imageId: returnedImageId,
+        };
+      }
+      if (requestedImageId && returnedImageId && returnedImageId !== requestedImageId) {
+        return {
+          verified: false,
+          reason: "risc0_image_id_mismatch",
+          imageId: returnedImageId,
+        };
+      }
+    }
+
     return {
       verified: Boolean(data.verified),
       reason: data.reason || (data.verified ? "risc0_crypto_verified" : "rejected"),
-      imageId: data.imageId,
+      imageId: returnedImageId ?? data.imageId,
       journalHash: data.journalHash,
       dailyVoteRoot: data.dailyVoteRoot,
       epochDate: data.epochDate,
@@ -1071,7 +1304,7 @@ export async function verifyDailyTallyProofViaRailway(params: {
   } catch (err) {
     return {
       verified: false,
-      reason: err instanceof Error ? err.message : "prover_verify_failed",
+      reason: redactRpcError(err) || "prover_verify_failed",
     };
   }
 }

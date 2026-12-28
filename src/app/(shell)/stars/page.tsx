@@ -7,8 +7,7 @@ import { StarsSearch } from "@/components/stars-search";
 import { StarsSkyViewCutout } from "@/components/stars-skyview-cutout";
 import { StarThreadStrip } from "@/components/context-thread-strip";
 import { PrizePoolPanel } from "@/components/prize-pool-panel";
-import { prisma } from "@/lib/prisma";
-import { buildCommentTree } from "@/lib/comments";
+import { fetchScopedComments } from "@/lib/api-helpers";
 import { ensureStarObjectByOid } from "@/lib/star-object";
 import { buildAladinHipsUrl, buildSkyViewProxyUrl } from "@/lib/skyview-url";
 
@@ -31,29 +30,28 @@ export default async function StarsPage({
     try {
       star = await ensureStarObjectByOid(oid);
     } catch (e) {
+      console.error("[StarsPage] Failed to load star object:", e);
       loadError =
-        e instanceof Error ? e.message : "Could not load object from SIMBAD";
+        process.env.NODE_ENV !== "production" && e instanceof Error
+          ? e.message
+          : "Could not load object right now. Please try again in a moment.";
     }
   }
 
-  let tree: ReturnType<typeof buildCommentTree> = [];
+  let tree: Awaited<ReturnType<typeof fetchScopedComments>>["tree"] = [];
   let parentId: string | null = null;
+  let dbDegraded = false;
 
   if (star) {
-    const rows = await prisma.comment.findMany({
-      where: {
-        starObjectId: star.id,
-        domainId: null,
-        mapPlaceId: null,
-        kalshiMarketId: null,
-        chainTransactionId: null,
-      },
-      include: { user: true },
-      orderBy: { createdAt: "asc" },
-    });
-    tree = buildCommentTree(rows);
-    parentId =
-      replyId && rows.some((r) => r.id === replyId) ? replyId : null;
+    try {
+      const scoped = await fetchScopedComments("starObjectId", star.id);
+      tree = scoped.tree;
+      parentId =
+        replyId && scoped.rows.some((r) => r.id === replyId) ? replyId : null;
+    } catch (e) {
+      console.error("[StarsPage] DB comments query failed:", e);
+      dbDegraded = true;
+    }
   }
 
   const isConstellation =
@@ -162,6 +160,11 @@ export default async function StarsPage({
                   <h2 className="mb-3 text-xs font-bold uppercase tracking-wider text-zinc-600">
                     Discussion
                   </h2>
+                  {dbDegraded ? (
+                    <p className="mb-3 rounded border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                      Comments are temporarily unavailable. Please refresh in a moment.
+                    </p>
+                  ) : null}
                   <CommentThreadClient
                     nodes={tree}
                     context={threadContext}

@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Comment Protocol
  * Description: Embeds portable, reputation-weighted comments from Comment Protocol on any post or page.
- * Version: 0.1.0
+ * Version: 0.1.1
  * Author: COMMENTZRUS
  * License: MIT
  */
@@ -13,6 +13,7 @@ if (!defined('ABSPATH')) {
 
 define('CP_EMBED_BASE', 'https://commentprotocol.com');
 define('CP_DEFAULT_APP_ID', 'commentprotocol');
+define('CP_DEFAULT_THEME', 'light');
 
 function cp_sanitize_base_url($raw) {
     $url = rtrim(trim((string) $raw), '/');
@@ -27,6 +28,10 @@ function cp_sanitize_base_url($raw) {
     }
     $clean = esc_url_raw($url, ['https']);
     return $clean ? rtrim($clean, '/') : CP_EMBED_BASE;
+}
+
+function cp_sanitize_theme($raw) {
+    return strtolower(trim((string) $raw)) === 'dark' ? 'dark' : 'light';
 }
 
 function cp_get_base_url() {
@@ -46,10 +51,14 @@ function cp_target_url_for_post($post_id = null) {
 }
 
 function cp_render_embed($atts = []) {
+    static $rendered_keys = [];
+
     $default_app_id = get_option('comment_protocol_app_id', CP_DEFAULT_APP_ID);
+    $default_theme = cp_sanitize_theme(get_option('comment_protocol_theme', CP_DEFAULT_THEME));
     $atts = shortcode_atts([
         'target' => '',
         'app_id' => $default_app_id,
+        'theme' => $default_theme,
     ], $atts, 'comment_protocol');
 
     $target = $atts['target'] ?: cp_target_url_for_post();
@@ -72,44 +81,54 @@ function cp_render_embed($atts = []) {
     }
 
     $app_id = sanitize_text_field($atts['app_id']);
+    $theme = cp_sanitize_theme($atts['theme']);
     $base = cp_get_base_url();
     $script_url = cp_embed_script_url();
 
-    wp_enqueue_script(
-        'comment-protocol-embed',
-        $script_url,
-        [],
-        '0.1.0',
-        true
-    );
+    // Guard against duplicate renders for the same target/app on a single page request
+    // (e.g., page builders running the_content twice or combining shortcode + auto-embed).
+    $dedupe_key = strtolower($target_raw) . '|' . $app_id;
+    if (isset($rendered_keys[$dedupe_key])) {
+        return '';
+    }
+    $rendered_keys[$dedupe_key] = true;
 
-    $json_flags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
-    $js_src = wp_json_encode($script_url, $json_flags);
-    $js_target = wp_json_encode($target_raw, $json_flags);
-    $js_app_id = wp_json_encode($app_id, $json_flags);
-    $js_base = wp_json_encode($base, $json_flags);
-
+    // Emit a single declarative script tag inside the container (never enqueue a
+    // second loader script in the footer, which would execute embed.js twice and
+    // inject a duplicate iframe).
     return sprintf(
-        '<div class="comment-protocol-embed" data-cp-target="%1$s" data-cp-app="%2$s" data-cp-base="%3$s"></div>' .
-        '<script>(function(){var s=document.createElement("script");s.src=%4$s;s.setAttribute("data-target",%5$s);s.setAttribute("data-app-id",%6$s);s.setAttribute("data-base",%7$s);s.async=true;var m=document.currentScript;if(m&&m.parentNode)m.parentNode.insertBefore(s,m);else document.body.appendChild(s);})();</script>',
+        '<div class="comment-protocol-embed" data-cp-target="%1$s" data-cp-app="%2$s" data-cp-base="%3$s" data-cp-theme="%4$s">' .
+        '<script src="%5$s" data-target="%1$s" data-app-id="%2$s" data-base="%3$s" data-theme="%4$s" async></script>' .
+        '</div>',
         esc_attr($target_esc),
         esc_attr($app_id),
         esc_attr($base),
-        $js_src,
-        $js_target,
-        $js_app_id,
-        $js_base
+        esc_attr($theme),
+        esc_url($script_url, ['https'])
     );
 }
 
 add_shortcode('comment_protocol', 'cp_render_embed');
 
 function cp_append_embed_to_content($content) {
-    if (!is_singular() || !is_main_query()) {
+    static $auto_embedded_posts = [];
+
+    if (!is_singular() || !in_the_loop() || !is_main_query()) {
         return $content;
     }
     if (!get_option('comment_protocol_auto_embed', false)) {
         return $content;
+    }
+    // Skip auto-append if the post already embeds Comment Protocol manually via shortcode.
+    if (function_exists('has_shortcode') && has_shortcode($content, 'comment_protocol')) {
+        return $content;
+    }
+    $post_id = (int) get_the_ID();
+    if ($post_id > 0) {
+        if (isset($auto_embedded_posts[$post_id])) {
+            return $content;
+        }
+        $auto_embedded_posts[$post_id] = true;
     }
     return $content . cp_render_embed();
 }
@@ -135,6 +154,7 @@ function cp_settings_render() {
     if (isset($_POST['cp_save']) && check_admin_referer('cp_settings')) {
         update_option('comment_protocol_auto_embed', !empty($_POST['auto_embed']));
         update_option('comment_protocol_app_id', sanitize_text_field(wp_unslash($_POST['app_id'] ?? CP_DEFAULT_APP_ID)));
+        update_option('comment_protocol_theme', cp_sanitize_theme(wp_unslash($_POST['theme'] ?? CP_DEFAULT_THEME)));
         if (isset($_POST['cp_base_url'])) {
             update_option('cp_base_url', cp_sanitize_base_url(wp_unslash($_POST['cp_base_url'])));
         }
@@ -142,6 +162,7 @@ function cp_settings_render() {
     }
     $auto = get_option('comment_protocol_auto_embed', false);
     $app_id = get_option('comment_protocol_app_id', CP_DEFAULT_APP_ID);
+    $theme = cp_sanitize_theme(get_option('comment_protocol_theme', CP_DEFAULT_THEME));
     $base_url = cp_get_base_url();
     ?>
     <div class="wrap">
@@ -159,11 +180,20 @@ function cp_settings_render() {
             <td><input name="cp_base_url" type="url" value="<?php echo esc_attr($base_url); ?>" class="regular-text" /></td>
           </tr>
           <tr>
+            <th>Theme</th>
+            <td>
+              <select name="theme">
+                <option value="light" <?php selected($theme, 'light'); ?>>Light</option>
+                <option value="dark" <?php selected($theme, 'dark'); ?>>Dark</option>
+              </select>
+            </td>
+          </tr>
+          <tr>
             <th>Auto-embed on posts</th>
             <td><label><input type="checkbox" name="auto_embed" <?php checked($auto); ?> /> Append embed to single posts/pages</label></td>
           </tr>
         </table>
-        <p>Shortcode: <code>[comment_protocol]</code> or <code>[comment_protocol target="https://yoursite.com/post"]</code></p>
+        <p>Shortcode: <code>[comment_protocol]</code> or <code>[comment_protocol target="https://yoursite.com/post" theme="dark"]</code></p>
         <?php submit_button('Save', 'primary', 'cp_save'); ?>
       </form>
     </div>

@@ -25,15 +25,23 @@ const mocks = vi.hoisted(() => ({
       findFirst: vi.fn(),
       findMany: vi.fn(),
       update: vi.fn(),
+      count: vi.fn(),
+      groupBy: vi.fn(),
     },
     protocolCommentVote: {
       findMany: vi.fn(),
+      findFirst: vi.fn(),
     },
     protocolCommentTip: {
       findMany: vi.fn(),
+      aggregate: vi.fn(),
     },
     protocolCommunityNote: {
       count: vi.fn(),
+      findFirst: vi.fn(),
+    },
+    protocolStakedClaim: {
+      findFirst: vi.fn(),
     },
     protocolReport: {
       count: vi.fn(),
@@ -91,8 +99,10 @@ const mocks = vi.hoisted(() => ({
     },
   },
   getAuthedDbUser: vi.fn(),
+  getAuthedPrivyUser: vi.fn(),
   verifyPrivyUserOwnsSolanaWallet: vi.fn(),
   fetchPrivyUserAccountsStrict: vi.fn(),
+  checkSolanaUsdcAtaExists: vi.fn(),
   sendSolanaUsdcFromPrivyServerWallet: vi.fn(),
   sendEthUsdcFromPrivyServerWallet: vi.fn(),
   checkRateLimit: vi.fn(),
@@ -106,24 +116,34 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("@/lib/prisma", () => ({ prisma: mocks.prisma }));
-vi.mock("@/lib/auth-user", () => ({
-  getAuthedDbUser: mocks.getAuthedDbUser,
-  getAuthedDbUserWithMeta: vi.fn(),
-}));
+vi.mock("@/lib/auth-user", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/auth-user")>();
+  return {
+    ...actual,
+    getAuthedDbUser: mocks.getAuthedDbUser,
+    getAuthedPrivyUser: mocks.getAuthedPrivyUser,
+    getAuthedDbUserWithMeta: vi.fn(),
+  };
+});
 vi.mock("@/lib/privy", () => ({
   verifyPrivyUserOwnsSolanaWallet: mocks.verifyPrivyUserOwnsSolanaWallet,
   fetchPrivyUserAccountsStrict: mocks.fetchPrivyUserAccountsStrict,
   getPrivyUserEthWallets: vi.fn(async () => []),
   getPrivyUserSolanaWallets: vi.fn(async () => []),
 }));
-vi.mock("@/lib/privy-server-wallets", () => ({
-  sendSolanaUsdcFromPrivyServerWallet: mocks.sendSolanaUsdcFromPrivyServerWallet,
-  sendEthUsdcFromPrivyServerWallet: mocks.sendEthUsdcFromPrivyServerWallet,
-  verifyPrivyUserOwnsEthWallet: vi.fn(async () => false),
-  getPrivySolanaServerWallet: vi.fn(() => null),
-  getPrivyEthServerWallet: vi.fn(() => null),
-  signAndSendSolanaTxViaPrivy: vi.fn(),
-}));
+vi.mock("@/lib/privy-server-wallets", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/privy-server-wallets")>();
+  return {
+    ...actual,
+    checkSolanaUsdcAtaExists: mocks.checkSolanaUsdcAtaExists,
+    sendSolanaUsdcFromPrivyServerWallet: mocks.sendSolanaUsdcFromPrivyServerWallet,
+    sendEthUsdcFromPrivyServerWallet: mocks.sendEthUsdcFromPrivyServerWallet,
+    verifyPrivyUserOwnsEthWallet: vi.fn(async () => false),
+    getPrivySolanaServerWallet: vi.fn(() => null),
+    getPrivyEthServerWallet: vi.fn(() => null),
+    signAndSendSolanaTxViaPrivy: vi.fn(),
+  };
+});
 vi.mock("@/lib/rate-limit", () => ({
   checkRateLimit: mocks.checkRateLimit,
   getClientIp: vi.fn(() => "127.0.0.1"),
@@ -170,6 +190,10 @@ vi.mock("@/lib/poh/human-verification", () => ({
   filterPrizePoolEligibleUserIds: vi.fn(async (ids: string[]) => new Set(ids)),
 }));
 
+import {
+  PreBroadcastError,
+  UnconfirmedBroadcastError,
+} from "@/lib/privy-server-wallets";
 import { buildExtensionSessionPopMessage } from "@/lib/extension-session";
 import { buildDeleteSignatureMessage } from "@/lib/protocol/canonical-action";
 import { buildSignatureMessage } from "@/lib/protocol/canonical-comment";
@@ -256,6 +280,9 @@ describe("Dec 27 2026 Audit Remediation (comment-protocol)", () => {
     process.env.EXTENSION_SESSION_SECRET = "test-extension-secret-32-chars-min!!";
     delete process.env.REQUIRE_EXT_SESSION_POP;
     mocks.checkRateLimit.mockResolvedValue({ allowed: true, retryAfterSeconds: 0 });
+    mocks.prisma.protocolCommentVote.findFirst.mockResolvedValue(null);
+    mocks.prisma.protocolStakedClaim.findFirst.mockResolvedValue(null);
+    mocks.prisma.protocolCommunityNote.findFirst.mockResolvedValue(null);
   });
 
   afterEach(() => {
@@ -302,13 +329,14 @@ describe("Dec 27 2026 Audit Remediation (comment-protocol)", () => {
       const userKp = nacl.sign.keyPair();
       const userPubkey = encodeBase58(userKp.publicKey);
 
-      mocks.getAuthedDbUser.mockResolvedValue({
+      mocks.getAuthedPrivyUser.mockResolvedValue({
         id: "user_attacker",
         privyDid: "did:privy:attacker",
         username: "attacker",
         walletAddress: encodeBase58(nacl.sign.keyPair().publicKey),
         ethWalletAddress: "0x1111111111111111111111111111111111111111",
         karma: 0,
+        extSessionVersion: 0,
       });
 
       // 1. Collides with another user's User.walletAddress -> 409
@@ -400,14 +428,16 @@ describe("Dec 27 2026 Audit Remediation (comment-protocol)", () => {
   });
 
   describe("C-8: Withdrawal processing state & single-refund guard", () => {
-    it("inserts withdrawals with status 'processing' and guards catch-block refund with updateMany count === 1", async () => {
+    it("inserts withdrawals with status 'processing', guards PreBroadcastError refund with updateMany count === 1, and holds UnconfirmedBroadcastError without refunding", async () => {
       const destWallet = Keypair.generate().publicKey.toBase58();
-      mocks.getAuthedDbUser.mockResolvedValue({
+      mocks.getAuthedPrivyUser.mockResolvedValue({
         id: "user_w1",
         privyDid: "did:privy:w1",
         walletAddress: destWallet,
         ethWalletAddress: null,
       });
+      mocks.verifyPrivyUserOwnsSolanaWallet.mockResolvedValue(true);
+      mocks.checkSolanaUsdcAtaExists.mockResolvedValue({ ok: true, exists: true });
 
       // Step 1 transaction creates withdrawal with status: "processing"
       mocks.prisma.$transaction
@@ -422,7 +452,9 @@ describe("Dec 27 2026 Audit Remediation (comment-protocol)", () => {
         createdAt: new Date(),
       });
       mocks.prisma.userWalletLedger.create.mockResolvedValueOnce({ id: "led_1" });
-      mocks.sendSolanaUsdcFromPrivyServerWallet.mockRejectedValueOnce(new Error("RPC down"));
+      mocks.sendSolanaUsdcFromPrivyServerWallet.mockRejectedValueOnce(
+        new PreBroadcastError("RPC preflight simulation failed"),
+      );
       // Simulate row was not in status "processing" (count: 0) -> MUST NOT increment balance!
       mocks.prisma.userWithdrawalRequest.updateMany.mockResolvedValueOnce({ count: 0 });
 
@@ -432,7 +464,7 @@ describe("Dec 27 2026 Audit Remediation (comment-protocol)", () => {
           headers: { Authorization: "Bearer tok", "Content-Type": "application/json" },
           body: JSON.stringify({
             chain: "solana",
-            amountUsdc: "2.00",
+            amountUsdc: "5.00",
             destinationAddress: destWallet,
           }),
         }),
@@ -449,6 +481,48 @@ describe("Dec 27 2026 Audit Remediation (comment-protocol)", () => {
         data: { status: "rejected" },
       });
       // Because count === 0, user balance MUST NOT be double-refunded!
+      expect(mocks.prisma.user.update).not.toHaveBeenCalled();
+
+      // C-V4-01: UnconfirmedBroadcastError persists payoutTxHash and returns 202 without refunding
+      const pendingSig = "5".repeat(88);
+      mocks.prisma.$transaction
+        .mockImplementationOnce(async (fn: (tx: typeof mocks.prisma) => unknown) => fn(mocks.prisma))
+        .mockImplementationOnce(async (ops: Promise<unknown>[]) => Promise.all(ops));
+      mocks.prisma.$executeRaw.mockResolvedValueOnce(1);
+      mocks.prisma.user.updateMany.mockResolvedValueOnce({ count: 1 });
+      mocks.prisma.userWithdrawalRequest.create.mockResolvedValueOnce({
+        id: "wd_2",
+        createdAt: new Date(),
+      });
+      mocks.prisma.userWalletLedger.create.mockResolvedValueOnce({ id: "led_2" });
+      mocks.prisma.userWithdrawalRequest.updateMany.mockResolvedValueOnce({ count: 1 });
+      mocks.prisma.userWalletLedger.update.mockResolvedValueOnce({ id: "led_2" });
+      mocks.sendSolanaUsdcFromPrivyServerWallet.mockRejectedValueOnce(
+        new UnconfirmedBroadcastError(pendingSig, "Confirmation timeout", {
+          chain: "solana",
+          lastValidBlockHeight: 123_456,
+        }),
+      );
+
+      const pendingRes = await postWithdraw(
+        new NextRequest("https://www.commentprotocol.com/api/wallets/me/withdraw", {
+          method: "POST",
+          headers: { Authorization: "Bearer tok", "Content-Type": "application/json" },
+          body: JSON.stringify({
+            chain: "solana",
+            amountUsdc: "5.00",
+            destinationAddress: destWallet,
+          }),
+        }),
+      );
+      expect(pendingRes.status).toBe(202);
+      const pendingJson = (await pendingRes.json()) as {
+        pending: boolean;
+        withdrawal: { status: string; payoutTxHash: string | null };
+      };
+      expect(pendingJson.pending).toBe(true);
+      expect(pendingJson.withdrawal.status).toBe("processing");
+      expect(pendingJson.withdrawal.payoutTxHash).toBe(pendingSig);
       expect(mocks.prisma.user.update).not.toHaveBeenCalled();
 
       // DELETE only matches legacy status: "pending" (returns 404 when none found)
@@ -661,7 +735,7 @@ describe("Dec 27 2026 Audit Remediation (comment-protocol)", () => {
     it("configures maxDuration=300, Vercel cron at 2 8 * * *, and immutable settledOnSolanaSplitter filter (C-10, H-6, M-11)", () => {
       expect(distributePoolsMaxDuration).toBe(300);
       const vercelCfg = JSON.parse(
-        fs.readFileSync(path.resolve(process.cwd(), "vercel.json"), "utf8"),
+        fs.readFileSync(path.resolve(__dirname, "../../vercel.json"), "utf8"),
       ) as {
         crons: Array<{ path: string; schedule: string }>;
         headers: Array<{ source: string; headers: Array<{ key: string; value: string }> }>;
@@ -810,11 +884,13 @@ describe("Dec 27 2026 Audit Remediation (comment-protocol)", () => {
         gitcoinExpiresAt: new Date("2027-12-01T00:00:00Z"),
         og69Verified: true,
       });
-      mocks.prisma.protocolComment.findMany.mockResolvedValueOnce([
-        { appId: "topnews", id: "c1" },
-        { appId: "topnews", id: "c2" },
-      ]);
-      mocks.prisma.protocolCommentTip.findMany.mockResolvedValueOnce([]);
+      // H-V4-30: getReputationPassport uses count + groupBy + aggregate instead of findMany
+      mocks.prisma.protocolComment.count.mockResolvedValueOnce(2);
+      mocks.prisma.protocolComment.groupBy.mockResolvedValueOnce([{ appId: "topnews" }]);
+      mocks.prisma.protocolCommentTip.aggregate.mockResolvedValueOnce({
+        _count: { _all: 0 },
+        _sum: { amountLamports: null },
+      });
       mocks.prisma.protocolCommunityNote.count.mockResolvedValueOnce(0);
       mocks.prisma.protocolReport.count.mockResolvedValueOnce(0);
       mocks.computeUserBadges.mockResolvedValueOnce({
@@ -830,7 +906,7 @@ describe("Dec 27 2026 Audit Remediation (comment-protocol)", () => {
       expect(passport!.humanityAppScopedUserId).toBe("hum_user_42");
       expect(passport!.reputationUsdc).toBe(100_025);
       expect(passport!.commentCount).toBe(12);
-      expect(mocks.prisma.protocolComment.findMany).toHaveBeenCalledWith(
+      expect(mocks.prisma.protocolComment.count).toHaveBeenCalledWith(
         expect.objectContaining({
           where: expect.objectContaining({
             OR: expect.arrayContaining([
@@ -875,7 +951,7 @@ describe("Dec 27 2026 Audit Remediation (comment-protocol)", () => {
     });
 
     it("L-6: Humanity and Gitcoin verify routes invalidate user badge cache on success", async () => {
-      mocks.getAuthedDbUser.mockResolvedValue({ id: "u_poh" });
+      mocks.getAuthedPrivyUser.mockResolvedValue({ id: "u_poh" });
       mocks.getHumanVerificationStatus.mockResolvedValue({ verified: true });
 
       mocks.completeHumanityVerification.mockResolvedValueOnce({ verified: true });

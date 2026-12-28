@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { applyEdgeCacheHeaders } from "@/lib/api-helpers";
 import { v1CorsHeaders, v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
 import { targetHash } from "@/lib/protocol/target";
 import type { CommentTargetType } from "@/lib/protocol/constants";
@@ -29,12 +30,16 @@ export async function GET(req: NextRequest) {
   const hash = targetHash("url" as CommentTargetType, url);
   const intelligence = await getTargetIntelligence(appId, hash);
 
-  return withV1Cors(
-    NextResponse.json({
-      url,
-      humanVerifiedComments: intelligence.verifiedHumanCount,
-      ...intelligence,
-    }),
-    origin,
+  return applyEdgeCacheHeaders(
+    withV1Cors(
+      NextResponse.json({
+        url,
+        humanVerifiedComments: intelligence.verifiedHumanCount,
+        ...intelligence,
+      }),
+      origin,
+    ),
+    req,
+    "public, s-maxage=30, stale-while-revalidate=120",
   );
 }

@@ -8,6 +8,7 @@ import {
   readRequestTextWithLimit,
 } from "@/lib/protocol/request-body";
 import { isValidSolanaPubkey } from "@/lib/protocol/signature";
+import { redactRpcError } from "@/lib/protocol/rpc";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 
 export const dynamic = "force-dynamic";
@@ -110,8 +111,7 @@ export async function POST(req: NextRequest) {
     );
     return withV1Cors(NextResponse.json(prepared), origin);
   } catch (err) {
-    const message =
-      err instanceof Error ? err.message : "Failed to prepare sync-pda transaction";
+    const message = redactRpcError(err);
     const status = message.includes("not configured")
       ? 503
       : message.includes("not found") || message.includes("No reputation snapshot proof")

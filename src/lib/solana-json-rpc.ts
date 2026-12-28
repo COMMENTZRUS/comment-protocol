@@ -1,5 +1,6 @@
 import { SOLANA_MAINNET_CHAIN_ID } from "@/lib/evm-chains";
 import type { FetchedTxDetail } from "@/lib/eth-json-rpc";
+import { redactRpcError } from "@/lib/protocol/rpc";
 
 type JsonRpcResponse<T> = { result?: T; error?: { message: string; code?: number } };
 
@@ -17,19 +18,33 @@ export async function jsonRpcPost<T>(
   params: unknown[],
   timeoutMs = 8_000,
 ): Promise<T> {
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-    cache: "no-store",
-    signal: AbortSignal.timeout(timeoutMs),
-  });
+  const safeTimeoutMs =
+    typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? Math.trunc(timeoutMs)
+      : 8_000;
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      cache: "no-store",
+      signal: AbortSignal.timeout(safeTimeoutMs),
+    });
+  } catch (err) {
+    throw new Error(redactRpcError(err));
+  }
   if (!res.ok) {
     throw new Error(`RPC HTTP ${res.status}`);
   }
-  const j = (await res.json()) as JsonRpcResponse<T>;
+  let j: JsonRpcResponse<T>;
+  try {
+    j = (await res.json()) as JsonRpcResponse<T>;
+  } catch (err) {
+    throw new Error(redactRpcError(err));
+  }
   if (j.error) {
-    throw new Error(j.error.message ?? "RPC error");
+    throw new Error(redactRpcError(j.error.message ?? "RPC error"));
   }
   return j.result as T;
 }

@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import Link from "next/link";
+import { useCallback, useEffect, useState } from "react";
 import { useAppAuth } from "@/components/app-auth-context";
 
 type MeSummary = {
@@ -13,26 +14,46 @@ export function AuthButtons() {
     useAppAuth();
   const [me, setMe] = useState<MeSummary | null>(null);
 
-  useEffect(() => {
-    if (!ready || !privyClientConfigured || !authenticated) return;
-    let active = true;
-    void (async () => {
+  const loadMe = useCallback(async (isActive: () => boolean) => {
+    try {
       const token = await getAccessToken();
-      if (!token || !active) return;
+      if (!token || !isActive()) return;
       const res = await fetch("/api/me", {
         headers: { Authorization: `Bearer ${token}` },
       });
-      if (!active || !res.ok) return;
-      const j = (await res.json()) as {
-        karma: number;
-        username: string | null;
-      };
-      setMe({ karma: j.karma, username: j.username });
-    })();
+      if (!isActive() || !res.ok) return;
+      const j = (await res.json().catch(() => null)) as {
+        karma?: number;
+        username?: string | null;
+      } | null;
+      if (!isActive() || !j) return;
+      setMe({
+        karma: typeof j.karma === "number" ? j.karma : 0,
+        username: j.username ?? null,
+      });
+    } catch {
+      /* non-fatal header summary fetch failure */
+    }
+  }, [getAccessToken]);
+
+  useEffect(() => {
+    if (!ready || !privyClientConfigured) return;
+    if (!authenticated) {
+      setMe(null);
+      return;
+    }
+    let active = true;
+    void loadMe(() => active);
+
+    const onUsernameUpdated = () => {
+      void loadMe(() => active);
+    };
+    window.addEventListener("cp-username-updated", onUsernameUpdated);
     return () => {
       active = false;
+      window.removeEventListener("cp-username-updated", onUsernameUpdated);
     };
-  }, [ready, privyClientConfigured, authenticated, getAccessToken]);
+  }, [ready, privyClientConfigured, authenticated, loadMe]);
 
   if (!privyClientConfigured) {
     return null;
@@ -50,17 +71,14 @@ export function AuthButtons() {
   if (!authenticated) {
     return (
       <div className="header-auth-dock">
-        <button
-          type="button"
-          className="btn-mock-auth btn-mock-auth--purple"
+        <Link
+          href="/download"
+          className="btn-mock-auth btn-mock-auth--purple inline-flex items-center justify-center no-underline"
           aria-label="download"
           title="download"
-          onClick={() => {
-            window.location.href = "/download";
-          }}
         >
           download
-        </button>
+        </Link>
         <button
           type="button"
           className="btn-mock-auth btn-mock-auth--green"
@@ -82,15 +100,18 @@ export function AuthButtons() {
           <span className="text-lime-300">{me.karma}</span>
         </span>
       ) : null}
-      <a
+      <Link
         href="/profile"
         className="rounded border border-white/40 bg-black/50 px-2 py-1 text-xs font-bold text-white backdrop-blur-sm hover:bg-black/65"
       >
         👤 {me?.username || "profile"}
-      </a>
+      </Link>
       <button
         type="button"
-        onClick={() => logout()}
+        onClick={() => {
+          setMe(null);
+          void logout();
+        }}
         className="rounded-md border-2 border-white/80 bg-white/95 px-3 py-1.5 text-xs font-bold text-zinc-900 shadow-sm hover:bg-white"
       >
         Sign out

@@ -4,6 +4,12 @@ import bs58 from "bs58";
 import nacl from "tweetnacl";
 
 const STORAGE_KEY = "cp_web_delegated_session_v1";
+const inFlightByOwner = new Map<string, Promise<WebDelegatedSession | null>>();
+
+function isSessionExpiryValid(expiresAt: string): boolean {
+  const expMs = Date.parse(expiresAt);
+  return Number.isFinite(expMs) && expMs > Date.now() + 60_000;
+}
 
 export type WebDelegatedSession = {
   ownerId: string;
@@ -69,7 +75,7 @@ function loadCachedSession(expectedOwnerId: string): WebDelegatedSession | null 
       window.sessionStorage.removeItem(STORAGE_KEY);
       return null;
     }
-    if (Date.parse(parsed.expiresAt) <= Date.now() + 60_000) {
+    if (!isSessionExpiryValid(parsed.expiresAt)) {
       window.sessionStorage.removeItem(STORAGE_KEY);
       return null;
     }
@@ -80,6 +86,7 @@ function loadCachedSession(expectedOwnerId: string): WebDelegatedSession | null 
 }
 
 export function clearWebDelegatedSession(): void {
+  inFlightByOwner.clear();
   if (typeof window === "undefined") return;
   try {
     window.sessionStorage.removeItem(STORAGE_KEY);
@@ -101,62 +108,82 @@ export async function getOrCreateWebDelegatedSession(
   const cached = loadCachedSession(ownerId);
   if (cached) return cached;
 
-  const privyToken = await getAccessToken().catch(() => null);
-  if (!privyToken) return null;
+  const existing = inFlightByOwner.get(ownerId);
+  if (existing) return existing;
 
-  const kp = nacl.sign.keyPair();
-  const pubkey = bs58.encode(kp.publicKey);
-  const secretKeyBase64 = bytesToBase64(kp.secretKey);
+  const task = (async (): Promise<WebDelegatedSession | null> => {
+    const privyToken = await getAccessToken().catch(() => null);
+    if (!privyToken) return null;
 
-  const popTimestamp = new Date().toISOString();
-  const popNonce = generateNonce();
-  const popMessage = [
-    "COMMENT_PROTOCOL_EXT_SESSION_V1",
-    pubkey,
-    ownerId,
-    popTimestamp,
-    popNonce,
-  ].join("\n");
-  const popSignature = bs58.encode(
-    nacl.sign.detached(new TextEncoder().encode(popMessage), kp.secretKey)
-  );
+    const kp = nacl.sign.keyPair();
+    const pubkey = bs58.encode(kp.publicKey);
+    const secretKeyBase64 = bytesToBase64(kp.secretKey);
 
-  try {
-    const res = await fetch("/api/v1/extension/session", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${privyToken}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        extPubkey: pubkey,
-        popSignature,
-        popTimestamp,
-        popNonce,
-        popSubject: ownerId,
-      }),
-    });
-    if (!res.ok) return null;
-    const data = (await res.json()) as {
-      sessionToken?: string;
-      expiresAt?: string;
-    };
-    if (!data.sessionToken || !data.expiresAt) return null;
-    const session: WebDelegatedSession = {
-      ownerId,
-      sessionToken: data.sessionToken,
-      expiresAt: data.expiresAt,
+    const popTimestamp = new Date().toISOString();
+    const popNonce = generateNonce();
+    const popMessage = [
+      "COMMENT_PROTOCOL_EXT_SESSION_V1",
       pubkey,
-      secretKeyBase64,
-    };
+      ownerId,
+      popTimestamp,
+      popNonce,
+    ].join("\n");
+    const popSignature = bs58.encode(
+      nacl.sign.detached(new TextEncoder().encode(popMessage), kp.secretKey)
+    );
+
     try {
-      window.sessionStorage.setItem(STORAGE_KEY, JSON.stringify(session));
+      const res = await fetch("/api/v1/extension/session", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${privyToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          extPubkey: pubkey,
+          popSignature,
+          popTimestamp,
+          popNonce,
+          popSubject: ownerId,
+        }),
+      });
+      if (!res.ok) return null;
+      const data = (await res.json()) as {
+        sessionToken?: string;
+        expiresAt?: string;
+      };
+      if (
+        !data.sessionToken ||
+        !data.expiresAt ||
+        !isSessionExpiryValid(data.expiresAt)
+      ) {
+        return null;
+      }
+      const session: WebDelegatedSession = {
+        ownerId,
+        sessionToken: data.sessionToken,
+        expiresAt: data.expiresAt,
+        pubkey,
+        secretKeyBase64,
+      };
+      try {
+        window.sessionStorage.setItem(STORAGE_KEY, JSON.stringify(session));
+      } catch {
+        /* ignore private mode quota */
+      }
+      return session;
     } catch {
-      /* ignore private mode quota */
+      return null;
     }
-    return session;
-  } catch {
-    return null;
+  })();
+
+  inFlightByOwner.set(ownerId, task);
+  try {
+    return await task;
+  } finally {
+    if (inFlightByOwner.get(ownerId) === task) {
+      inFlightByOwner.delete(ownerId);
+    }
   }
 }
 

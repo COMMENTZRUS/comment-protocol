@@ -26,6 +26,7 @@ contract PrizePoolFactory is Ownable2Step {
 
     event PoolCreated(
         bytes32 indexed topicHash,
+        string topicType,
         string topicKey,
         address indexed vault,
         address indexed splitter,
@@ -35,6 +36,7 @@ contract PrizePoolFactory is Ownable2Step {
     error ZeroAddress();
     error InvalidContractAddress(address target);
     error SplitterTemplateNotLocked();
+    error EmptyTopicType();
     error EmptyTopicKey();
     error PoolAlreadyExists(bytes32 topicHash);
     error OwnershipRenounceDisabled();
@@ -58,23 +60,34 @@ contract PrizePoolFactory is Ownable2Step {
         revert OwnershipRenounceDisabled();
     }
 
-    function computeTopicHash(string memory topicKey) public pure returns (bytes32) {
-        return keccak256(abi.encodePacked(topicKey));
+    /// @notice Computes the canonical SHA-256 prize pool topic hash matching RISC Zero guest & Solana:
+    ///         `sha256("comment-protocol:pool:v1:" + topicType + ":" + topicKey)`.
+    function computeTopicHash(string memory topicType, string memory topicKey)
+        public
+        pure
+        returns (bytes32)
+    {
+        return sha256(abi.encodePacked("comment-protocol:pool:v1:", topicType, ":", topicKey));
     }
 
-    function getPool(string memory topicKey) external view returns (address vault, address splitter, bool exists) {
-        PoolDeployment memory p = pools[computeTopicHash(topicKey)];
+    function getPool(string memory topicType, string memory topicKey)
+        external
+        view
+        returns (address vault, address splitter, bool exists)
+    {
+        PoolDeployment memory p = pools[computeTopicHash(topicType, topicKey)];
         return (p.vault, p.splitter, p.exists);
     }
 
-    function createPool(string memory topicKey, address operator)
+    function createPool(string memory topicType, string memory topicKey, address operator)
         external
         onlyOwner
         returns (address vault, address splitter)
     {
+        if (bytes(topicType).length == 0) revert EmptyTopicType();
         if (bytes(topicKey).length == 0) revert EmptyTopicKey();
         if (operator == address(0)) revert ZeroAddress();
-        bytes32 topicHash = computeTopicHash(topicKey);
+        bytes32 topicHash = computeTopicHash(topicType, topicKey);
         if (pools[topicHash].exists) revert PoolAlreadyExists(topicHash);
 
         splitter = Clones.cloneDeterministic(splitterTemplate, topicHash);
@@ -82,6 +95,7 @@ contract PrizePoolFactory is Ownable2Step {
             operator,
             usdc,
             payable(splitter),
+            topicType,
             topicKey,
             defaultDailyBps
         );
@@ -93,6 +107,6 @@ contract PrizePoolFactory is Ownable2Step {
         FtdpAdminSplitter(payable(splitter)).init(vault, tokens, address(0), 0);
 
         pools[topicHash] = PoolDeployment({ vault: vault, splitter: splitter, exists: true });
-        emit PoolCreated(topicHash, topicKey, vault, splitter, defaultDailyBps);
+        emit PoolCreated(topicHash, topicType, topicKey, vault, splitter, defaultDailyBps);
     }
 }

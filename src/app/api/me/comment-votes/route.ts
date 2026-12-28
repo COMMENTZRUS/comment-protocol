@@ -15,8 +15,14 @@ import {
 import { isValidKalshiTicker } from "@/lib/kalshi-market";
 import { normalizePageUrl } from "@/lib/page-url";
 import { normalizeUrlTarget, targetHash } from "@/lib/protocol/target";
+import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 
 export async function GET(req: NextRequest) {
+  const rl = await checkRateLimit(`me:comment-votes:${getClientIp(req)}`, 120, 60);
+  if (!rl.allowed) {
+    return rateLimitResponse(rl.retryAfterSeconds);
+  }
+
   const user = await getAuthedDbUser(req.headers.get("authorization"));
   if (!user) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });

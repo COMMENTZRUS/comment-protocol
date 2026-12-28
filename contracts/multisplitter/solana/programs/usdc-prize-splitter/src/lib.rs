@@ -33,6 +33,9 @@ pub const MIN_DRIP_INTERVAL_SECS: i64 = 23 * 60 * 60; // 23h guard for daily cro
 pub const DAILY_BPS_TIMELOCK_SECS: i64 = 48 * 60 * 60;
 /// TN-L3: 72-hour timelock required for `ProtocolConfig.admin` emergency pool owner recovery.
 pub const OWNER_RECOVERY_TIMELOCK_SECS: i64 = 72 * 60 * 60;
+/// Minimum 7-day on-chain audit retention window before a dripped & fully cleared
+/// `ReputationSnapshotEpoch` PDA can be closed to reclaim its ~0.008491 SOL rent deposit.
+pub const MIN_REPUTATION_EPOCH_RETENTION_SECONDS: i64 = 7 * 86_400;
 
 #[program]
 pub mod usdc_prize_splitter {
@@ -152,9 +155,15 @@ pub mod usdc_prize_splitter {
     /// `pool.unallocated_usdc` rather than awarded 100% to the first shareholder added, and is
     /// distributed pro-rata once shareholders are populated (in `drip_daily` or `release_unallocated`).
     pub fn set_user_shares(ctx: Context<SetUserShares>, shares: u64) -> Result<()> {
+        let pool_key = ctx.accounts.pool.key();
         assert_not_zk_enforced(
             &ctx.accounts.zk_config.to_account_info(),
-            &ctx.accounts.pool.key(),
+            &pool_key,
+            ctx.program_id,
+        )?;
+        assert_not_snapshot_enforced(
+            &ctx.accounts.snapshot_state.to_account_info(),
+            &pool_key,
             ctx.program_id,
         )?;
         require!(
@@ -190,9 +199,15 @@ pub mod usdc_prize_splitter {
         ctx: Context<'_, '_, 'info, 'info, SetUserSharesBatch<'info>>,
         shares_list: Vec<u64>,
     ) -> Result<()> {
+        let pool_key = ctx.accounts.pool.key();
         assert_not_zk_enforced(
             &ctx.accounts.zk_config.to_account_info(),
-            &ctx.accounts.pool.key(),
+            &pool_key,
+            ctx.program_id,
+        )?;
+        assert_not_snapshot_enforced(
+            &ctx.accounts.snapshot_state.to_account_info(),
+            &pool_key,
             ctx.program_id,
         )?;
         let count = shares_list.len();
@@ -202,7 +217,6 @@ pub mod usdc_prize_splitter {
             PrizeSplitterError::InvalidBatchAccounts
         );
 
-        let pool_key = ctx.accounts.pool.key();
         let splitter_bal = ctx.accounts.splitter_vault.amount;
 
         // Validate distinct non-zero users and canonical user_share PDAs before mutating state.
@@ -1069,7 +1083,9 @@ pub mod usdc_prize_splitter {
         )
     }
 
-    /// Option 1: Permissionless chunked clearing of previous snapshot epoch winners (`shares = 0`).
+    /// Option 1: Authority-gated chunked clearing of previous snapshot epoch winners (`shares = 0`).
+    /// Requires `pool.owner` or `governance.keeper` signer (`validate_root_recorder_authority`)
+    /// so unprivileged attackers cannot front-run snapshot settlement using the global root.
     /// Snapshots RPS + past accrual before zeroing shares so prior days' USDC earnings are preserved
     /// forever without leaving zombie winners across epochs.
     /// `remaining_accounts` holds `[user_i, user_share_pda_i]` pairs matching `prev_snapshot_epoch.winners`.
@@ -1079,6 +1095,14 @@ pub mod usdc_prize_splitter {
         start_idx: u8,
         count: u8,
     ) -> Result<()> {
+        let pool_key = ctx.accounts.pool.key();
+        validate_root_recorder_authority(
+            &ctx.accounts.pool,
+            &ctx.accounts.governance.to_account_info(),
+            &ctx.accounts.authority.key(),
+            &pool_key,
+            ctx.program_id,
+        )?;
         let prev_snapshot = &mut ctx.accounts.prev_snapshot_epoch;
         let chunk_mask = validate_snapshot_chunk_clear(
             &ctx.accounts.snapshot_state,
@@ -1092,7 +1116,6 @@ pub mod usdc_prize_splitter {
             PrizeSplitterError::InvalidBatchAccounts
         );
 
-        let pool_key = ctx.accounts.pool.key();
         let splitter_bal = ctx.accounts.splitter_vault.amount;
 
         // Validate every remaining account pair matches prev_snapshot.winners before mutating state.
@@ -1167,10 +1190,12 @@ pub mod usdc_prize_splitter {
         Ok(())
     }
 
-    /// Option 1: Permissionless chunked winner share application verified directly against the
+    /// Option 1: Authority-gated chunked winner share application verified directly against the
     /// on-chain `ReputationSnapshotEpoch.reputation_root` via RFC-6962 SHA-256 Merkle inclusion
-    /// proofs. Enforces the 100-comment Proof-of-Humanity gate on-chain and computes deterministic
-    /// share weights directly from each verified 77-byte leaf.
+    /// proofs. Requires `pool.owner` or `governance.keeper` signer (`validate_root_recorder_authority`)
+    /// so unprivileged attackers cannot front-run daily drips using arbitrary wallets from the global
+    /// snapshot root. Enforces the 100-comment Proof-of-Humanity gate on-chain and computes
+    /// deterministic share weights directly from each verified 77-byte leaf.
     /// `remaining_accounts` holds `[user_i, user_share_pda_i]` pairs matching `proofs`.
     pub fn apply_snapshot_winners_chunk<'info>(
         ctx: Context<'_, '_, 'info, 'info, ApplySnapshotWinnersChunk<'info>>,
@@ -1178,6 +1203,13 @@ pub mod usdc_prize_splitter {
         proofs: Vec<SnapshotWinnerProof>,
     ) -> Result<()> {
         let pool_key = ctx.accounts.pool.key();
+        validate_root_recorder_authority(
+            &ctx.accounts.pool,
+            &ctx.accounts.governance.to_account_info(),
+            &ctx.accounts.authority.key(),
+            &pool_key,
+            ctx.program_id,
+        )?;
         let snapshot_epoch = &mut ctx.accounts.snapshot_epoch;
         let prev_snapshot = if snapshot_epoch.prev_epoch_yyyymmdd != 0 {
             Some(load_required_prev_snapshot_epoch(
@@ -1273,7 +1305,7 @@ pub mod usdc_prize_splitter {
                         CpiContext::new_with_signer(
                             ctx.accounts.system_program.to_account_info(),
                             CreateAccount {
-                                from: ctx.accounts.payer.to_account_info(),
+                                from: ctx.accounts.authority.to_account_info(),
                                 to: user_share_info.clone(),
                             },
                             &[signer_seeds],
@@ -1288,7 +1320,7 @@ pub mod usdc_prize_splitter {
                             CpiContext::new(
                                 ctx.accounts.system_program.to_account_info(),
                                 system_program::Transfer {
-                                    from: ctx.accounts.payer.to_account_info(),
+                                    from: ctx.accounts.authority.to_account_info(),
                                     to: user_share_info.clone(),
                                 },
                             ),
@@ -1359,15 +1391,23 @@ pub mod usdc_prize_splitter {
         Ok(())
     }
 
-    /// Option 1: Permissionless daily drip gated by the latest on-chain `ReputationSnapshotEpoch`.
-    /// Requires `snapshot_epoch` to match `snapshot_state.last_snapshot_epoch`, not yet dripped,
-    /// have at least one verified winner, and have the previous snapshot epoch fully cleared.
+    /// Option 1: Authority-gated daily drip backed by the latest on-chain `ReputationSnapshotEpoch`.
+    /// Requires `pool.owner` or `governance.keeper` signer (`validate_root_recorder_authority`),
+    /// `snapshot_epoch` matching `snapshot_state.last_snapshot_epoch`, not yet dripped,
+    /// at least one verified winner, and the previous snapshot epoch fully cleared.
     /// Marks `snapshot_epoch.dripped = true` and invokes `execute_drip_daily(...)` (23h cooldown).
     pub fn drip_daily_from_snapshot(
         ctx: Context<DripDailyFromSnapshot>,
         epoch_yyyymmdd: u32,
     ) -> Result<()> {
         let pool_key = ctx.accounts.pool.key();
+        validate_root_recorder_authority(
+            &ctx.accounts.pool,
+            &ctx.accounts.governance.to_account_info(),
+            &ctx.accounts.authority.key(),
+            &pool_key,
+            ctx.program_id,
+        )?;
         let prev_snapshot = if ctx.accounts.snapshot_epoch.prev_epoch_yyyymmdd != 0 {
             Some(load_required_prev_snapshot_epoch(
                 &ctx.accounts.prev_snapshot_epoch.to_account_info(),
@@ -1394,6 +1434,82 @@ pub mod usdc_prize_splitter {
             &mut ctx.accounts.splitter_vault,
             &ctx.accounts.token_program,
         )
+    }
+
+    /// Reclaims the ~0.008491 SOL rent-exempt deposit of an archived `ReputationSnapshotEpoch`
+    /// PDA back to `rent_recipient` once the epoch is dripped, all its winners' shares have been
+    /// cleared, it is neither the active epoch nor the latest epoch's predecessor, and the 7-day
+    /// on-chain audit retention window (`MIN_REPUTATION_EPOCH_RETENTION_SECONDS`) has elapsed.
+    pub fn close_reputation_snapshot_epoch(
+        ctx: Context<CloseReputationSnapshotEpoch>,
+        epoch_yyyymmdd: u32,
+    ) -> Result<()> {
+        let pool_key = ctx.accounts.pool.key();
+        let authority_key = ctx.accounts.authority.key();
+        let rent_recipient_key = ctx.accounts.rent_recipient.key();
+        validate_root_recorder_authority(
+            &ctx.accounts.pool,
+            &ctx.accounts.governance.to_account_info(),
+            &authority_key,
+            &pool_key,
+            ctx.program_id,
+        )?;
+
+        let now_ts = Clock::get()?.unix_timestamp;
+        validate_close_reputation_snapshot_epoch(
+            &ctx.accounts.pool,
+            &pool_key,
+            &ctx.accounts.snapshot_state,
+            &ctx.accounts.latest_snapshot_epoch,
+            &ctx.accounts.snapshot_epoch,
+            epoch_yyyymmdd,
+            &authority_key,
+            &rent_recipient_key,
+            now_ts,
+        )?;
+
+        let lamports_reclaimed = ctx.accounts.snapshot_epoch.to_account_info().lamports();
+        emit!(ReputationSnapshotEpochClosed {
+            pool: pool_key,
+            epoch_yyyymmdd,
+            authority: authority_key,
+            rent_recipient: rent_recipient_key,
+            lamports_reclaimed,
+            closed_at: now_ts,
+        });
+        Ok(())
+    }
+
+    /// Reclaims the rent-exempt SOL deposit of a `UserShareState` PDA once the user holds zero
+    /// active shares and zero unclaimed USDC rewards (`available_allotment == 0` and
+    /// `accrual == withdrawn`). Callable by `user_share.user` (self-reclaim) or `pool.owner`
+    /// (dust pruning). `pool.total_users` was already decremented when `shares` hit 0.
+    pub fn close_user_share_state(ctx: Context<CloseUserShareState>) -> Result<()> {
+        let pool_key = ctx.accounts.pool.key();
+        let authority_key = ctx.accounts.authority.key();
+        let rent_recipient_key = ctx.accounts.rent_recipient.key();
+        let user_key = ctx.accounts.user.key();
+        let splitter_bal = ctx.accounts.splitter_vault.amount;
+
+        validate_close_user_share_state(
+            &ctx.accounts.pool,
+            &pool_key,
+            &ctx.accounts.user_share,
+            &user_key,
+            splitter_bal,
+            &authority_key,
+            &rent_recipient_key,
+        )?;
+
+        let lamports_reclaimed = ctx.accounts.user_share.to_account_info().lamports();
+        emit!(UserShareStateClosed {
+            pool: pool_key,
+            user: user_key,
+            authority: authority_key,
+            rent_recipient: rent_recipient_key,
+            lamports_reclaimed,
+        });
+        Ok(())
     }
 }
 
@@ -1795,6 +1911,62 @@ pub(crate) fn activate_zk_enforcement(
     Ok(())
 }
 
+pub(crate) fn assert_snapshot_state_not_enforced(
+    snapshot_state: Option<&PoolSnapshotState>,
+) -> Result<()> {
+    if let Some(state) = snapshot_state {
+        require!(
+            !state.snapshot_enforced,
+            PrizeSplitterError::SnapshotEnforced
+        );
+    }
+    Ok(())
+}
+
+/// C-V4-05: Verifies the canonical `snapshot_state` PDA for `pool_key` is either uninitialized
+/// (empty) or has `snapshot_enforced == false`. Rejects manual `set_user_shares` /
+/// `set_user_shares_batch` edits once `snapshot_enforced == true`.
+pub(crate) fn assert_not_snapshot_enforced(
+    snapshot_state_info: &AccountInfo,
+    pool_key: &Pubkey,
+    program_id: &Pubkey,
+) -> Result<()> {
+    let (expected_pda, _bump) =
+        Pubkey::find_program_address(&[b"snapshot_state", pool_key.as_ref()], program_id);
+    require_keys_eq!(
+        snapshot_state_info.key(),
+        expected_pda,
+        PrizeSplitterError::Unauthorized
+    );
+    if snapshot_state_info.data_is_empty() {
+        return Ok(());
+    }
+    require_keys_eq!(
+        *snapshot_state_info.owner,
+        *program_id,
+        PrizeSplitterError::Unauthorized
+    );
+    let data = snapshot_state_info.try_borrow_data()?;
+    let state = PoolSnapshotState::try_deserialize(&mut &data[..])
+        .map_err(|_| error!(PrizeSplitterError::Unauthorized))?;
+    require_keys_eq!(state.pool, *pool_key, PrizeSplitterError::Unauthorized);
+    assert_snapshot_state_not_enforced(Some(&state))
+}
+
+pub(crate) fn validate_snapshot_settlement_authority(
+    pool: &PrizePoolState,
+    governance: Option<&PoolGovernance>,
+    authority: &Pubkey,
+    pool_key: &Pubkey,
+) -> Result<()> {
+    if *authority == pool.owner {
+        return Ok(());
+    }
+    let gov = governance.ok_or_else(|| error!(PrizeSplitterError::Unauthorized))?;
+    require_keys_eq!(gov.pool, *pool_key, PrizeSplitterError::Unauthorized);
+    validate_keeper_signer(gov, authority)
+}
+
 pub(crate) fn validate_root_recorder_authority(
     pool: &PrizePoolState,
     governance_info: &AccountInfo,
@@ -1819,8 +1991,7 @@ pub(crate) fn validate_root_recorder_authority(
     let data = governance_info.try_borrow_data()?;
     let gov = PoolGovernance::try_deserialize(&mut &data[..])
         .map_err(|_| error!(PrizeSplitterError::Unauthorized))?;
-    require_keys_eq!(gov.pool, *pool_key, PrizeSplitterError::Unauthorized);
-    validate_keeper_signer(&gov, authority)
+    validate_snapshot_settlement_authority(pool, Some(&gov), authority, pool_key)
 }
 
 pub(crate) fn validate_epoch_not_in_future(epoch_yyyymmdd: u32, now_ts: i64) -> Result<()> {
@@ -2326,6 +2497,7 @@ pub(crate) fn verify_snapshot_winner_proof(
         verify_rfc6962_merkle_proof(
             leaf_hash,
             proof.leaf_index,
+            snapshot_epoch.leaf_count,
             &proof.merkle_proof,
             snapshot_epoch.reputation_root,
         ),
@@ -2360,6 +2532,130 @@ pub(crate) fn validate_snapshot_drip_preconditions(
         PrizeSplitterError::NoActiveShareholders
     );
     validate_prev_snapshot_fully_cleared(snapshot_epoch, prev_snapshot)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_close_reputation_snapshot_epoch(
+    pool: &PrizePoolState,
+    pool_key: &Pubkey,
+    snapshot_state: &PoolSnapshotState,
+    latest_snapshot_epoch: &ReputationSnapshotEpoch,
+    snapshot_epoch: &ReputationSnapshotEpoch,
+    epoch_yyyymmdd: u32,
+    authority: &Pubkey,
+    rent_recipient: &Pubkey,
+    now_ts: i64,
+) -> Result<()> {
+    // Defense-in-depth recipient validation: never allow default pubkey, and keepers may only
+    // reclaim rent back to themselves (for recycling) or to `pool.owner`.
+    require!(
+        *rent_recipient != Pubkey::default(),
+        PrizeSplitterError::Unauthorized
+    );
+    if *authority != pool.owner {
+        require!(
+            *rent_recipient == *authority || *rent_recipient == pool.owner,
+            PrizeSplitterError::Unauthorized
+        );
+    }
+
+    require_keys_eq!(snapshot_state.pool, *pool_key, PrizeSplitterError::Unauthorized);
+    require_keys_eq!(
+        latest_snapshot_epoch.pool,
+        *pool_key,
+        PrizeSplitterError::Unauthorized
+    );
+    require_keys_eq!(snapshot_epoch.pool, *pool_key, PrizeSplitterError::Unauthorized);
+    require!(
+        snapshot_epoch.epoch_yyyymmdd == epoch_yyyymmdd,
+        PrizeSplitterError::SnapshotEpochMismatch
+    );
+    require!(
+        snapshot_state.last_snapshot_epoch != 0
+            && latest_snapshot_epoch.epoch_yyyymmdd == snapshot_state.last_snapshot_epoch,
+        PrizeSplitterError::StaleEpoch
+    );
+
+    // Must never close an undripped epoch
+    require!(
+        snapshot_epoch.dripped,
+        PrizeSplitterError::SnapshotNotDripped
+    );
+
+    // Must be strictly older than the active/latest epoch AND never the immediate predecessor
+    // referenced by `latest_snapshot_epoch.prev_epoch_yyyymmdd`
+    require!(
+        snapshot_epoch.epoch_yyyymmdd < snapshot_state.last_snapshot_epoch
+            && snapshot_epoch.epoch_yyyymmdd != latest_snapshot_epoch.prev_epoch_yyyymmdd,
+        PrizeSplitterError::CannotCloseActiveEpoch
+    );
+
+    // Must have all winners' shares cleared (`clear_previous_snapshot_shares_chunk` finished)
+    let full_mask = expected_full_mask(snapshot_epoch.winner_count)?;
+    require!(
+        snapshot_epoch.cleared_mask == full_mask,
+        PrizeSplitterError::PreviousEpochNotCleared
+    );
+
+    // Enforce 7-day on-chain audit retention window before reclaiming rent
+    let unlock_ts = snapshot_epoch
+        .recorded_at
+        .saturating_add(MIN_REPUTATION_EPOCH_RETENTION_SECONDS);
+    require!(
+        now_ts >= unlock_ts,
+        PrizeSplitterError::SnapshotRetentionNotElapsed
+    );
+
+    Ok(())
+}
+
+pub(crate) fn validate_close_user_share_state(
+    pool: &PrizePoolState,
+    pool_key: &Pubkey,
+    user_share: &UserShareState,
+    user_key: &Pubkey,
+    splitter_bal: u64,
+    authority: &Pubkey,
+    rent_recipient: &Pubkey,
+) -> Result<()> {
+    // Only the user themselves (self-reclaim) or the pool owner (stale dust pruning) may close
+    require!(
+        *authority == user_share.user || *authority == pool.owner,
+        PrizeSplitterError::Unauthorized
+    );
+    require!(
+        *rent_recipient != Pubkey::default(),
+        PrizeSplitterError::Unauthorized
+    );
+    // Validate rent destination: caller reclaims to themselves, or pool owner may refund user
+    require!(
+        *rent_recipient == *authority
+            || (*authority == pool.owner && *rent_recipient == user_share.user),
+        PrizeSplitterError::Unauthorized
+    );
+
+    require!(
+        user_share.initialized,
+        PrizeSplitterError::UninitializedUserShare
+    );
+    require_keys_eq!(user_share.pool, *pool_key, PrizeSplitterError::Unauthorized);
+    require_keys_eq!(
+        user_share.user,
+        *user_key,
+        PrizeSplitterError::InvalidUserSharePda
+    );
+
+    // Must hold zero active shares (pool.total_users was already decremented when shares hit 0)
+    require!(user_share.shares == 0, PrizeSplitterError::NonZeroShares);
+
+    // Must have zero unclaimed USDC rewards (never destroy even 1 micro-USDC of user rewards)
+    let available = available_allotment(pool, splitter_bal, user_share)?;
+    require!(
+        available == 0 && user_share.accrual == user_share.withdrawn,
+        PrizeSplitterError::UnclaimedRewardsRemaining
+    );
+
     Ok(())
 }
 
@@ -2848,6 +3144,9 @@ pub struct SetUserShares<'info> {
     )]
     pub splitter_vault: Account<'info, TokenAccount>,
     pub system_program: Program<'info, System>,
+    /// CHECK: canonical snapshot_state PDA verified by seed (blocks manual edits when snapshot_enforced)
+    #[account(seeds = [b"snapshot_state", pool.key().as_ref()], bump)]
+    pub snapshot_state: UncheckedAccount<'info>,
 }
 
 #[derive(Accounts)]
@@ -2865,6 +3164,9 @@ pub struct SetUserSharesBatch<'info> {
     )]
     pub splitter_vault: Account<'info, TokenAccount>,
     pub system_program: Program<'info, System>,
+    /// CHECK: canonical snapshot_state PDA verified by seed (blocks manual edits when snapshot_enforced)
+    #[account(seeds = [b"snapshot_state", pool.key().as_ref()], bump)]
+    pub snapshot_state: UncheckedAccount<'info>,
 }
 
 #[derive(Accounts)]
@@ -3525,12 +3827,17 @@ pub struct RecordReputationSnapshot<'info> {
 #[derive(Accounts)]
 #[instruction(prev_epoch_yyyymmdd: u32)]
 pub struct ClearPreviousSnapshotSharesChunk<'info> {
+    /// C-V4-05: Authorized `pool.owner` or `governance.keeper` signer.
+    pub authority: Signer<'info>,
     #[account(
         mut,
         seeds = [b"splitter", pool.topic_hash.as_ref()],
         bump = pool.bump
     )]
     pub pool: Account<'info, PrizePoolState>,
+    /// CHECK: canonical PoolGovernance PDA verified by seed; optional when authority == pool.owner
+    #[account(seeds = [b"pool_governance", pool.key().as_ref()], bump)]
+    pub governance: UncheckedAccount<'info>,
     #[account(
         seeds = [b"snapshot_state", pool.key().as_ref()],
         bump = snapshot_state.bump,
@@ -3554,15 +3861,18 @@ pub struct ClearPreviousSnapshotSharesChunk<'info> {
 #[derive(Accounts)]
 #[instruction(epoch_yyyymmdd: u32)]
 pub struct ApplySnapshotWinnersChunk<'info> {
-    /// Permissionless relayer / commenter pushing Merkle-verified snapshot winners on-chain.
+    /// C-V4-05: Authorized `pool.owner` or `governance.keeper` signer (also funds new UserShareState rent).
     #[account(mut)]
-    pub payer: Signer<'info>,
+    pub authority: Signer<'info>,
     #[account(
         mut,
         seeds = [b"splitter", pool.topic_hash.as_ref()],
         bump = pool.bump
     )]
     pub pool: Account<'info, PrizePoolState>,
+    /// CHECK: canonical PoolGovernance PDA verified by seed; optional when authority == pool.owner
+    #[account(seeds = [b"pool_governance", pool.key().as_ref()], bump)]
+    pub governance: UncheckedAccount<'info>,
     #[account(
         seeds = [b"snapshot_state", pool.key().as_ref()],
         bump = snapshot_state.bump,
@@ -3589,12 +3899,17 @@ pub struct ApplySnapshotWinnersChunk<'info> {
 #[derive(Accounts)]
 #[instruction(epoch_yyyymmdd: u32)]
 pub struct DripDailyFromSnapshot<'info> {
+    /// C-V4-05: Authorized `pool.owner` or `governance.keeper` signer.
+    pub authority: Signer<'info>,
     #[account(
         mut,
         seeds = [b"splitter", pool.topic_hash.as_ref()],
         bump = pool.bump
     )]
     pub pool: Account<'info, PrizePoolState>,
+    /// CHECK: canonical PoolGovernance PDA verified by seed; optional when authority == pool.owner
+    #[account(seeds = [b"pool_governance", pool.key().as_ref()], bump)]
+    pub governance: UncheckedAccount<'info>,
     #[account(
         seeds = [b"snapshot_state", pool.key().as_ref()],
         bump = snapshot_state.bump,
@@ -3626,6 +3941,99 @@ pub struct DripDailyFromSnapshot<'info> {
     )]
     pub splitter_vault: Account<'info, TokenAccount>,
     pub token_program: Program<'info, Token>,
+}
+
+#[derive(Accounts)]
+#[instruction(epoch_yyyymmdd: u32)]
+pub struct CloseReputationSnapshotEpoch<'info> {
+    /// Authorized `pool.owner` or `governance.keeper` signer (`validate_root_recorder_authority`).
+    pub authority: Signer<'info>,
+    /// System account receiving the reclaimed ~0.008491 SOL rent deposit.
+    #[account(mut)]
+    pub rent_recipient: SystemAccount<'info>,
+    #[account(
+        seeds = [b"splitter", pool.topic_hash.as_ref()],
+        bump = pool.bump
+    )]
+    pub pool: Account<'info, PrizePoolState>,
+    /// CHECK: canonical PoolGovernance PDA verified by seed; optional when authority == pool.owner
+    #[account(seeds = [b"pool_governance", pool.key().as_ref()], bump)]
+    pub governance: UncheckedAccount<'info>,
+    #[account(
+        seeds = [b"snapshot_state", pool.key().as_ref()],
+        bump = snapshot_state.bump,
+        has_one = pool @ PrizeSplitterError::Unauthorized
+    )]
+    pub snapshot_state: Account<'info, PoolSnapshotState>,
+    #[account(
+        seeds = [
+            b"rep_snapshot",
+            pool.key().as_ref(),
+            &snapshot_state.last_snapshot_epoch.to_le_bytes()
+        ],
+        bump = latest_snapshot_epoch.bump,
+        has_one = pool @ PrizeSplitterError::Unauthorized,
+        constraint = latest_snapshot_epoch.epoch_yyyymmdd == snapshot_state.last_snapshot_epoch @ PrizeSplitterError::StaleEpoch
+    )]
+    pub latest_snapshot_epoch: Box<Account<'info, ReputationSnapshotEpoch>>,
+    #[account(
+        mut,
+        close = rent_recipient,
+        seeds = [b"rep_snapshot", pool.key().as_ref(), &epoch_yyyymmdd.to_le_bytes()],
+        bump = snapshot_epoch.bump,
+        has_one = pool @ PrizeSplitterError::Unauthorized,
+        constraint = snapshot_epoch.epoch_yyyymmdd == epoch_yyyymmdd @ PrizeSplitterError::SnapshotEpochMismatch
+    )]
+    pub snapshot_epoch: Box<Account<'info, ReputationSnapshotEpoch>>,
+}
+
+#[derive(Accounts)]
+pub struct CloseUserShareState<'info> {
+    /// Must be either `user_share.user` (self-reclaim) or `pool.owner` (zeroed dust pruning).
+    pub authority: Signer<'info>,
+    /// System account receiving the reclaimed `UserShareState` rent deposit.
+    #[account(mut)]
+    pub rent_recipient: SystemAccount<'info>,
+    #[account(
+        seeds = [b"splitter", pool.topic_hash.as_ref()],
+        bump = pool.bump
+    )]
+    pub pool: Account<'info, PrizePoolState>,
+    /// CHECK: User wallet pubkey verified against `user_share.user` and PDA seeds.
+    pub user: UncheckedAccount<'info>,
+    #[account(
+        mut,
+        close = rent_recipient,
+        seeds = [b"user_share", pool.key().as_ref(), user.key().as_ref()],
+        bump = user_share.bump,
+        has_one = pool @ PrizeSplitterError::Unauthorized,
+        has_one = user @ PrizeSplitterError::InvalidUserSharePda
+    )]
+    pub user_share: Account<'info, UserShareState>,
+    #[account(
+        associated_token::mint = pool.usdc_mint,
+        associated_token::authority = pool
+    )]
+    pub splitter_vault: Account<'info, TokenAccount>,
+}
+
+#[event]
+pub struct ReputationSnapshotEpochClosed {
+    pub pool: Pubkey,
+    pub epoch_yyyymmdd: u32,
+    pub authority: Pubkey,
+    pub rent_recipient: Pubkey,
+    pub lamports_reclaimed: u64,
+    pub closed_at: i64,
+}
+
+#[event]
+pub struct UserShareStateClosed {
+    pub pool: Pubkey,
+    pub user: Pubkey,
+    pub authority: Pubkey,
+    pub rent_recipient: Pubkey,
+    pub lamports_reclaimed: u64,
 }
 
 #[error_code]
@@ -3728,6 +4136,20 @@ pub enum PrizeSplitterError {
     SnapshotWinnersFull,
     #[msg("Reputation snapshot epoch has already been dripped")]
     SnapshotAlreadyDripped,
+    #[msg("Snapshot settlement is enforced for this pool; manual share edits are disabled")]
+    SnapshotEnforced,
+    #[msg("Cannot close the active or immediate previous reputation snapshot epoch")]
+    CannotCloseActiveEpoch,
+    #[msg("Reputation snapshot epoch must be dripped before closing")]
+    SnapshotNotDripped,
+    #[msg("Reputation snapshot epoch 7-day retention window has not elapsed")]
+    SnapshotRetentionNotElapsed,
+    #[msg("Cannot close UserShareState while user still holds active shares")]
+    NonZeroShares,
+    #[msg("Cannot close UserShareState while unclaimed USDC rewards remain")]
+    UnclaimedRewardsRemaining,
+    #[msg("UserShareState account is not initialized")]
+    UninitializedUserShare,
 }
 
 #[cfg(test)]
@@ -5119,5 +5541,724 @@ mod tests {
         assert_eq!(ep1.cleared_mask, 0b11);
         validate_snapshot_winners_chunk_preconditions(&state, &ep2, Some(&ep1), 20261226, 1, 2)
             .expect("ep2 unlocked after ep1 cleared");
+    }
+
+    #[test]
+    fn c_v4_05_snapshot_settlement_authority_and_snapshot_enforced_gate() {
+        // Confirm mainnet Program ID and all deployed PDA layouts remain byte-for-byte unchanged
+        assert_eq!(
+            crate::ID,
+            pubkey!("DtrDjzhjvxR3kRj5b9ss8xZ5YGSJxvzUBuQ7ffQBRJhB")
+        );
+        assert_eq!(ProtocolConfig::LEN, 8 + 32 + 32 + 32 + 1);
+        assert_eq!(
+            PrizePoolState::LEN,
+            8 + 32 + 32 + 32 + 32 + 2 + 8 + 8 + 16 + 16 + 16 + 16 + 16 + 16 + 8 + 1 + 1
+        );
+        assert_eq!(UserShareState::LEN, 8 + 1 + 32 + 32 + 8 + 16 + 16 + 16 + 1);
+
+        let owner = Pubkey::new_unique();
+        let keeper = Pubkey::new_unique();
+        let attacker = Pubkey::new_unique();
+        let pool_key = Pubkey::new_unique();
+        let other_pool = Pubkey::new_unique();
+        let pool = sample_pool(owner, 100);
+
+        let gov = PoolGovernance {
+            pool: pool_key,
+            keeper,
+            pending_daily_bps: 0,
+            daily_bps_eta: 0,
+            recovery_proposed_owner: Pubkey::default(),
+            recovery_eta: 0,
+            bump: 254,
+        };
+
+        // Pool owner succeeds with or without governance PDA
+        assert!(validate_snapshot_settlement_authority(&pool, None, &owner, &pool_key).is_ok());
+        assert!(validate_snapshot_settlement_authority(&pool, Some(&gov), &owner, &pool_key).is_ok());
+
+        // Configured keeper succeeds when governance PDA belongs to this pool
+        assert!(validate_snapshot_settlement_authority(&pool, Some(&gov), &keeper, &pool_key).is_ok());
+
+        // Attacker / unprivileged relayer MUST be rejected (blocks C-V4-05 front-running!)
+        assert_eq!(
+            validate_snapshot_settlement_authority(&pool, None, &attacker, &pool_key).unwrap_err(),
+            error!(PrizeSplitterError::Unauthorized)
+        );
+        assert_eq!(
+            validate_snapshot_settlement_authority(&pool, Some(&gov), &attacker, &pool_key)
+                .unwrap_err(),
+            error!(PrizeSplitterError::Unauthorized)
+        );
+
+        // Keeper from a different pool MUST be rejected
+        assert_eq!(
+            validate_snapshot_settlement_authority(&pool, Some(&gov), &keeper, &other_pool)
+                .unwrap_err(),
+            error!(PrizeSplitterError::Unauthorized)
+        );
+
+        // Default/unset keeper MUST be rejected
+        let unset_gov = PoolGovernance {
+            keeper: Pubkey::default(),
+            ..gov
+        };
+        assert_eq!(
+            validate_snapshot_settlement_authority(
+                &pool,
+                Some(&unset_gov),
+                &Pubkey::default(),
+                &pool_key
+            )
+            .unwrap_err(),
+            error!(PrizeSplitterError::Unauthorized)
+        );
+
+        // C-V4-05: snapshot_enforced gate for set_user_shares / set_user_shares_batch
+        assert!(assert_snapshot_state_not_enforced(None).is_ok());
+        let mut snap_state = PoolSnapshotState {
+            pool: pool_key,
+            last_snapshot_epoch: 20261226,
+            snapshot_enforced: false,
+            weighting_mode: WEIGHTING_MODE_EQUAL,
+            bump: 252,
+        };
+        assert!(assert_snapshot_state_not_enforced(Some(&snap_state)).is_ok());
+
+        snap_state.snapshot_enforced = true;
+        assert_eq!(
+            assert_snapshot_state_not_enforced(Some(&snap_state)).unwrap_err(),
+            error!(PrizeSplitterError::SnapshotEnforced)
+        );
+    }
+
+    #[test]
+    fn rent_reclamation_close_reputation_snapshot_epoch_invariants() {
+        assert_eq!(
+            crate::ID,
+            pubkey!("DtrDjzhjvxR3kRj5b9ss8xZ5YGSJxvzUBuQ7ffQBRJhB")
+        );
+        assert_eq!(MIN_REPUTATION_EPOCH_RETENTION_SECONDS, 7 * 86_400);
+        assert_eq!(PoolSnapshotState::LEN, 47);
+        assert_eq!(ReputationSnapshotEpoch::LEN, 1092);
+
+        let owner = Pubkey::new_unique();
+        let keeper = Pubkey::new_unique();
+        let treasury = Pubkey::new_unique();
+        let attacker = Pubkey::new_unique();
+        let pool_key = Pubkey::new_unique();
+        let other_pool = Pubkey::new_unique();
+        let pool = sample_pool(owner, 100);
+        let gov = PoolGovernance {
+            pool: pool_key,
+            keeper,
+            pending_daily_bps: 0,
+            daily_bps_eta: 0,
+            recovery_proposed_owner: Pubkey::default(),
+            recovery_eta: 0,
+            bump: 254,
+        };
+
+        let mut snap_state = PoolSnapshotState {
+            pool: pool_key,
+            last_snapshot_epoch: 0,
+            snapshot_enforced: true,
+            weighting_mode: WEIGHTING_MODE_EQUAL,
+            bump: 252,
+        };
+
+        let day1_ts = 20_800_i64 * 86_400; // 2026-12-13 00:00 UTC
+        let day2_ts = day1_ts + 86_400;
+        let day9_ts = day1_ts + 8 * 86_400;
+
+        // Record epoch 1 (20261213), apply 2 winners, drip, then advance through epoch 2 & epoch 3
+        let mut ep1 = empty_snapshot_epoch();
+        record_reputation_snapshot_state(
+            &mut snap_state,
+            &mut ep1,
+            pool_key,
+            20261213,
+            [0x11u8; 32],
+            [0xAAu8; 32],
+            10,
+            day1_ts,
+            250,
+        )
+        .expect("record ep1");
+        ep1.winner_count = 2;
+        ep1.winners[0] = Pubkey::new_unique();
+        ep1.winners[1] = Pubkey::new_unique();
+        ep1.dripped = true;
+
+        let mut ep2 = empty_snapshot_epoch();
+        record_reputation_snapshot_state(
+            &mut snap_state,
+            &mut ep2,
+            pool_key,
+            20261214,
+            [0x22u8; 32],
+            [0xBBu8; 32],
+            10,
+            day2_ts,
+            249,
+        )
+        .expect("record ep2");
+        assert_eq!(ep2.prev_epoch_yyyymmdd, 20261213);
+
+        // Clear ep1 winners so ep2 can apply & drip
+        let ep1_clear = validate_snapshot_chunk_clear(&snap_state, &ep1, 0, 2).expect("clear ep1");
+        ep1.cleared_mask |= ep1_clear;
+        ep2.winner_count = 1;
+        ep2.winners[0] = Pubkey::new_unique();
+        ep2.dripped = true;
+
+        // While ep2 is latest, closing ep1 MUST fail because ep1 == ep2.prev_epoch_yyyymmdd
+        assert_eq!(
+            validate_close_reputation_snapshot_epoch(
+                &pool,
+                &pool_key,
+                &snap_state,
+                &ep2,
+                &ep1,
+                20261213,
+                &owner,
+                &owner,
+                day1_ts + MIN_REPUTATION_EPOCH_RETENTION_SECONDS,
+            )
+            .unwrap_err(),
+            error!(PrizeSplitterError::CannotCloseActiveEpoch)
+        );
+
+        // Record epoch 3 (20261221): now latest=ep3, latest.prev=ep2, and ep1 is strictly older
+        let mut ep3 = empty_snapshot_epoch();
+        record_reputation_snapshot_state(
+            &mut snap_state,
+            &mut ep3,
+            pool_key,
+            20261221,
+            [0x33u8; 32],
+            [0xCCu8; 32],
+            10,
+            day9_ts,
+            248,
+        )
+        .expect("record ep3");
+        assert_eq!(snap_state.last_snapshot_epoch, 20261221);
+        assert_eq!(ep3.prev_epoch_yyyymmdd, 20261214);
+
+        // 1. Authority gate rejects unauthorized attacker
+        assert_eq!(
+            validate_snapshot_settlement_authority(&pool, Some(&gov), &attacker, &pool_key)
+                .unwrap_err(),
+            error!(PrizeSplitterError::Unauthorized)
+        );
+
+        // 2. Reject closing active/latest epoch (ep3)
+        ep3.dripped = true;
+        assert_eq!(
+            validate_close_reputation_snapshot_epoch(
+                &pool,
+                &pool_key,
+                &snap_state,
+                &ep3,
+                &ep3,
+                20261221,
+                &owner,
+                &owner,
+                day9_ts + MIN_REPUTATION_EPOCH_RETENTION_SECONDS,
+            )
+            .unwrap_err(),
+            error!(PrizeSplitterError::CannotCloseActiveEpoch)
+        );
+        ep3.dripped = false;
+
+        // 3. Reject closing immediate previous epoch (ep2 == ep3.prev_epoch_yyyymmdd)
+        let ep2_clear = validate_snapshot_chunk_clear(&snap_state, &ep2, 0, 1).expect("clear ep2");
+        ep2.cleared_mask |= ep2_clear;
+        assert_eq!(
+            validate_close_reputation_snapshot_epoch(
+                &pool,
+                &pool_key,
+                &snap_state,
+                &ep3,
+                &ep2,
+                20261214,
+                &owner,
+                &owner,
+                day2_ts + MIN_REPUTATION_EPOCH_RETENTION_SECONDS,
+            )
+            .unwrap_err(),
+            error!(PrizeSplitterError::CannotCloseActiveEpoch)
+        );
+
+        // 4. Reject closing an undripped epoch
+        ep1.dripped = false;
+        assert_eq!(
+            validate_close_reputation_snapshot_epoch(
+                &pool,
+                &pool_key,
+                &snap_state,
+                &ep3,
+                &ep1,
+                20261213,
+                &owner,
+                &owner,
+                day1_ts + MIN_REPUTATION_EPOCH_RETENTION_SECONDS,
+            )
+            .unwrap_err(),
+            error!(PrizeSplitterError::SnapshotNotDripped)
+        );
+        ep1.dripped = true;
+
+        // 5. Reject closing an epoch whose winners are not fully cleared
+        let saved_cleared_mask = ep1.cleared_mask;
+        ep1.cleared_mask = 0b01; // missing bit 1
+        assert_eq!(
+            validate_close_reputation_snapshot_epoch(
+                &pool,
+                &pool_key,
+                &snap_state,
+                &ep3,
+                &ep1,
+                20261213,
+                &owner,
+                &owner,
+                day1_ts + MIN_REPUTATION_EPOCH_RETENTION_SECONDS,
+            )
+            .unwrap_err(),
+            error!(PrizeSplitterError::PreviousEpochNotCleared)
+        );
+        ep1.cleared_mask = saved_cleared_mask;
+
+        // 6. Reject closing before 7-day retention window elapses (exact -1s boundary)
+        assert_eq!(
+            validate_close_reputation_snapshot_epoch(
+                &pool,
+                &pool_key,
+                &snap_state,
+                &ep3,
+                &ep1,
+                20261213,
+                &owner,
+                &owner,
+                day1_ts + MIN_REPUTATION_EPOCH_RETENTION_SECONDS - 1,
+            )
+            .unwrap_err(),
+            error!(PrizeSplitterError::SnapshotRetentionNotElapsed)
+        );
+
+        // 7. Reject mismatched epoch_yyyymmdd or pool
+        assert_eq!(
+            validate_close_reputation_snapshot_epoch(
+                &pool,
+                &pool_key,
+                &snap_state,
+                &ep3,
+                &ep1,
+                20261212,
+                &owner,
+                &owner,
+                day1_ts + MIN_REPUTATION_EPOCH_RETENTION_SECONDS,
+            )
+            .unwrap_err(),
+            error!(PrizeSplitterError::SnapshotEpochMismatch)
+        );
+        ep1.pool = other_pool;
+        assert_eq!(
+            validate_close_reputation_snapshot_epoch(
+                &pool,
+                &pool_key,
+                &snap_state,
+                &ep3,
+                &ep1,
+                20261213,
+                &owner,
+                &owner,
+                day1_ts + MIN_REPUTATION_EPOCH_RETENTION_SECONDS,
+            )
+            .unwrap_err(),
+            error!(PrizeSplitterError::Unauthorized)
+        );
+        ep1.pool = pool_key;
+
+        // 8. Reject keeper diverting rent to arbitrary third party or default pubkey
+        assert_eq!(
+            validate_close_reputation_snapshot_epoch(
+                &pool,
+                &pool_key,
+                &snap_state,
+                &ep3,
+                &ep1,
+                20261213,
+                &keeper,
+                &attacker,
+                day1_ts + MIN_REPUTATION_EPOCH_RETENTION_SECONDS,
+            )
+            .unwrap_err(),
+            error!(PrizeSplitterError::Unauthorized)
+        );
+        assert_eq!(
+            validate_close_reputation_snapshot_epoch(
+                &pool,
+                &pool_key,
+                &snap_state,
+                &ep3,
+                &ep1,
+                20261213,
+                &owner,
+                &Pubkey::default(),
+                day1_ts + MIN_REPUTATION_EPOCH_RETENTION_SECONDS,
+            )
+            .unwrap_err(),
+            error!(PrizeSplitterError::Unauthorized)
+        );
+
+        // 9. Happy paths at exact 7-day boundary:
+        //    - keeper reclaims to itself (rent recycling)
+        //    - keeper sweeps to pool.owner
+        //    - pool.owner reclaims to itself or custom treasury
+        assert!(validate_snapshot_settlement_authority(&pool, Some(&gov), &keeper, &pool_key).is_ok());
+        assert!(validate_close_reputation_snapshot_epoch(
+            &pool,
+            &pool_key,
+            &snap_state,
+            &ep3,
+            &ep1,
+            20261213,
+            &keeper,
+            &keeper,
+            day1_ts + MIN_REPUTATION_EPOCH_RETENTION_SECONDS,
+        )
+        .is_ok());
+        assert!(validate_close_reputation_snapshot_epoch(
+            &pool,
+            &pool_key,
+            &snap_state,
+            &ep3,
+            &ep1,
+            20261213,
+            &keeper,
+            &owner,
+            day1_ts + MIN_REPUTATION_EPOCH_RETENTION_SECONDS,
+        )
+        .is_ok());
+        assert!(validate_close_reputation_snapshot_epoch(
+            &pool,
+            &pool_key,
+            &snap_state,
+            &ep3,
+            &ep1,
+            20261213,
+            &owner,
+            &treasury,
+            day1_ts + MIN_REPUTATION_EPOCH_RETENTION_SECONDS,
+        )
+        .is_ok());
+
+        // 10. Closed historical epoch 20261213 can NEVER be replayed/re-recorded (monotonicity guard)
+        let mut replay_ep = empty_snapshot_epoch();
+        assert_eq!(
+            record_reputation_snapshot_state(
+                &mut snap_state,
+                &mut replay_ep,
+                pool_key,
+                20261213,
+                [0x44u8; 32],
+                [0xDDu8; 32],
+                5,
+                day9_ts,
+                250,
+            )
+            .unwrap_err(),
+            error!(PrizeSplitterError::StaleEpoch)
+        );
+    }
+
+    #[test]
+    fn rent_reclamation_close_user_share_state_invariants_and_reentry_safety() {
+        assert_eq!(UserShareState::LEN, 130);
+
+        let owner = Pubkey::new_unique();
+        let user = Pubkey::new_unique();
+        let other_user = Pubkey::new_unique();
+        let attacker = Pubkey::new_unique();
+        let pool_key = Pubkey::new_unique();
+        let other_pool = Pubkey::new_unique();
+
+        let mut pool = sample_pool(owner, 100);
+        let mut splitter_bal: u64 = 0;
+
+        let mut user_share = UserShareState {
+            initialized: true,
+            pool: pool_key,
+            user,
+            shares: 0,
+            accrual: 0,
+            withdrawn: 0,
+            rps_at_last_change: 0,
+            bump: 253,
+        };
+
+        // Assign 10 shares -> pool.total_users becomes 1, drip 5_000_000 micro-USDC ($5)
+        apply_share_delta(&mut pool, &mut user_share, 10).expect("set 10 shares");
+        assert_eq!(pool.total_users, 1);
+        assert_eq!(pool.total_shares, 10);
+        splitter_bal += 5_000_000;
+        save_rps(&mut pool, splitter_bal).expect("save_rps");
+
+        // 1. Reject closing while user holds active shares (even before accrual saved)
+        assert_eq!(
+            validate_close_user_share_state(
+                &pool,
+                &pool_key,
+                &user_share,
+                &user,
+                splitter_bal,
+                &user,
+                &user,
+            )
+            .unwrap_err(),
+            error!(PrizeSplitterError::NonZeroShares)
+        );
+
+        // Save accrual & zero shares (as clear_previous_snapshot_shares_chunk / set_user_shares does)
+        save_accrual(&pool, splitter_bal, &mut user_share).expect("save_accrual");
+        apply_share_delta(&mut pool, &mut user_share, 0).expect("clear shares");
+        assert_eq!(pool.total_users, 0);
+        assert_eq!(pool.total_shares, 0);
+        assert_eq!(user_share.shares, 0);
+        assert_eq!(user_share.accrual, 5_000_000);
+        assert_eq!(
+            available_allotment(&pool, splitter_bal, &user_share).unwrap(),
+            5_000_000
+        );
+
+        // 2. Reject closing while ANY unclaimed USDC remains (full 5_000_000)
+        assert_eq!(
+            validate_close_user_share_state(
+                &pool,
+                &pool_key,
+                &user_share,
+                &user,
+                splitter_bal,
+                &user,
+                &user,
+            )
+            .unwrap_err(),
+            error!(PrizeSplitterError::UnclaimedRewardsRemaining)
+        );
+
+        // 3. Partial withdrawal leaving 1 micro-USDC MUST STILL reject closing!
+        user_share.withdrawn = 4_999_999;
+        pool.total_withdrawn = 4_999_999;
+        splitter_bal -= 4_999_999;
+        assert_eq!(
+            available_allotment(&pool, splitter_bal, &user_share).unwrap(),
+            1
+        );
+        assert_eq!(
+            validate_close_user_share_state(
+                &pool,
+                &pool_key,
+                &user_share,
+                &user,
+                splitter_bal,
+                &owner,
+                &owner,
+            )
+            .unwrap_err(),
+            error!(PrizeSplitterError::UnclaimedRewardsRemaining)
+        );
+
+        // 4. Withdraw final 1 micro-USDC -> available == 0 and accrual == withdrawn
+        user_share.withdrawn = 5_000_000;
+        pool.total_withdrawn = 5_000_000;
+        splitter_bal -= 1;
+        assert_eq!(
+            available_allotment(&pool, splitter_bal, &user_share).unwrap(),
+            0
+        );
+
+        // 5. Reject unauthorized caller (attacker)
+        assert_eq!(
+            validate_close_user_share_state(
+                &pool,
+                &pool_key,
+                &user_share,
+                &user,
+                splitter_bal,
+                &attacker,
+                &attacker,
+            )
+            .unwrap_err(),
+            error!(PrizeSplitterError::Unauthorized)
+        );
+
+        // 6. Reject rent diversion to third party or default pubkey
+        assert_eq!(
+            validate_close_user_share_state(
+                &pool,
+                &pool_key,
+                &user_share,
+                &user,
+                splitter_bal,
+                &user,
+                &attacker,
+            )
+            .unwrap_err(),
+            error!(PrizeSplitterError::Unauthorized)
+        );
+        assert_eq!(
+            validate_close_user_share_state(
+                &pool,
+                &pool_key,
+                &user_share,
+                &user,
+                splitter_bal,
+                &owner,
+                &attacker,
+            )
+            .unwrap_err(),
+            error!(PrizeSplitterError::Unauthorized)
+        );
+        assert_eq!(
+            validate_close_user_share_state(
+                &pool,
+                &pool_key,
+                &user_share,
+                &user,
+                splitter_bal,
+                &owner,
+                &Pubkey::default(),
+            )
+            .unwrap_err(),
+            error!(PrizeSplitterError::Unauthorized)
+        );
+
+        // 7. Reject uninitialized account, wrong pool, wrong user, or corrupted withdrawn > accrual
+        user_share.initialized = false;
+        assert_eq!(
+            validate_close_user_share_state(
+                &pool,
+                &pool_key,
+                &user_share,
+                &user,
+                splitter_bal,
+                &user,
+                &user,
+            )
+            .unwrap_err(),
+            error!(PrizeSplitterError::UninitializedUserShare)
+        );
+        user_share.initialized = true;
+
+        user_share.pool = other_pool;
+        assert_eq!(
+            validate_close_user_share_state(
+                &pool,
+                &pool_key,
+                &user_share,
+                &user,
+                splitter_bal,
+                &user,
+                &user,
+            )
+            .unwrap_err(),
+            error!(PrizeSplitterError::Unauthorized)
+        );
+        user_share.pool = pool_key;
+
+        assert_eq!(
+            validate_close_user_share_state(
+                &pool,
+                &pool_key,
+                &user_share,
+                &other_user,
+                splitter_bal,
+                &user,
+                &user,
+            )
+            .unwrap_err(),
+            error!(PrizeSplitterError::InvalidUserSharePda)
+        );
+
+        let saved_withdrawn = user_share.withdrawn;
+        user_share.withdrawn = user_share.accrual + 1;
+        assert_eq!(
+            validate_close_user_share_state(
+                &pool,
+                &pool_key,
+                &user_share,
+                &user,
+                splitter_bal,
+                &user,
+                &user,
+            )
+            .unwrap_err(),
+            error!(PrizeSplitterError::UnclaimedRewardsRemaining)
+        );
+        user_share.withdrawn = saved_withdrawn;
+
+        // 8. Happy paths:
+        //    - User self-reclaims rent to themselves
+        //    - Pool owner prunes zeroed dust account to pool.owner
+        //    - Pool owner prunes zeroed dust account refunding rent to user
+        assert!(validate_close_user_share_state(
+            &pool,
+            &pool_key,
+            &user_share,
+            &user,
+            splitter_bal,
+            &user,
+            &user,
+        )
+        .is_ok());
+        assert!(validate_close_user_share_state(
+            &pool,
+            &pool_key,
+            &user_share,
+            &user,
+            splitter_bal,
+            &owner,
+            &owner,
+        )
+        .is_ok());
+        assert!(validate_close_user_share_state(
+            &pool,
+            &pool_key,
+            &user_share,
+            &user,
+            splitter_bal,
+            &owner,
+            &user,
+        )
+        .is_ok());
+
+        // 9. Re-entry safety: after closing and later re-initializing UserShareState at
+        //    `pool.last_recorded_rps`, user captures 0 historical rewards and earns fair future drips.
+        let mut recreated = UserShareState {
+            initialized: true,
+            pool: pool_key,
+            user,
+            shares: 0,
+            accrual: 0,
+            withdrawn: 0,
+            rps_at_last_change: pool.last_recorded_rps,
+            bump: 253,
+        };
+        apply_share_delta(&mut pool, &mut recreated, 5).expect("re-enter with 5 shares");
+        assert_eq!(pool.total_users, 1);
+        assert_eq!(
+            available_allotment(&pool, splitter_bal, &recreated).unwrap(),
+            0
+        );
+        // Next drip of 2_000_000 micro-USDC goes cleanly to the recreated state
+        splitter_bal += 2_000_000;
+        save_rps(&mut pool, splitter_bal).expect("save_rps 2");
+        assert_eq!(
+            available_allotment(&pool, splitter_bal, &recreated).unwrap(),
+            2_000_000
+        );
     }
 }

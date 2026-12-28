@@ -18,32 +18,52 @@ export function LocationsSearch() {
   const [hits, setHits] = useState<Hit[]>([]);
   const [err, setErr] = useState<string | null>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
   const runSearch = useCallback(async (query: string) => {
     const t = query.trim();
+    abortRef.current?.abort();
     if (!t) {
+      abortRef.current = null;
       setHits([]);
+      setLoading(false);
       return;
     }
+    const controller = new AbortController();
+    abortRef.current = controller;
     setLoading(true);
     setErr(null);
     try {
-      const res = await fetch(
-        `/api/geocode?q=${encodeURIComponent(t)}`
-      );
-      const j = (await res.json()) as { results?: Hit[]; error?: string };
+      const res = await fetch(`/api/geocode?q=${encodeURIComponent(t)}`, {
+        signal: controller.signal,
+      });
+      const j = (await res.json().catch(() => ({}))) as {
+        results?: Hit[];
+        error?: string;
+      };
+      if (controller.signal.aborted) return;
       if (!res.ok) {
         setErr(j.error ?? "Search failed");
         setHits([]);
         return;
       }
       setHits(j.results ?? []);
-    } catch {
+    } catch (e) {
+      if (e instanceof DOMException && e.name === "AbortError") return;
+      if (controller.signal.aborted) return;
       setErr("Network error");
       setHits([]);
     } finally {
-      setLoading(false);
+      if (abortRef.current === controller) {
+        setLoading(false);
+      }
     }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
   }, []);
 
   useEffect(() => {

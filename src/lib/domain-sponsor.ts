@@ -15,8 +15,40 @@ const DISALLOWED_TLDS = new Set([
 ]);
 
 /**
+ * Public multi-tenant hosting suffixes where individual subdomains are untrusted
+ * third-party tenants and MUST NOT be claimed as canonical apex sponsor domains.
+ */
+const SHARED_HOSTING_SUFFIXES = [
+  "github.io",
+  "vercel.app",
+  "pages.dev",
+  "netlify.app",
+  "herokuapp.com",
+  "appspot.com",
+  "workers.dev",
+  "railway.app",
+  "onrender.com",
+  "fly.dev",
+  "cloudfront.net",
+  "s3.amazonaws.com",
+  "blogspot.com",
+  "wordpress.com",
+  "tumblr.com",
+  "medium.com",
+] as const;
+
+function isSharedHostingDomain(hostname: string): boolean {
+  for (const suffix of SHARED_HOSTING_SUFFIXES) {
+    if (hostname === suffix || hostname.endsWith(`.${suffix}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Normalizes a sponsor domain input to its canonical apex hostname (strips protocol, path, port, and leading www.).
- * Rejects private/reserved TLDs and IP literals.
+ * Rejects private/reserved TLDs, shared multi-tenant hosting suffixes, and IP literals.
  */
 export function normalizeSponsorApex(raw: string): string | null {
   const norm = normalizeHostnameInput(raw);
@@ -26,22 +58,26 @@ export function normalizeSponsorApex(raw: string): string | null {
   const labels = apex.split(".");
   const tld = labels[labels.length - 1] ?? "";
   if (DISALLOWED_TLDS.has(tld)) return null;
-  // Reject IPv4 literals
-  if (/^\d+(?:\.\d+){3}$/.test(apex)) return null;
+  // Reject IPv4 and IPv6 literals
+  if (/^\d+(?:\.\d+){3}$/.test(apex) || apex.includes(":")) return null;
+  if (isSharedHostingDomain(apex)) return null;
   return apex;
 }
 
 /**
  * Computes a deterministic, unforgeable DNS TXT verification token for a (hostname, userId) pair.
- * Because it is deterministic per user, multiple users can run verification challenges
- * without clobbering an existing verified sponsor record until DNS proof succeeds.
+ * Fails closed (throws) when neither DOMAIN_SPONSOR_HMAC_SECRET nor PRIVY_APP_SECRET is configured.
  */
 export function computeDomainVerificationToken(apex: string, userId: string): string {
   const secret =
-    process.env.DOMAIN_SPONSOR_HMAC_SECRET ||
-    process.env.PRIVY_APP_SECRET ||
-    process.env.CRON_SECRET ||
-    "commentprotocol-domain-sponsor-v1";
+    process.env.DOMAIN_SPONSOR_HMAC_SECRET?.trim() ||
+    process.env.PRIVY_APP_SECRET?.trim() ||
+    "";
+  if (!secret) {
+    throw new Error(
+      "Domain sponsor HMAC secret is not configured (set DOMAIN_SPONSOR_HMAC_SECRET)."
+    );
+  }
   const digest = crypto
     .createHmac("sha256", secret)
     .update(`cp-domain-verify:v1:${apex.toLowerCase()}:${userId}`)
@@ -80,6 +116,35 @@ export function validateSafeHttpsUrl(raw: string): { ok: true; value: string } |
     return { ok: false, error: "CTA URL must point to a public domain." };
   }
   return { ok: true, value: parsed.toString() };
+}
+
+/**
+ * Validates that a sponsor's CTA URL uses `https://` and stays strictly on the
+ * verified sponsor hostname or one of its subdomains (blocking phishing off-domain redirects).
+ */
+export function validateSponsorCtaUrl(
+  ctaUrl: string,
+  verifiedHostname: string
+): { ok: true; value: string } | { ok: false; error: string } {
+  const trimmed = ctaUrl.trim();
+  if (!trimmed) return { ok: true, value: "" };
+  const baseCheck = validateSafeHttpsUrl(trimmed);
+  if (!baseCheck.ok) return baseCheck;
+
+  const verifiedApex = normalizeSponsorApex(verifiedHostname);
+  if (!verifiedApex) {
+    return { ok: false, error: "Invalid verified sponsor hostname." };
+  }
+
+  const parsed = new URL(baseCheck.value);
+  const host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
+  if (host !== verifiedApex && !host.endsWith(`.${verifiedApex}`)) {
+    return {
+      ok: false,
+      error: `CTA URL must point to ${verifiedApex} or one of its subdomains.`,
+    };
+  }
+  return { ok: true, value: baseCheck.value };
 }
 
 async function resolveTxtWithTimeout(host: string, timeoutMs = 6000): Promise<string[]> {
@@ -156,7 +221,8 @@ export function sanitizeSponsorProfileInput(
     ctaUrl?: unknown;
     pinnedNote?: unknown;
   },
-  existing?: Partial<SponsorProfileFields>
+  existing?: Partial<SponsorProfileFields>,
+  verifiedHostname?: string
 ):
   | {
       ok: true;
@@ -209,7 +275,9 @@ export function sanitizeSponsorProfileInput(
   if (pinnedNote.length > 600) {
     return { ok: false, error: "Pinned note must be 600 characters or fewer." };
   }
-  const urlCheck = validateSafeHttpsUrl(ctaUrlRaw);
+  const urlCheck = verifiedHostname
+    ? validateSponsorCtaUrl(ctaUrlRaw, verifiedHostname)
+    : validateSafeHttpsUrl(ctaUrlRaw);
   if (!urlCheck.ok) {
     return { ok: false, error: urlCheck.error };
   }

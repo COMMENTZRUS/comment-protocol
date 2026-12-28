@@ -167,6 +167,7 @@ export default function ProfilePage() {
       const updated = await patchMe({ username: usernameInput });
       if (updated) {
         setEditingUsername(false);
+        window.dispatchEvent(new Event("cp-username-updated"));
       }
     } catch (err) {
       setUsernameError(
@@ -273,9 +274,13 @@ export default function ProfilePage() {
       <SiteHeader />
       <NavPills active="domains" />
 
-      {!ready || !privyClientConfigured ? (
+      {!privyClientConfigured ? (
         <section className="card">
           <p className="info-text">Authentication is not configured.</p>
+        </section>
+      ) : !ready ? (
+        <section className="card">
+          <p className="info-text">Loading profile…</p>
         </section>
       ) : !authenticated ? (
         <section className="card space-y-3">
@@ -444,13 +449,11 @@ export default function ProfilePage() {
           </div>
 
           {/* 5. Multi-Wallet Connected Wallets Section (OpenSea-style) */}
-          <div id="connected-wallets">
-            <ConnectedWalletsPanel
-              primarySolanaWallet={me.walletAddress}
-              primaryEthWallet={me.ethWalletAddress}
-              onPrimaryUpdated={loadProfile}
-            />
-          </div>
+          <ConnectedWalletsPanel
+            primarySolanaWallet={me.walletAddress}
+            primaryEthWallet={me.ethWalletAddress}
+            onPrimaryUpdated={loadProfile}
+          />
 
           {/* 6. Account Details (Username, About, Email & Alerts) */}
           <section className="card space-y-4">

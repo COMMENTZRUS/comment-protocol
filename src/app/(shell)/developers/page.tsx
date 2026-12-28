@@ -4,7 +4,7 @@ import { AppShell } from "@/components/app-shell";
 import { DevelopersEmbedBuilder } from "@/components/developers-embed-builder";
 import { prisma } from "@/lib/prisma";
 
-export const dynamic = "force-dynamic";
+export const revalidate = 60;
 
 export const metadata = {
   title: "Developers, Embeds & Community Indexer · Comment Protocol",
@@ -20,12 +20,17 @@ export default async function DevelopersPage({
   const sp = await searchParams;
   const initialDomain = typeof sp.domain === "string" ? sp.domain.trim() : "";
 
-  const topDomains = await prisma.domain.findMany({
-    select: { hostname: true },
-    orderBy: { createdAt: "desc" },
-    take: 10,
-  });
-  const suggestedDomains = topDomains.map((d) => d.hostname);
+  let suggestedDomains: string[] = [];
+  try {
+    const topDomains = await prisma.domain.findMany({
+      select: { hostname: true },
+      orderBy: { createdAt: "desc" },
+      take: 10,
+    });
+    suggestedDomains = topDomains.map((d) => d.hostname);
+  } catch (e) {
+    console.error("[DevelopersPage] Failed to load suggested domains:", e);
+  }
 
   return (
     <AppShell wide>

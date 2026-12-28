@@ -9,7 +9,7 @@ import {
   parseSignedModeration,
   verifySignedModeration,
 } from "@/lib/protocol/canonical-action";
-import { v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
+import { firstPartyCorsPreflight, withFirstPartyCors } from "@/lib/protocol/cors";
 import { prisma } from "@/lib/prisma";
 
 const MAX_NOTE_LENGTH = 1000;
@@ -26,43 +26,55 @@ function parseModerationAction(raw: unknown): ModerationAction | null {
 }
 
 export async function OPTIONS(req: NextRequest) {
-  return v1CorsPreflight(req);
+  return firstPartyCorsPreflight(req);
 }
 
 export async function POST(req: NextRequest) {
   const origin = req.headers.get("origin");
   const admin = await requireProtocolAdmin(req.headers.get("authorization"));
   if (!admin) {
-    return withV1Cors(NextResponse.json({ error: "Forbidden" }, { status: 403 }), origin);
+    return withFirstPartyCors(
+      NextResponse.json({ error: "Forbidden" }, { status: 403 }),
+      origin,
+    );
   }
 
   let body: unknown;
   try {
     body = await req.json();
   } catch {
-    return withV1Cors(NextResponse.json({ error: "Invalid JSON" }, { status: 400 }), origin);
+    return withFirstPartyCors(
+      NextResponse.json({ error: "Invalid JSON" }, { status: 400 }),
+      origin,
+    );
   }
 
   const payload = body && typeof body === "object" ? (body as Record<string, unknown>) : {};
   const commentId = typeof payload.commentId === "string" ? payload.commentId.trim() : "";
   if (!commentId) {
-    return withV1Cors(NextResponse.json({ error: "commentId required" }, { status: 400 }), origin);
+    return withFirstPartyCors(
+      NextResponse.json({ error: "commentId required" }, { status: 400 }),
+      origin,
+    );
   }
 
   const action = parseModerationAction(payload.action);
   if (!action) {
-    return withV1Cors(
+    return withFirstPartyCors(
       NextResponse.json({ error: "Invalid action; must be hide, unhide, or warn" }, { status: 400 }),
       origin,
     );
   }
 
   if (payload.note !== undefined && typeof payload.note !== "string") {
-    return withV1Cors(NextResponse.json({ error: "note must be a string" }, { status: 400 }), origin);
+    return withFirstPartyCors(
+      NextResponse.json({ error: "note must be a string" }, { status: 400 }),
+      origin,
+    );
   }
   const note = typeof payload.note === "string" ? payload.note.trim() : undefined;
   if (note && note.length > MAX_NOTE_LENGTH) {
-    return withV1Cors(
+    return withFirstPartyCors(
       NextResponse.json({ error: `note must be at most ${MAX_NOTE_LENGTH} characters` }, { status: 400 }),
       origin,
     );
@@ -73,7 +85,7 @@ export async function POST(req: NextRequest) {
     rawSignedMod !== undefined ? parseSignedModeration(rawSignedMod) : null;
   if (rawSignedMod !== undefined) {
     if (!signedMod) {
-      return withV1Cors(
+      return withFirstPartyCors(
         NextResponse.json({ error: "Malformed signedModeration payload" }, { status: 400 }),
         origin,
       );
@@ -90,18 +102,8 @@ export async function POST(req: NextRequest) {
       !isTimestampWithinWindow(signedMod.created_at) ||
       !verifySignedModeration(signedMod)
     ) {
-      return withV1Cors(
+      return withFirstPartyCors(
         NextResponse.json({ error: "Invalid signedModeration signature, moderator key, or payload mismatch" }, { status: 400 }),
-        origin,
-      );
-    }
-    const replayMod = await prisma.protocolModerationAction.findFirst({
-      where: { signature: signedMod.signature },
-      select: { id: true },
-    });
-    if (replayMod) {
-      return withV1Cors(
-        NextResponse.json({ error: "Moderation signature already used" }, { status: 409 }),
         origin,
       );
     }
@@ -118,6 +120,20 @@ export async function POST(req: NextRequest) {
 
   try {
     const outcome = await prisma.$transaction(async (tx) => {
+      // L-V4-06: Check signature replay atomically inside the transaction (backed by @unique on signature).
+      if (signedMod) {
+        const replayMod = await tx.protocolModerationAction.findFirst({
+          where: { signature: signedMod.signature },
+          select: { id: true },
+        });
+        if (replayMod) {
+          return {
+            status: 409 as const,
+            error: "Moderation signature already used",
+          };
+        }
+      }
+
       const existing = await tx.protocolComment.findUnique({
         where: { id: commentId },
         select: {
@@ -173,16 +189,28 @@ export async function POST(req: NextRequest) {
     });
 
     if (outcome.status !== 200) {
-      return withV1Cors(
+      return withFirstPartyCors(
         NextResponse.json({ error: outcome.error }, { status: outcome.status }),
         origin,
       );
     }
 
-    return withV1Cors(NextResponse.json({ ok: true, signed: Boolean(signedMod) }), origin);
+    return withFirstPartyCors(
+      NextResponse.json({ ok: true, signed: Boolean(signedMod) }),
+      origin,
+    );
   } catch (err) {
+    if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
+      return withFirstPartyCors(
+        NextResponse.json({ error: "Moderation signature already used" }, { status: 409 }),
+        origin,
+      );
+    }
     if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2025") {
-      return withV1Cors(NextResponse.json({ error: "Comment not found" }, { status: 404 }), origin);
+      return withFirstPartyCors(
+        NextResponse.json({ error: "Comment not found" }, { status: 404 }),
+        origin,
+      );
     }
     throw err;
   }

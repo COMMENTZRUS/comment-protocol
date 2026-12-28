@@ -5,7 +5,6 @@ import {
   parseSolanaEd25519Keypair,
 } from "@ftdp/da-anchor";
 import {
-  Connection,
   Keypair,
   PublicKey,
   Transaction,
@@ -16,11 +15,10 @@ import {
   getPrivySolanaServerWallet,
   signAndSendSolanaTxViaPrivy,
 } from "@/lib/privy-server-wallets";
-import { getSolanaRpcUrl } from "@/lib/solana-json-rpc";
 import { prependPriorityFeeInstructions } from "@/lib/protocol/solana-priority-fee";
-import { redactRpcError } from "@/lib/protocol/rpc";
+import { createSolanaConnection, redactRpcError } from "@/lib/protocol/rpc";
 import { uploadJsonToArweave } from "@/lib/protocol/arweave";
-import { isSyntheticCid, pinJsonObject } from "@/lib/protocol/ipfs";
+import * as ipfs from "@/lib/protocol/ipfs";
 import {
   leafHashForAction,
   type CanonicalActionV1,
@@ -88,25 +86,29 @@ export async function anchorSolanaMemo(
     data: memoBytes,
   });
 
-  const connection = new Connection(getSolanaRpcUrl(), "confirmed");
+  const connection = createSolanaConnection("confirmed", 20_000);
   let sig: string;
 
   if (privyWallet) {
     const tx = new Transaction().add(memoIx);
-    sig = await signAndSendSolanaTxViaPrivy(tx, connection);
+    // H-V4-06: Tune CU limit to 30k for SPL Memo anchors instead of overpaying 250k CU.
+    sig = await signAndSendSolanaTxViaPrivy(tx, connection, {
+      computeUnitLimit: 30_000,
+    });
   } else {
-    const { blockhash, lastValidBlockHeight } =
-      await connection.getLatestBlockhash("confirmed");
     const tx = new Transaction({
       feePayer: fallbackKeypair!.publicKey,
-      blockhash,
-      lastValidBlockHeight,
     }).add(memoIx);
+    // L-V4-02: Estimate/prepend priority fees BEFORE fetching latest blockhash.
     await prependPriorityFeeInstructions(tx, {
       rpcUrl: connection.rpcEndpoint,
       feePayer: fallbackKeypair!.publicKey,
-      computeUnitLimit: 100_000,
+      computeUnitLimit: 30_000,
     });
+    const { blockhash, lastValidBlockHeight } =
+      await connection.getLatestBlockhash("confirmed");
+    tx.recentBlockhash = blockhash;
+    tx.lastValidBlockHeight = lastValidBlockHeight;
     tx.sign(fallbackKeypair!);
     sig = await connection.sendRawTransaction(tx.serialize(), {
       skipPreflight: false,
@@ -131,7 +133,7 @@ function assertNonSyntheticInProd(cid: string, label: string): void {
   const allowSynthetic =
     process.env.PROTOCOL_IPFS_SYNTHETIC_FALLBACK === "true" ||
     process.env.PROTOCOL_IPFS_SYNTHETIC_FALLBACK === "1";
-  if (process.env.NODE_ENV === "production" && !allowSynthetic && isSyntheticCid(cid)) {
+  if (process.env.NODE_ENV === "production" && !allowSynthetic && ipfs.isSyntheticCid(cid)) {
     throw new Error(`Refusing to anchor synthetic ${label} CID to Solana in production`);
   }
 }
@@ -168,6 +170,13 @@ function hydrateCanonicalComment(
     blobObj.schema === "comment.v1"
   ) {
     return blobObj;
+  }
+  try {
+    if (typeof ipfs.reconstructCanonicalComment === "function") {
+      return ipfs.reconstructCanonicalComment(row) as unknown as Record<string, unknown>;
+    }
+  } catch {
+    /* partial test mock of @/lib/protocol/ipfs */
   }
   return {
     protocol: "comment-protocol",
@@ -213,7 +222,7 @@ async function commitAppBatch(rows: PendingComment[]): Promise<CommitBatchResult
 
   const candidateIds = rows.map((r) => r.id);
   const claimedRows = await prisma.$queryRaw<Array<{ id: string }>>(
-    Prisma.sql`UPDATE "ProtocolComment" SET "commitmentStatus" = 'committing' WHERE "id" IN (${Prisma.join(candidateIds)}) AND "commitmentStatus" = 'pending' RETURNING "id"`,
+    Prisma.sql`UPDATE "ProtocolComment" SET "commitmentStatus" = 'committing', "committingAt" = NOW() WHERE "id" IN (${Prisma.join(candidateIds)}) AND "commitmentStatus" = 'pending' RETURNING "id"`,
   );
   if (claimedRows.length === 0) return null;
 
@@ -230,14 +239,25 @@ async function commitAppBatch(rows: PendingComment[]): Promise<CommitBatchResult
 
   if (!privyWallet && !fallbackKeypair) {
     if (process.env.NODE_ENV === "production") {
-      console.warn(
-        "[committer] No Solana committer wallet configured (PRIVY_SOLANA_WALLET_ID / COMMITTER_KEYPAIR); marking batch indexed without on-chain anchor for app",
+      // M-V4-27: Never silently mark rows "indexed" in production when committer wallet is unconfigured.
+      console.error(
+        "[committer] No Solana committer wallet configured in production (PRIVY_SOLANA_PRIZE_WALLET_ID / COMMITTER_KEYPAIR); keeping batch pending for app",
         appId,
       );
+      await prisma.protocolComment.updateMany({
+        where: { id: { in: commentIds }, commitmentStatus: "committing" },
+        data: { commitmentStatus: "pending", committingAt: null },
+      });
+      return {
+        appId,
+        leafCount: sorted.length,
+        status: "failed",
+        error: "Solana committer wallet not configured",
+      };
     }
     await prisma.protocolComment.updateMany({
       where: { id: { in: commentIds }, commitmentStatus: "committing" },
-      data: { commitmentStatus: "indexed" },
+      data: { commitmentStatus: "indexed", committingAt: null },
     });
     return { appId, leafCount: sorted.length, status: "indexed" };
   }
@@ -257,13 +277,26 @@ async function commitAppBatch(rows: PendingComment[]): Promise<CommitBatchResult
     const merkleRootHex = root.toString("hex");
     const treeIdHashHex = sha256Hex(`batch:${appId}:${onChainBatchId.toString()}`);
 
-    // Hydrate each comment's canonical signed JSON from ProtocolIpfsBlob (or DB fallback)
-    // so the Arweave batch upload is 100% self-contained for Community Indexers.
-    const commentCids = Array.from(new Set(sorted.map((r) => r.cid).filter(Boolean)));
+    // Hydrate canonical signed JSON: local `cpv1_` comments reconstruct directly from
+    // `ProtocolComment` (including exact `signedCreatedAt`) with zero `ProtocolIpfsBlob` reads,
+    // while legacy pre-migration CIDs still consult `ProtocolIpfsBlob` when present.
+    const isLocalCid = (cid: string): boolean => {
+      try {
+        if (typeof ipfs.isLocalCommentCid === "function") {
+          return ipfs.isLocalCommentCid(cid);
+        }
+      } catch {
+        /* partial test mock of @/lib/protocol/ipfs */
+      }
+      return /^cpv1_[a-f0-9]{64}$/.test(cid);
+    };
+    const legacyCommentCids = Array.from(
+      new Set(sorted.map((r) => r.cid).filter((cid) => Boolean(cid) && !isLocalCid(cid))),
+    );
     const commentBlobs =
-      commentCids.length > 0
+      legacyCommentCids.length > 0
         ? await prisma.protocolIpfsBlob.findMany({
-            where: { cid: { in: commentCids } },
+            where: { cid: { in: legacyCommentCids } },
             select: { cid: true, json: true },
           })
         : [];
@@ -279,10 +312,11 @@ async function commitAppBatch(rows: PendingComment[]): Promise<CommitBatchResult
       }
     }
 
-    // Include each comment's real IPFS CID (alongside cidHash) so any third party
-    // starting from Solana Memo -> manifestCid -> IPFS can independently fetch,
-    // verify Ed25519 signatures, and rebuild the full comment log without Postgres.
-    const manifestLeaves = leafMetas.map((meta, leafIndex) => {
+    // Include each comment's full canonical signed object inline inside the batch manifest
+    // pinned ONCE to Pinata + Arweave (1 Pinata request per up to 1,000 comments) so any
+    // third party starting from Solana Memo -> manifestCid -> IPFS/Arweave can independently
+    // verify all Ed25519 signatures and rebuild the full comment log without Postgres.
+    const batchManifestLeaves = leafMetas.map((meta, leafIndex) => {
       const row = sorted[leafIndex];
       return {
         leafIndex,
@@ -297,18 +331,11 @@ async function commitAppBatch(rows: PendingComment[]): Promise<CommitBatchResult
         author: meta.author,
         ...(row.arweaveTxId ? { arweaveTxId: row.arweaveTxId } : {}),
         createdAt: row.signedCreatedAt ?? row.createdAt.toISOString(),
-      };
-    });
-
-    const arweaveManifestLeaves = manifestLeaves.map((leaf, leafIndex) => {
-      const row = sorted[leafIndex];
-      return {
-        ...leaf,
         comment: hydrateCanonicalComment(row, commentObjByCid.get(row.cid)),
       };
     });
 
-    const manifestObj = {
+    const batchManifestObj = {
       version: 1,
       schema: "comment-protocol-batch-manifest.v1",
       anchor: "solana-memo-v2",
@@ -317,24 +344,21 @@ async function commitAppBatch(rows: PendingComment[]): Promise<CommitBatchResult
       merkleRoot: merkleRootHex,
       treeIdHash: treeIdHashHex,
       leafCount: sorted.length,
-      leaves: manifestLeaves,
-    };
-
-    const arweaveManifestObj = {
-      ...manifestObj,
-      leaves: arweaveManifestLeaves,
+      leaves: batchManifestLeaves,
     };
 
     const [{ cid: manifestCid, cidHash: manifestCidHash }, arweaveUpload] =
       await Promise.all([
-        pinJsonObject("comment-protocol-batch-manifest.v1", manifestObj),
-        uploadJsonToArweave("comment-protocol-batch-manifest.v1", arweaveManifestObj, [
+        ipfs.pinJsonObject("comment-protocol-batch-manifest.v1", batchManifestObj),
+        uploadJsonToArweave("comment-protocol-batch-manifest.v1", batchManifestObj, [
           { name: "Protocol-App", value: appId },
           { name: "Batch-Id", value: onChainBatchId.toString() },
           { name: "Merkle-Root", value: merkleRootHex },
         ]),
       ]);
 
+    // Enforce real Pinata CID for the batch-level manifest in prod (per-comment local
+    // `cpv1_` CIDs are embedded inline inside the batch bundle above and never trigger this).
     assertNonSyntheticInProd(manifestCid, "manifest");
     const arweaveTxId = arweaveUpload?.arweaveTxId ?? null;
 
@@ -379,26 +403,42 @@ async function commitAppBatch(rows: PendingComment[]): Promise<CommitBatchResult
       },
     });
 
+    // H-V4-31: Bulk-update committed comment rows in chunks via UPDATE ... FROM (VALUES ...)
+    // inside a 30s transaction instead of N individual UPDATE round-trips.
+    const COMMENT_UPDATE_CHUNK = 250;
     await prisma.$transaction(
-      sorted.map((row, i) =>
-        prisma.protocolComment.update({
-          where: { id: row.id },
-          data: {
-            commitmentStatus: "committed",
-            solanaRecordPubkey: SOLANA_MEMO_PROGRAM_ID,
-            commitTxSignature: sig,
-            onChainSlot: BigInt(slot),
-            protocolBatchId: batchRow.id,
-            onChainBatchId,
-            leafIndex: i,
-            leafHash: leafBuffers[i].toString("hex"),
-            merkleRoot: merkleRootHex,
-            merkleProof: merkleProofForLeaf(layers, i),
-            // Preserve any existing per-comment Arweave TX ID (e.g. force-included comment)
-            ...(arweaveTxId && !row.arweaveTxId ? { arweaveTxId } : {}),
-          },
-        }),
-      ),
+      async (tx) => {
+        for (let start = 0; start < sorted.length; start += COMMENT_UPDATE_CHUNK) {
+          const slice = sorted.slice(start, start + COMMENT_UPDATE_CHUNK);
+          const values = slice.map((row, offset) => {
+            const i = start + offset;
+            const proofJson = JSON.stringify(merkleProofForLeaf(layers, i));
+            const fallbackArweave = row.arweaveTxId ?? arweaveTxId ?? null;
+            return Prisma.sql`(${row.id}::text, ${i}::integer, ${leafBuffers[i].toString("hex")}::text, ${proofJson}::jsonb, ${fallbackArweave}::text)`;
+          });
+          await tx.$executeRaw(
+            Prisma.sql`
+              UPDATE "ProtocolComment" AS c
+              SET
+                "commitmentStatus" = 'committed',
+                "committingAt" = NULL,
+                "solanaRecordPubkey" = ${SOLANA_MEMO_PROGRAM_ID},
+                "commitTxSignature" = ${sig},
+                "onChainSlot" = ${BigInt(slot)},
+                "protocolBatchId" = ${batchRow.id},
+                "onChainBatchId" = ${onChainBatchId},
+                "leafIndex" = v.leaf_index,
+                "leafHash" = v.leaf_hash,
+                "merkleRoot" = ${merkleRootHex},
+                "merkleProof" = v.merkle_proof,
+                "arweaveTxId" = COALESCE(c."arweaveTxId", v.arweave_tx_id)
+              FROM (VALUES ${Prisma.join(values)}) AS v(id, leaf_index, leaf_hash, merkle_proof, arweave_tx_id)
+              WHERE c."id" = v.id
+            `,
+          );
+        }
+      },
+      { timeout: 30_000 },
     );
 
     return {
@@ -416,7 +456,7 @@ async function commitAppBatch(rows: PendingComment[]): Promise<CommitBatchResult
     console.error("[committer] memo batch anchor failed for app", appId, cleanErr);
     await prisma.protocolComment.updateMany({
       where: { id: { in: commentIds }, commitmentStatus: "committing" },
-      data: { commitmentStatus: "pending" },
+      data: { commitmentStatus: "pending", committingAt: null },
     });
     return {
       appId,
@@ -464,19 +504,38 @@ export async function processPendingActionBatches(limit = 2000): Promise<{
   processed: number;
   batches: ActionBatchResult[];
 }> {
+  // M-V4-27: Recover stale locks strictly using `committingAt` (with fallback only for legacy null rows).
   const staleBefore = new Date(Date.now() - 15 * 60 * 1000);
   await Promise.all([
     prisma.protocolCommentVote.updateMany({
-      where: { commitmentStatus: "committing", updatedAt: { lt: staleBefore } },
-      data: { commitmentStatus: "pending" },
+      where: {
+        commitmentStatus: "committing",
+        OR: [
+          { committingAt: { lt: staleBefore } },
+          { committingAt: null, updatedAt: { lt: staleBefore } },
+        ],
+      },
+      data: { commitmentStatus: "pending", committingAt: null },
     }),
     prisma.protocolComment.updateMany({
-      where: { deleteCommitmentStatus: "committing", authorDeletedAt: { lt: staleBefore } },
-      data: { deleteCommitmentStatus: "pending" },
+      where: {
+        deleteCommitmentStatus: "committing",
+        OR: [
+          { committingAt: { lt: staleBefore } },
+          { committingAt: null, authorDeletedAt: { lt: staleBefore } },
+        ],
+      },
+      data: { deleteCommitmentStatus: "pending", committingAt: null },
     }),
     prisma.protocolModerationAction.updateMany({
-      where: { commitmentStatus: "committing", createdAt: { lt: staleBefore } },
-      data: { commitmentStatus: "pending" },
+      where: {
+        commitmentStatus: "committing",
+        OR: [
+          { committingAt: { lt: staleBefore } },
+          { committingAt: null, createdAt: { lt: staleBefore } },
+        ],
+      },
+      data: { commitmentStatus: "pending", committingAt: null },
     }),
   ]);
 
@@ -525,12 +584,12 @@ export async function processPendingActionBatches(limit = 2000): Promise<{
     }),
   ]);
 
-  // Atomically claim candidate rows to prevent concurrent cron double-anchoring
+  // Atomically claim candidate rows with `committingAt = NOW()` (M-V4-27)
   const claimedVoteIds = new Set<string>();
   if (pendingVotes.length > 0) {
     const ids = pendingVotes.map((v) => v.id);
     const rows = await prisma.$queryRaw<Array<{ id: string }>>(
-      Prisma.sql`UPDATE "ProtocolCommentVote" SET "commitmentStatus" = 'committing' WHERE "id" IN (${Prisma.join(ids)}) AND "commitmentStatus" = 'pending' RETURNING "id"`,
+      Prisma.sql`UPDATE "ProtocolCommentVote" SET "commitmentStatus" = 'committing', "committingAt" = NOW() WHERE "id" IN (${Prisma.join(ids)}) AND "commitmentStatus" = 'pending' RETURNING "id"`,
     );
     for (const r of rows) claimedVoteIds.add(r.id);
   }
@@ -538,7 +597,7 @@ export async function processPendingActionBatches(limit = 2000): Promise<{
   if (pendingDeletes.length > 0) {
     const ids = pendingDeletes.map((d) => d.id);
     const rows = await prisma.$queryRaw<Array<{ id: string }>>(
-      Prisma.sql`UPDATE "ProtocolComment" SET "deleteCommitmentStatus" = 'committing' WHERE "id" IN (${Prisma.join(ids)}) AND "deleteCommitmentStatus" = 'pending' RETURNING "id"`,
+      Prisma.sql`UPDATE "ProtocolComment" SET "deleteCommitmentStatus" = 'committing', "committingAt" = NOW() WHERE "id" IN (${Prisma.join(ids)}) AND "deleteCommitmentStatus" = 'pending' RETURNING "id"`,
     );
     for (const r of rows) claimedDeleteIds.add(r.id);
   }
@@ -546,7 +605,7 @@ export async function processPendingActionBatches(limit = 2000): Promise<{
   if (pendingMods.length > 0) {
     const ids = pendingMods.map((m) => m.id);
     const rows = await prisma.$queryRaw<Array<{ id: string }>>(
-      Prisma.sql`UPDATE "ProtocolModerationAction" SET "commitmentStatus" = 'committing' WHERE "id" IN (${Prisma.join(ids)}) AND "commitmentStatus" = 'pending' RETURNING "id"`,
+      Prisma.sql`UPDATE "ProtocolModerationAction" SET "commitmentStatus" = 'committing', "committingAt" = NOW() WHERE "id" IN (${Prisma.join(ids)}) AND "commitmentStatus" = 'pending' RETURNING "id"`,
     );
     for (const r of rows) claimedModIds.add(r.id);
   }
@@ -571,7 +630,7 @@ export async function processPendingActionBatches(limit = 2000): Promise<{
     } catch {
       await prisma.protocolCommentVote.updateMany({
         where: { id: v.id, commitmentStatus: "committing" },
-        data: { commitmentStatus: "invalid" },
+        data: { commitmentStatus: "invalid", committingAt: null },
       });
     }
   }
@@ -588,7 +647,7 @@ export async function processPendingActionBatches(limit = 2000): Promise<{
     } catch {
       await prisma.protocolComment.updateMany({
         where: { id: d.id, deleteCommitmentStatus: "committing" },
-        data: { deleteCommitmentStatus: "invalid" },
+        data: { deleteCommitmentStatus: "invalid", committingAt: null },
       });
     }
   }
@@ -605,7 +664,7 @@ export async function processPendingActionBatches(limit = 2000): Promise<{
     } catch {
       await prisma.protocolModerationAction.updateMany({
         where: { id: m.id, commitmentStatus: "committing" },
-        data: { commitmentStatus: "invalid" },
+        data: { commitmentStatus: "invalid", committingAt: null },
       });
     }
   }
@@ -631,22 +690,54 @@ export async function processPendingActionBatches(limit = 2000): Promise<{
     const privyWallet = getPrivySolanaServerWallet();
     const fallbackKeypair = privyWallet ? null : loadFallbackCommitterKeypair();
     if (!privyWallet && !fallbackKeypair) {
+      if (process.env.NODE_ENV === "production") {
+        // M-V4-27: Keep rows pending in production when no committer wallet is configured.
+        console.error(
+          "[committer] No Solana committer wallet configured in production; leaving action batch pending for app",
+          appId,
+        );
+        if (voteIds.length > 0) {
+          await prisma.protocolCommentVote.updateMany({
+            where: { id: { in: voteIds }, commitmentStatus: "committing" },
+            data: { commitmentStatus: "pending", committingAt: null },
+          });
+        }
+        if (deleteIds.length > 0) {
+          await prisma.protocolComment.updateMany({
+            where: { id: { in: deleteIds }, deleteCommitmentStatus: "committing" },
+            data: { deleteCommitmentStatus: "pending", committingAt: null },
+          });
+        }
+        if (modIds.length > 0) {
+          await prisma.protocolModerationAction.updateMany({
+            where: { id: { in: modIds }, commitmentStatus: "committing" },
+            data: { commitmentStatus: "pending", committingAt: null },
+          });
+        }
+        batches.push({
+          appId,
+          actionCount: sorted.length,
+          status: "failed",
+          error: "Solana committer wallet not configured",
+        });
+        continue;
+      }
       if (voteIds.length > 0) {
         await prisma.protocolCommentVote.updateMany({
           where: { id: { in: voteIds }, commitmentStatus: "committing" },
-          data: { commitmentStatus: "indexed" },
+          data: { commitmentStatus: "indexed", committingAt: null },
         });
       }
       if (deleteIds.length > 0) {
         await prisma.protocolComment.updateMany({
           where: { id: { in: deleteIds }, deleteCommitmentStatus: "committing" },
-          data: { deleteCommitmentStatus: "indexed" },
+          data: { deleteCommitmentStatus: "indexed", committingAt: null },
         });
       }
       if (modIds.length > 0) {
         await prisma.protocolModerationAction.updateMany({
           where: { id: { in: modIds }, commitmentStatus: "committing" },
-          data: { commitmentStatus: "indexed" },
+          data: { commitmentStatus: "indexed", committingAt: null },
         });
       }
       batches.push({ appId, actionCount: sorted.length, status: "indexed" });
@@ -682,7 +773,7 @@ export async function processPendingActionBatches(limit = 2000): Promise<{
 
       const [{ cid: bundleCid, cidHash: bundleCidHash }, actionArweave] =
         await Promise.all([
-          pinJsonObject("comment-protocol-action-batch.v1", actionBundleObj),
+          ipfs.pinJsonObject("comment-protocol-action-batch.v1", actionBundleObj),
           uploadJsonToArweave("comment-protocol-action-batch.v1", actionBundleObj, [
             { name: "Protocol-App", value: appId },
             { name: "Batch-Id", value: onChainBatchId.toString() },
@@ -731,50 +822,88 @@ export async function processPendingActionBatches(limit = 2000): Promise<{
         },
       });
 
-      for (let i = 0; i < sorted.length; i++) {
+      // H-V4-31: Replace up to 2,000 sequential updateMany round-trips with chunked bulk
+      // `UPDATE ... FROM (VALUES ...)` statements inside a 30s `$transaction`.
+      const voteUpdates: Array<{ id: string; sig: string | null; leafIndex: number; leafHex: string }> = [];
+      const deleteUpdateIds: string[] = [];
+      const modUpdates: Array<{ id: string; leafIndex: number; leafHex: string }> = [];
+
+      for (let i = 0; i < sorted.length; i += 1) {
         const item = sorted[i];
         const leafHex = leafBuffers[i].toString("hex");
         if (item.kind === "vote") {
-          // Guard on signature + committing so mid-flight vote flips stay pending!
-          await prisma.protocolCommentVote.updateMany({
-            where: {
-              id: item.rowId,
-              commitmentStatus: "committing",
-              ...(item.signature ? { signature: item.signature } : {}),
-            },
-            data: {
-              commitmentStatus: "committed",
-              actionBatchId: batchRow.id,
-              leafIndex: i,
-              leafHash: leafHex,
-            },
-          });
+          voteUpdates.push({ id: item.rowId, sig: item.signature, leafIndex: i, leafHex });
         } else if (item.kind === "delete") {
-          await prisma.protocolComment.updateMany({
-            where: {
-              id: item.rowId,
-              deleteCommitmentStatus: "committing",
-            },
-            data: {
-              deleteCommitmentStatus: "committed",
-              deleteActionBatchId: batchRow.id,
-            },
-          });
+          deleteUpdateIds.push(item.rowId);
         } else {
-          await prisma.protocolModerationAction.updateMany({
-            where: {
-              id: item.rowId,
-              commitmentStatus: "committing",
-            },
-            data: {
-              commitmentStatus: "committed",
-              actionBatchId: batchRow.id,
-              leafIndex: i,
-              leafHash: leafHex,
-            },
-          });
+          modUpdates.push({ id: item.rowId, leafIndex: i, leafHex });
         }
       }
+
+      const ACTION_BULK_CHUNK = 500;
+      await prisma.$transaction(
+        async (tx) => {
+          for (let start = 0; start < voteUpdates.length; start += ACTION_BULK_CHUNK) {
+            const slice = voteUpdates.slice(start, start + ACTION_BULK_CHUNK);
+            const values = slice.map(
+              (v) =>
+                Prisma.sql`(${v.id}::text, ${v.sig}::text, ${v.leafIndex}::integer, ${v.leafHex}::text)`,
+            );
+            // Preserve signature guard so mid-flight vote flips stay pending.
+            await tx.$executeRaw(
+              Prisma.sql`
+                UPDATE "ProtocolCommentVote" AS pv
+                SET
+                  "commitmentStatus" = 'committed',
+                  "committingAt" = NULL,
+                  "actionBatchId" = ${batchRow.id},
+                  "leafIndex" = v.leaf_index,
+                  "leafHash" = v.leaf_hash
+                FROM (VALUES ${Prisma.join(values)}) AS v(id, sig, leaf_index, leaf_hash)
+                WHERE pv."id" = v.id
+                  AND pv."commitmentStatus" = 'committing'
+                  AND (v.sig IS NULL OR pv."signature" = v.sig)
+              `,
+            );
+          }
+
+          if (deleteUpdateIds.length > 0) {
+            await tx.protocolComment.updateMany({
+              where: {
+                id: { in: deleteUpdateIds },
+                deleteCommitmentStatus: "committing",
+              },
+              data: {
+                deleteCommitmentStatus: "committed",
+                committingAt: null,
+                deleteActionBatchId: batchRow.id,
+              },
+            });
+          }
+
+          for (let start = 0; start < modUpdates.length; start += ACTION_BULK_CHUNK) {
+            const slice = modUpdates.slice(start, start + ACTION_BULK_CHUNK);
+            const values = slice.map(
+              (m) => Prisma.sql`(${m.id}::text, ${m.leafIndex}::integer, ${m.leafHex}::text)`,
+            );
+            await tx.$executeRaw(
+              Prisma.sql`
+                UPDATE "ProtocolModerationAction" AS ma
+                SET
+                  "commitmentStatus" = 'committed',
+                  "committingAt" = NULL,
+                  "actionBatchId" = ${batchRow.id},
+                  "leafIndex" = v.leaf_index,
+                  "leafHash" = v.leaf_hash
+                FROM (VALUES ${Prisma.join(values)}) AS v(id, leaf_index, leaf_hash)
+                WHERE ma."id" = v.id
+                  AND ma."commitmentStatus" = 'committing'
+              `,
+            );
+          }
+        },
+        { timeout: 30_000 },
+      );
 
       batches.push({
         appId,
@@ -793,19 +922,19 @@ export async function processPendingActionBatches(limit = 2000): Promise<{
       if (voteIds.length > 0) {
         await prisma.protocolCommentVote.updateMany({
           where: { id: { in: voteIds }, commitmentStatus: "committing" },
-          data: { commitmentStatus: "pending" },
+          data: { commitmentStatus: "pending", committingAt: null },
         });
       }
       if (deleteIds.length > 0) {
         await prisma.protocolComment.updateMany({
           where: { id: { in: deleteIds }, deleteCommitmentStatus: "committing" },
-          data: { deleteCommitmentStatus: "pending" },
+          data: { deleteCommitmentStatus: "pending", committingAt: null },
         });
       }
       if (modIds.length > 0) {
         await prisma.protocolModerationAction.updateMany({
           where: { id: { in: modIds }, commitmentStatus: "committing" },
-          data: { commitmentStatus: "pending" },
+          data: { commitmentStatus: "pending", committingAt: null },
         });
       }
       batches.push({
@@ -893,7 +1022,8 @@ export async function anchorDailyTallyReceipt(input: DailyTallyReceiptInput): Pr
       : null;
   const dailyVoteRoot = provenDailyRoot ?? batchDailyRoot;
 
-  const poolHash = sha256Hex(`${input.topicType}:${input.topicKey}`);
+  // M-V4-27: Use canonical `comment-protocol:pool:v1:` domain-separated poolHash matching ZK guest & verifier.
+  const poolHash = sha256Hex(`comment-protocol:pool:v1:${input.topicType}:${input.topicKey}`);
   const receiptObj = {
     version: 1,
     schema: "comment-protocol-tally-receipt.v1",
@@ -931,7 +1061,7 @@ export async function anchorDailyTallyReceipt(input: DailyTallyReceiptInput): Pr
   };
 
   const [{ cid: receiptCid }, arweaveUpload] = await Promise.all([
-    pinJsonObject("comment-protocol-tally-receipt.v1", receiptObj),
+    ipfs.pinJsonObject("comment-protocol-tally-receipt.v1", receiptObj),
     uploadJsonToArweave("comment-protocol-tally-receipt.v1", receiptObj, [
       { name: "Epoch-Date", value: input.epochDate },
       { name: "Pool-Hash", value: poolHash },
@@ -1001,14 +1131,17 @@ export async function processPendingCommitsWithDetails(limit = 1000): Promise<{
     );
   }
 
-  // Recover any rows stranded in "committing" from an interrupted prior run.
+  // M-V4-27: Recover any rows stranded in "committing" using `committingAt` (with fallback for legacy null rows).
   const staleBefore = new Date(Date.now() - 15 * 60 * 1000);
   await prisma.protocolComment.updateMany({
     where: {
       commitmentStatus: "committing",
-      createdAt: { lt: staleBefore },
+      OR: [
+        { committingAt: { lt: staleBefore } },
+        { committingAt: null, createdAt: { lt: staleBefore } },
+      ],
     },
-    data: { commitmentStatus: "pending" },
+    data: { commitmentStatus: "pending", committingAt: null },
   });
 
   const pending = await prisma.protocolComment.findMany({

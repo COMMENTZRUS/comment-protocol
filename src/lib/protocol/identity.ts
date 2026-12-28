@@ -62,9 +62,16 @@ export async function linkWalletToUser(userId: string, walletAddress: string): P
         });
 
         // 2. Migrate protocol votes while avoiding (userId, commentId) unique collisions
+        //    AND deleting + reversing score for any migrated self-votes (H-V4-16).
         const placeholderVotes = await tx.protocolCommentVote.findMany({
           where: { userId: placeholderId },
-          select: { id: true, commentId: true, voteType: true, value: true },
+          select: {
+            id: true,
+            commentId: true,
+            voteType: true,
+            value: true,
+            comment: { select: { userId: true } },
+          },
         });
         if (placeholderVotes.length > 0) {
           const existingRealVotes = await tx.protocolCommentVote.findMany({
@@ -76,13 +83,14 @@ export async function linkWalletToUser(userId: string, walletAddress: string): P
           });
           const realCommentIds = new Set(existingRealVotes.map((v) => v.commentId));
           for (const pv of placeholderVotes) {
-            if (!realCommentIds.has(pv.commentId)) {
+            const isSelfVoteAfterMerge = pv.comment?.userId === userId;
+            if (!realCommentIds.has(pv.commentId) && !isSelfVoteAfterMerge) {
               await tx.protocolCommentVote.update({
                 where: { id: pv.id },
                 data: { userId },
               });
             } else {
-              // Remove colliding placeholder vote and reverse its score contribution
+              // Remove colliding or self-vote placeholder row and reverse its score contribution
               const prevVal = pv.voteType === "retract" ? 0 : pv.value;
               if (prevVal !== 0) {
                 await tx.protocolComment.update({
@@ -100,6 +108,7 @@ export async function linkWalletToUser(userId: string, walletAddress: string): P
         }
 
         // 3. Migrate prize pool earnings while handling (distributionId, userId) unique collisions
+        //    and reconciling status, collectedMicroUsdc, and settledOnSolanaSplitter (H-V4-16).
         const placeholderEarnings = await tx.prizePoolEarning.findMany({
           where: { userId: placeholderId },
           select: {
@@ -107,6 +116,9 @@ export async function linkWalletToUser(userId: string, walletAddress: string): P
             distributionId: true,
             amountMicroUsdc: true,
             scoreWeight: true,
+            status: true,
+            collectedMicroUsdc: true,
+            settledOnSolanaSplitter: true,
           },
         });
         for (const pe of placeholderEarnings) {
@@ -117,7 +129,14 @@ export async function linkWalletToUser(userId: string, walletAddress: string): P
                 userId,
               },
             },
-            select: { id: true },
+            select: {
+              id: true,
+              amountMicroUsdc: true,
+              scoreWeight: true,
+              status: true,
+              collectedMicroUsdc: true,
+              settledOnSolanaSplitter: true,
+            },
           });
           if (!realEarning) {
             await tx.prizePoolEarning.update({
@@ -125,11 +144,43 @@ export async function linkWalletToUser(userId: string, walletAddress: string): P
               data: { userId },
             });
           } else {
+            const peUncollected =
+              pe.status === "claimed"
+                ? BigInt(0)
+                : pe.amountMicroUsdc > pe.collectedMicroUsdc
+                  ? pe.amountMicroUsdc - pe.collectedMicroUsdc
+                  : BigInt(0);
+
+            if (pe.status === "claimed" || peUncollected <= BigInt(0)) {
+              // Skip already-claimed placeholder earnings so claimed funds are never double-credited.
+              await tx.prizePoolEarning.delete({ where: { id: pe.id } });
+              continue;
+            }
+
+            // Preserve already-collected accounting when reopening a previously claimed real row
+            // so only the placeholder's uncollected balance becomes claimable.
+            const realCollectedBaseline =
+              realEarning.status === "claimed"
+                ? realEarning.collectedMicroUsdc > realEarning.amountMicroUsdc
+                  ? realEarning.collectedMicroUsdc
+                  : realEarning.amountMicroUsdc
+                : realEarning.collectedMicroUsdc;
+            const mergedAmount = realEarning.amountMicroUsdc + pe.amountMicroUsdc;
+            const mergedCollected = realCollectedBaseline + pe.collectedMicroUsdc;
+            const reopenedFromClaimed = realEarning.status === "claimed";
+            const mergedStatus = reopenedFromClaimed ? "accrued" : realEarning.status;
+            const mergedSettled =
+              realEarning.settledOnSolanaSplitter && pe.settledOnSolanaSplitter;
+
             await tx.prizePoolEarning.update({
               where: { id: realEarning.id },
               data: {
-                amountMicroUsdc: { increment: pe.amountMicroUsdc },
+                amountMicroUsdc: mergedAmount,
                 scoreWeight: { increment: pe.scoreWeight },
+                collectedMicroUsdc: mergedCollected,
+                settledOnSolanaSplitter: mergedSettled,
+                status: mergedStatus,
+                ...(reopenedFromClaimed ? { claimedAt: null } : {}),
               },
             });
             await tx.prizePoolEarning.delete({ where: { id: pe.id } });

@@ -1,4 +1,5 @@
 import { prisma } from "@/lib/prisma";
+import { getRedis } from "@/lib/redis";
 import {
   hasActiveGitcoinVerification,
   isGitcoinPassportConfigured,
@@ -802,17 +803,27 @@ export function toEarnedEmojiBadges(badges: UserBadgeItem[]): EarnedEmojiBadge[]
     }));
 }
 
-// ── Bounded In-Memory TTL Caches ────────────────────────────────────────────
+// ── Bounded In-Memory + Redis TTL Caches ────────────────────────────────────
 
 const USER_BADGES_CACHE_TTL_MS = 30_000;
+const USER_BADGES_CACHE_TTL_SEC = 30;
 const USER_BADGES_CACHE_MAX = 500;
 const AUTHOR_SUMMARY_CACHE_TTL_MS = 60_000;
+const AUTHOR_SUMMARY_CACHE_TTL_SEC = 60;
 const AUTHOR_SUMMARY_CACHE_MAX = 2_000;
 
 type CacheBox<T> = { value: T; expiresAt: number };
 
 const userBadgesCache = new Map<string, CacheBox<UserBadgesResponse>>();
 const authorSummaryCache = new Map<string, CacheBox<CommenterBadgeSummary>>();
+
+function singleBadgeCacheKey(userId: string, includePrivy: boolean): string {
+  return `badges:v2:single:${userId}:${includePrivy ? 1 : 0}`;
+}
+
+function batchBadgeCacheKey(userId: string, includePrivy: boolean): string {
+  return `badges:v2:batch:${userId}:${includePrivy ? 1 : 0}`;
+}
 
 function cacheGet<T>(map: Map<string, CacheBox<T>>, key: string): T | null {
   const entry = map.get(key);
@@ -846,11 +857,51 @@ function cacheSet<T>(
   map.set(key, { value, expiresAt: now + ttlMs });
 }
 
+async function redisGetJson<T>(key: string): Promise<T | null> {
+  const redis = getRedis();
+  if (!redis) return null;
+  try {
+    const raw = await redis.get(key);
+    if (!raw) return null;
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+async function redisSetJson(key: string, value: unknown, ttlSec: number): Promise<void> {
+  const redis = getRedis();
+  if (!redis) return;
+  try {
+    await redis.set(key, JSON.stringify(value), "EX", ttlSec);
+  } catch {
+    /* optional cache */
+  }
+}
+
+export async function invalidateUserBadgeCacheAsync(userId: string): Promise<void> {
+  if (!userId) return;
+  const singleTrue = singleBadgeCacheKey(userId, true);
+  const singleFalse = singleBadgeCacheKey(userId, false);
+  const batchTrue = batchBadgeCacheKey(userId, true);
+  const batchFalse = batchBadgeCacheKey(userId, false);
+  userBadgesCache.delete(singleTrue);
+  userBadgesCache.delete(singleFalse);
+  authorSummaryCache.delete(batchTrue);
+  authorSummaryCache.delete(batchFalse);
+  const redis = getRedis();
+  if (redis) {
+    try {
+      await redis.del(singleTrue, singleFalse, batchTrue, batchFalse);
+    } catch {
+      /* optional cache */
+    }
+  }
+}
+
 export function invalidateUserBadgeCache(userId: string): void {
   if (!userId) return;
-  userBadgesCache.delete(`${userId}:privy`);
-  userBadgesCache.delete(`${userId}:db`);
-  authorSummaryCache.delete(userId);
+  void invalidateUserBadgeCacheAsync(userId);
 }
 
 export function clearBadgeCaches(): void {
@@ -925,11 +976,22 @@ export async function computeUserBadges(
 ): Promise<UserBadgesResponse> {
   const includePrivy = opts?.includePrivy !== false;
   const bypassCache = opts?.bypassCache === true;
-  const cacheKey = `${userId}:${includePrivy ? "privy" : "db"}`;
+  const cacheKey = singleBadgeCacheKey(userId, includePrivy);
 
   if (!bypassCache) {
     const cached = cacheGet(userBadgesCache, cacheKey);
     if (cached) return cached;
+    const redisCached = await redisGetJson<UserBadgesResponse>(cacheKey);
+    if (redisCached) {
+      cacheSet(
+        userBadgesCache,
+        cacheKey,
+        redisCached,
+        USER_BADGES_CACHE_TTL_MS,
+        USER_BADGES_CACHE_MAX,
+      );
+      return redisCached;
+    }
   }
 
   const user = await prisma.user.findUnique({
@@ -946,6 +1008,7 @@ export async function computeUserBadges(
       reputationMicroUsdc: true,
       tipJarMicroUsdc: true,
       onChainProfilePda: true,
+      worldIdNullifier: true,
       humanityVerified: true,
       humanityVerifiedAt: true,
       humanityExpiresAt: true,
@@ -959,9 +1022,14 @@ export async function computeUserBadges(
 
   if (!user) return emptyBadgesResponse();
 
-  const userWallets = [user.walletAddress, user.ethWalletAddress]
-    .map((w) => w?.trim())
-    .filter((w): w is string => Boolean(w));
+  const ethClean = user.ethWalletAddress?.trim();
+  const userWallets = Array.from(
+    new Set(
+      [user.walletAddress?.trim(), ethClean, ethClean?.toLowerCase()].filter(
+        (w): w is string => Boolean(w),
+      ),
+    ),
+  );
 
   const [
     webCommentCount,
@@ -1179,7 +1247,8 @@ export async function computeUserBadges(
   const twitterConnected = Boolean(privySummary?.twitterConnected);
   const twitterUsername = privySummary?.twitterUsername ?? null;
 
-  const humanityVerified = hasActiveHumanityVerification(user);
+  const humanityVerified =
+    hasActiveHumanityVerification(user) || Boolean(user.worldIdNullifier?.trim());
   const humanityVerifiedAt = user.humanityVerifiedAt
     ? user.humanityVerifiedAt.toISOString()
     : null;
@@ -1266,22 +1335,7 @@ export async function computeUserBadges(
       USER_BADGES_CACHE_TTL_MS,
       USER_BADGES_CACHE_MAX,
     );
-    cacheSet(
-      authorSummaryCache,
-      user.id,
-      {
-        userId: user.id,
-        username: user.username ?? null,
-        reputationUsdc,
-        humanityVerified,
-        gitcoinVerified,
-        og69Verified,
-        streakDays: currentStreak,
-        badges: toEarnedEmojiBadges(badges),
-      },
-      AUTHOR_SUMMARY_CACHE_TTL_MS,
-      AUTHOR_SUMMARY_CACHE_MAX,
-    );
+    await redisSetJson(cacheKey, response, USER_BADGES_CACHE_TTL_SEC);
   }
 
   return response;
@@ -1308,7 +1362,9 @@ export async function computeAuthorBadgeSummariesBatch(
   const result = new Map<string, CommenterBadgeSummary>();
   if (inputs.length === 0) return result;
 
-  const includePrivy = opts?.includePrivy !== false;
+  // C-V4-13: Default `includePrivy` to `false` on batch thread/feed lookups so
+  // public GET routes never trigger live Privy API storms.
+  const includePrivy = opts?.includePrivy === true;
   const bypassCache = opts?.bypassCache === true;
 
   const userIdsSet = new Set<string>();
@@ -1335,8 +1391,19 @@ export async function computeAuthorBadgeSummariesBatch(
   }
   if (walletsSet.size > 0) {
     const walletList = Array.from(walletsSet);
+    const ethWalletList = Array.from(
+      new Set(
+        walletList
+          .filter((w) => w.startsWith("0x") || w.startsWith("0X"))
+          .flatMap((w) => [w.toLowerCase(), w]),
+      ),
+    );
     orConditions.push({ walletAddress: { in: walletList } });
-    orConditions.push({ ethWalletAddress: { in: walletList } });
+    if (ethWalletList.length > 0) {
+      orConditions.push({ ethWalletAddress: { in: ethWalletList } });
+    } else {
+      orConditions.push({ ethWalletAddress: { in: walletList } });
+    }
   }
   if (usernamesSet.size > 0) {
     orConditions.push({ username: { in: Array.from(usernamesSet) } });
@@ -1358,6 +1425,7 @@ export async function computeAuthorBadgeSummariesBatch(
       reputationMicroUsdc: true,
       tipJarMicroUsdc: true,
       onChainProfilePda: true,
+      worldIdNullifier: true,
       humanityVerified: true,
       humanityExpiresAt: true,
       gitcoinVerified: true,
@@ -1383,24 +1451,68 @@ export async function computeAuthorBadgeSummariesBatch(
       result.set(u.walletAddress.trim().toLowerCase(), summary);
     }
     if (u.ethWalletAddress?.trim()) {
-      result.set(u.ethWalletAddress.trim(), summary);
-      result.set(u.ethWalletAddress.trim().toLowerCase(), summary);
+      const ethClean = u.ethWalletAddress.trim();
+      result.set(ethClean, summary);
+      result.set(ethClean.toLowerCase(), summary);
     }
     if (u.username?.trim()) {
       result.set(u.username.trim().toLowerCase(), summary);
     }
   };
 
-  const missing: typeof users = [];
+  const memMissing: typeof users = [];
   for (const u of users) {
     if (!bypassCache) {
-      const cached = cacheGet(authorSummaryCache, u.id);
+      const cached = cacheGet(
+        authorSummaryCache,
+        batchBadgeCacheKey(u.id, includePrivy),
+      );
       if (cached) {
         bindSummaryKeys(u, cached);
         continue;
       }
     }
-    missing.push(u);
+    memMissing.push(u);
+  }
+
+  if (memMissing.length === 0) return result;
+
+  let missing: typeof users = memMissing;
+  if (!bypassCache) {
+    const redis = getRedis();
+    if (redis) {
+      try {
+        const redisKeys = memMissing.map((u) =>
+          batchBadgeCacheKey(u.id, includePrivy),
+        );
+        const values = await redis.mget(...redisKeys);
+        const stillMissing: typeof users = [];
+        for (let i = 0; i < memMissing.length; i++) {
+          const u = memMissing[i];
+          const raw = values[i];
+          if (raw) {
+            try {
+              const parsed = JSON.parse(raw) as CommenterBadgeSummary;
+              cacheSet(
+                authorSummaryCache,
+                redisKeys[i],
+                parsed,
+                AUTHOR_SUMMARY_CACHE_TTL_MS,
+                AUTHOR_SUMMARY_CACHE_MAX,
+              );
+              bindSummaryKeys(u, parsed);
+              continue;
+            } catch {
+              // ignore corrupt cache entry
+            }
+          }
+          stillMissing.push(u);
+        }
+        missing = stillMissing;
+      } catch {
+        // Redis unavailable — continue to DB
+      }
+    }
   }
 
   if (missing.length === 0) return result;
@@ -1409,12 +1521,19 @@ export async function computeAuthorBadgeSummariesBatch(
   const walletToUserId = new Map<string, string>();
   const allWallets: string[] = [];
   for (const u of missing) {
-    for (const raw of [u.walletAddress, u.ethWalletAddress]) {
-      const w = raw?.trim();
-      if (!w) continue;
-      allWallets.push(w);
-      walletToUserId.set(w, u.id);
-      walletToUserId.set(w.toLowerCase(), u.id);
+    const sol = u.walletAddress?.trim();
+    if (sol) {
+      allWallets.push(sol);
+      walletToUserId.set(sol, u.id);
+      walletToUserId.set(sol.toLowerCase(), u.id);
+    }
+    const eth = u.ethWalletAddress?.trim();
+    if (eth) {
+      const lower = eth.toLowerCase();
+      allWallets.push(lower);
+      if (eth !== lower) allWallets.push(eth);
+      walletToUserId.set(eth, u.id);
+      walletToUserId.set(lower, u.id);
     }
   }
   const distinctWallets = Array.from(new Set(allWallets));
@@ -1671,6 +1790,8 @@ export async function computeAuthorBadgeSummariesBatch(
     privyOutcomes.map((p) => [p.userId, p.outcome]),
   );
 
+  const redisToWrite: Array<{ key: string; payload: string }> = [];
+
   for (let idx = 0; idx < missing.length; idx++) {
     const u = missing[idx];
     const ledger = ledgerByUser.get(u.id);
@@ -1696,7 +1817,8 @@ export async function computeAuthorBadgeSummariesBatch(
     const hasEthereumWallet = Boolean(
       u.ethWalletAddress?.trim() || (privy && privy.evmWallets.length > 0),
     );
-    const humanityVerified = hasActiveHumanityVerification(u);
+    const humanityVerified =
+      hasActiveHumanityVerification(u) || Boolean(u.worldIdNullifier?.trim());
     const gitcoinVerified = hasActiveGitcoinVerification(u);
     const og69Verified = Boolean(u.og69Verified);
     // M-14: Apply active OG69 $100k reputation boost consistently with TopNews & Reputation Snapshots.
@@ -1755,16 +1877,33 @@ export async function computeAuthorBadgeSummariesBatch(
         (privyOutcome !== null && privyOutcome.configured && !privyOutcome.ok));
 
     if (!isDegradedPrivy) {
+      const batchKey = batchBadgeCacheKey(u.id, includePrivy);
       cacheSet(
         authorSummaryCache,
-        u.id,
+        batchKey,
         summary,
         AUTHOR_SUMMARY_CACHE_TTL_MS,
         AUTHOR_SUMMARY_CACHE_MAX,
       );
+      redisToWrite.push({ key: batchKey, payload: JSON.stringify(summary) });
     }
 
     bindSummaryKeys(u, summary);
+  }
+
+  if (redisToWrite.length > 0) {
+    const redis = getRedis();
+    if (redis) {
+      try {
+        const pipe = redis.pipeline();
+        for (const item of redisToWrite) {
+          pipe.set(item.key, item.payload, "EX", AUTHOR_SUMMARY_CACHE_TTL_SEC);
+        }
+        await pipe.exec();
+      } catch {
+        /* optional cache */
+      }
+    }
   }
 
   return result;

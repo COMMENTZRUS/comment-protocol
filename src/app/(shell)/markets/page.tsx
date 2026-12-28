@@ -8,7 +8,7 @@ import { KalshiMarketPanel } from "@/components/kalshi-market-panel";
 import { KalshiThreadStrip } from "@/components/context-thread-strip";
 import { PrizePoolPanel } from "@/components/prize-pool-panel";
 import { prisma } from "@/lib/prisma";
-import { buildCommentTree } from "@/lib/comments";
+import { fetchScopedComments } from "@/lib/api-helpers";
 import { isValidKalshiTicker } from "@/lib/kalshi-market";
 
 export const dynamic = "force-dynamic";
@@ -26,32 +26,28 @@ export default async function MarketsPage({
   const ticker = isValidKalshiTicker(tickerRaw) ? tickerRaw : "";
   const invalidTicker = Boolean(tickerRaw) && !ticker;
 
-  let tree: ReturnType<typeof buildCommentTree> = [];
+  let tree: Awaited<ReturnType<typeof fetchScopedComments>>["tree"] = [];
   let parentId: string | null = null;
   let dbTitle = "";
   let dbEvent = "";
+  let dbDegraded = false;
 
   if (ticker) {
-    const km = await prisma.kalshiMarket.findUnique({
-      where: { ticker },
-    });
-    if (km) {
-      dbTitle = km.title;
-      dbEvent = km.eventTicker;
-      const rows = await prisma.comment.findMany({
-        where: {
-          kalshiMarketId: km.id,
-          domainId: null,
-          mapPlaceId: null,
-          starObjectId: null,
-          chainTransactionId: null,
-        },
-        include: { user: true },
-        orderBy: { createdAt: "asc" },
+    try {
+      const km = await prisma.kalshiMarket.findUnique({
+        where: { ticker },
       });
-      tree = buildCommentTree(rows);
-      parentId =
-        replyId && rows.some((r) => r.id === replyId) ? replyId : null;
+      if (km) {
+        dbTitle = km.title;
+        dbEvent = km.eventTicker;
+        const scoped = await fetchScopedComments("kalshiMarketId", km.id);
+        tree = scoped.tree;
+        parentId =
+          replyId && scoped.rows.some((r) => r.id === replyId) ? replyId : null;
+      }
+    } catch (e) {
+      console.error("[MarketsPage] DB query failed:", e);
+      dbDegraded = true;
     }
   }
 
@@ -119,6 +115,11 @@ export default async function MarketsPage({
                 <h2 className="mb-3 text-xs font-bold uppercase tracking-wider text-zinc-300">
                   Discussion
                 </h2>
+                {dbDegraded ? (
+                  <p className="mb-3 rounded border border-amber-300/60 bg-amber-950/60 px-3 py-2 text-xs text-amber-200">
+                    Comments are temporarily unavailable. Please refresh in a moment.
+                  </p>
+                ) : null}
                 <CommentThreadClient
                   nodes={tree}
                   context={threadContext}

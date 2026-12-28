@@ -1,17 +1,22 @@
 /**
  * Seed domains without the Prisma query engine (works on Windows ARM where
- * query_engine-windows.dll.node fails). Requires DATABASE_URL (e.g. Neon).
+ * query_engine-windows.dll.node fails). Requires DATABASE_URL (e.g. Neon)
+ * and explicit opt-in via ALLOW_DEV_SEED=true in non-production environments.
  */
-import { neon } from "@neondatabase/serverless";
 import { randomUUID } from "node:crypto";
+
+if (process.env.ALLOW_DEV_SEED !== "true" || process.env.NODE_ENV === "production") {
+  console.error(
+    "Refusing to run dev seed script. Set ALLOW_DEV_SEED=true with NODE_ENV !== 'production'.",
+  );
+  process.exit(1);
+}
 
 const DATABASE_URL = process.env.DATABASE_URL;
 if (!DATABASE_URL) {
   console.error("DATABASE_URL is required.");
   process.exit(1);
 }
-
-const sql = neon(DATABASE_URL);
 
 const SEED_DOMAINS = [
   "nike.com",
@@ -26,10 +31,10 @@ const SEED_DOMAINS = [
 ];
 
 const poolDefaults = {
-  memberCount: 100_000,
-  commentCount: 578_546,
+  memberCount: 0,
+  commentCount: 0,
   dailyDistributionBps: 100,
-  prizePoolCents: 25_365_768,
+  prizePoolCents: 0,
 };
 
 function newId() {
@@ -37,6 +42,16 @@ function newId() {
 }
 
 async function main() {
+  let neon;
+  try {
+    ({ neon } = await import("@neondatabase/serverless"));
+  } catch {
+    console.error(
+      "Optional package '@neondatabase/serverless' is not installed. Run with `npx -p @neondatabase/serverless node scripts/seed-domains-neon.mjs` or use `npm run db:seed`.",
+    );
+    process.exit(1);
+  }
+  const sql = neon(DATABASE_URL);
   for (const hostname of SEED_DOMAINS) {
     const found = await sql`SELECT id FROM "Domain" WHERE hostname = ${hostname}`;
     if (found.length === 0) {

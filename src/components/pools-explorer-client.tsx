@@ -266,7 +266,7 @@ export function PoolsExplorerClient({
                   ? "Enter any hostname (e.g. x.com, github.com, cnn.com)"
                   : "Enter topic key or ID…"
             }
-            className="min-w-[240px] flex-1 rounded border-2 border-zinc-900 bg-white px-3 py-1.5 text-xs text-zinc-900"
+            className="min-w-0 w-full flex-1 rounded border-2 border-zinc-900 bg-white px-3 py-1.5 text-xs text-zinc-900 sm:min-w-[240px]"
           />
           <button
             type="submit"

@@ -1,77 +1,126 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getAuthedDbUser } from "@/lib/auth-user";
+import {
+  extensionBearerRejectedResponse,
+  getAuthedDbUser,
+  getAuthedPrivyUser,
+  isExtensionBearerRejected,
+} from "@/lib/auth-user";
 import { prisma } from "@/lib/prisma";
+import { findPrivyDidsByEmail, isPrivyApiConfigured } from "@/lib/privy";
 import { isValidUsername, normalizeUsername } from "@/lib/username";
 import {
   computeUserBadges,
   getEarnedBadges,
-  invalidateUserBadgeCache,
-  microUsdcToUsdc,
+  invalidateUserBadgeCacheAsync,
   toEarnedEmojiBadges,
 } from "@/lib/badges";
-import { getHumanVerificationStatus } from "@/lib/poh/human-verification";
+import { getGitcoinPassportConfig } from "@/lib/poh/gitcoin-passport";
+import {
+  HUMAN_VERIFICATION_COMMENT_THRESHOLD,
+  type HumanVerificationProvider,
+  type HumanVerificationStatus,
+} from "@/lib/poh/human-verification";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 import { v1CorsHeaders, v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
 import { parseJsonObject } from "@/lib/api-helpers";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
+type MeUserRecord = {
+  id: string;
+  username: string | null;
+  about: string | null;
+  email: string | null;
+  emailVerifiedAt: Date | null;
+  emailNotifications: boolean;
+  karma: number;
+  createdAt: Date;
+  walletAddress: string | null;
+  ethWalletAddress: string | null;
+  preferredPayoutChain: string;
+  reputationMicroUsdc: bigint;
+  humanityExpiresAt: Date | null;
+  gitcoinExpiresAt: Date | null;
+  worldIdNullifier?: string | null;
+};
+
 export async function OPTIONS(req: NextRequest) {
   return v1CorsPreflight(req);
 }
 
-async function buildMePayload(userId: string, opts?: { bypassCache?: boolean }) {
-  const [user, commentCount, protocolCommentCount, badgeCatalog, humanVerification] =
-    await Promise.all([
-      prisma.user.findUnique({
-        where: { id: userId },
-        select: {
-          id: true,
-          username: true,
-          about: true,
-          email: true,
-          emailNotifications: true,
-          karma: true,
-          createdAt: true,
-          walletAddress: true,
-          ethWalletAddress: true,
-          preferredPayoutChain: true,
-          reputationMicroUsdc: true,
-          humanityVerified: true,
-          humanityVerifiedAt: true,
-          gitcoinVerified: true,
-          gitcoinScore: true,
-          gitcoinVerifiedAt: true,
-          og69Verified: true,
-        },
-      }),
-      prisma.comment.count({ where: { userId } }),
-      prisma.protocolComment.count({ where: { userId } }),
-      computeUserBadges(userId, {
-        includePrivy: true,
-        bypassCache: opts?.bypassCache,
-      }),
-      getHumanVerificationStatus(userId),
-    ]);
-
-  if (!user) return null;
+async function buildMePayload(user: MeUserRecord, opts?: { bypassCache?: boolean }) {
+  const badgeCatalog = await computeUserBadges(user.id, {
+    includePrivy: true,
+    bypassCache: opts?.bypassCache,
+  });
 
   const earnedBadges = toEarnedEmojiBadges(badgeCatalog.badges);
+  const totalComments = badgeCatalog.totalComments;
+  const humanityVerified = badgeCatalog.humanityVerified;
+  const gitcoinVerified = badgeCatalog.gitcoinVerified;
+  const worldIdVerified = Boolean(user.worldIdNullifier);
+  const verified = humanityVerified || gitcoinVerified || worldIdVerified;
+  const enforceWhenUnconfigured =
+    (process.env.HUMANITY_ENFORCE_WHEN_UNCONFIGURED || "")
+      .trim()
+      .toLowerCase() === "true";
+  const enforcementActive =
+    badgeCatalog.humanityConfigured ||
+    badgeCatalog.gitcoinConfigured ||
+    enforceWhenUnconfigured;
+  const reachedThreshold = totalComments >= HUMAN_VERIFICATION_COMMENT_THRESHOLD;
+  const provider: HumanVerificationProvider =
+    humanityVerified && gitcoinVerified
+      ? "both"
+      : humanityVerified
+        ? "humanity"
+        : gitcoinVerified
+          ? "gitcoin"
+          : null;
+
+  const humanVerification: HumanVerificationStatus = {
+    threshold: HUMAN_VERIFICATION_COMMENT_THRESHOLD,
+    commentCount: totalComments,
+    remainingFreeComments: Math.max(
+      0,
+      HUMAN_VERIFICATION_COMMENT_THRESHOLD - totalComments,
+    ),
+    required: enforcementActive && !verified && reachedThreshold,
+    verified,
+    eligibleForPrizePools: !enforcementActive || verified || !reachedThreshold,
+    provider,
+    humanityVerified,
+    humanityVerifiedAt: badgeCatalog.humanityVerifiedAt,
+    humanityExpiresAt: user.humanityExpiresAt
+      ? user.humanityExpiresAt.toISOString()
+      : null,
+    humanityConfigured: badgeCatalog.humanityConfigured,
+    gitcoinVerified,
+    gitcoinScore: badgeCatalog.gitcoinScore,
+    gitcoinVerifiedAt: badgeCatalog.gitcoinVerifiedAt,
+    gitcoinExpiresAt: user.gitcoinExpiresAt
+      ? user.gitcoinExpiresAt.toISOString()
+      : null,
+    gitcoinConfigured: badgeCatalog.gitcoinConfigured,
+    gitcoinThreshold: getGitcoinPassportConfig().minScore,
+  };
 
   return {
     id: user.id,
     username: user.username,
     about: user.about ?? "",
     email: user.email ?? null,
+    emailVerified: Boolean(user.email && user.emailVerifiedAt),
     emailNotifications: user.emailNotifications,
     karma: user.karma,
     createdAt: user.createdAt.toISOString(),
-    commentCount: commentCount + protocolCommentCount,
+    commentCount: totalComments,
     walletAddress: user.walletAddress,
     ethWalletAddress: user.ethWalletAddress,
     preferredPayoutChain: user.preferredPayoutChain,
     reputationMicroUsdc: user.reputationMicroUsdc.toString(),
-    reputationUsdc: microUsdcToUsdc(user.reputationMicroUsdc),
+    // M-V4-17: Use badgeCatalog.reputationUsdc consistently (includes OG69 +$100k boost).
+    reputationUsdc: badgeCatalog.reputationUsdc,
     badges: getEarnedBadges(user.karma ?? 0),
     badgeCatalog,
     earnedBadges,
@@ -90,15 +139,19 @@ async function buildMePayload(userId: string, opts?: { bypassCache?: boolean }) 
 
 export async function GET(req: NextRequest) {
   const origin = req.headers.get("origin");
+  const rl = await checkRateLimit(`me-get:${getClientIp(req)}`, 60, 60);
+  if (!rl.allowed) {
+    return rateLimitResponse(rl.retryAfterSeconds, v1CorsHeaders(origin));
+  }
+
   const user = await getAuthedDbUser(req.headers.get("authorization"));
   if (!user) {
     return withV1Cors(NextResponse.json({ error: "Unauthorized" }, { status: 401 }), origin);
   }
-  const payload = await buildMePayload(user.id);
-  if (!payload) {
-    return withV1Cors(NextResponse.json({ error: "User not found" }, { status: 404 }), origin);
-  }
-  return withV1Cors(NextResponse.json(payload), origin);
+  const payload = await buildMePayload(user);
+  const res = withV1Cors(NextResponse.json(payload), origin);
+  res.headers.set("Cache-Control", "private, no-store");
+  return res;
 }
 
 export async function PATCH(req: NextRequest) {
@@ -108,7 +161,11 @@ export async function PATCH(req: NextRequest) {
     return rateLimitResponse(rl.retryAfterSeconds, v1CorsHeaders(origin));
   }
 
-  const user = await getAuthedDbUser(req.headers.get("authorization"));
+  const authHeader = req.headers.get("authorization");
+  if (isExtensionBearerRejected(authHeader)) {
+    return withV1Cors(extensionBearerRejectedResponse(), origin);
+  }
+  const user = await getAuthedPrivyUser(authHeader);
   if (!user) {
     return withV1Cors(NextResponse.json({ error: "Unauthorized" }, { status: 401 }), origin);
   }
@@ -122,6 +179,7 @@ export async function PATCH(req: NextRequest) {
     username?: string;
     about?: string | null;
     email?: string | null;
+    emailVerifiedAt?: Date | null;
     emailNotifications?: boolean;
   } = {};
 
@@ -165,6 +223,7 @@ export async function PATCH(req: NextRequest) {
   if (raw.email !== undefined) {
     if (raw.email === null || (typeof raw.email === "string" && raw.email.trim() === "")) {
       data.email = null;
+      data.emailVerifiedAt = null;
     } else if (typeof raw.email === "string") {
       const clean = raw.email.trim().toLowerCase();
       if (clean.length > 254 || !EMAIL_RE.test(clean)) {
@@ -173,7 +232,28 @@ export async function PATCH(req: NextRequest) {
           origin
         );
       }
+      // H-V4-08: Require email to be verified on the caller's Privy account before persisting.
+      if (!isPrivyApiConfigured()) {
+        return withV1Cors(
+          NextResponse.json(
+            { error: "Email verification is temporarily unavailable." },
+            { status: 403 }
+          ),
+          origin
+        );
+      }
+      const matchedDids = await findPrivyDidsByEmail(clean);
+      if (!matchedDids.includes(user.privyDid)) {
+        return withV1Cors(
+          NextResponse.json(
+            { error: "Email must match a verified email linked to your Privy account." },
+            { status: 403 }
+          ),
+          origin
+        );
+      }
       data.email = clean;
+      data.emailVerifiedAt = new Date();
     } else {
       return withV1Cors(
         NextResponse.json({ error: "Expected email to be a string" }, { status: 400 }),
@@ -203,13 +283,15 @@ export async function PATCH(req: NextRequest) {
   }
 
   try {
-    await prisma.user.update({
+    const updatedUser = await prisma.user.update({
       where: { id: user.id },
       data,
     });
-    invalidateUserBadgeCache(user.id);
-    const payload = await buildMePayload(user.id, { bypassCache: true });
-    return withV1Cors(NextResponse.json(payload), origin);
+    await invalidateUserBadgeCacheAsync(user.id);
+    const payload = await buildMePayload(updatedUser, { bypassCache: true });
+    const res = withV1Cors(NextResponse.json(payload), origin);
+    res.headers.set("Cache-Control", "private, no-store");
+    return res;
   } catch (e: unknown) {
     const code = e && typeof e === "object" && "code" in e ? (e as { code: string }).code : "";
     if (code === "P2002") {

@@ -1,5 +1,9 @@
 import { prisma } from "@/lib/prisma";
 import {
+  HUMANITY_TIER_PRIVY_AUTH,
+  HUMANITY_TIER_VERIFIED_HUMAN,
+} from "@/lib/protocol/humanity";
+import {
   getGitcoinPassportConfig,
   hasActiveGitcoinVerification,
   isGitcoinPassportConfigured,
@@ -37,17 +41,60 @@ export interface HumanVerificationStatus {
   gitcoinThreshold: number;
 }
 
+export function hasActiveWorldIdVerification(
+  user?: {
+    worldIdNullifier?: string | null;
+  } | null
+): boolean {
+  return Boolean(
+    typeof user?.worldIdNullifier === "string" &&
+      user.worldIdNullifier.trim().length > 0
+  );
+}
+
 export function hasAnyHumanVerification(
   user?: {
     humanityVerified?: boolean | null;
     humanityExpiresAt?: Date | string | null;
     gitcoinVerified?: boolean | null;
     gitcoinExpiresAt?: Date | string | null;
+    worldIdNullifier?: string | null;
   } | null
 ): boolean {
   return (
-    hasActiveHumanityVerification(user) || hasActiveGitcoinVerification(user)
+    hasActiveHumanityVerification(user) ||
+    hasActiveGitcoinVerification(user) ||
+    hasActiveWorldIdVerification(user)
   );
+}
+
+/**
+ * Computes the effective humanity tier so expired Humanity Protocol or Gitcoin Passport
+ * credentials do NOT permanently keep a user at Tier 3 unless World ID or another
+ * active PoH credential remains valid (M-V4-14).
+ */
+export function computeEffectiveHumanityTier(
+  user?: {
+    humanityTier?: number | null;
+    humanityVerified?: boolean | null;
+    humanityExpiresAt?: Date | string | null;
+    gitcoinVerified?: boolean | null;
+    gitcoinExpiresAt?: Date | string | null;
+    worldIdNullifier?: string | null;
+  } | null
+): number {
+  if (!user) return 0;
+  const rawTier =
+    typeof user.humanityTier === "number" && Number.isFinite(user.humanityTier)
+      ? Math.max(0, Math.trunc(user.humanityTier))
+      : 0;
+  if (hasAnyHumanVerification(user)) {
+    return Math.max(rawTier, HUMANITY_TIER_VERIFIED_HUMAN);
+  }
+  if (rawTier >= HUMANITY_TIER_VERIFIED_HUMAN) {
+    return HUMANITY_TIER_PRIVY_AUTH;
+  }
+  return rawTier;
 }
 
 function isPohEnforcementActive(): boolean {
@@ -79,6 +126,7 @@ export async function getHumanVerificationStatus(
         gitcoinScore: true,
         gitcoinVerifiedAt: true,
         gitcoinExpiresAt: true,
+        worldIdNullifier: true,
       },
     }),
     prisma.comment.count({ where: { userId } }),
@@ -103,7 +151,8 @@ export async function getHumanVerificationStatus(
   const totalComments = commentCount + protocolCommentCount;
   const humanityVerified = hasActiveHumanityVerification(user);
   const gitcoinVerified = hasActiveGitcoinVerification(user);
-  const verified = humanityVerified || gitcoinVerified;
+  const worldIdVerified = hasActiveWorldIdVerification(user);
+  const verified = humanityVerified || gitcoinVerified || worldIdVerified;
   const humanityConfigured = isHumanityConfigured();
   const gitcoinCfg = getGitcoinPassportConfig();
   const gitcoinConfigured = gitcoinCfg.configured;
@@ -179,6 +228,7 @@ export async function filterPrizePoolEligibleUserIds(
         humanityExpiresAt: true,
         gitcoinVerified: true,
         gitcoinExpiresAt: true,
+        worldIdNullifier: true,
       },
     }),
     prisma.comment.groupBy({

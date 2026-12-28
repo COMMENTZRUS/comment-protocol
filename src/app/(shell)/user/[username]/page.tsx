@@ -14,7 +14,7 @@ import { isValidUsername, normalizeUsername } from "@/lib/username";
 import { formatShortRelative } from "@/lib/relative-time";
 import { formatMicroUsdc } from "@/lib/format";
 
-export const dynamic = "force-dynamic";
+export const revalidate = 30;
 
 type PageProps = {
   params: Promise<{ username: string }>;
@@ -32,11 +32,23 @@ type PublicProfileExtraFields = {
   badgeCatalog?: UserBadgesResponse;
 };
 
+function safeDecodeParam(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
 export async function generateMetadata({
   params,
 }: PageProps): Promise<Metadata> {
   const { username: raw } = await params;
-  const username = normalizeUsername(decodeURIComponent(raw));
+  const decoded = safeDecodeParam(raw);
+  if (!decoded) {
+    return { title: "User — Comment Protocol" };
+  }
+  const username = normalizeUsername(decoded);
   if (!isValidUsername(username)) {
     return { title: "User — Comment Protocol" };
   }
@@ -48,10 +60,42 @@ export async function generateMetadata({
 
 export default async function UserProfilePage({ params }: PageProps) {
   const { username: raw } = await params;
-  const username = normalizeUsername(decodeURIComponent(raw));
+  const decoded = safeDecodeParam(raw);
+  if (!decoded) notFound();
+  const username = normalizeUsername(decoded);
   if (!isValidUsername(username)) notFound();
 
-  const profile = await getUserPublicProfile(username);
+  let profile: Awaited<ReturnType<typeof getUserPublicProfile>> = null;
+  let dbUnavailable = false;
+  try {
+    profile = await getUserPublicProfile(username);
+  } catch (e) {
+    console.error("[UserProfilePage] Failed to load public profile:", e);
+    dbUnavailable = true;
+  }
+
+  if (dbUnavailable) {
+    return (
+      <AppShell>
+        <SiteHeader />
+        <NavPills active="domains" />
+        <div className="card card-warn text-center">
+          <p className="font-semibold text-zinc-900">
+            Profile temporarily unavailable.
+          </p>
+          <p className="mt-1 text-xs text-zinc-700">
+            We couldn&apos;t load <span className="font-mono">@{username}</span> right now.
+            Please refresh in a moment.
+          </p>
+          <p className="mt-3 text-xs">
+            <Link href="/" className="font-semibold underline">
+              ← Home
+            </Link>
+          </p>
+        </div>
+      </AppShell>
+    );
+  }
   if (!profile) notFound();
 
   const extra = profile as typeof profile & PublicProfileExtraFields;

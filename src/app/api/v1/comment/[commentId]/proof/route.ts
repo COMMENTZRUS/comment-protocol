@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { applyEdgeCacheHeaders } from "@/lib/api-helpers";
 import { arweaveTxUrl } from "@/lib/protocol/arweave";
 import { isContentAddressedCommentId } from "@/lib/protocol/canonical-comment";
-import { fetchCommentObjectByCid } from "@/lib/protocol/ipfs";
+import * as ipfs from "@/lib/protocol/ipfs";
+import { verifyCommentSignature } from "@/lib/protocol/signature";
 import { v1CorsHeaders, v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 
@@ -31,7 +33,29 @@ export async function GET(
     return withV1Cors(NextResponse.json({ error: "Not found" }, { status: 404 }), origin);
   }
 
-  const object = await fetchCommentObjectByCid(row.cid);
+  let isLocalCid = false;
+  try {
+    isLocalCid =
+      typeof ipfs.isLocalCommentCid === "function"
+        ? ipfs.isLocalCommentCid(row.cid)
+        : /^cpv1_[a-f0-9]{64}$/.test(row.cid);
+  } catch {
+    isLocalCid = /^cpv1_[a-f0-9]{64}$/.test(row.cid);
+  }
+
+  let object = isLocalCid ? null : await ipfs.fetchCommentObjectByCid(row.cid);
+  if (!object) {
+    try {
+      if (typeof ipfs.reconstructCanonicalComment === "function") {
+        const reconstructed = ipfs.reconstructCanonicalComment(row);
+        if (verifyCommentSignature(reconstructed)) {
+          object = reconstructed;
+        }
+      }
+    } catch {
+      /* partial test mock of @/lib/protocol/ipfs */
+    }
+  }
   const isCommitted = row.commitmentStatus === "committed" || Boolean(row.solanaRecordPubkey);
   const merkleProof = Array.isArray(row.merkleProof)
     ? (row.merkleProof as string[])
@@ -39,7 +63,12 @@ export async function GET(
 
   const arweaveTxId = row.arweaveTxId ?? row.protocolBatch?.arweaveTxId ?? null;
 
-  return withV1Cors(
+  const isImmutableProof =
+    row.commitmentStatus === "committed" &&
+    Boolean(row.merkleRoot) &&
+    object !== null;
+
+  const res = withV1Cors(
     NextResponse.json({
       commentId: row.id,
       contentAddressed: isContentAddressedCommentId(row.id),
@@ -68,5 +97,12 @@ export async function GET(
       object,
     }),
     origin,
+  );
+  return applyEdgeCacheHeaders(
+    res,
+    req,
+    isImmutableProof
+      ? "public, s-maxage=86400, immutable"
+      : "public, s-maxage=15, stale-while-revalidate=60",
   );
 }

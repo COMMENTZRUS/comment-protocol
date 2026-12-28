@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { applyEdgeCacheHeaders } from "@/lib/api-helpers";
 import { computeUserBadges } from "@/lib/badges";
 import { prisma } from "@/lib/prisma";
 import { v1CorsHeaders, v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
@@ -40,9 +41,10 @@ export async function GET(
     );
   }
 
+  // M-V4-37: Usernames are normalized lowercase at write time; use exact equality to hit the unique index.
   const user = await prisma.user.findFirst({
     where: {
-      username: { equals: decoded, mode: "insensitive" },
+      username: decoded.toLowerCase(),
     },
     select: {
       id: true,
@@ -59,10 +61,16 @@ export async function GET(
 
   const badgeCatalog = await computeUserBadges(user.id, { includePrivy: true });
 
-  const res = NextResponse.json({
-    ...badgeCatalog,
-    username: user.username,
-  });
-  res.headers.set("Cache-Control", "public, max-age=30, stale-while-revalidate=60");
-  return withV1Cors(res, origin);
+  const res = withV1Cors(
+    NextResponse.json({
+      ...badgeCatalog,
+      username: user.username,
+    }),
+    origin,
+  );
+  return applyEdgeCacheHeaders(
+    res,
+    req,
+    "public, s-maxage=30, stale-while-revalidate=60",
+  );
 }

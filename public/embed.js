@@ -4,13 +4,18 @@
   if (!script) {
     var scripts = document.getElementsByTagName("script");
     for (var i = scripts.length - 1; i >= 0; i--) {
-      if ((scripts[i].getAttribute("src") || "").indexOf("/embed.js") !== -1) {
+      if (
+        (scripts[i].getAttribute("src") || "").indexOf("/embed.js") !== -1 &&
+        scripts[i].getAttribute("data-cp-mounted") !== "1"
+      ) {
         script = scripts[i];
         break;
       }
     }
   }
   if (!script) return;
+  if (script.getAttribute("data-cp-mounted") === "1") return;
+  script.setAttribute("data-cp-mounted", "1");
 
   var DEFAULT_ORIGIN = "https://www.commentprotocol.com";
   var ALLOWED_ORIGINS = [
@@ -36,7 +41,7 @@
     return null;
   }
 
-  var origin =
+  var baseOrigin =
     resolveOrigin(script.getAttribute("data-base")) ||
     resolveOrigin(script.src) ||
     DEFAULT_ORIGIN;
@@ -62,6 +67,8 @@
     (script.getAttribute("data-auto-resize") || "true").toLowerCase() !==
     "false";
   var mountSelector = isLegacyTargetUrl ? "" : rawTargetAttr;
+  // Kept strictly in host memory and sent via postMessage (never in iframe query string)
+  // so every embedded site shares the same ISR/CDN-cached /embed/* URL.
   var embedId = "cp_" + Math.random().toString(36).slice(2, 10);
 
   var iframeSrc = "";
@@ -80,10 +87,11 @@
     var qs = new URLSearchParams({
       url: pageUrl,
       appId: appId,
-      theme: theme,
-      embedId: embedId,
     });
-    iframeSrc = origin + "/embed/protocol?" + qs.toString();
+    if (theme === "dark") {
+      qs.set("theme", "dark");
+    }
+    iframeSrc = baseOrigin + "/embed/protocol?" + qs.toString();
   } else {
     var domain = (
       script.getAttribute("data-domain") ||
@@ -97,22 +105,22 @@
       .split(":")[0]
       .replace(/^www\./, "");
     if (!domain) return;
-    var domainQs = new URLSearchParams({
-      theme: theme,
-      embedId: embedId,
-    });
+    var domainQs = new URLSearchParams();
+    if (theme === "dark") {
+      domainQs.set("theme", "dark");
+    }
     var filterUrl = (script.getAttribute("data-url") || "").trim();
     if (filterUrl === "auto" && window.location && window.location.href) {
       domainQs.set("url", window.location.href);
     } else if (filterUrl && /^https?:\/\//i.test(filterUrl)) {
       domainQs.set("url", filterUrl);
     }
+    var domainQsStr = domainQs.toString();
     iframeSrc =
-      origin +
+      baseOrigin +
       "/embed/" +
       encodeURIComponent(domain) +
-      "?" +
-      domainQs.toString();
+      (domainQsStr ? "?" + domainQsStr : "");
   }
 
   var iframe = document.createElement("iframe");
@@ -127,23 +135,48 @@
   iframe.style.background = "transparent";
   iframe.setAttribute("allow", "clipboard-write");
 
-  var mount = mountSelector ? document.querySelector(mountSelector) : null;
-  if (mount) {
-    mount.appendChild(iframe);
-  } else if (script.parentNode) {
-    script.parentNode.insertBefore(iframe, script.nextSibling);
+  function sendInit() {
+    try {
+      if (iframe.contentWindow) {
+        iframe.contentWindow.postMessage(
+          { type: "commentprotocol:init", embedId: embedId, theme: theme },
+          baseOrigin
+        );
+      }
+    } catch (_) {}
   }
 
   if (autoResize) {
+    iframe.addEventListener("load", sendInit);
     window.addEventListener("message", function (event) {
-      if (event.origin !== origin) return;
+      if (event.origin !== baseOrigin) return;
+      if (event.source !== iframe.contentWindow) return;
       var data = event.data;
-      if (!data || data.type !== "commentprotocol:resize") return;
-      if (data.embedId && data.embedId !== embedId) return;
+      if (!data || typeof data !== "object") return;
+      if (data.type === "commentprotocol:ready") {
+        sendInit();
+        return;
+      }
+      if (data.type !== "commentprotocol:resize") return;
+      if (data.embedId !== embedId) return;
       var nextH = parseInt(data.height, 10);
       if (isFinite(nextH) && nextH >= 260 && nextH <= 4000) {
         iframe.style.height = nextH + "px";
       }
     });
+  }
+
+  var mount = null;
+  if (mountSelector) {
+    try {
+      mount = document.querySelector(mountSelector);
+    } catch (_) {
+      mount = null;
+    }
+  }
+  if (mount) {
+    mount.appendChild(iframe);
+  } else if (script.parentNode) {
+    script.parentNode.insertBefore(iframe, script.nextSibling);
   }
 })();

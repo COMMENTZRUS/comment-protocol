@@ -6,7 +6,7 @@ import { AddDomainForm } from "@/components/add-domain-form";
 import { AppShell } from "@/components/app-shell";
 import Link from "next/link";
 
-export const dynamic = "force-dynamic";
+export const revalidate = 30;
 
 export default function Home() {
   return (

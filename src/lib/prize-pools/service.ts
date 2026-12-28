@@ -1,26 +1,30 @@
 import { Prisma } from "@prisma/client";
+import bs58 from "bs58";
 import {
-  Connection,
   Keypair,
   PublicKey,
+  SendTransactionError,
   Transaction,
-  sendAndConfirmTransaction,
 } from "@solana/web3.js";
 import {
-  createAssociatedTokenAccountInstruction,
+  createAssociatedTokenAccountIdempotentInstruction,
   createTransferInstruction,
   getAssociatedTokenAddressSync,
 } from "@solana/spl-token";
 import { prisma } from "@/lib/prisma";
 import { filterPrizePoolEligibleUserIds } from "@/lib/poh/human-verification";
 import { anchorDailyTallyReceipt } from "@/lib/protocol/committer";
+import { resolveSnapshotEntryMerkleProof } from "@/lib/protocol/reputation-snapshot";
 import {
   buildPoolTallyWitness,
   isRisc0ProverConfigured,
   proveDailyTallyViaRailway,
 } from "@/lib/protocol/risc0-prover";
 import { verifyPrivyUserOwnsSolanaWallet } from "@/lib/privy";
-import { getSolanaRpcUrl } from "@/lib/solana-json-rpc";
+import { getEvmRpcUrl } from "@/lib/evm-chains";
+import { jsonRpcPost } from "@/lib/solana-json-rpc";
+import { createSolanaConnection, redactRpcError } from "@/lib/protocol/rpc";
+import { prependPriorityFeeInstructions } from "@/lib/protocol/solana-priority-fee";
 import {
   DOMAIN_MINT_TREASURY_BPS,
   MIN_DOMAIN_MINT_MICRO_USDC,
@@ -29,8 +33,11 @@ import {
 import {
   getPrivyEthServerWallet,
   getPrivySolanaServerWallet,
+  isDeterministicPreBroadcastError,
+  PreBroadcastError,
   sendEthUsdcFromPrivyServerWallet,
   sendSolanaUsdcFromPrivyServerWallet,
+  UnconfirmedBroadcastError,
   verifyPrivyUserOwnsEthWallet,
 } from "@/lib/privy-server-wallets";
 import {
@@ -60,30 +67,36 @@ import {
 import {
   verifyEthUsdcDeposit,
   verifySolanaUsdcDeposit,
+  type VerifyDepositFailureCode,
 } from "./verify-usdc";
 import { computeTopNPoolSplit, getTopCommentersForPool } from "./ranking";
 import {
   computeExpectedOnChainDrip,
   depositUsdcToSolanaMultiSplitterPool,
-  getSolanaPoolReserveVaultBalance,
+  fetchOnChainPrizePoolState,
   initializeSolanaMultiSplitterPool,
   isSolanaSplitterOperatorConfigured,
+  SPLITTER_MIN_DRIP_INTERVAL_SECONDS,
   syncSolanaMultiSplitterDaily,
   syncSolanaMultiSplitterFromSnapshot,
   type SnapshotWinnerProofArg,
 } from "./multisplitter-sync";
 
+/** Cutoff timestamp when immutable `settledOnSolanaSplitter` stamping shipped (H-V4-19). */
+const SPLITTER_SETTLED_MIGRATION_CUTOFF = new Date("2026-12-27T18:00:00Z");
+
 /**
  * Prisma `where` filter matching `PrizePoolEarning` rows settled on-chain inside a Solana
- * Multi-Splitter PDA vault (M-11). Uses the immutable `settledOnSolanaSplitter` flag on new rows,
- * with a safe legacy fallback for pre-migration rows where `payoutAddress` was already recorded
- * as a Solana wallet at distribution time (so late-linked wallets are never locked out!).
+ * Multi-Splitter PDA vault (M-11, H-V4-19). Uses the immutable `settledOnSolanaSplitter` flag
+ * on all post-migration rows, with a strictly date-bounded legacy fallback for pre-migration
+ * rows so unsynced post-migration earnings are never falsely locked behind `solanaTxSig`.
  */
 export const SPLITTER_SETTLED_EARNING_WHERE: Prisma.PrizePoolEarningWhereInput = {
   OR: [
     { settledOnSolanaSplitter: true },
     {
       settledOnSolanaSplitter: false,
+      createdAt: { lt: SPLITTER_SETTLED_MIGRATION_CUTOFF },
       payoutAddress: { not: null },
       NOT: { payoutAddress: { startsWith: "0x" } },
       distribution: {
@@ -294,7 +307,7 @@ export async function provisionPrizePoolWithSplitter(
   } catch (err) {
     console.error(
       `[prize-pools] on-chain splitter init failed for ${pool.topicType}:${pool.topicKey}:`,
-      err
+      redactRpcError(err)
     );
   }
 
@@ -337,16 +350,21 @@ export async function verifyDomainMintUsdcPayment(params: {
     return { ok: false, code: "mismatch", error: "Missing transaction hash." };
   }
 
-  const mapVerifyFailure = (error: string): VerifiedDomainMintUsdc => {
-    const lower = error.toLowerCase();
+  const mapVerifyFailure = (
+    failure: { code?: VerifyDepositFailureCode; error: string }
+  ): VerifiedDomainMintUsdc => {
+    const safeError = redactRpcError(failure.error);
+    const lower = safeError.toLowerCase();
     const isPending =
+      failure.code === "not_confirmed" ||
+      lower.includes("not finalized yet") ||
       lower.includes("not found yet") ||
       lower.includes("confirmation") ||
       lower.includes("rpc lookup failed");
     return {
       ok: false,
       code: isPending ? "not_confirmed" : "mismatch",
-      error,
+      error: safeError,
     };
   };
 
@@ -369,7 +387,7 @@ export async function verifyDomainMintUsdcPayment(params: {
       ]);
 
       if (!reserveVerified.ok) {
-        return mapVerifyFailure(reserveVerified.error);
+        return mapVerifyFailure(reserveVerified);
       }
 
       // Atomic 2-leg split: 96.5% to Privy Server Wallet reserve + 3.5% to Revenue Privy Server Wallet
@@ -430,7 +448,7 @@ export async function verifyDomainMintUsdcPayment(params: {
       expectedRecipientOwner: solReserve,
       usdcMint: SOLANA_USDC_MINT,
     });
-    if (!verified.ok) return mapVerifyFailure(verified.error);
+    if (!verified.ok) return mapVerifyFailure(verified);
 
     if (verified.amountMicroUsdc < MIN_DOMAIN_MINT_MICRO_USDC) {
       return {
@@ -471,7 +489,7 @@ export async function verifyDomainMintUsdcPayment(params: {
     usdcContract: ETH_USDC_ADDRESS,
     chainId: ETH_PRIZE_CHAIN_ID,
   });
-  if (!verified.ok) return mapVerifyFailure(verified.error);
+  if (!verified.ok) return mapVerifyFailure(verified);
 
   if (verified.amountMicroUsdc < MIN_DOMAIN_MINT_MICRO_USDC) {
     return {
@@ -498,6 +516,246 @@ export async function verifyDomainMintUsdcPayment(params: {
 }
 
 /**
+ * Atomically records a verified domain mint's PrizePool, PrizePoolDonation (96.5% seed),
+ * RewardPool balance sync, and ProtocolRevenueEvent (3.5% fee) INSIDE the caller's Prisma
+ * transaction so `creationTxSignature` can never be consumed without crediting the pool (H-V4-22).
+ */
+export async function recordDomainMintSeedInTx(
+  tx: Prisma.TransactionClient,
+  params: {
+    domainId: string;
+    hostname: string;
+    chain: PayoutChain;
+    txHash: string;
+    donorAddress: string;
+    poolSeedMicroUsdc: bigint;
+    protocolFeeMicroUsdc: bigint;
+    feeSettledOnChain?: boolean;
+    userId?: string | null;
+  }
+): Promise<{
+  revenueWalletAddress: string;
+  revenueEventId: string | null;
+  seededNow: boolean;
+}> {
+  const topicKey = normalizeTopicKey("domain", params.hostname);
+  const derivedSol = deriveSolanaPoolAddresses("domain", topicKey);
+  const ethTreasury = getEthPrizeTreasuryAddress();
+
+  const pool = await tx.prizePool.upsert({
+    where: { topicType_topicKey: { topicType: "domain", topicKey } },
+    create: {
+      topicType: "domain",
+      topicKey,
+      label: topicKey,
+      dailyDistributionBps: DEFAULT_DAILY_DISTRIBUTION_BPS,
+      topN: DEFAULT_TOP_N,
+      solanaSplitterPda: derivedSol.splitterPda,
+      solanaReserveAddress: derivedSol.reserveAuthorityPda,
+      ethVaultAddress: ethTreasury,
+    },
+    update: {},
+  });
+
+  const domainSeedTxKey = `${params.txHash}:domain-seed`;
+  const existingDomainSeed = await tx.prizePoolDonation.findUnique({
+    where: { txHash: domainSeedTxKey },
+    select: { id: true },
+  });
+
+  let seededNow = false;
+  let updatedPool = pool;
+  if (!existingDomainSeed && params.poolSeedMicroUsdc > BigInt(0)) {
+    await tx.prizePoolDonation.create({
+      data: {
+        poolId: pool.id,
+        userId: params.userId ?? null,
+        chain: params.chain,
+        donorAddress: params.donorAddress,
+        amountMicroUsdc: params.poolSeedMicroUsdc,
+        txHash: domainSeedTxKey,
+        verifiedOnChain: true,
+      },
+    });
+    updatedPool = await tx.prizePool.update({
+      where: { id: pool.id },
+      data: {
+        ...(params.chain === "solana"
+          ? { solanaBalanceMicroUsdc: { increment: params.poolSeedMicroUsdc } }
+          : { ethBalanceMicroUsdc: { increment: params.poolSeedMicroUsdc } }),
+        totalDonatedMicroUsdc: { increment: params.poolSeedMicroUsdc },
+      },
+    });
+    seededNow = true;
+  }
+
+  const combined =
+    updatedPool.solanaBalanceMicroUsdc + updatedPool.ethBalanceMicroUsdc;
+  await tx.rewardPool.upsert({
+    where: { domainId: params.domainId },
+    create: {
+      domainId: params.domainId,
+      dailyDistributionBps: DEFAULT_DAILY_DISTRIBUTION_BPS,
+      prizePoolCents: microUsdcToCents(combined),
+    },
+    update: {
+      prizePoolCents: microUsdcToCents(combined),
+    },
+  });
+
+  const revenueWalletAddress =
+    params.chain === "solana" ? getSolanaFeeAddress() : getEthFeeAddress();
+  const settledOnChain = Boolean(params.feeSettledOnChain);
+  const existingRev = await tx.protocolRevenueEvent.findUnique({
+    where: { txHash: params.txHash },
+    select: { id: true },
+  });
+
+  let revenueEventId = existingRev?.id ?? null;
+  if (!existingRev && params.protocolFeeMicroUsdc > BigInt(0)) {
+    const rev = await tx.protocolRevenueEvent.create({
+      data: {
+        source: "domain_mint",
+        chain: params.chain,
+        topicType: "domain",
+        topicKey,
+        txHash: params.txHash,
+        payerAddress: params.donorAddress,
+        userId: params.userId ?? null,
+        revenueWalletAddress,
+        grossAmountMicroUsdc:
+          params.poolSeedMicroUsdc + params.protocolFeeMicroUsdc,
+        feeBps: DOMAIN_MINT_TREASURY_BPS,
+        feeAmountMicroUsdc: params.protocolFeeMicroUsdc,
+        poolSeedMicroUsdc: params.poolSeedMicroUsdc,
+        settledOnChain,
+        settlementTxHash: settledOnChain ? params.txHash : null,
+      },
+      select: { id: true },
+    });
+    revenueEventId = rev.id;
+  }
+
+  return { revenueWalletAddress, revenueEventId, seededNow };
+}
+
+/**
+ * Post-commit best-effort on-chain operations for a domain mint (sweeping single-leg
+ * 3.5% fee to the Revenue Server Wallet and forwarding Solana 96.5% seed to the domain's
+ * Multi-Splitter `reserve_vault` PDA). DB accounting is already committed atomically.
+ */
+export async function settleDomainMintOnChainPostCommit(params: {
+  hostname: string;
+  chain: PayoutChain;
+  txHash: string;
+  poolSeedMicroUsdc: bigint;
+  protocolFeeMicroUsdc: bigint;
+  feeSettledOnChain?: boolean;
+  seededNow?: boolean;
+}) {
+  const topicKey = normalizeTopicKey("domain", params.hostname);
+  const revenueWalletAddress =
+    params.chain === "solana" ? getSolanaFeeAddress() : getEthFeeAddress();
+  const reserveWalletAddress =
+    params.chain === "solana"
+      ? getSolanaPrizeTreasuryAddress()
+      : getEthPrizeTreasuryAddress();
+
+  let revenueSettledOnChain = Boolean(params.feeSettledOnChain);
+
+  if (
+    !revenueSettledOnChain &&
+    params.protocolFeeMicroUsdc > BigInt(0) &&
+    revenueWalletAddress.toLowerCase() !== reserveWalletAddress.toLowerCase()
+  ) {
+    try {
+      let settlementTxHash: string | null = null;
+      if (
+        params.chain === "solana" &&
+        params.protocolFeeMicroUsdc >= BigInt(100_000) &&
+        getPrivySolanaServerWallet()
+      ) {
+        settlementTxHash = await sendSolanaUsdcFromPrivyServerWallet({
+          destinationOwner: revenueWalletAddress,
+          amountMicroUsdc: params.protocolFeeMicroUsdc,
+        });
+      } else if (
+        params.chain === "ethereum" &&
+        params.protocolFeeMicroUsdc >= BigInt(3_000_000) &&
+        getPrivyEthServerWallet()
+      ) {
+        settlementTxHash = await sendEthUsdcFromPrivyServerWallet({
+          destinationAddress: revenueWalletAddress,
+          amountMicroUsdc: params.protocolFeeMicroUsdc,
+          chainId: ETH_PRIZE_CHAIN_ID,
+          idempotencyKey: `domain-fee:${params.txHash}`,
+        });
+      }
+      if (settlementTxHash) {
+        revenueSettledOnChain = true;
+        await prisma.protocolRevenueEvent.updateMany({
+          where: { txHash: params.txHash, settledOnChain: false },
+          data: { settledOnChain: true, settlementTxHash },
+        });
+      }
+    } catch (sweepErr) {
+      console.error(
+        `[prize-pools] revenue sweep deferred for ${topicKey} (${params.chain}):`,
+        redactRpcError(sweepErr)
+      );
+    }
+  }
+
+  let vaultForwardTxSig: string | null = null;
+  let vaultSplitterPda: string | null = null;
+  let vaultReserveAta: string | null = null;
+
+  if (
+    params.seededNow !== false &&
+    params.chain === "solana" &&
+    params.poolSeedMicroUsdc >= BigInt(1_000_000)
+  ) {
+    try {
+      const forwarded = await depositUsdcToSolanaMultiSplitterPool({
+        topicType: "domain",
+        topicKey,
+        dailyBps: DEFAULT_DAILY_DISTRIBUTION_BPS,
+        amountMicroUsdc: params.poolSeedMicroUsdc,
+        operator: loadSolanaOperatorKeypair(),
+      });
+      if (forwarded) {
+        vaultForwardTxSig = forwarded.txSig;
+        vaultSplitterPda = forwarded.splitterPda;
+        vaultReserveAta = forwarded.reserveVaultAta;
+        await prisma.prizePool.updateMany({
+          where: { topicType: "domain", topicKey },
+          data: {
+            solanaSplitterPda: forwarded.splitterPda,
+            solanaReserveAddress: forwarded.reserveAuthorityPda,
+          },
+        });
+      }
+    } catch (forwardErr) {
+      console.error(
+        `[prize-pools] on-chain vault forward failed for ${topicKey}:`,
+        redactRpcError(forwardErr)
+      );
+    }
+  }
+
+  return {
+    chain: params.chain,
+    poolSeedMicroUsdc: params.poolSeedMicroUsdc.toString(),
+    protocolFeeMicroUsdc: params.protocolFeeMicroUsdc.toString(),
+    revenueWalletAddress,
+    revenueSettledOnChain,
+    vaultForwardTxSig,
+    vaultSplitterPda,
+    vaultReserveAta,
+  };
+}
+
+/**
  * Credits the 96.5% / 3.5% split of a verified USDC domain mint (Solana or Ethereum):
  *  - 96.5% immediately pre-funds the newly minted domain's PrizePool splitter
  *  - 3.5% is recorded as Protocol Revenue in `ProtocolRevenueEvent` and routed to the
@@ -513,149 +771,58 @@ export async function seedPoolsFromDomainMint(params: {
   feeSettledOnChain?: boolean;
   userId?: string | null;
 }) {
-  const domainSeedTxKey = `${params.txHash}:domain-seed`;
-  const existingDomainSeed = await prisma.prizePoolDonation.findUnique({
-    where: { txHash: domainSeedTxKey },
+  const topicKey = normalizeTopicKey("domain", params.hostname);
+  const domain = await prisma.domain.findUnique({
+    where: { hostname: topicKey },
     select: { id: true },
   });
-  if (!existingDomainSeed && params.poolSeedMicroUsdc > BigInt(0)) {
-    await recordVerifiedDonation({
-      topicType: "domain",
-      topicKey: params.hostname,
-      label: params.hostname,
-      chain: params.chain,
-      txHash: domainSeedTxKey,
-      donorAddress: params.donorAddress,
-      amountMicroUsdc: params.poolSeedMicroUsdc,
-      userId: params.userId ?? null,
-      isDomainSeed: true,
-    });
-  }
-
-  // Record 3.5% protocol fee in the immutable ProtocolRevenueEvent ledger
-  const revenueWalletAddress =
-    params.chain === "solana" ? getSolanaFeeAddress() : getEthFeeAddress();
-  const reserveWalletAddress =
-    params.chain === "solana"
-      ? getSolanaPrizeTreasuryAddress()
-      : getEthPrizeTreasuryAddress();
-
-  let settledOnChain = Boolean(params.feeSettledOnChain);
-  let settlementTxHash: string | null = settledOnChain ? params.txHash : null;
-
-  const existingRev = await prisma.protocolRevenueEvent.findUnique({
-    where: { txHash: params.txHash },
-    select: { id: true, settledOnChain: true, settlementTxHash: true },
-  });
-
-  if (!existingRev && params.protocolFeeMicroUsdc > BigInt(0)) {
-    // If the fee landed in the Prize Reserve Server Wallet (e.g. Ethereum single-leg mint or manual Solana tx)
-    // and exceeds dust gas threshold, best-effort sweep it directly to the Revenue Privy Server Wallet.
-    if (
-      !settledOnChain &&
-      revenueWalletAddress.toLowerCase() !== reserveWalletAddress.toLowerCase()
-    ) {
-      try {
-        if (
-          params.chain === "solana" &&
-          params.protocolFeeMicroUsdc >= BigInt(100_000) &&
-          getPrivySolanaServerWallet()
-        ) {
-          settlementTxHash = await sendSolanaUsdcFromPrivyServerWallet({
-            destinationOwner: revenueWalletAddress,
-            amountMicroUsdc: params.protocolFeeMicroUsdc,
-          });
-          settledOnChain = true;
-        } else if (
-          params.chain === "ethereum" &&
-          params.protocolFeeMicroUsdc >= BigInt(3_000_000) &&
-          getPrivyEthServerWallet()
-        ) {
-          settlementTxHash = await sendEthUsdcFromPrivyServerWallet({
-            destinationAddress: revenueWalletAddress,
-            amountMicroUsdc: params.protocolFeeMicroUsdc,
-            chainId: ETH_PRIZE_CHAIN_ID,
-          });
-          settledOnChain = true;
-        }
-      } catch (sweepErr) {
-        console.error(
-          `[prize-pools] revenue sweep deferred for ${params.hostname} (${params.chain}):`,
-          sweepErr
-        );
-      }
-    }
-
-    await prisma.protocolRevenueEvent.create({
-      data: {
-        source: "domain_mint",
+  let seededNow = false;
+  if (domain) {
+    const dbRes = await prisma.$transaction((tx) =>
+      recordDomainMintSeedInTx(tx, {
+        domainId: domain.id,
+        hostname: topicKey,
         chain: params.chain,
-        topicType: "domain",
-        topicKey: params.hostname,
         txHash: params.txHash,
-        payerAddress: params.donorAddress,
-        userId: params.userId ?? null,
-        revenueWalletAddress,
-        grossAmountMicroUsdc:
-          params.poolSeedMicroUsdc + params.protocolFeeMicroUsdc,
-        feeBps: DOMAIN_MINT_TREASURY_BPS,
-        feeAmountMicroUsdc: params.protocolFeeMicroUsdc,
+        donorAddress: params.donorAddress,
         poolSeedMicroUsdc: params.poolSeedMicroUsdc,
-        settledOnChain,
-        settlementTxHash,
-      },
+        protocolFeeMicroUsdc: params.protocolFeeMicroUsdc,
+        feeSettledOnChain: params.feeSettledOnChain,
+        userId: params.userId ?? null,
+      })
+    );
+    seededNow = dbRes.seededNow;
+  } else {
+    const domainSeedTxKey = `${params.txHash}:domain-seed`;
+    const existingDomainSeed = await prisma.prizePoolDonation.findUnique({
+      where: { txHash: domainSeedTxKey },
+      select: { id: true },
     });
-  }
-
-  // Forward 96.5% Solana USDC intake directly into this domain's unique trustless Multi-Splitter
-  // `reserve_vault` PDA (atomically initializing the pool PDA + depositing USDC in 1 Solana tx).
-  let vaultForwardTxSig: string | null = null;
-  let vaultSplitterPda: string | null = null;
-  let vaultReserveAta: string | null = null;
-
-  if (
-    !existingDomainSeed &&
-    params.chain === "solana" &&
-    params.poolSeedMicroUsdc > BigInt(0)
-  ) {
-    try {
-      const forwarded = await depositUsdcToSolanaMultiSplitterPool({
+    if (!existingDomainSeed && params.poolSeedMicroUsdc > BigInt(0)) {
+      await recordVerifiedDonation({
         topicType: "domain",
-        topicKey: params.hostname,
-        dailyBps: DEFAULT_DAILY_DISTRIBUTION_BPS,
+        topicKey,
+        label: topicKey,
+        chain: params.chain,
+        txHash: domainSeedTxKey,
+        donorAddress: params.donorAddress,
         amountMicroUsdc: params.poolSeedMicroUsdc,
-        operator: loadSolanaOperatorKeypair(),
+        userId: params.userId ?? null,
+        isDomainSeed: true,
       });
-      if (forwarded) {
-        vaultForwardTxSig = forwarded.txSig;
-        vaultSplitterPda = forwarded.splitterPda;
-        vaultReserveAta = forwarded.reserveVaultAta;
-        await prisma.prizePool.updateMany({
-          where: { topicType: "domain", topicKey: params.hostname.toLowerCase() },
-          data: {
-            solanaSplitterPda: forwarded.splitterPda,
-            solanaReserveAddress: forwarded.reserveAuthorityPda,
-          },
-        });
-      }
-    } catch (forwardErr) {
-      console.error(
-        `[prize-pools] on-chain vault forward failed for ${params.hostname}:`,
-        forwardErr
-      );
+      seededNow = true;
     }
   }
 
-  return {
+  return settleDomainMintOnChainPostCommit({
+    hostname: topicKey,
     chain: params.chain,
-    poolSeedMicroUsdc: params.poolSeedMicroUsdc.toString(),
-    protocolFeeMicroUsdc: params.protocolFeeMicroUsdc.toString(),
-    revenueWalletAddress,
-    revenueSettledOnChain: existingRev?.settledOnChain ?? settledOnChain,
-    vaultForwardTxSig,
-    vaultSplitterPda,
-    vaultReserveAta,
-  };
+    txHash: params.txHash,
+    poolSeedMicroUsdc: params.poolSeedMicroUsdc,
+    protocolFeeMicroUsdc: params.protocolFeeMicroUsdc,
+    feeSettledOnChain: params.feeSettledOnChain,
+    seededNow,
+  });
 }
 
 /** Sync Domain.RewardPool.prizePoolCents so the existing homepage table reflects live USDC pool balances. */
@@ -694,6 +861,14 @@ export async function recordVerifiedDonation(params: {
   amountMicroUsdc: bigint;
   userId?: string | null;
   isDomainSeed?: boolean;
+  revenueEvent?: {
+    source: string;
+    revenueWalletAddress: string;
+    feeBps: number;
+    feeAmountMicroUsdc: bigint;
+    settledOnChain: boolean;
+    settlementTxHash: string | null;
+  } | null;
 }) {
   const pool = await ensurePrizePool(params.topicType, params.topicKey, params.label);
 
@@ -727,6 +902,28 @@ export async function recordVerifiedDonation(params: {
       },
     });
 
+    if (params.revenueEvent && params.revenueEvent.feeAmountMicroUsdc > BigInt(0)) {
+      await tx.protocolRevenueEvent.create({
+        data: {
+          source: params.revenueEvent.source,
+          chain: params.chain,
+          topicType: pool.topicType,
+          topicKey: pool.topicKey,
+          txHash: params.txHash,
+          payerAddress: params.donorAddress,
+          userId: params.userId ?? null,
+          revenueWalletAddress: params.revenueEvent.revenueWalletAddress,
+          grossAmountMicroUsdc:
+            params.amountMicroUsdc + params.revenueEvent.feeAmountMicroUsdc,
+          feeBps: params.revenueEvent.feeBps,
+          feeAmountMicroUsdc: params.revenueEvent.feeAmountMicroUsdc,
+          poolSeedMicroUsdc: params.amountMicroUsdc,
+          settledOnChain: params.revenueEvent.settledOnChain,
+          settlementTxHash: params.revenueEvent.settlementTxHash,
+        },
+      });
+    }
+
     return { donation, pool: updatedPool };
   });
 
@@ -742,9 +939,44 @@ export type PoolDistributionResult = {
   topicType: string;
   topicKey: string;
   epochDate: string;
-  status: "distributed" | "skipped_already_done" | "skipped_empty" | "skipped_no_commenters";
+  status:
+    | "distributed"
+    | "skipped_already_done"
+    | "skipped_empty"
+    | "skipped_no_commenters"
+    | "error";
   distributedMicroUsdc: string;
   recipientCount: number;
+  error?: string;
+};
+
+type EpochPrefetchedData = {
+  epochSnapshot?: {
+    id: string;
+    epochYyyymmdd: number;
+    reputationRoot: string;
+    manifestCidHash: string | null;
+    leafCount: number;
+  } | null;
+  commentBatches?: Array<{
+    appId: string;
+    merkleRoot: string;
+    manifestCid: string;
+    commitTxSignature: string | null;
+  }>;
+  actionBatches?: Array<{
+    appId: string;
+    merkleRoot: string;
+    bundleCid: string;
+    commitTxSignature: string | null;
+  }>;
+};
+
+export type DistributePoolOptions = {
+  prefetched?: EpochPrefetchedData;
+  /** Per-pool ZK prove timeout budget (defaults to 45s inside multi-pool cron, C-V4-11). */
+  zkProveTimeoutMs?: number;
+  zkMaxAttempts?: number;
 };
 
 /**
@@ -753,7 +985,8 @@ export type PoolDistributionResult = {
  */
 export async function distributePoolForEpoch(
   poolId: string,
-  epochDate = getUtcEpochDate()
+  epochDate = getUtcEpochDate(),
+  options?: DistributePoolOptions
 ): Promise<PoolDistributionResult> {
   const pool = await prisma.prizePool.findUnique({ where: { id: poolId } });
   if (!pool) {
@@ -804,22 +1037,30 @@ export async function distributePoolForEpoch(
     { since: dayWindow.since, until: dayWindow.until }
   );
   // Enforce the 100-comment Proof of Humanity payout gate:
-  // users with < 100 total comments OR active Humanity Protocol / Gitcoin Passport stay eligible.
-  const [eligibleUserIds, epochSnapshot] = await Promise.all([
+  // users with < 100 total comments OR active Humanity Protocol / Gitcoin Passport / World ID stay eligible.
+  const [eligibleUserIds, rawEpochSnapshot] = await Promise.all([
     filterPrizePoolEligibleUserIds(candidates.map((c) => c.userId)),
-    prisma.reputationSnapshot
-      .findUnique({
-        where: { epochDate },
-        select: {
-          id: true,
-          epochYyyymmdd: true,
-          reputationRoot: true,
-          manifestCidHash: true,
-          leafCount: true,
-        },
-      })
-      .catch(() => null),
+    options?.prefetched && "epochSnapshot" in options.prefetched
+      ? Promise.resolve(options.prefetched.epochSnapshot ?? null)
+      : prisma.reputationSnapshot
+          .findUnique({
+            where: { epochDate },
+            select: {
+              id: true,
+              epochYyyymmdd: true,
+              reputationRoot: true,
+              manifestCidHash: true,
+              leafCount: true,
+              status: true,
+            },
+          })
+          .catch(() => null),
   ]);
+  const epochSnapshot =
+    rawEpochSnapshot &&
+    ("status" in rawEpochSnapshot ? rawEpochSnapshot.status !== "persisting" : true)
+      ? rawEpochSnapshot
+      : null;
 
   // Cross-verify candidate wallets against the anchored epoch ReputationSnapshot (when present)
   // so cross-site PoH eligibility and Merkle proofs are bound directly to the daily distribution.
@@ -827,6 +1068,7 @@ export async function distributePoolForEpoch(
     walletAddress: string;
     pohEligible: boolean;
     leafHex: string;
+    leafHash: string;
     leafIndex: number;
     merkleProof: unknown;
   };
@@ -850,6 +1092,7 @@ export async function distributePoolForEpoch(
             walletAddress: true,
             pohEligible: true,
             leafHex: true,
+            leafHash: true,
             leafIndex: true,
             merkleProof: true,
           },
@@ -953,39 +1196,68 @@ export async function distributePoolForEpoch(
     isSolanaSplitterOperatorConfigured(operator)
   ) {
     try {
-      const onChainReserveBal = await getSolanaPoolReserveVaultBalance(
+      // H-V4-21: Decode on-chain PrizePoolState (last_drip_ts + 82_800 <= now, owner, daily_bps)
+      // AND reserve vault balance BEFORE committing `pending_sync` so TooSoonToDrip / owner drift
+      // never locks user earnings in `sync_failed`.
+      const onChain = await fetchOnChainPrizePoolState(
         pool.topicType,
-        pool.topicKey
+        pool.topicKey,
+        operator
       );
-      const expectedForAll = computeExpectedOnChainDrip(
-        onChainReserveBal,
-        pool.dailyDistributionBps,
-        solAllocations.length
-      );
-      const expectedForHolders = computeExpectedOnChainDrip(
-        onChainReserveBal,
-        pool.dailyDistributionBps,
-        solHolders.length
-      );
-      const solHoldersTarget = solHolders.reduce(
-        (sum, a) => sum + a.amountMicroUsdc,
-        BigInt(0)
-      );
-      if (
-        expectedForHolders > BigInt(0) &&
-        expectedForAll >= solDrip &&
-        expectedForHolders >= solHoldersTarget
-      ) {
-        canAttemptSolanaSync = true;
-      } else {
+      if (onChain && onChain.exists && onChain.poolState) {
+        const nowSec = BigInt(Math.floor(Date.now() / 1000));
+        const cooldownReady =
+          onChain.poolState.lastDripTs === BigInt(0) ||
+          onChain.poolState.lastDripTs + SPLITTER_MIN_DRIP_INTERVAL_SECONDS <= nowSec;
+        const ownerMatches =
+          !onChain.operatorAddress || onChain.poolState.owner === onChain.operatorAddress;
+        const effectiveBps = onChain.poolState.dailyBps || pool.dailyDistributionBps;
+
+        if (!ownerMatches) {
+          console.warn(
+            `[prize-pools] skipping Solana splitter sync for ${pool.topicType}:${pool.topicKey} (${epochDate}): on-chain owner mismatch (${onChain.poolState.owner} != ${onChain.operatorAddress})`
+          );
+        } else if (!cooldownReady) {
+          console.warn(
+            `[prize-pools] skipping Solana splitter sync for ${pool.topicType}:${pool.topicKey} (${epochDate}): on-chain drip cooldown active (lastDripTs=${onChain.poolState.lastDripTs}, now=${nowSec})`
+          );
+        } else {
+          const onChainReserveBal = onChain.reserveVaultBalance;
+          const expectedForAll = computeExpectedOnChainDrip(
+            onChainReserveBal,
+            effectiveBps,
+            solAllocations.length
+          );
+          const expectedForHolders = computeExpectedOnChainDrip(
+            onChainReserveBal,
+            effectiveBps,
+            solHolders.length
+          );
+          const solHoldersTarget = solHolders.reduce(
+            (sum, a) => sum + a.amountMicroUsdc,
+            BigInt(0)
+          );
+          if (
+            expectedForHolders > BigInt(0) &&
+            expectedForAll >= solDrip &&
+            expectedForHolders >= solHoldersTarget
+          ) {
+            canAttemptSolanaSync = true;
+          } else {
+            console.warn(
+              `[prize-pools] skipping Solana splitter sync for ${pool.topicType}:${pool.topicKey} (${epochDate}): onChainReserve=${onChainReserveBal} expectedAll=${expectedForAll} solDrip=${solDrip} expectedHolders=${expectedForHolders} holdersTarget=${solHoldersTarget}`
+            );
+          }
+        }
+      } else if (onChain) {
         console.warn(
-          `[prize-pools] skipping Solana splitter sync for ${pool.topicType}:${pool.topicKey} (${epochDate}): onChainReserve=${onChainReserveBal} expectedAll=${expectedForAll} solDrip=${solDrip} expectedHolders=${expectedForHolders} holdersTarget=${solHoldersTarget}`
+          `[prize-pools] skipping Solana splitter sync for ${pool.topicType}:${pool.topicKey} (${epochDate}): on-chain pool PDA not initialized yet`
         );
       }
     } catch (reserveErr) {
       console.warn(
-        `[prize-pools] Solana reserve vault check failed for ${pool.topicType}:${pool.topicKey}; falling back off-chain:`,
-        reserveErr instanceof Error ? reserveErr.message : String(reserveErr)
+        `[prize-pools] Solana on-chain state check failed for ${pool.topicType}:${pool.topicKey}; falling back off-chain:`,
+        redactRpcError(reserveErr)
       );
     }
   }
@@ -1121,10 +1393,23 @@ export async function distributePoolForEpoch(
           if (!wallet) continue;
           const snapEntry = snapshotEntryByWallet.get(wallet);
           if (!snapEntry || !snapEntry.pohEligible) continue;
-          const proofArr = Array.isArray(snapEntry.merkleProof)
-            ? snapEntry.merkleProof.filter((x): x is string => typeof x === "string")
-            : null;
-          if (!proofArr) continue;
+          let proofArr: string[];
+          try {
+            proofArr = await resolveSnapshotEntryMerkleProof({
+              snapshotId: epochSnapshot.id,
+              leafIndex: snapEntry.leafIndex,
+              leafHash: snapEntry.leafHash,
+              storedProof: snapEntry.merkleProof,
+              expectedRoot: epochSnapshot.reputationRoot,
+              leafCount: epochSnapshot.leafCount,
+            });
+          } catch (proofErr) {
+            console.warn(
+              `[prize-pools] skipping snapshot proof for ${wallet}:`,
+              redactRpcError(proofErr),
+            );
+            continue;
+          }
           winnerProofs.push({
             walletAddress: wallet,
             leafBytes: snapEntry.leafHex,
@@ -1146,14 +1431,18 @@ export async function distributePoolForEpoch(
             winnerProofs,
             operator,
           });
-          if (snapRes) {
+          // M-V4-23: Handle distinct typed outcomes; only fall back to legacy sync on `not_supported`
+          if (snapRes.outcome === "synced") {
             skipLegacyFallback = true;
             solanaSplitterPda = snapRes.splitterPda;
             syncedUserIds = proofUserIds;
             settledOnChain = true;
-            if (!snapRes.alreadyDripped) {
-              solanaOnChainTxSig = snapRes.txSig;
-            }
+            solanaOnChainTxSig = snapRes.txSig;
+          } else if (snapRes.outcome === "already_dripped") {
+            skipLegacyFallback = true;
+            solanaSplitterPda = snapRes.splitterPda;
+            syncedUserIds = proofUserIds;
+            settledOnChain = true;
           }
         }
       }
@@ -1178,7 +1467,7 @@ export async function distributePoolForEpoch(
       }
     } catch (err) {
       syncThrew = true;
-      console.error("[prize-pools] on-chain Solana splitter sync error:", err);
+      console.error("[prize-pools] on-chain Solana splitter sync error:", redactRpcError(err));
     }
 
     try {
@@ -1219,7 +1508,10 @@ export async function distributePoolForEpoch(
         });
       }
     } catch (finalizeErr) {
-      console.error("[prize-pools] post-sync distribution DB update failed:", finalizeErr);
+      console.error(
+        "[prize-pools] post-sync distribution DB update failed:",
+        redactRpcError(finalizeErr)
+      );
     }
   }
 
@@ -1227,30 +1519,34 @@ export async function distributePoolForEpoch(
   // (IPFS + optional RISC Zero receipt + Solana Memo v2) and attach pointers to primaryDist.
   try {
     const [commentBatches, actionBatches] = await Promise.all([
-      prisma.protocolBatch.findMany({
-        where: {
-          createdAt: { gte: dayWindow.since, lt: dayWindow.until },
-        },
-        orderBy: { createdAt: "asc" },
-        select: {
-          appId: true,
-          merkleRoot: true,
-          manifestCid: true,
-          commitTxSignature: true,
-        },
-      }),
-      prisma.protocolActionBatch.findMany({
-        where: {
-          createdAt: { gte: dayWindow.since, lt: dayWindow.until },
-        },
-        orderBy: { createdAt: "asc" },
-        select: {
-          appId: true,
-          merkleRoot: true,
-          bundleCid: true,
-          commitTxSignature: true,
-        },
-      }),
+      options?.prefetched?.commentBatches
+        ? Promise.resolve(options.prefetched.commentBatches)
+        : prisma.protocolBatch.findMany({
+            where: {
+              createdAt: { gte: dayWindow.since, lt: dayWindow.until },
+            },
+            orderBy: { createdAt: "asc" },
+            select: {
+              appId: true,
+              merkleRoot: true,
+              manifestCid: true,
+              commitTxSignature: true,
+            },
+          }),
+      options?.prefetched?.actionBatches
+        ? Promise.resolve(options.prefetched.actionBatches)
+        : prisma.protocolActionBatch.findMany({
+            where: {
+              createdAt: { gte: dayWindow.since, lt: dayWindow.until },
+            },
+            orderBy: { createdAt: "asc" },
+            select: {
+              appId: true,
+              merkleRoot: true,
+              bundleCid: true,
+              commitTxSignature: true,
+            },
+          }),
     ]);
 
     let zkProof: {
@@ -1276,7 +1572,24 @@ export async function distributePoolForEpoch(
           until: dayWindow.until,
         });
         if (witness) {
-          const proven = await proveDailyTallyViaRailway(witness);
+          // C-V4-11: Cap per-pool ZK prove wait inside cron (default 45s, 1 attempt) so one pool
+          // can never starve remaining pools or exceed Vercel maxDuration.
+          const zkTimeoutMs = options?.zkProveTimeoutMs ?? 45_000;
+          const zkMaxAttempts = options?.zkMaxAttempts ?? 1;
+          const proveFn = proveDailyTallyViaRailway as (
+            w: typeof witness,
+            opts?: { timeoutMs?: number; maxAttempts?: number }
+          ) => Promise<Awaited<ReturnType<typeof proveDailyTallyViaRailway>>>;
+          let zkTimer: ReturnType<typeof setTimeout> | null = null;
+          const proven = await Promise.race([
+            proveFn(witness, { timeoutMs: zkTimeoutMs, maxAttempts: zkMaxAttempts }),
+            new Promise<null>((resolve) => {
+              zkTimer = setTimeout(() => resolve(null), zkTimeoutMs + 1_000);
+            }),
+          ]).finally(() => {
+            if (zkTimer) clearTimeout(zkTimer);
+          });
+
           if (proven) {
             const expectedWallets = combinedAllocations.map((a) => a.walletAddress ?? null);
             const provenWallets = (proven.winners ?? []).map((w) => w.wallet);
@@ -1305,7 +1618,7 @@ export async function distributePoolForEpoch(
           }
         }
       } catch (zkErr) {
-        console.error("[prize-pools] Railway RISC Zero proof skipped:", zkErr);
+        console.error("[prize-pools] Railway RISC Zero proof skipped:", redactRpcError(zkErr));
       }
     }
 
@@ -1341,7 +1654,7 @@ export async function distributePoolForEpoch(
       },
     });
   } catch (err) {
-    console.error("[prize-pools] daily tally receipt anchor error:", err);
+    console.error("[prize-pools] daily tally receipt anchor error:", redactRpcError(err));
   }
 
   const remaining =
@@ -1359,35 +1672,748 @@ export async function distributePoolForEpoch(
   };
 }
 
-export async function distributeAllEligiblePools(epochDate = getUtcEpochDate()) {
-  const pools = await prisma.prizePool.findMany({
-    where: {
-      OR: [
-        { solanaBalanceMicroUsdc: { gt: BigInt(0) } },
-        { ethBalanceMicroUsdc: { gt: BigInt(0) } },
-      ],
+export const DEFAULT_DISTRIBUTE_BATCH_SIZE = 10;
+export const MAX_DISTRIBUTE_BATCH_SIZE = 50;
+export const DEFAULT_DISTRIBUTE_TIME_BUDGET_MS = 200_000;
+const MIN_DISTRIBUTE_TIME_BUDGET_MS = 5_000;
+const MAX_DISTRIBUTE_TIME_BUDGET_MS = 3_600_000;
+
+export interface DistributeAllEligiblePoolsOptions {
+  cursorPoolId?: string | null;
+  batchSize?: number;
+  timeBudgetMs?: number;
+  epochDate?: string;
+}
+
+export interface DistributeAllEligiblePoolsResult {
+  epochDate: string;
+  results: PoolDistributionResult[];
+  processedCount: number;
+  distributedCount: number;
+  skippedCount: number;
+  errorCount: number;
+  totalDistributedMicroUsdc: string;
+  remainingCount: number;
+  hasMore: boolean;
+  nextCursorPoolId: string | null;
+  timedOutBudget: boolean;
+  elapsedMs: number;
+}
+
+export async function distributeAllEligiblePools(
+  epochDateOrOptions?: string | DistributeAllEligiblePoolsOptions,
+  maybeOptions?: DistributeAllEligiblePoolsOptions,
+): Promise<DistributeAllEligiblePoolsResult> {
+  const startedAt = Date.now();
+  const opts: DistributeAllEligiblePoolsOptions =
+    typeof epochDateOrOptions === "object" && epochDateOrOptions !== null
+      ? epochDateOrOptions
+      : (maybeOptions ?? {});
+
+  const epochDate =
+    opts.epochDate?.trim() ||
+    (typeof epochDateOrOptions === "string" && epochDateOrOptions.trim()
+      ? epochDateOrOptions.trim()
+      : getUtcEpochDate());
+  const cursorPoolId = opts.cursorPoolId?.trim() || null;
+
+  const rawBatchSize = opts.batchSize ?? DEFAULT_DISTRIBUTE_BATCH_SIZE;
+  const batchSize = Number.isFinite(rawBatchSize)
+    ? Math.max(1, Math.min(MAX_DISTRIBUTE_BATCH_SIZE, Math.trunc(rawBatchSize)))
+    : DEFAULT_DISTRIBUTE_BATCH_SIZE;
+
+  const rawBudget = opts.timeBudgetMs ?? DEFAULT_DISTRIBUTE_TIME_BUDGET_MS;
+  const timeBudgetMs = Number.isFinite(rawBudget)
+    ? Math.max(
+        MIN_DISTRIBUTE_TIME_BUDGET_MS,
+        Math.min(MAX_DISTRIBUTE_TIME_BUDGET_MS, Math.trunc(rawBudget)),
+      )
+    : DEFAULT_DISTRIBUTE_TIME_BUDGET_MS;
+
+  const dayWindow =
+    getDailyWindowForEpochDate(epochDate) ?? getCompletedDailyWindow();
+
+  // Order funded pending pools deterministically by `id: "asc"`, strictly after `cursorPoolId`,
+  // skipping any pool that already has a `PrizePoolDistribution` row for `epochDate`.
+  const eligiblePendingWhere: Prisma.PrizePoolWhereInput = {
+    OR: [
+      { solanaBalanceMicroUsdc: { gt: BigInt(0) } },
+      { ethBalanceMicroUsdc: { gt: BigInt(0) } },
+    ],
+    ...(cursorPoolId ? { id: { gt: cursorPoolId } } : {}),
+    distributions: {
+      none: { epochDate },
     },
-    select: { id: true },
-  });
+  };
+
+  const [fetchedPools, totalPendingFromCursor] = await Promise.all([
+    prisma.prizePool.findMany({
+      where: eligiblePendingWhere,
+      orderBy: { id: "asc" },
+      take: batchSize + 1,
+      select: { id: true, topicType: true, topicKey: true },
+    }),
+    typeof prisma.prizePool.count === "function"
+      ? prisma.prizePool.count({ where: eligiblePendingWhere })
+      : Promise.resolve<number | null>(null),
+  ]);
+
+  const hasMoreBeyondBatch = fetchedPools.length > batchSize;
+  const batchPools = fetchedPools.slice(0, batchSize);
+
+  if (batchPools.length === 0) {
+    return {
+      epochDate,
+      results: [],
+      processedCount: 0,
+      distributedCount: 0,
+      skippedCount: 0,
+      errorCount: 0,
+      totalDistributedMicroUsdc: "0",
+      remainingCount: 0,
+      hasMore: false,
+      nextCursorPoolId: null,
+      timedOutBudget: false,
+      elapsedMs: Date.now() - startedAt,
+    };
+  }
+
+  // M-V4-37: Hoist epoch-wide batch and snapshot lookups ONCE outside the pool loop
+  const [rawEpochSnapshot, commentBatches, actionBatches] = await Promise.all([
+    prisma.reputationSnapshot
+      .findUnique({
+        where: { epochDate },
+        select: {
+          id: true,
+          epochYyyymmdd: true,
+          reputationRoot: true,
+          manifestCidHash: true,
+          leafCount: true,
+          status: true,
+        },
+      })
+      .catch(() => null),
+    prisma.protocolBatch.findMany({
+      where: { createdAt: { gte: dayWindow.since, lt: dayWindow.until } },
+      orderBy: { createdAt: "asc" },
+      select: {
+        appId: true,
+        merkleRoot: true,
+        manifestCid: true,
+        commitTxSignature: true,
+      },
+    }),
+    prisma.protocolActionBatch.findMany({
+      where: { createdAt: { gte: dayWindow.since, lt: dayWindow.until } },
+      orderBy: { createdAt: "asc" },
+      select: {
+        appId: true,
+        merkleRoot: true,
+        bundleCid: true,
+        commitTxSignature: true,
+      },
+    }),
+  ]);
+
+  const epochSnapshot =
+    rawEpochSnapshot && rawEpochSnapshot.status !== "persisting"
+      ? rawEpochSnapshot
+      : null;
+
+  const prefetched: EpochPrefetchedData = {
+    epochSnapshot,
+    commentBatches,
+    actionBatches,
+  };
 
   const results: PoolDistributionResult[] = [];
-  for (const p of pools) {
+  let processedCount = 0;
+  let lastProcessedPoolId: string | null = null;
+  let timedOutBudget = false;
+
+  for (const p of batchPools) {
+    const elapsedBeforePool = Date.now() - startedAt;
+    if (elapsedBeforePool >= timeBudgetMs) {
+      timedOutBudget = true;
+      break;
+    }
+
+    const remainingBudgetMs = timeBudgetMs - elapsedBeforePool;
+    const zkProveTimeoutMs = Math.max(
+      5_000,
+      Math.min(45_000, remainingBudgetMs - 10_000),
+    );
+
     try {
-      results.push(await distributePoolForEpoch(p.id, epochDate));
+      results.push(
+        await distributePoolForEpoch(p.id, epochDate, {
+          prefetched,
+          zkProveTimeoutMs,
+          zkMaxAttempts: 1,
+        }),
+      );
     } catch (err) {
+      const safeErr = redactRpcError(err);
+      // L-V4-11: Label unexpected errors explicitly as `"error"` instead of `"skipped_empty"`
       results.push({
         poolId: p.id,
-        topicType: "unknown",
-        topicKey: "unknown",
+        topicType: p.topicType,
+        topicKey: p.topicKey,
         epochDate,
-        status: "skipped_empty",
+        status: "error",
         distributedMicroUsdc: "0",
         recipientCount: 0,
+        error: safeErr,
       });
-      console.error("[prize-pools] distribute error for pool", p.id, err);
+      console.error("[prize-pools] distribute error for pool", p.id, safeErr);
+    }
+
+    processedCount += 1;
+    lastProcessedPoolId = p.id;
+  }
+
+  let distributedCount = 0;
+  let skippedCount = 0;
+  let errorCount = 0;
+  let totalDistributedMicroUsdc = BigInt(0);
+  for (const r of results) {
+    if (r.status === "distributed") {
+      distributedCount += 1;
+      totalDistributedMicroUsdc += BigInt(r.distributedMicroUsdc);
+    } else if (r.status === "error") {
+      errorCount += 1;
+    } else {
+      skippedCount += 1;
     }
   }
-  return results;
+
+  const unattemptedInBatch = batchPools.length - processedCount;
+  const remainingCount =
+    typeof totalPendingFromCursor === "number"
+      ? Math.max(0, totalPendingFromCursor - processedCount)
+      : unattemptedInBatch + (hasMoreBeyondBatch ? 1 : 0);
+  const hasMore = remainingCount > 0 || hasMoreBeyondBatch || unattemptedInBatch > 0;
+  const nextCursorPoolId = hasMore ? (lastProcessedPoolId ?? cursorPoolId ?? null) : null;
+
+  return {
+    epochDate,
+    results,
+    processedCount,
+    distributedCount,
+    skippedCount,
+    errorCount,
+    totalDistributedMicroUsdc: totalDistributedMicroUsdc.toString(),
+    remainingCount,
+    hasMore,
+    nextCursorPoolId,
+    timedOutBudget,
+    elapsedMs: Date.now() - startedAt,
+  };
+}
+
+/**
+ * Reconciles `sync_failed` and stale `pending_sync` distributions so user earnings never stay
+ * permanently frozen if an RPC hiccup or `TooSoonToDrip` occurred (H-V4-21).
+ */
+export async function reconcileFailedPoolDistributions(limit = 20): Promise<{
+  checked: number;
+  retriedSynced: number;
+  unlockedOffChain: number;
+  stillPending: number;
+}> {
+  const tenMinutesAgo = new Date(Date.now() - 10 * 60_000);
+  const stuck = await prisma.prizePoolDistribution.findMany({
+    where: {
+      OR: [
+        { status: "sync_failed" },
+        { status: "pending_sync", createdAt: { lt: tenMinutesAgo } },
+      ],
+    },
+    orderBy: { createdAt: "asc" },
+    take: Math.max(1, Math.min(50, limit)),
+    include: {
+      pool: true,
+      earnings: {
+        select: {
+          id: true,
+          userId: true,
+          payoutAddress: true,
+          amountMicroUsdc: true,
+        },
+      },
+    },
+  });
+
+  const operator = loadSolanaOperatorKeypair();
+  let retriedSynced = 0;
+  let unlockedOffChain = 0;
+  let stillPending = 0;
+
+  for (const dist of stuck) {
+    const ageMs = Date.now() - dist.createdAt.getTime();
+    const solHolders = dist.earnings.filter(
+      (e) => e.payoutAddress && isValidSolanaAddress(e.payoutAddress)
+    );
+
+    if (
+      dist.solanaDripMicroUsdc <= BigInt(0) ||
+      solHolders.length === 0 ||
+      !isSolanaSplitterOperatorConfigured(operator)
+    ) {
+      await prisma.prizePoolDistribution.updateMany({
+        where: { id: dist.id, status: { in: ["sync_failed", "pending_sync"] } },
+        data: { status: "completed" },
+      });
+      unlockedOffChain += 1;
+      continue;
+    }
+
+    try {
+      const onChain = await fetchOnChainPrizePoolState(
+        dist.pool.topicType,
+        dist.pool.topicKey,
+        operator
+      );
+      const nowSec = BigInt(Math.floor(Date.now() / 1000));
+      const distCreatedSec = BigInt(Math.floor(dist.createdAt.getTime() / 1000));
+
+      // If on-chain already dripped at or after this distribution's creation (and solanaTxSig is set),
+      // mark completed without double-dripping.
+      if (
+        dist.solanaTxSig &&
+        onChain?.poolState &&
+        onChain.poolState.lastDripTs >= distCreatedSec - BigInt(600)
+      ) {
+        await prisma.$transaction(async (tx) => {
+          await tx.prizePoolDistribution.updateMany({
+            where: { id: dist.id, status: { in: ["sync_failed", "pending_sync"] } },
+            data: { status: "completed" },
+          });
+          await tx.prizePoolEarning.updateMany({
+            where: {
+              distributionId: dist.id,
+              userId: { in: solHolders.map((h) => h.userId) },
+            },
+            data: { settledOnSolanaSplitter: true, payoutChain: "solana" },
+          });
+        });
+        retriedSynced += 1;
+        continue;
+      }
+
+      const ownerMatches =
+        Boolean(onChain?.exists && onChain.poolState) &&
+        (!onChain?.operatorAddress ||
+          onChain.poolState!.owner === onChain.operatorAddress);
+      const cooldownReady =
+        Boolean(onChain?.poolState) &&
+        (onChain!.poolState!.lastDripTs === BigInt(0) ||
+          onChain!.poolState!.lastDripTs + SPLITTER_MIN_DRIP_INTERVAL_SECONDS <= nowSec);
+      const effectiveBps =
+        onChain?.poolState?.dailyBps || dist.pool.dailyDistributionBps;
+      const expectedDrip = onChain
+        ? computeExpectedOnChainDrip(
+            onChain.reserveVaultBalance,
+            effectiveBps,
+            solHolders.length
+          )
+        : BigInt(0);
+      const holdersTarget = solHolders.reduce(
+        (sum, e) => sum + e.amountMicroUsdc,
+        BigInt(0)
+      );
+
+      if (ownerMatches && cooldownReady && expectedDrip >= holdersTarget && expectedDrip > BigInt(0)) {
+        const res = await syncSolanaMultiSplitterDaily({
+          topicType: dist.pool.topicType,
+          topicKey: dist.pool.topicKey,
+          dailyBps: effectiveBps,
+          topShareholders: solHolders.map((h) => ({
+            walletAddress: h.payoutAddress as string,
+            shares: 1,
+          })),
+          operator,
+        });
+        if (res) {
+          await prisma.$transaction(async (tx) => {
+            await tx.prizePoolDistribution.update({
+              where: { id: dist.id },
+              data: { solanaTxSig: res.txSig, status: "completed" },
+            });
+            await tx.prizePoolEarning.updateMany({
+              where: {
+                distributionId: dist.id,
+                userId: { in: solHolders.map((h) => h.userId) },
+              },
+              data: { settledOnSolanaSplitter: true, payoutChain: "solana" },
+            });
+          });
+          retriedSynced += 1;
+          continue;
+        }
+      }
+
+      // If distribution is >24h old and still cannot sync on-chain (e.g. underfunded reserve or
+      // owner mismatch), unlock earnings for off-chain claim instead of freezing indefinitely.
+      if (ageMs >= 24 * 60 * 60_000) {
+        await prisma.prizePoolDistribution.updateMany({
+          where: { id: dist.id, status: { in: ["sync_failed", "pending_sync"] } },
+          data: { status: "completed" },
+        });
+        unlockedOffChain += 1;
+      } else {
+        stillPending += 1;
+      }
+    } catch (err) {
+      console.error(
+        `[prize-pools] reconcileFailedPoolDistributions failed for ${dist.id}:`,
+        redactRpcError(err)
+      );
+      stillPending += 1;
+    }
+  }
+
+  return {
+    checked: stuck.length,
+    retriedSynced,
+    unlockedOffChain,
+    stillPending,
+  };
+}
+
+/**
+ * Reconciles in-flight `UserWithdrawalRequest` (`status: "processing"`) and
+ * `PrizePoolEarning` (`status: "claiming"`) rows after uncertain broadcasts (C-V4-01).
+ *
+ * Refunds strictly after confirming on-chain revert OR confirming Solana non-inclusion
+ * (`getSignatureStatus(..., { searchTransactionHistory: true }) === null` AND
+ * `blockHeight > lastValidBlockHeight`). Never auto-refunds rows with null `payoutTxHash`.
+ */
+export async function reconcilePendingWithdrawals(limit = 50): Promise<{
+  withdrawalsChecked: number;
+  withdrawalsCompleted: number;
+  withdrawalsRefunded: number;
+  withdrawalsPending: number;
+  claimsChecked: number;
+  claimsCompleted: number;
+  claimsReset: number;
+}> {
+  const conn = createSolanaConnection("confirmed", 15_000);
+  const pendingWithdrawals = await prisma.userWithdrawalRequest.findMany({
+    where: { status: "processing" },
+    orderBy: { createdAt: "asc" },
+    take: Math.max(1, Math.min(100, limit)),
+  });
+
+  let cachedSolBlockHeight: number | null = null;
+  const getSolFinalizedBlockHeight = async (): Promise<number | null> => {
+    if (cachedSolBlockHeight !== null) return cachedSolBlockHeight;
+    try {
+      cachedSolBlockHeight = await conn.getBlockHeight("finalized");
+      return cachedSolBlockHeight;
+    } catch {
+      return null;
+    }
+  };
+
+  let withdrawalsCompleted = 0;
+  let withdrawalsRefunded = 0;
+  let withdrawalsPending = 0;
+
+  for (const w of pendingWithdrawals) {
+    const ageMs = Date.now() - w.createdAt.getTime();
+    if (!w.payoutTxHash) {
+      // Ambiguous transport timeout with no hash — never auto-refund without manual/Privy audit
+      if (ageMs >= 10 * 60_000) {
+        console.warn(
+          `[reconcile] withdrawal ${w.id} (${w.chain}) has been processing for ${Math.round(ageMs / 60_000)}m without payoutTxHash — requires operator check`
+        );
+      }
+      withdrawalsPending += 1;
+      continue;
+    }
+
+    if (w.chain === "solana") {
+      try {
+        const statusRes = await conn.getSignatureStatus(w.payoutTxHash, {
+          searchTransactionHistory: true,
+        });
+        const val = statusRes?.value ?? null;
+        if (val) {
+          if (val.err != null) {
+            // Definitively failed on-chain -> safe to refund once
+            const didRefund = await prisma.$transaction(async (tx) => {
+              const upd = await tx.userWithdrawalRequest.updateMany({
+                where: { id: w.id, status: "processing", payoutTxHash: w.payoutTxHash },
+                data: { status: "rejected" },
+              });
+              if (upd.count !== 1) return false;
+              await tx.user.update({
+                where: { id: w.userId },
+                data: { commentEarningsMicroUsdc: { increment: w.amountMicroUsdc } },
+              });
+              await tx.userWalletLedger.create({
+                data: {
+                  userId: w.userId,
+                  wallet: "comment_earnings",
+                  kind: "withdrawal_refunded",
+                  amountMicroUsdc: w.amountMicroUsdc,
+                  chain: "solana",
+                  note: `Refunded after confirmed Solana failure (${w.payoutTxHash?.slice(0, 12)})`,
+                },
+              });
+              return true;
+            });
+            if (didRefund) withdrawalsRefunded += 1;
+          } else if (
+            val.confirmationStatus === "confirmed" ||
+            val.confirmationStatus === "finalized"
+          ) {
+            await prisma.userWithdrawalRequest.updateMany({
+              where: { id: w.id, status: "processing" },
+              data: { status: "completed" },
+            });
+            withdrawalsCompleted += 1;
+          } else {
+            withdrawalsPending += 1;
+          }
+          continue;
+        }
+
+        // val === null (not observed on-chain): strictly verify blockHeight > lastValidBlockHeight
+        const ledgerRow = await prisma.userWalletLedger.findUnique({
+          where: { txHash: w.payoutTxHash },
+          select: { note: true },
+        });
+        const lvbhMatch = ledgerRow?.note?.match(/\(lvbh:(\d+)\)/);
+        const lastValidBlockHeight = lvbhMatch ? Number(lvbhMatch[1]) : 0;
+        const currentBlockHeight = await getSolFinalizedBlockHeight();
+
+        const confirmedExpired =
+          currentBlockHeight !== null &&
+          ((lastValidBlockHeight > 0 &&
+            currentBlockHeight > lastValidBlockHeight &&
+            ageMs >= 120_000) ||
+            (lastValidBlockHeight === 0 && ageMs >= 15 * 60_000));
+
+        if (confirmedExpired) {
+          // Re-check getSignatureStatus one final time after observing expired blockHeight
+          const recheck = await conn.getSignatureStatus(w.payoutTxHash, {
+            searchTransactionHistory: true,
+          });
+          if (!recheck?.value) {
+            const didRefund = await prisma.$transaction(async (tx) => {
+              const upd = await tx.userWithdrawalRequest.updateMany({
+                where: { id: w.id, status: "processing", payoutTxHash: w.payoutTxHash },
+                data: { status: "rejected" },
+              });
+              if (upd.count !== 1) return false;
+              await tx.user.update({
+                where: { id: w.userId },
+                data: { commentEarningsMicroUsdc: { increment: w.amountMicroUsdc } },
+              });
+              await tx.userWalletLedger.create({
+                data: {
+                  userId: w.userId,
+                  wallet: "comment_earnings",
+                  kind: "withdrawal_refunded",
+                  amountMicroUsdc: w.amountMicroUsdc,
+                  chain: "solana",
+                  note: `Refunded after Solana blockhash expiry (${w.payoutTxHash?.slice(0, 12)})`,
+                },
+              });
+              return true;
+            });
+            if (didRefund) withdrawalsRefunded += 1;
+            continue;
+          }
+        }
+        withdrawalsPending += 1;
+      } catch (err) {
+        console.error(
+          `[reconcile] Solana status lookup failed for withdrawal ${w.id}:`,
+          redactRpcError(err)
+        );
+        withdrawalsPending += 1;
+      }
+    } else if (w.chain === "ethereum") {
+      try {
+        const rpcUrl = getEvmRpcUrl(ETH_PRIZE_CHAIN_ID);
+        const receipt = await jsonRpcPost<{ status?: string; removed?: boolean } | null>(
+          rpcUrl,
+          "eth_getTransactionReceipt",
+          [w.payoutTxHash],
+          12_000
+        );
+        if (receipt && receipt.removed !== true) {
+          if (receipt.status === "0x1") {
+            await prisma.userWithdrawalRequest.updateMany({
+              where: { id: w.id, status: "processing" },
+              data: { status: "completed" },
+            });
+            withdrawalsCompleted += 1;
+            continue;
+          }
+          if (receipt.status === "0x0") {
+            const didRefund = await prisma.$transaction(async (tx) => {
+              const upd = await tx.userWithdrawalRequest.updateMany({
+                where: { id: w.id, status: "processing", payoutTxHash: w.payoutTxHash },
+                data: { status: "rejected" },
+              });
+              if (upd.count !== 1) return false;
+              await tx.user.update({
+                where: { id: w.userId },
+                data: { commentEarningsMicroUsdc: { increment: w.amountMicroUsdc } },
+              });
+              await tx.userWalletLedger.create({
+                data: {
+                  userId: w.userId,
+                  wallet: "comment_earnings",
+                  kind: "withdrawal_refunded",
+                  amountMicroUsdc: w.amountMicroUsdc,
+                  chain: "ethereum",
+                  note: `Refunded after confirmed Ethereum revert (${w.payoutTxHash?.slice(0, 12)})`,
+                },
+              });
+              return true;
+            });
+            if (didRefund) withdrawalsRefunded += 1;
+            continue;
+          }
+        }
+        withdrawalsPending += 1;
+      } catch (err) {
+        console.error(
+          `[reconcile] Ethereum receipt lookup failed for withdrawal ${w.id}:`,
+          redactRpcError(err)
+        );
+        withdrawalsPending += 1;
+      }
+    }
+  }
+
+  // Also reconcile PrizePoolEarning rows stuck in `claiming` with a persisted `claimTxHash`
+  const claimingEarnings = await prisma.prizePoolEarning.findMany({
+    where: { status: "claiming", claimTxHash: { not: null } },
+    orderBy: { createdAt: "asc" },
+    take: 100,
+    select: {
+      id: true,
+      payoutChain: true,
+      claimTxHash: true,
+      createdAt: true,
+    },
+  });
+
+  const byClaimTx = new Map<
+    string,
+    { chain: string; ids: string[]; oldestAt: Date }
+  >();
+  for (const e of claimingEarnings) {
+    if (!e.claimTxHash) continue;
+    const existing = byClaimTx.get(e.claimTxHash);
+    if (existing) {
+      existing.ids.push(e.id);
+      if (e.createdAt < existing.oldestAt) existing.oldestAt = e.createdAt;
+    } else {
+      byClaimTx.set(e.claimTxHash, {
+        chain: e.payoutChain,
+        ids: [e.id],
+        oldestAt: e.createdAt,
+      });
+    }
+  }
+
+  let claimsCompleted = 0;
+  let claimsReset = 0;
+  for (const [txHash, group] of byClaimTx.entries()) {
+    const ageMs = Date.now() - group.oldestAt.getTime();
+    if (group.chain === "solana") {
+      try {
+        const statusRes = await conn.getSignatureStatus(txHash, {
+          searchTransactionHistory: true,
+        });
+        const val = statusRes?.value ?? null;
+        if (val) {
+          if (val.err != null) {
+            await prisma.prizePoolEarning.updateMany({
+              where: { id: { in: group.ids }, status: "claiming", claimTxHash: txHash },
+              data: { status: "accrued", claimTxHash: null },
+            });
+            claimsReset += group.ids.length;
+          } else if (
+            val.confirmationStatus === "confirmed" ||
+            val.confirmationStatus === "finalized"
+          ) {
+            await prisma.prizePoolEarning.updateMany({
+              where: { id: { in: group.ids }, status: "claiming", claimTxHash: txHash },
+              data: { status: "claimed", claimedAt: new Date() },
+            });
+            claimsCompleted += group.ids.length;
+          }
+        } else if (ageMs >= 15 * 60_000) {
+          const bh = await getSolFinalizedBlockHeight();
+          if (bh !== null) {
+            const recheck = await conn.getSignatureStatus(txHash, {
+              searchTransactionHistory: true,
+            });
+            if (!recheck?.value) {
+              await prisma.prizePoolEarning.updateMany({
+                where: { id: { in: group.ids }, status: "claiming", claimTxHash: txHash },
+                data: { status: "accrued", claimTxHash: null },
+              });
+              claimsReset += group.ids.length;
+            }
+          }
+        }
+      } catch (err) {
+        console.error(
+          `[reconcile] Solana claim check failed for ${txHash}:`,
+          redactRpcError(err)
+        );
+      }
+    } else if (group.chain === "ethereum") {
+      try {
+        const rpcUrl = getEvmRpcUrl(ETH_PRIZE_CHAIN_ID);
+        const receipt = await jsonRpcPost<{ status?: string; removed?: boolean } | null>(
+          rpcUrl,
+          "eth_getTransactionReceipt",
+          [txHash],
+          12_000
+        );
+        if (receipt && receipt.removed !== true) {
+          if (receipt.status === "0x1") {
+            await prisma.prizePoolEarning.updateMany({
+              where: { id: { in: group.ids }, status: "claiming", claimTxHash: txHash },
+              data: { status: "claimed", claimedAt: new Date() },
+            });
+            claimsCompleted += group.ids.length;
+          } else if (receipt.status === "0x0") {
+            await prisma.prizePoolEarning.updateMany({
+              where: { id: { in: group.ids }, status: "claiming", claimTxHash: txHash },
+              data: { status: "accrued", claimTxHash: null },
+            });
+            claimsReset += group.ids.length;
+          }
+        }
+      } catch (err) {
+        console.error(
+          `[reconcile] Ethereum claim check failed for ${txHash}:`,
+          redactRpcError(err)
+        );
+      }
+    }
+  }
+
+  return {
+    withdrawalsChecked: pendingWithdrawals.length,
+    withdrawalsCompleted,
+    withdrawalsRefunded,
+    withdrawalsPending,
+    claimsChecked: claimingEarnings.length,
+    claimsCompleted,
+    claimsReset,
+  };
 }
 
 function loadSolanaOperatorKeypair(): Keypair | null {
@@ -1418,37 +2444,94 @@ async function sendSolanaUsdcPayout(
 
   const operator = loadSolanaOperatorKeypair();
   if (!operator) {
-    throw new Error(
+    throw new PreBroadcastError(
       "Solana USDC payout wallet is not configured yet (set PRIVY_SOLANA_PRIZE_WALLET_ID or PRIZE_POOL_SOLANA_OPERATOR_KEYPAIR)."
     );
   }
-  const connection = new Connection(getSolanaRpcUrl(), "confirmed");
+  const connection = createSolanaConnection("confirmed", 20_000);
   const mint = new PublicKey(SOLANA_USDC_MINT);
   const recipient = new PublicKey(destinationOwner);
 
   const fromAta = getAssociatedTokenAddressSync(mint, operator.publicKey);
   const toAta = getAssociatedTokenAddressSync(mint, recipient, true);
 
-  const tx = new Transaction();
-  const toAtaInfo = await connection.getAccountInfo(toAta);
-  if (!toAtaInfo) {
-    tx.add(
-      createAssociatedTokenAccountInstruction(
-        operator.publicKey,
-        toAta,
-        recipient,
-        mint
-      )
-    );
-  }
-
-  tx.add(
+  const tx = new Transaction().add(
+    createAssociatedTokenAccountIdempotentInstruction(
+      operator.publicKey,
+      toAta,
+      recipient,
+      mint
+    ),
     createTransferInstruction(fromAta, toAta, operator.publicKey, amountMicroUsdc)
   );
 
-  return sendAndConfirmTransaction(connection, tx, [operator], {
-    commitment: "confirmed",
+  await prependPriorityFeeInstructions(tx, {
+    rpcUrl: connection.rpcEndpoint,
+    feePayer: operator.publicKey,
+    computeUnitLimit: 120_000,
   });
+
+  let blockhash: string;
+  let lastValidBlockHeight: number;
+  try {
+    const latest = await connection.getLatestBlockhash("confirmed");
+    blockhash = latest.blockhash;
+    lastValidBlockHeight = latest.lastValidBlockHeight;
+  } catch (err) {
+    throw new PreBroadcastError(
+      `Failed to fetch Solana blockhash before payout: ${redactRpcError(err)}`,
+      err
+    );
+  }
+
+  tx.feePayer = operator.publicKey;
+  tx.recentBlockhash = blockhash;
+  tx.sign(operator);
+
+  const rawTx = tx.serialize();
+  const precomputedSig =
+    tx.signature && tx.signature.length === 64 ? bs58.encode(tx.signature) : null;
+
+  let sig: string;
+  try {
+    sig = await connection.sendRawTransaction(rawTx, {
+      skipPreflight: false,
+      preflightCommitment: "confirmed",
+    });
+  } catch (sendErr) {
+    if (sendErr instanceof SendTransactionError) {
+      throw new PreBroadcastError(
+        `Solana payout rejected before broadcast: ${redactRpcError(sendErr)}`,
+        sendErr
+      );
+    }
+    throw new UnconfirmedBroadcastError(
+      precomputedSig,
+      `Solana payout broadcast timed out or errored: ${redactRpcError(sendErr)}`,
+      { chain: "solana", lastValidBlockHeight, cause: sendErr }
+    );
+  }
+
+  let conf;
+  try {
+    conf = await connection.confirmTransaction(
+      { signature: sig, blockhash, lastValidBlockHeight },
+      "confirmed"
+    );
+  } catch (confirmErr) {
+    throw new UnconfirmedBroadcastError(
+      sig,
+      `Solana payout ${sig} broadcast awaiting confirmation: ${redactRpcError(confirmErr)}`,
+      { chain: "solana", lastValidBlockHeight, cause: confirmErr }
+    );
+  }
+
+  if (conf.value.err) {
+    throw new PreBroadcastError(
+      `Solana payout failed on-chain (${sig}): ${JSON.stringify(conf.value.err)}`
+    );
+  }
+  return sig;
 }
 
 /**
@@ -1536,9 +2619,10 @@ export async function claimUserRewards(params: {
         destinationAddress: addr,
         amountMicroUsdc: locked.total,
         chainId: ETH_PRIZE_CHAIN_ID,
+        idempotencyKey: `pool-claim:${params.userId}:${locked.ids[0]}:${locked.ids.length}`,
       });
     } else {
-      throw new Error(
+      throw new PreBroadcastError(
         "Privy Ethereum Server Wallet (PRIVY_ETH_PRIZE_WALLET_ID) is not configured yet. Your rewards remain safely accrued — you can switch payout rail to Solana USDC or claim on Ethereum once the Privy ETH Server Wallet is active."
       );
     }
@@ -1571,7 +2655,10 @@ export async function claimUserRewards(params: {
         },
       })
       .catch((ledgerErr) => {
-        console.error("[prize-pools] wallet ledger write failed after claim:", ledgerErr);
+        console.error(
+          "[prize-pools] wallet ledger write failed after claim:",
+          redactRpcError(ledgerErr)
+        );
       });
 
     return {
@@ -1582,21 +2669,50 @@ export async function claimUserRewards(params: {
       txHash,
     };
   } catch (err) {
-    // Only release lock if the on-chain payout did NOT succeed; never revert to "accrued"
-    // after a txHash was broadcast or a user could double-claim on-chain.
-    if (!txHash) {
+    // C-V4-01: NEVER revert `claiming` -> `accrued` after UnconfirmedBroadcastError or
+    // ambiguous transport timeouts! Persist `claimTxHash` immediately when known so
+    // `reconcilePendingWithdrawals()` finalizes or safely refunds after finality expiry.
+    if (err instanceof UnconfirmedBroadcastError) {
+      if (err.txHash) {
+        await prisma.prizePoolEarning
+          .updateMany({
+            where: { id: { in: locked.ids }, status: "claiming" },
+            data: { claimTxHash: err.txHash },
+          })
+          .catch((persistErr) => {
+            console.error(
+              "[prize-pools] failed to persist unconfirmed claimTxHash:",
+              redactRpcError(persistErr)
+            );
+          });
+      }
+      console.warn(
+        "[prize-pools] claim broadcast unconfirmed; keeping status='claiming' for reconciliation",
+        {
+          userId: params.userId,
+          chain: params.chain,
+          txHash: err.txHash,
+          earningCount: locked.ids.length,
+          error: redactRpcError(err),
+        }
+      );
+      throw err;
+    }
+
+    // ONLY revert lock to "accrued" on deterministic pre-broadcast errors (or confirmed revert)
+    if (!txHash && isDeterministicPreBroadcastError(err)) {
       await prisma.prizePoolEarning.updateMany({
         where: { id: { in: locked.ids }, status: "claiming" },
         data: { status: "accrued" },
       });
     } else {
       console.error(
-        "[prize-pools] CRITICAL: on-chain payout succeeded but post-payout DB update failed; keeping status='claiming' to prevent double-claim",
-        { userId: params.userId, txHash, earningIds: locked.ids, err }
+        "[prize-pools] CRITICAL: non-deterministic or post-broadcast claim error; keeping status='claiming' to prevent double-claim",
+        { userId: params.userId, txHash, earningIds: locked.ids, error: redactRpcError(err) }
       );
     }
 
-    const rawMsg = err instanceof Error ? err.message : String(err);
+    const rawMsg = redactRpcError(err);
     const lower = rawMsg.toLowerCase();
     const isLiquidityErr =
       lower.includes("exceeds balance") ||
@@ -1614,7 +2730,7 @@ export async function claimUserRewards(params: {
       );
     }
 
-    throw err;
+    throw new Error(rawMsg);
   }
 }
 
@@ -1730,7 +2846,7 @@ export async function forwardSolanaPoolContributionToVault(params: {
   } catch (err) {
     console.error(
       `[prize-pools] on-chain vault forward failed for ${params.topicType}:${params.topicKey}:`,
-      err
+      redactRpcError(err)
     );
   }
   return null;

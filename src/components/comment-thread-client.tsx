@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useAppAuth } from "@/components/app-auth-context";
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { CommentNode } from "@/lib/comments";
 import type { ThreadContext } from "@/lib/comment-navigation";
 import { commentVotesUrl, threadBaseUrl, threadReplyUrl } from "@/lib/comment-navigation";
@@ -13,6 +13,7 @@ import {
   type CommentAuthorBadgeFields,
 } from "@/components/commenter-badges-inline";
 import {
+  clearWebDelegatedSession,
   getOrCreateWebDelegatedSession,
   signWebVotePayload,
 } from "@/lib/web-session-key";
@@ -84,6 +85,8 @@ export function CommentThreadClient({
   emptyHint,
   embedMode,
   embedTheme,
+  embedId,
+  readOnlyEmbed,
 }: {
   nodes: CommentNode[];
   context: ThreadContext;
@@ -91,12 +94,16 @@ export function CommentThreadClient({
   emptyHint?: string;
   embedMode?: boolean;
   embedTheme?: "light" | "dark";
+  embedId?: string;
+  readOnlyEmbed?: boolean;
 }) {
   const { ready, authenticated, getAccessToken } = useAppAuth();
   const mounted = useSyncExternalStore(emptySubscribe, () => true, () => false);
   const [viewerId, setViewerId] = useState<string | null>(null);
   const [voted, setVoted] = useState<Set<string>>(() => new Set());
   const [scoreOverride, setScoreOverride] = useState<Record<string, number>>({});
+  const [voteError, setVoteError] = useState<string | null>(null);
+  const votingIdsRef = useRef<Set<string>>(new Set());
 
   const votesUrl = commentVotesUrl(context);
   const votesKey =
@@ -113,88 +120,150 @@ export function CommentThreadClient({
             : `t:${context.chainId}:${context.txHash}`;
 
   useEffect(() => {
-    if (!ready || !authenticated) return;
+    if (readOnlyEmbed) {
+      setViewerId(null);
+      setVoted(new Set());
+      setVoteError(null);
+      return;
+    }
+    if (!ready) return;
+    if (!authenticated) {
+      setViewerId(null);
+      setVoted(new Set());
+      setVoteError(null);
+      return;
+    }
     let active = true;
     void (async () => {
-      const token = await getAccessToken();
-      if (!token || !active) return;
-      const h = { Authorization: `Bearer ${token}` };
-      const [meRes, voteRes] = await Promise.all([
-        fetch("/api/me", { headers: h }),
-        fetch(votesUrl, { headers: h }),
-      ]);
-      if (!active) return;
-      if (meRes.ok) {
-        const me = (await meRes.json()) as { id: string };
-        setViewerId(me.id);
-      }
-      if (voteRes.ok) {
-        const j = (await voteRes.json()) as { commentIds: string[] };
-        setVoted(new Set(j.commentIds));
+      try {
+        const token = await getAccessToken();
+        if (!token || !active) return;
+        const h = { Authorization: `Bearer ${token}` };
+        const [meRes, voteRes] = await Promise.all([
+          fetch("/api/me", { headers: h }),
+          fetch(votesUrl, { headers: h }),
+        ]);
+        if (!active) return;
+        if (meRes.ok) {
+          const me = (await meRes.json()) as { id: string };
+          setViewerId(me.id);
+        }
+        if (voteRes.ok) {
+          const j = (await voteRes.json()) as { commentIds: string[] };
+          setVoted(new Set(j.commentIds));
+        }
+      } catch {
+        /* ignore transient hydration fetch failure */
       }
     })();
     return () => {
       active = false;
     };
-  }, [ready, authenticated, getAccessToken, votesUrl, votesKey]);
+  }, [ready, authenticated, readOnlyEmbed, getAccessToken, votesUrl, votesKey]);
 
   async function vote(
     commentId: string,
     source?: "comment" | "protocol",
     cidHash?: string | null,
   ) {
-    if (source === "protocol") {
-      let authBearer: string | null = null;
-      let signedVote: ReturnType<typeof signWebVotePayload> | undefined;
+    if (readOnlyEmbed) return;
+    if (votingIdsRef.current.has(commentId)) return;
+    votingIdsRef.current.add(commentId);
+    setVoteError(null);
+    try {
+      if (source === "protocol") {
+        const sendProtocolVote = async (forceRefreshSession: boolean) => {
+          let authBearer: string | null = null;
+          let signedVote: ReturnType<typeof signWebVotePayload> | undefined;
+          let usedDelegated = false;
 
-      if (cidHash && viewerId) {
-        const delegated = await getOrCreateWebDelegatedSession(getAccessToken, viewerId);
-        if (delegated) {
-          authBearer = delegated.sessionToken;
-          signedVote = signWebVotePayload({
-            session: delegated,
-            commentId,
-            commentCidHash: cidHash,
-            value: 1,
+          if (cidHash && viewerId) {
+            if (forceRefreshSession) {
+              clearWebDelegatedSession();
+            }
+            const delegated = await getOrCreateWebDelegatedSession(getAccessToken, viewerId);
+            if (delegated) {
+              authBearer = delegated.sessionToken;
+              usedDelegated = true;
+              signedVote = signWebVotePayload({
+                session: delegated,
+                commentId,
+                commentCidHash: cidHash,
+                value: 1,
+              });
+            }
+          }
+          if (!authBearer) {
+            authBearer = await getAccessToken();
+          }
+          if (!authBearer) {
+            return { res: null as Response | null, usedDelegated };
+          }
+
+          const res = await fetch(`/api/v1/comment/${encodeURIComponent(commentId)}/vote`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${authBearer}`,
+            },
+            body: JSON.stringify({
+              voteType: "up",
+              ...(signedVote ? { signedVote } : {}),
+            }),
           });
-        }
-      }
-      if (!authBearer) {
-        authBearer = await getAccessToken();
-      }
-      if (!authBearer) return;
+          return { res, usedDelegated };
+        };
 
-      const res = await fetch(`/api/v1/comment/${encodeURIComponent(commentId)}/vote`, {
+        let attempt = await sendProtocolVote(false);
+        if (attempt.res?.status === 401 && attempt.usedDelegated) {
+          clearWebDelegatedSession();
+          attempt = await sendProtocolVote(true);
+        }
+        if (!attempt.res) {
+          setVoteError("Sign in again to upvote this comment.");
+          return;
+        }
+        if (!attempt.res.ok) {
+          const errJson = (await attempt.res.json().catch(() => null)) as {
+            error?: string;
+          } | null;
+          setVoteError(errJson?.error ?? "Could not record upvote. Please try again.");
+          return;
+        }
+        const j = (await attempt.res.json()) as { score?: number };
+        if (typeof j.score === "number") {
+          setScoreOverride((prev) => ({ ...prev, [commentId]: j.score! }));
+        }
+        setVoted((prev) => new Set(prev).add(commentId));
+        return;
+      }
+
+      const token = await getAccessToken();
+      if (!token) {
+        setVoteError("Sign in again to upvote this comment.");
+        return;
+      }
+      const res = await fetch(`/api/comments/${encodeURIComponent(commentId)}/vote`, {
         method: "POST",
         headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${authBearer}`,
+          Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({
-          voteType: "up",
-          ...(signedVote ? { signedVote } : {}),
-        }),
       });
-      if (!res.ok) return;
-      const j = (await res.json()) as { score?: number };
-      if (typeof j.score === "number") {
-        setScoreOverride((prev) => ({ ...prev, [commentId]: j.score! }));
+      if (!res.ok) {
+        const errJson = (await res.json().catch(() => null)) as {
+          error?: string;
+        } | null;
+        setVoteError(errJson?.error ?? "Could not record upvote. Please try again.");
+        return;
       }
+      const j = (await res.json()) as { score: number };
+      setScoreOverride((prev) => ({ ...prev, [commentId]: j.score }));
       setVoted((prev) => new Set(prev).add(commentId));
-      return;
+    } catch {
+      setVoteError("Network error while recording your upvote. Please try again.");
+    } finally {
+      votingIdsRef.current.delete(commentId);
     }
-    const token = await getAccessToken();
-    if (!token) return;
-    const res = await fetch(`/api/comments/${commentId}/vote`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${token}`,
-      },
-    });
-    if (!res.ok) return;
-    const j = (await res.json()) as { score: number };
-    setScoreOverride((prev) => ({ ...prev, [commentId]: j.score }));
-    setVoted((prev) => new Set(prev).add(commentId));
   }
 
   const hint =
@@ -226,7 +295,7 @@ export function CommentThreadClient({
     return <p className="text-sm text-white/60">{hint}</p>;
   }
 
-  const effectiveViewerId = authenticated ? viewerId : null;
+  const effectiveViewerId = authenticated && !readOnlyEmbed ? viewerId : null;
 
   const ulClass =
     visualStyle === "hn"
@@ -234,23 +303,39 @@ export function CommentThreadClient({
       : "w-full min-w-0 space-y-4";
 
   return (
-    <ul className={ulClass}>
-      {nodes.map((n) => (
-        <CommentBranch
-          key={n.id}
-          node={n}
-          context={context}
-          viewerId={effectiveViewerId}
-          voted={voted}
-          scoreOverride={scoreOverride}
-          onVote={vote}
-          visualStyle={visualStyle}
-          embedMode={embedMode}
-          embedTheme={embedTheme}
-          mounted={mounted}
-        />
-      ))}
-    </ul>
+    <>
+      {voteError ? (
+        <p
+          role="alert"
+          className={`mb-2 rounded border px-2.5 py-1.5 text-xs ${
+            visualStyle === "hn" && embedTheme !== "dark"
+              ? "border-red-300 bg-red-50 text-red-700"
+              : "border-red-500/40 bg-red-950/60 text-red-200"
+          }`}
+        >
+          {voteError}
+        </p>
+      ) : null}
+      <ul className={ulClass}>
+        {nodes.map((n) => (
+          <CommentBranch
+            key={n.id}
+            node={n}
+            context={context}
+            viewerId={effectiveViewerId}
+            voted={voted}
+            scoreOverride={scoreOverride}
+            onVote={vote}
+            visualStyle={visualStyle}
+            embedMode={embedMode}
+            embedTheme={embedTheme}
+            embedId={embedId}
+            readOnlyEmbed={readOnlyEmbed}
+            mounted={mounted}
+          />
+        ))}
+      </ul>
+    </>
   );
 }
 
@@ -264,6 +349,8 @@ function CommentBranch({
   visualStyle,
   embedMode,
   embedTheme,
+  embedId,
+  readOnlyEmbed,
   mounted,
 }: {
   node: CommentNode;
@@ -275,16 +362,19 @@ function CommentBranch({
   visualStyle: "galaxy" | "hn";
   embedMode?: boolean;
   embedTheme?: "light" | "dark";
+  embedId?: string;
+  readOnlyEmbed?: boolean;
   mounted: boolean;
 }) {
   const rel = mounted ? formatShortRelative(node.createdAt) : "";
   const score = scoreOverride[node.id] ?? node.score;
-  const isOwn = viewerId !== null && node.authorUserId === viewerId;
-  const hasVoted = voted.has(node.id);
-  const canVote = viewerId !== null && !isOwn && !hasVoted;
-  const embedOpts = embedMode ? { embedMode, embedTheme } : undefined;
+  const isOwn = !readOnlyEmbed && viewerId !== null && node.authorUserId === viewerId;
+  const hasVoted = !readOnlyEmbed && voted.has(node.id);
+  const canVote = !readOnlyEmbed && viewerId !== null && !isOwn && !hasVoted;
+  const embedOpts = embedMode ? { embedMode, embedTheme, embedId } : undefined;
   const base = threadBaseUrl(context, embedOpts);
   const replyHref = threadReplyUrl(context, node.id, embedOpts);
+  const externalReplyHref = `https://www.commentprotocol.com${threadReplyUrl(context, node.id)}`;
   const parentHref =
     node.parentId != null ? `${base}#c-${node.parentId}` : null;
   const clickablePageUrl = isSafeHttpUrl(node.pageUrl) ? node.pageUrl : null;
@@ -405,25 +495,42 @@ function CommentBranch({
               parent
             </a>
           ) : null}
-          <Link
-            href={replyHref}
-            className={
-              isDarkHn
-                ? "underline hover:text-zinc-100"
-                : "underline hover:text-zinc-900"
-            }
-          >
-            reply
-          </Link>
-          <CommentTipButton
-            commentId={node.id}
-            recipientUserId={node.authorUserId}
-            recipientUsername={node.authorUsername}
-            authorLabel={node.authorLabel}
-            isOwn={isOwn}
-            dark={isDarkHn}
-            embedMode={embedMode}
-          />
+          {readOnlyEmbed ? (
+            <a
+              href={externalReplyHref}
+              target="_blank"
+              rel="noopener noreferrer"
+              className={
+                isDarkHn
+                  ? "underline hover:text-zinc-100"
+                  : "underline hover:text-zinc-900"
+              }
+            >
+              reply / tip ↗
+            </a>
+          ) : (
+            <>
+              <Link
+                href={replyHref}
+                className={
+                  isDarkHn
+                    ? "underline hover:text-zinc-100"
+                    : "underline hover:text-zinc-900"
+                }
+              >
+                reply
+              </Link>
+              <CommentTipButton
+                commentId={node.id}
+                recipientUserId={node.authorUserId}
+                recipientUsername={node.authorUsername}
+                authorLabel={node.authorLabel}
+                isOwn={isOwn}
+                dark={isDarkHn}
+                embedMode={embedMode}
+              />
+            </>
+          )}
         </div>
         {node.children.length > 0 ? (
           <ul
@@ -443,6 +550,8 @@ function CommentBranch({
                 visualStyle={visualStyle}
                 embedMode={embedMode}
                 embedTheme={embedTheme}
+                embedId={embedId}
+                readOnlyEmbed={readOnlyEmbed}
                 mounted={mounted}
               />
             ))}
@@ -504,18 +613,31 @@ function CommentBranch({
             parent
           </a>
         ) : null}
-        <Link href={replyHref} className="hover:underline">
-          reply
-        </Link>
-        <CommentTipButton
-          commentId={node.id}
-          recipientUserId={node.authorUserId}
-          recipientUsername={node.authorUsername}
-          authorLabel={node.authorLabel}
-          isOwn={isOwn}
-          dark
-          embedMode={embedMode}
-        />
+        {readOnlyEmbed ? (
+          <a
+            href={externalReplyHref}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="hover:underline"
+          >
+            reply / tip ↗
+          </a>
+        ) : (
+          <>
+            <Link href={replyHref} className="hover:underline">
+              reply
+            </Link>
+            <CommentTipButton
+              commentId={node.id}
+              recipientUserId={node.authorUserId}
+              recipientUsername={node.authorUsername}
+              authorLabel={node.authorLabel}
+              isOwn={isOwn}
+              dark
+              embedMode={embedMode}
+            />
+          </>
+        )}
       </div>
       {node.children.length > 0 ? (
         <ul className="mt-4 space-y-4">
@@ -531,6 +653,8 @@ function CommentBranch({
               visualStyle={visualStyle}
               embedMode={embedMode}
               embedTheme={embedTheme}
+              embedId={embedId}
+              readOnlyEmbed={readOnlyEmbed}
               mounted={mounted}
             />
           ))}

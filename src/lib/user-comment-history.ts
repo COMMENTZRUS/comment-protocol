@@ -1,16 +1,5 @@
-import type {
-  ChainTransaction,
-  Comment,
-  Domain,
-  KalshiMarket,
-  MapPlace,
-  Meme,
-  Podcast,
-  StarObject,
-} from "@prisma/client";
 import {
   computeUserBadges,
-  microUsdcToUsdc,
   toEarnedEmojiBadges,
   type EarnedEmojiBadge,
   type UserBadgesResponse,
@@ -28,14 +17,27 @@ export type UserCommentHistoryItem = {
   threadUrl: string;
 };
 
-type CommentWithThreads = Comment & {
-  domain: Domain | null;
-  meme: Meme | null;
-  podcast: Podcast | null;
-  mapPlace: MapPlace | null;
-  starObject: StarObject | null;
-  kalshiMarket: KalshiMarket | null;
-  chainTransaction: ChainTransaction | null;
+type CommentWithThreads = {
+  id: string;
+  body: string;
+  createdAt: Date;
+  score: number;
+  parentId: string | null;
+  pageUrl: string | null;
+  domainId: string | null;
+  memeId: string | null;
+  podcastId: string | null;
+  mapPlaceId: string | null;
+  starObjectId: string | null;
+  kalshiMarketId: string | null;
+  chainTransactionId: string | null;
+  domain: { hostname: string } | null;
+  meme: { id: string; title: string } | null;
+  podcast: { id: string; title: string; sourceUrl: string } | null;
+  mapPlace: { lat: number; lng: number; label: string } | null;
+  starObject: { simbadOid: string; mainId: string } | null;
+  kalshiMarket: { ticker: string; title: string } | null;
+  chainTransaction: { chainId: number; txHash: string; label: string } | null;
 };
 
 function threadMeta(row: CommentWithThreads): { threadTitle: string; threadUrl: string } | null {
@@ -153,14 +155,27 @@ export async function getUserPublicProfile(
   const [rows, badgeCatalog] = await Promise.all([
     prisma.comment.findMany({
       where: { userId: user.id },
-      include: {
-        domain: true,
-        meme: true,
-        podcast: true,
-        mapPlace: true,
-        starObject: true,
-        kalshiMarket: true,
-        chainTransaction: true,
+      select: {
+        id: true,
+        body: true,
+        createdAt: true,
+        score: true,
+        parentId: true,
+        pageUrl: true,
+        domainId: true,
+        memeId: true,
+        podcastId: true,
+        mapPlaceId: true,
+        starObjectId: true,
+        kalshiMarketId: true,
+        chainTransactionId: true,
+        domain: { select: { hostname: true } },
+        meme: { select: { id: true, title: true } },
+        podcast: { select: { id: true, title: true, sourceUrl: true } },
+        mapPlace: { select: { lat: true, lng: true, label: true } },
+        starObject: { select: { simbadOid: true, mainId: true } },
+        kalshiMarket: { select: { ticker: true, title: true } },
+        chainTransaction: { select: { chainId: true, txHash: true, label: true } },
       },
       orderBy: { createdAt: "desc" },
       take: 500,
@@ -189,7 +204,8 @@ export async function getUserPublicProfile(
     about: user.about ?? null,
     karma: user.karma,
     reputationMicroUsdc: user.reputationMicroUsdc.toString(),
-    reputationUsdc: microUsdcToUsdc(user.reputationMicroUsdc),
+    // M-V4-17: Use badgeCatalog.reputationUsdc consistently (includes OG69 +$100k boost).
+    reputationUsdc: badgeCatalog.reputationUsdc,
     humanityVerified: badgeCatalog.humanityVerified,
     gitcoinVerified: badgeCatalog.gitcoinVerified,
     gitcoinScore: badgeCatalog.gitcoinScore,

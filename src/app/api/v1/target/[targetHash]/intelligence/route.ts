@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { applyEdgeCacheHeaders } from "@/lib/api-helpers";
 import { v1CorsHeaders, v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
 import { getTargetIntelligence } from "@/lib/protocol/intelligence";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
@@ -36,12 +37,16 @@ export async function GET(
 
   const intelligence = await getTargetIntelligence(appId, targetHash);
 
-  return withV1Cors(
-    NextResponse.json({
-      ...intelligence,
-      humanVerifiedComments: intelligence.verifiedHumanCount,
-      reputationWeightedConsensus: null,
-    }),
-    origin,
+  return applyEdgeCacheHeaders(
+    withV1Cors(
+      NextResponse.json({
+        ...intelligence,
+        humanVerifiedComments: intelligence.verifiedHumanCount,
+        reputationWeightedConsensus: null,
+      }),
+      origin,
+    ),
+    req,
+    "public, s-maxage=30, stale-while-revalidate=120",
   );
 }

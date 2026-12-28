@@ -8,7 +8,7 @@ import { TxsDetailPanel } from "@/components/txs-detail-panel";
 import { ChainTxThreadStrip } from "@/components/context-thread-strip";
 import { PrizePoolPanel } from "@/components/prize-pool-panel";
 import { prisma } from "@/lib/prisma";
-import { buildCommentTree } from "@/lib/comments";
+import { fetchScopedComments } from "@/lib/api-helpers";
 import { isValidTxId, normalizeTxId } from "@/lib/chain-tx";
 import {
   isSupportedTxChainId,
@@ -43,30 +43,26 @@ export default async function TxsPage({
 
   const chainMeta = TX_CHAIN_OPTIONS.find((c) => c.chainId === chainId);
 
-  let tree: ReturnType<typeof buildCommentTree> = [];
+  let tree: Awaited<ReturnType<typeof fetchScopedComments>>["tree"] = [];
   let parentId: string | null = null;
   let dbLabel = "";
+  let dbDegraded = false;
 
   if (hash) {
-    const ct = await prisma.chainTransaction.findUnique({
-      where: { chainId_txHash: { chainId, txHash: hash } },
-    });
-    if (ct) {
-      dbLabel = ct.label;
-      const rows = await prisma.comment.findMany({
-        where: {
-          chainTransactionId: ct.id,
-          domainId: null,
-          mapPlaceId: null,
-          starObjectId: null,
-          kalshiMarketId: null,
-        },
-        include: { user: true },
-        orderBy: { createdAt: "asc" },
+    try {
+      const ct = await prisma.chainTransaction.findUnique({
+        where: { chainId_txHash: { chainId, txHash: hash } },
       });
-      tree = buildCommentTree(rows);
-      parentId =
-        replyId && rows.some((r) => r.id === replyId) ? replyId : null;
+      if (ct) {
+        dbLabel = ct.label;
+        const scoped = await fetchScopedComments("chainTransactionId", ct.id);
+        tree = scoped.tree;
+        parentId =
+          replyId && scoped.rows.some((r) => r.id === replyId) ? replyId : null;
+      }
+    } catch (e) {
+      console.error("[TxsPage] DB query failed:", e);
+      dbDegraded = true;
     }
   }
 
@@ -96,11 +92,17 @@ export default async function TxsPage({
           mainnet via public RPC.
         </p>
         <p className="info-text-secondary !mt-2 !text-zinc-600">
-          Commentary only; not financial advice. Override RPC per chain with{" "}
-          <span className="font-mono text-[11px]">CHAIN_RPC_&lt;chainId&gt;</span>{" "}
-          (EVM) or <span className="font-mono text-[11px]">SOLANA_RPC_URL</span> /
-          <span className="font-mono text-[11px]"> CHAIN_RPC_900000</span> for
-          Solana.
+          Commentary only; not financial advice.
+          {process.env.NODE_ENV !== "production" ? (
+            <>
+              {" "}
+              Override RPC per chain with{" "}
+              <span className="font-mono text-[11px]">CHAIN_RPC_&lt;chainId&gt;</span>{" "}
+              (EVM) or <span className="font-mono text-[11px]">SOLANA_RPC_URL</span> /
+              <span className="font-mono text-[11px]"> CHAIN_RPC_900000</span> for
+              Solana.
+            </>
+          ) : null}
         </p>
       </div>
       <div className="card p-4">
@@ -153,6 +155,11 @@ export default async function TxsPage({
                 <h2 className="mb-3 text-xs font-bold uppercase tracking-wider text-zinc-300">
                   Discussion
                 </h2>
+                {dbDegraded ? (
+                  <p className="mb-3 rounded border border-amber-300/60 bg-amber-950/60 px-3 py-2 text-xs text-amber-200">
+                    Comments are temporarily unavailable. Please refresh in a moment.
+                  </p>
+                ) : null}
                 <CommentThreadClient
                   nodes={tree}
                   context={threadContext}

@@ -6,6 +6,8 @@ import { parseJsonObject } from "@/lib/api-helpers";
 import { getUniqueMemberCountsByDomain } from "@/lib/domain-members";
 import { normalizeHostnameInput, stripWww } from "@/lib/hostname";
 import { getTopNewsBoardPoolsTotalMicroUsdc } from "@/lib/prize-pools/topnews-aggregate";
+import { linkWalletToUser } from "@/lib/protocol/identity";
+import { redactRpcError } from "@/lib/protocol/rpc";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 import {
   ETH_PRIZE_CHAIN_ID,
@@ -22,8 +24,8 @@ import {
   DuplicateDepositTxError,
   isDepositTxAlreadyUsed,
   lockDepositTxHash,
-  provisionPrizePoolWithSplitter,
-  seedPoolsFromDomainMint,
+  recordDomainMintSeedInTx,
+  settleDomainMintOnChainPostCommit,
   verifyDomainMintUsdcPayment,
   verifyUserOwnsDepositWallet,
 } from "@/lib/prize-pools/service";
@@ -34,6 +36,8 @@ import {
   DOMAIN_MINT_TREASURY_BPS,
   DOMAIN_MINT_USDC,
 } from "@/lib/domain-mint-payment";
+
+export const maxDuration = 60;
 
 function buildMintConfig() {
   return {
@@ -53,8 +57,18 @@ function buildMintConfig() {
 }
 
 export async function GET(req: NextRequest) {
+  const rl = await checkRateLimit(`domains:get:${getClientIp(req)}`, 60, 60);
+  if (!rl.allowed) {
+    return rateLimitResponse(rl.retryAfterSeconds);
+  }
+
   if (req.nextUrl.searchParams.get("config") === "1") {
-    return NextResponse.json(buildMintConfig());
+    return NextResponse.json(buildMintConfig(), {
+      headers: {
+        "Cache-Control": "public, s-maxage=300, stale-while-revalidate=3600",
+        Vary: "Accept-Encoding",
+      },
+    });
   }
 
   const checkRaw = req.nextUrl.searchParams.get("check");
@@ -69,26 +83,85 @@ export async function GET(req: NextRequest) {
           error: "Enter a valid domain (e.g. example.com).",
           config: buildMintConfig(),
         },
-        { status: 200 }
+        {
+          status: 200,
+          headers: {
+            "Cache-Control": "public, s-maxage=30, stale-while-revalidate=120",
+            Vary: "Accept-Encoding",
+          },
+        }
       );
     }
     const found = await prisma.domain.findUnique({
       where: { hostname: normalized },
       select: { id: true, hostname: true },
     });
-    return NextResponse.json({
-      valid: true,
-      exists: Boolean(found),
-      hostname: normalized,
-      config: buildMintConfig(),
-    });
+    return NextResponse.json(
+      {
+        valid: true,
+        exists: Boolean(found),
+        hostname: normalized,
+        config: buildMintConfig(),
+      },
+      {
+        headers: {
+          "Cache-Control": "public, s-maxage=30, stale-while-revalidate=120",
+          Vary: "Accept-Encoding",
+        },
+      }
+    );
   }
 
-  const domains = await prisma.domain.findMany({
-    orderBy: { hostname: "asc" },
-    include: { pool: true },
-    take: 200,
+  const rawLimit = Number(req.nextUrl.searchParams.get("limit") ?? "200");
+  const limit = Number.isFinite(rawLimit)
+    ? Math.max(1, Math.min(200, Math.trunc(rawLimit)))
+    : 200;
+  const rawOffset = Number(req.nextUrl.searchParams.get("offset") ?? "0");
+  const offset = Number.isFinite(rawOffset)
+    ? Math.max(0, Math.min(5_000, Math.trunc(rawOffset)))
+    : 0;
+
+  // H-V4-09: Prioritize minted domains (`creationTxSignature IS NOT NULL`) ordered by
+  // pool balance descending so unauthenticated comment spam can never evict paid domains.
+  const mintedTotal = await prisma.domain.count({
+    where: { creationTxSignature: { not: null } },
   });
+
+  const domains: Array<{
+    id: string;
+    hostname: string;
+    pool: {
+      memberCount: number;
+      commentCount: number;
+      dailyDistributionBps: number;
+      prizePoolCents: number;
+    } | null;
+  }> = [];
+
+  if (offset < mintedTotal) {
+    const mintedRows = await prisma.domain.findMany({
+      where: { creationTxSignature: { not: null } },
+      orderBy: [{ pool: { prizePoolCents: "desc" } }, { hostname: "asc" }],
+      include: { pool: true },
+      skip: offset,
+      take: limit,
+    });
+    domains.push(...mintedRows);
+  }
+
+  const remaining = limit - domains.length;
+  if (remaining > 0) {
+    const unmintedOffset = Math.max(0, offset - mintedTotal);
+    const unmintedRows = await prisma.domain.findMany({
+      where: { creationTxSignature: null },
+      orderBy: [{ pool: { prizePoolCents: "desc" } }, { hostname: "asc" }],
+      include: { pool: true },
+      skip: unmintedOffset,
+      take: remaining,
+    });
+    domains.push(...unmintedRows);
+  }
+
   const [memberCounts, topNewsBoardsMicroUsdc] = await Promise.all([
     getUniqueMemberCountsByDomain(domains),
     getTopNewsBoardPoolsTotalMicroUsdc(),
@@ -110,7 +183,14 @@ export async function GET(req: NextRequest) {
             }
           : null,
       };
-    })
+    }),
+    {
+      headers: {
+        // C-V4-12: Edge-cache public domain directory to reduce Neon read load
+        "Cache-Control": "public, s-maxage=30, stale-while-revalidate=120",
+        Vary: "Accept-Encoding",
+      },
+    }
   );
 }
 
@@ -222,14 +302,10 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  // Only persist a Solana wallet onto User if currently unset AND verified as owned above.
+  // L-V4-11: Use `linkWalletToUser` instead of raw `user.updateMany` so force-include
+  // placeholder users holding `verification.donorAddress` are merged atomically.
   if (paymentChain === "solana" && !user.walletAddress && verification.donorAddress) {
-    await prisma.user
-      .updateMany({
-        where: { id: user.id, walletAddress: null },
-        data: { walletAddress: verification.donorAddress },
-      })
-      .catch(() => {});
+    await linkWalletToUser(user.id, verification.donorAddress).catch(() => false);
   }
 
   class DomainAlreadyExistsError extends Error {
@@ -239,12 +315,13 @@ export async function POST(req: NextRequest) {
     }
   }
 
-  // H-10: Serialize Domain creation/claim with `lockDepositTxHash` + `isDepositTxAlreadyUsed`
-  // inside a single transaction so concurrent calls to `/api/wallets/me/fund/crypto` or
-  // `/api/pools/donate` with the same txHash can never double-credit.
+  // H-10 & H-V4-22: Serialize Domain claim/creation AND DB PrizePool / PrizePoolDonation /
+  // RewardPool / ProtocolRevenueEvent creation INSIDE ONE atomic `$transaction` so
+  // `creationTxSignature` can never be consumed without crediting the user's 96.5% pool seed!
   let domain;
+  let seededNow = false;
   try {
-    domain = await prisma.$transaction(async (tx) => {
+    const txRes = await prisma.$transaction(async (tx) => {
       await lockDepositTxHash(tx, paymentSignature);
       if (await isDepositTxAlreadyUsed(tx, paymentSignature)) {
         throw new DuplicateDepositTxError("Payment transaction has already been used.");
@@ -258,6 +335,7 @@ export async function POST(req: NextRequest) {
         throw new DomainAlreadyExistsError();
       }
 
+      let claimedDomain;
       if (existingInTx) {
         const claimed = await tx.domain.updateMany({
           where: { id: existingInTx.id, creationTxSignature: null },
@@ -266,41 +344,49 @@ export async function POST(req: NextRequest) {
         if (claimed.count === 0) {
           throw new DomainAlreadyExistsError();
         }
-        if (!existingInTx.pool) {
-          await tx.rewardPool.upsert({
-            where: { domainId: existingInTx.id },
-            create: {
-              domainId: existingInTx.id,
-              memberCount: 0,
-              commentCount: 0,
-              dailyDistributionBps: 100,
-              prizePoolCents: 0,
-            },
-            update: {},
-          });
-        }
-        return tx.domain.findUniqueOrThrow({
+        claimedDomain = await tx.domain.findUniqueOrThrow({
           where: { id: existingInTx.id },
+          include: { pool: true },
+        });
+      } else {
+        claimedDomain = await tx.domain.create({
+          data: {
+            hostname: host,
+            creationTxSignature: paymentSignature,
+            pool: {
+              create: {
+                memberCount: 0,
+                commentCount: 0,
+                dailyDistributionBps: 100,
+                prizePoolCents: 0,
+              },
+            },
+          },
           include: { pool: true },
         });
       }
 
-      return tx.domain.create({
-        data: {
-          hostname: host,
-          creationTxSignature: paymentSignature,
-          pool: {
-            create: {
-              memberCount: 0,
-              commentCount: 0,
-              dailyDistributionBps: 100,
-              prizePoolCents: 0,
-            },
-          },
-        },
+      const seedInfo = await recordDomainMintSeedInTx(tx, {
+        domainId: claimedDomain.id,
+        hostname: claimedDomain.hostname,
+        chain: verification.chain,
+        txHash: verification.txHash,
+        donorAddress: verification.donorAddress,
+        poolSeedMicroUsdc: verification.poolSeedMicroUsdc,
+        protocolFeeMicroUsdc: verification.protocolFeeMicroUsdc,
+        feeSettledOnChain: verification.feeSettledOnChain,
+        userId: user.id,
+      });
+
+      const refreshedDomain = await tx.domain.findUniqueOrThrow({
+        where: { id: claimedDomain.id },
         include: { pool: true },
       });
+
+      return { domain: refreshedDomain, seededNow: seedInfo.seededNow };
     });
+    domain = txRes.domain;
+    seededNow = txRes.seededNow;
   } catch (err) {
     if (err instanceof DuplicateDepositTxError) {
       return NextResponse.json(
@@ -317,41 +403,30 @@ export async function POST(req: NextRequest) {
         { status: 409 }
       );
     }
-    throw err;
+    console.error("[api/domains] transaction error:", redactRpcError(err));
+    return NextResponse.json({ error: "Failed to register domain." }, { status: 500 });
   }
 
-  // Provision the domain's USDC Prize Pool (on Solana mints, bundle initialize_pool + deposit_usdc
-  // into ONE atomic tx inside seedPoolsFromDomainMint right below).
-  // Guard errors so a transient RPC failure after domain creation does not 500-lockout the user.
-  let prizePoolProvision: Awaited<ReturnType<typeof provisionPrizePoolWithSplitter>> | null = null;
-  try {
-    prizePoolProvision = await provisionPrizePoolWithSplitter(
-      "domain",
-      domain.hostname,
-      domain.hostname,
-      { deferOnChainInit: verification.chain === "solana" }
-    );
-  } catch (err) {
-    console.error("[api/domains] prize pool provisioning failed:", err);
-  }
-
-  // Auto-seed 96.5% directly into this domain's prize pool and record 3.5% protocol revenue
-  const mintSplit = await seedPoolsFromDomainMint({
+  // Post-commit best-effort on-chain fee sweep & Solana Multi-Splitter vault forward.
+  // DB accounting is already safely committed atomically above.
+  const mintSplit = await settleDomainMintOnChainPostCommit({
     hostname: domain.hostname,
     chain: verification.chain,
     txHash: verification.txHash,
-    donorAddress: verification.donorAddress,
     poolSeedMicroUsdc: verification.poolSeedMicroUsdc,
     protocolFeeMicroUsdc: verification.protocolFeeMicroUsdc,
     feeSettledOnChain: verification.feeSettledOnChain,
-    userId: user.id,
+    seededNow,
   }).catch((err) => {
-    console.error("[api/domains] mint pool auto-seed failed:", err);
+    console.error("[api/domains] post-commit on-chain settlement deferred:", redactRpcError(err));
     return null;
   });
 
-  const prizePool = prizePoolProvision?.pool ?? null;
-  const onChainInitTxSig = prizePoolProvision?.onChainInitTxSig ?? null;
+  const prizePool = await prisma.prizePool
+    .findUnique({
+      where: { topicType_topicKey: { topicType: "domain", topicKey: stripWww(domain.hostname) } },
+    })
+    .catch(() => null);
 
   return NextResponse.json(
     {
@@ -369,7 +444,7 @@ export async function POST(req: NextRequest) {
             solanaReserveAddress: prizePool.solanaReserveAddress,
             ethSplitterAddress: prizePool.ethSplitterAddress,
             ethVaultAddress: prizePool.ethVaultAddress,
-            onChainInitTxSig,
+            onChainInitTxSig: mintSplit?.vaultForwardTxSig ?? null,
           }
         : null,
       mintSplit,

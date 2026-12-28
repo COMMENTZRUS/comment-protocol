@@ -1,8 +1,9 @@
 import {
-  Connection,
   PublicKey,
   SystemProgram,
   Transaction,
+  type ParsedInstruction,
+  type PartiallyDecodedInstruction,
 } from "@solana/web3.js";
 import {
   createAssociatedTokenAccountIdempotentInstruction,
@@ -12,12 +13,23 @@ import {
 } from "@solana/spl-token";
 import bs58 from "bs58";
 import { prisma } from "@/lib/prisma";
-import { defaultRpcUrl } from "@/lib/protocol/rpc";
+import { createSolanaConnection } from "@/lib/protocol/rpc";
 import { prependPriorityFeeInstructions } from "@/lib/protocol/solana-priority-fee";
 import { getAppPolicy } from "@/lib/protocol/app-policy";
 import { isValidSolanaPubkey } from "@/lib/protocol/signature";
 
 export const USDC_MINT_MAINNET = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+export const MIN_SOL_TIP_LAMPORTS = BigInt(5_000);
+/** Minimum USDC tip is $0.10 (100,000 micro-USDC) to deter ATA rent-harvesting (M-V4-01). */
+export const MIN_USDC_TIP = BigInt(100_000);
+/** Hard ceiling on app tip fee (50%) so recipient transfer is never 0 (M-V4-01). */
+export const MAX_TIP_FEE_BPS = 5_000;
+/** Standard rent-exempt minimum for a 165-byte SPL Token Account (~0.00203928 SOL). */
+export const ESTIMATED_ATA_RENT_LAMPORTS = 2_039_280;
+
+const MAX_TIP_TX_AGE_SECONDS = 86_400; // 24 hours
+const MAX_TIP_TX_FUTURE_SKEW_SECONDS = 300; // 5 minutes
+const COMMENT_CREATED_SKEW_SECONDS = 60;
 
 export type TipMint = "SOL" | "USDC";
 
@@ -61,7 +73,9 @@ export function decimalToBaseUnits(amount: number | string, decimals: number): b
 export type CommentTipInfo = {
   commentId: string;
   appId: string;
-  recipientWallet: string;
+  recipientWallet: string | null;
+  tippable: boolean;
+  untippableReason?: string;
   tippingEnabled: boolean;
   tipFeeBps: number;
   treasuryWallet: string | null;
@@ -71,6 +85,17 @@ export type CommentTipInfo = {
   totalUsdcMicro: string;
 };
 
+type CommentTipContext = {
+  info: CommentTipInfo;
+  commentUserId: string | null;
+  commentCreatedAt: Date;
+};
+
+function clampTipFeeBps(rawFeeBps: number): number {
+  if (!Number.isFinite(rawFeeBps)) return 0;
+  return Math.min(MAX_TIP_FEE_BPS, Math.max(0, Math.trunc(rawFeeBps)));
+}
+
 async function resolveTreasuryWallet(appId: string): Promise<string | null> {
   const policy = await getAppPolicy(appId);
   const wallet = policy?.treasuryWallet ?? null;
@@ -78,26 +103,45 @@ async function resolveTreasuryWallet(appId: string): Promise<string | null> {
   return wallet;
 }
 
-export async function getCommentTipInfo(commentId: string): Promise<CommentTipInfo | null> {
+async function getCommentTipContext(commentId: string): Promise<CommentTipContext | null> {
   const comment = await prisma.protocolComment.findUnique({
     where: { id: commentId, hidden: false },
     select: {
       id: true,
       appId: true,
       authorWallet: true,
+      isDelegatedSigner: true,
+      userId: true,
+      createdAt: true,
       user: { select: { walletAddress: true } },
       app: true,
     },
   });
   if (!comment) return null;
 
-  // M-13: Route tips to the commenter's canonical `user.walletAddress` instead of an
-  // ephemeral delegated session key (`authorWallet`), preventing stranded SOL/USDC tips.
+  // M-13 / M-V4-13: Route tips strictly to the commenter's canonical `user.walletAddress`.
+  // NEVER fall back to an ephemeral delegated session key (`authorWallet`) when
+  // `isDelegatedSigner` is true and no persistent wallet is linked.
   const canonicalWallet = comment.user?.walletAddress?.trim() || null;
-  const recipientWallet =
-    canonicalWallet && isValidSolanaPubkey(canonicalWallet)
-      ? canonicalWallet
-      : comment.authorWallet;
+  const hasCanonicalWallet = Boolean(
+    canonicalWallet && isValidSolanaPubkey(canonicalWallet),
+  );
+
+  let recipientWallet: string | null = null;
+  let untippableReason: string | undefined;
+
+  if (hasCanonicalWallet) {
+    recipientWallet = canonicalWallet;
+  } else if (comment.isDelegatedSigner) {
+    recipientWallet = null;
+    untippableReason =
+      "Comment author signed with a delegated session key and has not linked a persistent Solana wallet yet.";
+  } else if (isValidSolanaPubkey(comment.authorWallet)) {
+    recipientWallet = comment.authorWallet;
+  } else {
+    recipientWallet = null;
+    untippableReason = "Comment author does not have a valid Solana wallet address.";
+  }
 
   const tips = await prisma.protocolCommentTip.findMany({
     where: { commentId },
@@ -112,26 +156,57 @@ export async function getCommentTipInfo(commentId: string): Promise<CommentTipIn
   }
 
   const treasuryWallet = await resolveTreasuryWallet(comment.appId);
+  const tipFeeBps = clampTipFeeBps(comment.app.tipFeeBps);
+  const tippable = Boolean(comment.app.tippingEnabled && recipientWallet);
 
   return {
-    commentId: comment.id,
-    appId: comment.appId,
-    recipientWallet,
-    tippingEnabled: comment.app.tippingEnabled,
-    tipFeeBps: comment.app.tipFeeBps,
-    treasuryWallet,
-    supportedMints: ["SOL", "USDC"],
-    tipCount: tips.length,
-    totalSolLamports: totalSol.toString(),
-    totalUsdcMicro: totalUsdc.toString(),
+    info: {
+      commentId: comment.id,
+      appId: comment.appId,
+      recipientWallet,
+      tippable,
+      ...(untippableReason ? { untippableReason } : {}),
+      tippingEnabled: comment.app.tippingEnabled,
+      tipFeeBps,
+      treasuryWallet,
+      supportedMints: ["SOL", "USDC"],
+      tipCount: tips.length,
+      totalSolLamports: totalSol.toString(),
+      totalUsdcMicro: totalUsdc.toString(),
+    },
+    commentUserId: comment.userId ?? null,
+    commentCreatedAt: comment.createdAt,
   };
 }
 
+export async function getCommentTipInfo(commentId: string): Promise<CommentTipInfo | null> {
+  const ctx = await getCommentTipContext(commentId);
+  return ctx?.info ?? null;
+}
+
 function splitAmount(total: bigint, feeBps: number): { recipient: bigint; fee: bigint } {
-  if (feeBps <= 0) return { recipient: total, fee: BigInt(0) };
-  const clampedBps = Math.min(feeBps, 10000);
+  const clampedBps = clampTipFeeBps(feeBps);
+  if (clampedBps <= 0) return { recipient: total, fee: BigInt(0) };
   const fee = (total * BigInt(clampedBps)) / BigInt(10000);
   return { recipient: total - fee, fee };
+}
+
+function isParsedInstruction(
+  ix: ParsedInstruction | PartiallyDecodedInstruction,
+): ix is ParsedInstruction {
+  return "parsed" in ix && ix.parsed !== undefined && ix.parsed !== null;
+}
+
+function parsePositiveBigInt(raw: unknown): bigint {
+  if (typeof raw === "bigint") return raw > BigInt(0) ? raw : BigInt(0);
+  if (typeof raw === "number") {
+    return Number.isSafeInteger(raw) && raw > 0 ? BigInt(raw) : BigInt(0);
+  }
+  if (typeof raw === "string" && /^\d+$/.test(raw.trim())) {
+    const val = BigInt(raw.trim());
+    return val > BigInt(0) ? val : BigInt(0);
+  }
+  return BigInt(0);
 }
 
 export async function prepareCommentTipTransaction(input: {
@@ -139,23 +214,61 @@ export async function prepareCommentTipTransaction(input: {
   fromWallet: string;
   mint: TipMint;
   amount: number;
-}): Promise<{ transaction: string; mint: TipMint; recipientWallet: string; feeBps: number }> {
-  const info = await getCommentTipInfo(input.commentId);
-  if (!info) throw new TipError("Comment not found", 404);
+  fromUserId?: string | null;
+}): Promise<{
+  transaction: string;
+  mint: TipMint;
+  recipientWallet: string;
+  feeBps: number;
+  createsRecipientAta: boolean;
+  createsTreasuryAta: boolean;
+  estimatedRentLamports: number;
+}> {
+  const ctx = await getCommentTipContext(input.commentId);
+  if (!ctx) throw new TipError("Comment not found", 404);
+  const { info } = ctx;
   if (!info.tippingEnabled) throw new TipError("Tipping disabled for this app", 400);
+  if (!info.tippable || !info.recipientWallet) {
+    throw new TipError(
+      info.untippableReason || "Comment author has not linked a persistent Solana wallet",
+      400,
+    );
+  }
 
-  const connection = new Connection(defaultRpcUrl(), "confirmed");
+  if (
+    input.fromWallet === info.recipientWallet ||
+    (input.fromUserId && ctx.commentUserId && input.fromUserId === ctx.commentUserId)
+  ) {
+    throw new TipError("Cannot tip your own comment", 400);
+  }
+
   const from = new PublicKey(input.fromWallet);
+  if (!PublicKey.isOnCurve(from.toBytes())) {
+    throw new TipError("Invalid sender wallet: must be an on-curve Ed25519 address", 400);
+  }
   const to = new PublicKey(info.recipientWallet);
-  const effectiveFeeBps = info.treasuryWallet && info.tipFeeBps > 0 ? info.tipFeeBps : 0;
-  const treasury = effectiveFeeBps > 0 && info.treasuryWallet ? new PublicKey(info.treasuryWallet) : null;
-  const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash("confirmed");
+  if (!PublicKey.isOnCurve(to.toBytes())) {
+    throw new TipError("Invalid recipient wallet: must be an on-curve Ed25519 address", 400);
+  }
 
-  const tx = new Transaction({ feePayer: from, blockhash, lastValidBlockHeight });
+  const connection = createSolanaConnection("confirmed");
+  const effectiveFeeBps =
+    info.treasuryWallet && info.tipFeeBps > 0 ? clampTipFeeBps(info.tipFeeBps) : 0;
+  const treasury =
+    effectiveFeeBps > 0 && info.treasuryWallet ? new PublicKey(info.treasuryWallet) : null;
+
+  const tx = new Transaction();
+  tx.feePayer = from;
+
+  let createsRecipientAta = false;
+  let createsTreasuryAta = false;
+  let estimatedRentLamports = 0;
 
   if (input.mint === "SOL") {
     const lamports = decimalToBaseUnits(input.amount, 9);
-    if (lamports < BigInt(5000)) throw new TipError("Minimum tip is 0.000005 SOL", 400);
+    if (lamports < MIN_SOL_TIP_LAMPORTS) {
+      throw new TipError("Minimum tip is 0.000005 SOL", 400);
+    }
     if (lamports > BigInt(Number.MAX_SAFE_INTEGER)) {
       throw new TipError("Tip amount exceeds maximum", 400);
     }
@@ -172,35 +285,72 @@ export async function prepareCommentTipTransaction(input: {
     );
   } else {
     const micro = decimalToBaseUnits(input.amount, 6);
-    if (micro < BigInt(1)) throw new TipError("Minimum tip is 0.000001 USDC", 400);
+    if (micro < MIN_USDC_TIP) {
+      throw new TipError("Minimum tip is 0.10 USDC", 400);
+    }
     const { recipient, fee } = splitAmount(micro, effectiveFeeBps);
     const mint = new PublicKey(USDC_MINT_MAINNET);
-    const fromAta = getAssociatedTokenAddressSync(mint, from, true);
-    const toAta = getAssociatedTokenAddressSync(mint, to, true);
-    if (fee > BigInt(0) && treasury) {
-      const treasuryAta = getAssociatedTokenAddressSync(mint, treasury, true);
-      tx.add(
-        createAssociatedTokenAccountIdempotentInstruction(from, treasuryAta, treasury, mint),
-        createTransferInstruction(fromAta, treasuryAta, from, fee, [], TOKEN_PROGRAM_ID),
-      );
+    const fromAta = getAssociatedTokenAddressSync(mint, from, false);
+    const toAta = getAssociatedTokenAddressSync(mint, to, false);
+    const sameTreasuryAndRecipient = Boolean(treasury && treasury.equals(to));
+    const treasuryAta =
+      fee > BigInt(0) && treasury
+        ? sameTreasuryAndRecipient
+          ? toAta
+          : getAssociatedTokenAddressSync(mint, treasury, true)
+        : null;
+
+    // M-V4-01: Pre-check on-chain ATA existence so callers receive full rent disclosure
+    // and we only emit ATA creation instructions for missing accounts.
+    const accountsToCheck: PublicKey[] = [toAta];
+    if (treasuryAta && !sameTreasuryAndRecipient) {
+      accountsToCheck.push(treasuryAta);
     }
-    tx.add(
-      createAssociatedTokenAccountIdempotentInstruction(from, toAta, to, mint),
-      createTransferInstruction(fromAta, toAta, from, recipient, [], TOKEN_PROGRAM_ID),
-    );
+    const ataInfos = await connection.getMultipleAccountsInfo(accountsToCheck, "confirmed");
+    createsRecipientAta = ataInfos[0] === null;
+    createsTreasuryAta =
+      Boolean(treasuryAta && !sameTreasuryAndRecipient) && ataInfos[1] === null;
+    estimatedRentLamports =
+      (createsRecipientAta ? ESTIMATED_ATA_RENT_LAMPORTS : 0) +
+      (createsTreasuryAta ? ESTIMATED_ATA_RENT_LAMPORTS : 0);
+
+    if (fee > BigInt(0) && treasury && treasuryAta) {
+      if (createsTreasuryAta) {
+        tx.add(
+          createAssociatedTokenAccountIdempotentInstruction(from, treasuryAta, treasury, mint),
+        );
+      }
+      if (sameTreasuryAndRecipient && createsRecipientAta) {
+        tx.add(createAssociatedTokenAccountIdempotentInstruction(from, toAta, to, mint));
+      }
+      tx.add(createTransferInstruction(fromAta, treasuryAta, from, fee, [], TOKEN_PROGRAM_ID));
+    }
+
+    if (createsRecipientAta && !(fee > BigInt(0) && sameTreasuryAndRecipient)) {
+      tx.add(createAssociatedTokenAccountIdempotentInstruction(from, toAta, to, mint));
+    }
+    tx.add(createTransferInstruction(fromAta, toAta, from, recipient, [], TOKEN_PROGRAM_ID));
   }
 
+  // L-V4-02: Prepend priority fee instructions BEFORE fetching the latest blockhash.
   await prependPriorityFeeInstructions(tx, {
     rpcUrl: connection.rpcEndpoint,
     feePayer: from,
     computeUnitLimit: input.mint === "USDC" ? 120_000 : 50_000,
   });
 
+  const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash("confirmed");
+  tx.recentBlockhash = blockhash;
+  tx.lastValidBlockHeight = lastValidBlockHeight;
+
   return {
     transaction: tx.serialize({ requireAllSignatures: false }).toString("base64"),
     mint: input.mint,
     recipientWallet: info.recipientWallet,
     feeBps: effectiveFeeBps,
+    createsRecipientAta,
+    createsTreasuryAta,
+    estimatedRentLamports,
   };
 }
 
@@ -216,12 +366,28 @@ export async function confirmCommentTip(input: {
     throw new TipError("Invalid txSignature", 400);
   }
 
-  const info = await getCommentTipInfo(input.commentId);
-  if (!info) throw new TipError("Comment not found", 404);
+  const ctx = await getCommentTipContext(input.commentId);
+  if (!ctx) throw new TipError("Comment not found", 404);
+  const { info } = ctx;
   if (!info.tippingEnabled) throw new TipError("Tipping disabled for this app", 400);
+  if (!info.tippable || !info.recipientWallet) {
+    throw new TipError(
+      info.untippableReason || "Comment author has not linked a persistent Solana wallet",
+      400,
+    );
+  }
+
+  // H-V4-12: Reject self-tips by wallet OR user ID to prevent badge/passport farming.
+  if (
+    input.fromWallet === info.recipientWallet ||
+    (input.fromUserId && ctx.commentUserId && input.fromUserId === ctx.commentUserId)
+  ) {
+    throw new TipError("Cannot tip your own comment", 400);
+  }
 
   const existing = await prisma.protocolCommentTip.findUnique({
     where: { txSignature: input.txSignature },
+    select: { id: true, commentId: true, fromWallet: true },
   });
   if (existing) {
     if (existing.commentId === input.commentId && existing.fromWallet === input.fromWallet) {
@@ -230,18 +396,19 @@ export async function confirmCommentTip(input: {
     throw new TipError("Transaction signature already recorded", 409);
   }
 
-  const effectiveFeeBps = info.treasuryWallet && info.tipFeeBps > 0 ? info.tipFeeBps : 0;
+  const effectiveFeeBps =
+    info.treasuryWallet && info.tipFeeBps > 0 ? clampTipFeeBps(info.tipFeeBps) : 0;
   const lamports = input.mint === "SOL" ? decimalToBaseUnits(input.amount, 9) : null;
   const microUsdc = input.mint === "USDC" ? decimalToBaseUnits(input.amount, 6) : null;
 
-  if (input.mint === "SOL" && (lamports === null || lamports < BigInt(5000))) {
+  if (input.mint === "SOL" && (lamports === null || lamports < MIN_SOL_TIP_LAMPORTS)) {
     throw new TipError("Minimum tip is 0.000005 SOL", 400);
   }
-  if (input.mint === "USDC" && (microUsdc === null || microUsdc < BigInt(1))) {
-    throw new TipError("Minimum tip is 0.000001 USDC", 400);
+  if (input.mint === "USDC" && (microUsdc === null || microUsdc < MIN_USDC_TIP)) {
+    throw new TipError("Minimum tip is 0.10 USDC", 400);
   }
 
-  const connection = new Connection(defaultRpcUrl(), "finalized");
+  const connection = createSolanaConnection("finalized");
   const tx = await connection.getParsedTransaction(input.txSignature, {
     commitment: "finalized",
     maxSupportedTransactionVersion: 0,
@@ -249,6 +416,22 @@ export async function confirmCommentTip(input: {
 
   if (!tx || !tx.meta || tx.meta.err !== null) {
     throw new TipError("Tip transaction not finalized or failed on-chain", 400);
+  }
+
+  // H-V4-12: Require blockTime within 24h and >= comment.createdAt - 60s (blocks historical tx replay).
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (typeof tx.blockTime !== "number" || !Number.isFinite(tx.blockTime)) {
+    throw new TipError("Tip transaction is missing on-chain blockTime", 400);
+  }
+  if (
+    nowSec - tx.blockTime > MAX_TIP_TX_AGE_SECONDS ||
+    tx.blockTime > nowSec + MAX_TIP_TX_FUTURE_SKEW_SECONDS
+  ) {
+    throw new TipError("Tip transaction timestamp is outside the allowed 24-hour window", 400);
+  }
+  const commentCreatedSec = Math.floor(ctx.commentCreatedAt.getTime() / 1000);
+  if (tx.blockTime < commentCreatedSec - COMMENT_CREATED_SKEW_SECONDS) {
+    throw new TipError("Tip transaction predates the target comment", 400);
   }
 
   const accountKeys = tx.transaction.message.accountKeys;
@@ -259,44 +442,83 @@ export async function confirmCommentTip(input: {
     throw new TipError("Transaction signer does not match fromWallet", 400);
   }
 
+  const allInstructions: Array<ParsedInstruction | PartiallyDecodedInstruction> = [
+    ...tx.transaction.message.instructions,
+    ...(tx.meta.innerInstructions?.flatMap((inner) => inner.instructions) ?? []),
+  ];
+
+  const recipientWallet = info.recipientWallet;
+  const treasuryWallet = effectiveFeeBps > 0 ? info.treasuryWallet : null;
+
   if (input.mint === "SOL") {
     const { recipient: expectedRecipient, fee: expectedFee } = splitAmount(
       lamports!,
       effectiveFeeBps,
     );
-    const recipientIdx = accountKeys.findIndex(
-      (k) => k.pubkey.toBase58() === info.recipientWallet,
-    );
-    if (recipientIdx < 0) {
-      throw new TipError("Recipient wallet not found in transaction", 400);
+
+    // H-V4-12: Verify explicit SystemProgram transfer instruction(s) from `fromWallet`.
+    let ixToRecipient = BigInt(0);
+    let ixToTreasury = BigInt(0);
+    for (const ix of allInstructions) {
+      if (!isParsedInstruction(ix)) continue;
+      if (ix.program !== "system" && !ix.programId.equals(SystemProgram.programId)) continue;
+      const parsed = ix.parsed as {
+        type?: unknown;
+        info?: { source?: unknown; destination?: unknown; lamports?: unknown };
+      };
+      if (parsed?.type !== "transfer" || !parsed.info) continue;
+      if (parsed.info.source !== input.fromWallet) continue;
+      const amt = parsePositiveBigInt(parsed.info.lamports);
+      if (amt <= BigInt(0)) continue;
+      if (parsed.info.destination === recipientWallet) {
+        ixToRecipient += amt;
+      }
+      if (treasuryWallet && parsed.info.destination === treasuryWallet) {
+        ixToTreasury += amt;
+      }
     }
+
+    const fromIdx = accountKeys.findIndex((k) => k.pubkey.toBase58() === input.fromWallet);
+    const recipientIdx = accountKeys.findIndex((k) => k.pubkey.toBase58() === recipientWallet);
+    if (fromIdx < 0 || recipientIdx < 0) {
+      throw new TipError("Sender or recipient wallet not found in transaction", 400);
+    }
+
+    const preFrom = BigInt(tx.meta.preBalances[fromIdx] ?? 0);
+    const postFrom = BigInt(tx.meta.postBalances[fromIdx] ?? 0);
+    const senderOutflow = preFrom - postFrom;
+    const totalExpected =
+      effectiveFeeBps > 0 && expectedFee > BigInt(0) && treasuryWallet
+        ? expectedRecipient + expectedFee
+        : expectedRecipient;
+    if (senderOutflow < totalExpected) {
+      throw new TipError("Sender SOL outflow could not be verified on-chain", 400);
+    }
+
     const preBal = BigInt(tx.meta.preBalances[recipientIdx] ?? 0);
     const postBal = BigInt(tx.meta.postBalances[recipientIdx] ?? 0);
     const delta = postBal - preBal;
 
-    // M-13: Verify the treasury fee leg balance delta whenever `effectiveFeeBps > 0`.
-    if (effectiveFeeBps > 0 && expectedFee > BigInt(0) && info.treasuryWallet) {
-      if (info.treasuryWallet === info.recipientWallet) {
-        if (delta < expectedRecipient + expectedFee) {
+    if (effectiveFeeBps > 0 && expectedFee > BigInt(0) && treasuryWallet) {
+      if (treasuryWallet === recipientWallet) {
+        if (delta < expectedRecipient + expectedFee || ixToRecipient < expectedRecipient + expectedFee) {
           throw new TipError("On-chain SOL transfer and treasury fee could not be verified", 400);
         }
       } else {
-        if (delta < expectedRecipient) {
+        if (delta < expectedRecipient || ixToRecipient < expectedRecipient) {
           throw new TipError("On-chain SOL transfer could not be verified", 400);
         }
-        const treasuryIdx = accountKeys.findIndex(
-          (k) => k.pubkey.toBase58() === info.treasuryWallet,
-        );
+        const treasuryIdx = accountKeys.findIndex((k) => k.pubkey.toBase58() === treasuryWallet);
         if (treasuryIdx < 0) {
           throw new TipError("Treasury fee wallet not found in transaction", 400);
         }
         const preTreasury = BigInt(tx.meta.preBalances[treasuryIdx] ?? 0);
         const postTreasury = BigInt(tx.meta.postBalances[treasuryIdx] ?? 0);
-        if (postTreasury - preTreasury < expectedFee) {
+        if (postTreasury - preTreasury < expectedFee || ixToTreasury < expectedFee) {
           throw new TipError("On-chain SOL treasury fee transfer could not be verified", 400);
         }
       }
-    } else if (delta < expectedRecipient) {
+    } else if (delta < expectedRecipient || ixToRecipient < expectedRecipient) {
       throw new TipError("On-chain SOL transfer could not be verified", 400);
     }
   } else {
@@ -304,6 +526,97 @@ export async function confirmCommentTip(input: {
       microUsdc!,
       effectiveFeeBps,
     );
+
+    const mintPk = new PublicKey(USDC_MINT_MAINNET);
+    const usdcAccountsByOwner = new Map<string, Set<string>>();
+    const registerOwnerAccount = (owner: string, accountPubkey: string) => {
+      let set = usdcAccountsByOwner.get(owner);
+      if (!set) {
+        set = new Set<string>();
+        usdcAccountsByOwner.set(owner, set);
+      }
+      set.add(accountPubkey);
+    };
+
+    for (const b of [...(tx.meta.preTokenBalances ?? []), ...(tx.meta.postTokenBalances ?? [])]) {
+      if (b.mint !== USDC_MINT_MAINNET || !b.owner) continue;
+      const acctKey = accountKeys[b.accountIndex]?.pubkey.toBase58();
+      if (acctKey) {
+        registerOwnerAccount(b.owner, acctKey);
+      }
+    }
+
+    // Also include canonical ATAs for recipient and treasury in case balances omitted zero-init rows.
+    const recipientAta = getAssociatedTokenAddressSync(
+      mintPk,
+      new PublicKey(recipientWallet),
+      true,
+    ).toBase58();
+    registerOwnerAccount(recipientWallet, recipientAta);
+    if (treasuryWallet) {
+      const treasuryAta = getAssociatedTokenAddressSync(
+        mintPk,
+        new PublicKey(treasuryWallet),
+        true,
+      ).toBase58();
+      registerOwnerAccount(treasuryWallet, treasuryAta);
+    }
+
+    const senderUsdcAccounts = usdcAccountsByOwner.get(input.fromWallet) ?? new Set<string>();
+    const recipientUsdcAccounts = usdcAccountsByOwner.get(recipientWallet) ?? new Set<string>();
+    const treasuryUsdcAccounts = treasuryWallet
+      ? usdcAccountsByOwner.get(treasuryWallet) ?? new Set<string>()
+      : new Set<string>();
+
+    // H-V4-12: Verify explicit SPL Token transfer / transferChecked instructions authorized by `fromWallet`.
+    let ixToRecipient = BigInt(0);
+    let ixToTreasury = BigInt(0);
+    for (const ix of allInstructions) {
+      if (!isParsedInstruction(ix)) continue;
+      if (ix.program !== "spl-token" && !ix.programId.equals(TOKEN_PROGRAM_ID)) continue;
+      const parsed = ix.parsed as {
+        type?: unknown;
+        info?: {
+          source?: unknown;
+          destination?: unknown;
+          authority?: unknown;
+          multisigAuthority?: unknown;
+          mint?: unknown;
+          amount?: unknown;
+          tokenAmount?: { amount?: unknown };
+        };
+      };
+      if (!parsed?.info) continue;
+      const ixType = parsed.type;
+      if (ixType !== "transfer" && ixType !== "transferChecked") continue;
+
+      const authority =
+        typeof parsed.info.authority === "string"
+          ? parsed.info.authority
+          : typeof parsed.info.multisigAuthority === "string"
+            ? parsed.info.multisigAuthority
+            : "";
+      if (authority !== input.fromWallet) continue;
+
+      const source = typeof parsed.info.source === "string" ? parsed.info.source : "";
+      const destination = typeof parsed.info.destination === "string" ? parsed.info.destination : "";
+      if (!source || !destination || !senderUsdcAccounts.has(source)) continue;
+
+      if (ixType === "transferChecked" && parsed.info.mint !== USDC_MINT_MAINNET) continue;
+
+      const rawAmt =
+        ixType === "transferChecked" ? parsed.info.tokenAmount?.amount : parsed.info.amount;
+      const amt = parsePositiveBigInt(rawAmt);
+      if (amt <= BigInt(0)) continue;
+
+      if (recipientUsdcAccounts.has(destination)) {
+        ixToRecipient += amt;
+      }
+      if (treasuryWallet && treasuryUsdcAccounts.has(destination)) {
+        ixToTreasury += amt;
+      }
+    }
+
     const sumUsdcDelta = (owner: string): bigint => {
       let preTotal = BigInt(0);
       for (const b of tx.meta?.preTokenBalances ?? []) {
@@ -320,46 +633,102 @@ export async function confirmCommentTip(input: {
       return postTotal - preTotal;
     };
 
-    const delta = sumUsdcDelta(info.recipientWallet);
-    if (effectiveFeeBps > 0 && expectedFee > BigInt(0) && info.treasuryWallet) {
-      if (info.treasuryWallet === info.recipientWallet) {
-        if (delta < expectedRecipient + expectedFee) {
+    const senderOutflow = -sumUsdcDelta(input.fromWallet);
+    const totalExpected =
+      effectiveFeeBps > 0 && expectedFee > BigInt(0) && treasuryWallet
+        ? expectedRecipient + expectedFee
+        : expectedRecipient;
+    if (senderOutflow < totalExpected) {
+      throw new TipError("Sender USDC outflow could not be verified on-chain", 400);
+    }
+
+    const delta = sumUsdcDelta(recipientWallet);
+    if (effectiveFeeBps > 0 && expectedFee > BigInt(0) && treasuryWallet) {
+      if (treasuryWallet === recipientWallet) {
+        if (delta < expectedRecipient + expectedFee || ixToRecipient < expectedRecipient + expectedFee) {
           throw new TipError("On-chain USDC transfer and treasury fee could not be verified", 400);
         }
       } else {
-        if (delta < expectedRecipient) {
+        if (delta < expectedRecipient || ixToRecipient < expectedRecipient) {
           throw new TipError("On-chain USDC transfer could not be verified", 400);
         }
-        const treasuryDelta = sumUsdcDelta(info.treasuryWallet);
-        if (treasuryDelta < expectedFee) {
+        const treasuryDelta = sumUsdcDelta(treasuryWallet);
+        if (treasuryDelta < expectedFee || ixToTreasury < expectedFee) {
           throw new TipError("On-chain USDC treasury fee transfer could not be verified", 400);
         }
       }
-    } else if (delta < expectedRecipient) {
+    } else if (delta < expectedRecipient || ixToRecipient < expectedRecipient) {
       throw new TipError("On-chain USDC transfer could not be verified", 400);
     }
   }
 
+  // H-V4-12: Atomically lock and enforce cross-table uniqueness on `txSignature`
+  // before inserting the `ProtocolCommentTip` row.
   try {
-    const row = await prisma.protocolCommentTip.create({
-      data: {
-        appId: info.appId,
-        commentId: input.commentId,
-        fromWallet: input.fromWallet,
-        toWallet: info.recipientWallet,
-        fromUserId: input.fromUserId ?? null,
-        mint: input.mint,
-        amountLamports: lamports,
-        amountMicroUsdc: microUsdc,
-        txSignature: input.txSignature,
-        appFeeBps: effectiveFeeBps,
-      },
+    return await prisma.$transaction(async (txClient) => {
+      await txClient.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`tip-tx:${input.txSignature}`}))`;
+
+      const [existingTip, existingLedger, existingDonation, existingRevenue, existingDomain] =
+        await Promise.all([
+          txClient.protocolCommentTip.findUnique({
+            where: { txSignature: input.txSignature },
+            select: { id: true, commentId: true, fromWallet: true },
+          }),
+          txClient.userWalletLedger.findUnique({
+            where: { txHash: input.txSignature },
+            select: { id: true },
+          }),
+          txClient.prizePoolDonation.findUnique({
+            where: { txHash: input.txSignature },
+            select: { id: true },
+          }),
+          txClient.protocolRevenueEvent.findUnique({
+            where: { txHash: input.txSignature },
+            select: { id: true },
+          }),
+          txClient.domain.findUnique({
+            where: { creationTxSignature: input.txSignature },
+            select: { id: true },
+          }),
+        ]);
+
+      if (existingTip) {
+        if (existingTip.commentId === input.commentId && existingTip.fromWallet === input.fromWallet) {
+          return { id: existingTip.id };
+        }
+        throw new TipError("Transaction signature already recorded", 409);
+      }
+
+      if (existingLedger || existingDonation || existingRevenue || existingDomain) {
+        throw new TipError(
+          "Transaction signature was already used for another protocol payment",
+          409,
+        );
+      }
+
+      const row = await txClient.protocolCommentTip.create({
+        data: {
+          appId: info.appId,
+          commentId: input.commentId,
+          fromWallet: input.fromWallet,
+          toWallet: recipientWallet,
+          fromUserId: input.fromUserId ?? null,
+          mint: input.mint,
+          amountLamports: lamports,
+          amountMicroUsdc: microUsdc,
+          txSignature: input.txSignature,
+          appFeeBps: effectiveFeeBps,
+        },
+        select: { id: true },
+      });
+      return { id: row.id };
     });
-    return { id: row.id };
   } catch (err) {
+    if (err instanceof TipError) throw err;
     if ((err as { code?: string })?.code === "P2002") {
       const dupe = await prisma.protocolCommentTip.findUnique({
         where: { txSignature: input.txSignature },
+        select: { id: true, commentId: true, fromWallet: true },
       });
       if (dupe && dupe.commentId === input.commentId && dupe.fromWallet === input.fromWallet) {
         return { id: dupe.id };

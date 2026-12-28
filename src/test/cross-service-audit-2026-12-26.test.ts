@@ -18,6 +18,9 @@ const mockPrisma = vi.hoisted(() => ({
   poolExternalRanking: {
     upsert: vi.fn(),
   },
+  prizePool: {
+    findMany: vi.fn(async () => []),
+  },
 }));
 
 const mockReputation = vi.hoisted(() => ({
@@ -36,7 +39,13 @@ const mockPoolService = vi.hoisted(() => ({
 }));
 
 vi.mock("@/lib/prisma", () => ({ prisma: mockPrisma }));
-vi.mock("@/lib/protocol/reputation", () => mockReputation);
+vi.mock("@/lib/protocol/reputation", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/protocol/reputation")>();
+  return {
+    ...actual,
+    getReputationPassport: mockReputation.getReputationPassport,
+  };
+});
 vi.mock("@/lib/badges", () => mockBadges);
 vi.mock("@/lib/prize-pools/service", () => mockPoolService);
 vi.mock("@/lib/privy", () => ({

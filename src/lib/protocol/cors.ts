@@ -1,10 +1,14 @@
 import { NextResponse } from "next/server";
 
-const PROD_ORIGINS = [
-  "https://topnews.network",
-  "https://www.topnews.network",
+const FIRST_PARTY_PROD_ORIGINS = [
   "https://commentprotocol.com",
   "https://www.commentprotocol.com",
+  "https://topnews.network",
+  "https://www.topnews.network",
+];
+
+const PROD_ORIGINS = [
+  ...FIRST_PARTY_PROD_ORIGINS,
   "https://streamytv.xyz",
   "https://www.streamytv.xyz",
   "https://streamy.rocks",
@@ -22,13 +26,22 @@ const DEV_ORIGINS = [
   "http://localhost:3000",
 ];
 
-const BROWSER_EXTENSION_ORIGIN_RE =
-  /^(?:chrome-extension:\/\/[a-p]{32}|moz-extension:\/\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+const CHROME_EXTENSION_ORIGIN_RE = /^chrome-extension:\/\/[a-p]{32}$/i;
+const MOZ_EXTENSION_ORIGIN_RE =
+  /^moz-extension:\/\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+let warnedUnpinnedChromeExtensions = false;
 
 function getDefaultOrigins(): string[] {
   return process.env.NODE_ENV !== "production"
     ? [...DEV_ORIGINS, ...PROD_ORIGINS]
     : PROD_ORIGINS;
+}
+
+function getFirstPartyOrigins(): string[] {
+  return process.env.NODE_ENV !== "production"
+    ? [...DEV_ORIGINS, ...FIRST_PARTY_PROD_ORIGINS]
+    : FIRST_PARTY_PROD_ORIGINS;
 }
 
 function allowedOrigins(): string[] {
@@ -39,22 +52,72 @@ function allowedOrigins(): string[] {
   return fromEnv.length > 0 ? fromEnv : getDefaultOrigins();
 }
 
-const MOZ_EXTENSION_ORIGIN_RE =
-  /^moz-extension:\/\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
 function isAllowedExtensionOrigin(origin: string): boolean {
-  // Firefox assigns a unique random UUID per user install, so never block valid moz-extension:// UUIDs
+  // Firefox assigns a unique random UUID per user install, so allow valid moz-extension:// UUIDs
+  // on public protocol routes (sensitive financial/account/admin routes use firstPartyCorsHeaders).
   if (MOZ_EXTENSION_ORIGIN_RE.test(origin)) {
     return true;
   }
-  const pinned = (process.env.EXTENSION_ALLOWED_ORIGINS ?? "")
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
-  if (pinned.length > 0) {
+
+  if (!CHROME_EXTENSION_ORIGIN_RE.test(origin)) {
+    return false;
+  }
+
+  const rawPinned = (process.env.EXTENSION_ALLOWED_ORIGINS ?? "").trim();
+  if (rawPinned) {
+    if (rawPinned.toLowerCase() === "none" || rawPinned.toLowerCase() === "deny") {
+      return false;
+    }
+    const pinned = rawPinned
+      .split(",")
+      .map((s) => s.trim())
+      .filter((s) => CHROME_EXTENSION_ORIGIN_RE.test(s) || MOZ_EXTENSION_ORIGIN_RE.test(s));
     return pinned.includes(origin);
   }
-  return BROWSER_EXTENSION_ORIGIN_RE.test(origin);
+
+  if (process.env.NODE_ENV === "production" && !warnedUnpinnedChromeExtensions) {
+    warnedUnpinnedChromeExtensions = true;
+    console.warn(
+      "[cors] EXTENSION_ALLOWED_ORIGINS is not configured in production; set pinned chrome-extension://<id> origins to restrict extension CORS."
+    );
+  }
+  return true;
+}
+
+/**
+ * Strict first-party CORS headers for financial, account, PoH, sponsor, and admin routes (M-V4-18).
+ * Allows strictly `commentprotocol.com`, `www.commentprotocol.com`, `topnews.network`, and
+ * `www.topnews.network` (plus localhost in non-production) — NO extensions or third-party partners.
+ */
+export function firstPartyCorsHeaders(requestOrigin: string | null): HeadersInit {
+  const origins = getFirstPartyOrigins();
+  const headers: Record<string, string> = {
+    "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, x-ftdp-consent-flags",
+    Vary: "Origin",
+  };
+  if (requestOrigin && origins.includes(requestOrigin)) {
+    headers["Access-Control-Allow-Origin"] = requestOrigin;
+  }
+  return headers;
+}
+
+export function withFirstPartyCors<T extends Response>(
+  res: T,
+  requestOrigin: string | null
+): T {
+  const headers = firstPartyCorsHeaders(requestOrigin);
+  for (const [key, value] of Object.entries(headers)) {
+    res.headers.set(key, value);
+  }
+  return res;
+}
+
+export function firstPartyCorsPreflight(req: Request): NextResponse {
+  return new NextResponse(null, {
+    status: 204,
+    headers: firstPartyCorsHeaders(req.headers.get("origin")),
+  });
 }
 
 /** CORS headers for v1 API. Only reflects Origin when it is on the allowlist or a valid browser extension origin. */

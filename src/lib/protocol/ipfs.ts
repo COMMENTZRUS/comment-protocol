@@ -1,11 +1,29 @@
 import { createHash } from "node:crypto";
 import { prisma } from "@/lib/prisma";
-import { MAX_COMMENT_JSON_BYTES, type CanonicalCommentV1 } from "./constants";
+import { fetchWithSafeGatewayRedirects } from "./arweave";
+import {
+  MAX_COMMENT_JSON_BYTES,
+  type BodyFormat,
+  type CanonicalCommentV1,
+  type CommentTargetType,
+} from "./constants";
 import { cidHashFromCid, canonicalJson } from "./canonical-comment";
 import { verifyCommentSignature } from "./signature";
 import { sha256Hex } from "./target";
 
 const VALID_GATEWAY_CID_RE = /^(Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{58,})$/;
+
+const ALLOWED_IPFS_GATEWAY_HOSTS = [
+  "gateway.pinata.cloud",
+  "mypinata.cloud",
+  "ipfs.io",
+  "dweb.link",
+  "cloudflare-ipfs.com",
+  "w3s.link",
+] as const;
+
+const LOCAL_COMMENT_CID_PREFIX = "cpv1_";
+const LOCAL_COMMENT_CID_RE = /^cpv1_[a-f0-9]{64}$/;
 
 /** CIDv1-like identifier: `bafy` + base32(sha256(json)) for MVP indexer pinning. */
 export function computeSyntheticCid(json: string): string {
@@ -13,9 +31,82 @@ export function computeSyntheticCid(json: string): string {
   return `bafy${digest.slice(0, 59)}`;
 }
 
-/** Synthetic CIDs are indexer-local and never resolve on public gateways. */
+/** Deterministic local comment CID (`cpv1_<sha256>`) computed synchronously without Pinata HTTP. */
+export function isLocalCommentCid(cid: string): boolean {
+  return LOCAL_COMMENT_CID_RE.test(cid);
+}
+
+/** Synthetic/local CIDs are indexer-local and never resolve individually on public IPFS gateways. */
 export function isSyntheticCid(cid: string): boolean {
-  return cid.startsWith("bafy") && cid.length >= 60 && /^bafy[a-f0-9]+$/.test(cid);
+  return (
+    isLocalCommentCid(cid) ||
+    (cid.startsWith("bafy") && cid.length >= 60 && /^bafy[a-f0-9]+$/.test(cid))
+  );
+}
+
+/**
+ * Pure-local helper that computes a deterministic synthetic comment CID (`cpv1_<sha256>`)
+ * and `cidHash` in <1ms with ZERO Pinata HTTP calls and ZERO `ProtocolIpfsBlob` writes.
+ * Batch-level IPFS + Arweave pinning runs asynchronously in `committer.ts`.
+ */
+export function computeLocalCommentCid(comment: CanonicalCommentV1): {
+  cid: string;
+  cidHash: string;
+  uri: string;
+} {
+  const json = canonicalJson(comment);
+  const digest = createHash("sha256").update(json, "utf8").digest("hex");
+  const cid = `${LOCAL_COMMENT_CID_PREFIX}${digest}`;
+  const cidHash = cidHashFromCid(cid);
+  return { cid, cidHash, uri: `ipfs://${cid}` };
+}
+
+export type CanonicalCommentRowLike = {
+  authorWallet: string;
+  targetType: string;
+  targetId: string;
+  targetHash: string;
+  parentId: string | null;
+  body: string;
+  bodyFormat: string;
+  signedCreatedAt?: string | null;
+  createdAt: Date;
+  nonce: string;
+  client: string;
+  signature: string;
+  commentKind?: string | null;
+  agentDid?: string | null;
+};
+
+/**
+ * Reconstructs the exact canonical signed `CanonicalCommentV1` payload from a
+ * `ProtocolComment` row (preserving `signedCreatedAt` verbatim so Ed25519 signatures
+ * verify byte-for-byte without requiring per-comment `ProtocolIpfsBlob` rows).
+ */
+export function reconstructCanonicalComment(
+  row: CanonicalCommentRowLike,
+): CanonicalCommentV1 {
+  return {
+    protocol: "comment-protocol",
+    schema: "comment.v1",
+    author: row.authorWallet,
+    target: {
+      type: row.targetType as CommentTargetType,
+      id: row.targetId,
+    },
+    target_hash: row.targetHash,
+    parent: row.parentId ?? null,
+    body: row.body,
+    body_format: (row.bodyFormat as BodyFormat) || "plain_text",
+    created_at: row.signedCreatedAt ?? row.createdAt.toISOString(),
+    nonce: row.nonce,
+    client: row.client,
+    signature: row.signature,
+    ...(row.commentKind && row.commentKind !== "human"
+      ? { comment_kind: row.commentKind as "human" | "agent" }
+      : {}),
+    ...(row.agentDid ? { agent_did: row.agentDid } : {}),
+  };
 }
 
 const IPFS_GATEWAYS = [
@@ -78,6 +169,7 @@ async function pinWithPinata(json: string, pinataName: string): Promise<string |
         pinataContent: JSON.parse(json) as unknown,
         pinataMetadata: { name: pinataName },
       }),
+      redirect: "error",
       signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) {
@@ -92,31 +184,21 @@ async function pinWithPinata(json: string, pinataName: string): Promise<string |
   }
 }
 
-async function fetchJsonFromGateways(cid: string): Promise<string | null> {
-  if (isSyntheticCid(cid) || !VALID_GATEWAY_CID_RE.test(cid)) return null;
-  for (const urlFor of IPFS_GATEWAYS) {
-    try {
-      const res = await fetch(urlFor(cid), {
-        headers: { Accept: "application/json" },
-        signal: AbortSignal.timeout(12_000),
-      });
-      if (!res.ok) continue;
-      const text = await readResponseTextWithLimit(res, MAX_COMMENT_JSON_BYTES);
-      if (text && text.trim()) return text;
-    } catch {
-      /* try next gateway */
-    }
-  }
-  return null;
-}
-
-export async function pinCommentObject(comment: CanonicalCommentV1): Promise<{
+export async function pinCommentObject(
+  comment: CanonicalCommentV1,
+  opts?: { localOnly?: boolean },
+): Promise<{
   cid: string;
   cidHash: string;
   uri: string;
 }> {
+  if (opts?.localOnly) {
+    return computeLocalCommentCid(comment);
+  }
   const json = canonicalJson(comment);
-  return pinJsonString(json, "comment-protocol-comment.v1");
+  return pinJsonString(json, "comment-protocol-comment.v1", {
+    skipDbDualWriteOnExternal: true,
+  });
 }
 
 export async function pinJsonObject(
@@ -124,12 +206,19 @@ export async function pinJsonObject(
   object: unknown,
 ): Promise<{ cid: string; cidHash: string; uri: string }> {
   const json = JSON.stringify(object);
-  return pinJsonString(json, name);
+  // H-V4-30: Skip dual-writing large manifests/snapshots/proofs/receipts to Neon `ProtocolIpfsBlob`
+  // in production whenever external Pinata pinning succeeded.
+  return pinJsonString(json, name, { skipDbDualWriteOnExternal: true });
 }
+
+/** Async batch-level pinning helper for `committer.ts` (1 Pinata request per batch). */
+export const pinBatchBundle = pinJsonObject;
+export const pinJSONToIPFS = pinJsonObject;
 
 async function pinJsonString(
   json: string,
   pinataName: string,
+  opts?: { skipDbDualWriteOnExternal?: boolean },
 ): Promise<{ cid: string; cidHash: string; uri: string }> {
   const externalCid = await pinWithPinata(json, pinataName);
   const allowSynthetic =
@@ -150,11 +239,16 @@ async function pinJsonString(
   const cid = externalCid ?? computeSyntheticCid(json);
   const cidHash = cidHashFromCid(cid);
 
-  await prisma.protocolIpfsBlob.upsert({
-    where: { cid },
-    create: { cid, cidHash, json },
-    update: { cidHash, json },
-  });
+  const shouldSkipBlobDualWrite =
+    isProd && Boolean(externalCid) && Boolean(opts?.skipDbDualWriteOnExternal);
+
+  if (!shouldSkipBlobDualWrite) {
+    await prisma.protocolIpfsBlob.upsert({
+      where: { cid },
+      create: { cid, cidHash, json },
+      update: { cidHash, json },
+    });
+  }
 
   return { cid, cidHash, uri: `ipfs://${cid}` };
 }
@@ -165,17 +259,28 @@ export type IpfsCommentFetchResult =
   | { status: "transient_error" };
 
 /**
- * Fetches a signed comment JSON by CID, distinguishing permanent 400/404/410 or
- * malformed/invalid-signature payloads (`not_found`) from retryable gateway errors
- * (`transient_error`) so force-include scans never stall on bogus CIDs (H-12).
+ * Fetches a signed comment JSON by CID, enforcing allowlisted HTTPS redirects (`<= 2` hops,
+ * blocking private/loopback/link-local IPs), strict `parseCanonicalComment` + Ed25519
+ * verification BEFORE caching, and failover across gateways on HTML/non-JSON 200 responses
+ * (H-V4-15).
  */
 export async function fetchCommentObjectByCidDetailed(
   cid: string,
 ): Promise<IpfsCommentFetchResult> {
+  if (isLocalCommentCid(cid)) {
+    return { status: "not_found" };
+  }
+
+  const { parseCanonicalComment } = await import("./service");
+
   const row = await prisma.protocolIpfsBlob.findUnique({ where: { cid } });
   if (row) {
     try {
-      return { status: "ok", data: JSON.parse(row.json) as CanonicalCommentV1 };
+      const parsed = parseCanonicalComment(JSON.parse(row.json) as unknown);
+      if (parsed && verifyCommentSignature(parsed)) {
+        return { status: "ok", data: parsed };
+      }
+      return { status: "not_found" };
     } catch {
       return { status: "not_found" };
     }
@@ -188,10 +293,16 @@ export async function fetchCommentObjectByCidDetailed(
   let sawTransient = false;
   for (const urlFor of IPFS_GATEWAYS) {
     try {
-      const res = await fetch(urlFor(cid), {
+      const res = await fetchWithSafeGatewayRedirects(urlFor(cid), {
+        allowedHostSuffixes: ALLOWED_IPFS_GATEWAY_HOSTS,
         headers: { Accept: "application/json" },
-        signal: AbortSignal.timeout(12_000),
+        maxHops: 2,
+        timeoutMs: 12_000,
       });
+      if (!res) {
+        sawTransient = true;
+        continue;
+      }
       if (res.status === 400 || res.status === 404 || res.status === 410) {
         await res.body?.cancel().catch(() => {});
         continue;
@@ -203,29 +314,29 @@ export async function fetchCommentObjectByCidDetailed(
       }
       const text = await readResponseTextWithLimit(res, MAX_COMMENT_JSON_BYTES);
       if (!text || !text.trim()) {
-        return { status: "not_found" };
+        // H-V4-15: Gateway returned empty/truncated 200 — fail over to remaining gateways.
+        sawTransient = true;
+        continue;
       }
-      let parsed: CanonicalCommentV1;
+      let rawParsed: unknown;
       try {
-        parsed = JSON.parse(text) as CanonicalCommentV1;
+        rawParsed = JSON.parse(text);
       } catch {
+        // H-V4-15: Gateway returned HTML interstitial / non-JSON 200 — try remaining gateways!
+        sawTransient = true;
+        continue;
+      }
+      const canonical = parseCanonicalComment(rawParsed);
+      if (!canonical || !verifyCommentSignature(canonical)) {
         return { status: "not_found" };
       }
-      if (
-        !parsed ||
-        typeof parsed !== "object" ||
-        typeof parsed.author !== "string" ||
-        typeof parsed.signature !== "string" ||
-        !verifyCommentSignature(parsed)
-      ) {
-        return { status: "not_found" };
-      }
+      const canonicalStr = canonicalJson(canonical);
       await prisma.protocolIpfsBlob.upsert({
         where: { cid },
-        create: { cid, cidHash: cidHashFromCid(cid), json: text },
-        update: { cidHash: cidHashFromCid(cid), json: text },
+        create: { cid, cidHash: cidHashFromCid(cid), json: canonicalStr },
+        update: { cidHash: cidHashFromCid(cid), json: canonicalStr },
       });
-      return { status: "ok", data: parsed };
+      return { status: "ok", data: canonical };
     } catch {
       sawTransient = true;
     }
@@ -235,40 +346,8 @@ export async function fetchCommentObjectByCidDetailed(
 }
 
 export async function fetchCommentObjectByCid(cid: string): Promise<CanonicalCommentV1 | null> {
-  const row = await prisma.protocolIpfsBlob.findUnique({ where: { cid } });
-  if (row) {
-    try {
-      return JSON.parse(row.json) as CanonicalCommentV1;
-    } catch {
-      return null;
-    }
-  }
-
-  const gatewayJson = await fetchJsonFromGateways(cid);
-  if (gatewayJson) {
-    try {
-      const parsed = JSON.parse(gatewayJson) as CanonicalCommentV1;
-      if (
-        !parsed ||
-        typeof parsed !== "object" ||
-        typeof parsed.author !== "string" ||
-        typeof parsed.signature !== "string" ||
-        !verifyCommentSignature(parsed)
-      ) {
-        return null;
-      }
-      await prisma.protocolIpfsBlob.upsert({
-        where: { cid },
-        create: { cid, cidHash: cidHashFromCid(cid), json: gatewayJson },
-        update: { cidHash: cidHashFromCid(cid), json: gatewayJson },
-      });
-      return parsed;
-    } catch {
-      return null;
-    }
-  }
-
-  return null;
+  const res = await fetchCommentObjectByCidDetailed(cid);
+  return res.status === "ok" ? res.data : null;
 }
 
 export function verifyCidHash(cid: string, expectedHash: string): boolean {

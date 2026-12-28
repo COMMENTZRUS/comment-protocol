@@ -13,6 +13,7 @@
 //! - Duplicate `comment_id` rejection, self-vote rejection, exact `unique(voter, comment_id)`
 //!   deduplication with deterministic tie-breaking, checked arithmetic, and strict Gregorian epochs
 
+pub mod evm_sig;
 pub mod journal;
 pub mod solana_verifier;
 
@@ -86,13 +87,21 @@ pub struct SignedDeleteV1 {
     pub signature: String,
 }
 
-/// Cryptographically signed binding authorizing an EVM payout address for a Solana wallet.
-/// Prevents any prover from substituting their own ETH address for a Top-30 winner.
+/// Cryptographically dual-signed binding authorizing an EVM payout address for a Solana wallet.
+/// Requires BOTH:
+/// 1. Solana Ed25519 `signature` by `solana_wallet` over:
+///    `COMMENT_PROTOCOL_EVM_LINK_V1\n{solana_wallet}\n{evm_address_hex}\n{created_at}\n{nonce}`
+/// 2. Ethereum EIP-191 `personal_sign` secp256k1 `evm_signature` (65-byte hex, strict EIP-2 low-S)
+///    recovering `evm_address` over the exact same message (omitted only when unbinding to `[0u8; 20]`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignedEvmBindingV1 {
     pub solana_wallet: String,
     pub evm_address: [u8; 20],
+    pub created_at: String,
+    pub nonce: String,
     pub signature: String,
+    #[serde(default)]
+    pub evm_signature: String,
 }
 
 /// Mutually signed certificate authorizing an ephemeral delegated session key
@@ -160,6 +169,7 @@ pub enum TallyError {
     InvalidField(String),
     InvalidPubkey(String),
     InvalidSignature(String),
+    CommentIdMismatch(String),
     CidHashMismatch(String),
     TargetHashMismatch(String),
     PoolScopeMismatch(String),
@@ -705,6 +715,68 @@ pub fn is_content_addressed_comment_id(id: &str) -> bool {
     id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+fn push_json_escaped(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// Reconstructs the canonical deep-key-sorted JSON representation of a signed v1 comment
+/// matching `@commentzrus/protocol-sdk`'s `canonicalJson(signedComment)` byte-for-byte.
+/// Every serialized field is locked by the author's Ed25519 signature (with fixed
+/// `body_format = "plain_text"`), blocking vote theft and delete/downvote evasion (C-V4-08).
+pub fn canonical_comment_json(c: &SignedCommentV1) -> String {
+    let mut out = String::with_capacity(256 + c.body.len() + c.target.id.len());
+    out.push_str("{\"author\":");
+    push_json_escaped(&mut out, &c.author);
+    out.push_str(",\"body\":");
+    push_json_escaped(&mut out, &c.body);
+    out.push_str(",\"body_format\":\"plain_text\",\"client\":");
+    push_json_escaped(&mut out, &c.client);
+    out.push_str(",\"created_at\":");
+    push_json_escaped(&mut out, &c.created_at);
+    out.push_str(",\"nonce\":");
+    push_json_escaped(&mut out, &c.nonce);
+    out.push_str(",\"parent\":");
+    match &c.parent {
+        Some(p) => push_json_escaped(&mut out, p),
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"protocol\":");
+    push_json_escaped(&mut out, &c.protocol);
+    out.push_str(",\"schema\":");
+    push_json_escaped(&mut out, &c.schema);
+    out.push_str(",\"signature\":");
+    push_json_escaped(&mut out, &c.signature);
+    out.push_str(",\"target\":{\"id\":");
+    push_json_escaped(&mut out, &c.target.id);
+    out.push_str(",\"type\":");
+    push_json_escaped(&mut out, &c.target.target_type);
+    out.push_str("},\"target_hash\":");
+    push_json_escaped(&mut out, &c.target_hash);
+    out.push('}');
+    out
+}
+
+/// Deterministic content-addressed Comment ID: `sha256(canonical_comment_json(c))`.
+pub fn compute_comment_id(c: &SignedCommentV1) -> String {
+    sha256_hex(&canonical_comment_json(c))
+}
+
 pub fn verify_comment(c: &SignedCommentV1) -> Result<[u8; 32], TallyError> {
     if c.protocol != PROTOCOL_NAME || c.schema != "comment.v1" {
         return Err(TallyError::InvalidField("comment protocol/schema".to_string()));
@@ -747,7 +819,15 @@ pub fn verify_comment(c: &SignedCommentV1) -> Result<[u8; 32], TallyError> {
         c.nonce,
         c.client
     );
-    verify_ed25519(&msg, &c.signature, &c.author)
+    let pk_bytes = verify_ed25519(&msg, &c.signature, &c.author)?;
+
+    // C-V4-08: Cryptographically bind `comment_id` to `sha256(canonical_comment_json(c))` so a
+    // malicious witness builder can never steal another comment's votes or evade deletes/downvotes.
+    let expected_comment_id = compute_comment_id(c);
+    if !is_content_addressed_comment_id(&c.comment_id) || c.comment_id != expected_comment_id {
+        return Err(TallyError::CommentIdMismatch(c.comment_id.clone()));
+    }
+    Ok(pk_bytes)
 }
 
 pub fn verify_vote(v: &SignedVoteV1) -> Result<[u8; 32], TallyError> {
@@ -808,15 +888,37 @@ pub fn verify_delete(d: &SignedDeleteV1) -> Result<[u8; 32], TallyError> {
     verify_ed25519(&msg, &d.signature, &d.author)
 }
 
-pub fn verify_evm_binding(b: &SignedEvmBindingV1) -> Result<[u8; 32], TallyError> {
+pub fn verify_evm_binding(
+    b: &SignedEvmBindingV1,
+) -> Result<([u8; 32], ParsedUtcTimestamp), TallyError> {
     check_single_line("solana_wallet", &b.solana_wallet)?;
+    check_single_line("created_at", &b.created_at)?;
+    check_single_line("nonce", &b.nonce)?;
+    check_single_line("signature", &b.signature)?;
+    check_single_line("evm_signature", &b.evm_signature)?;
+    if b.nonce.is_empty() {
+        return Err(TallyError::InvalidField("empty evm_binding nonce".to_string()));
+    }
+    let created_ts = parse_rfc3339_utc(&b.created_at)?;
     let msg = format!(
-        "{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}",
         EVM_LINK_SIG_DOMAIN,
         b.solana_wallet,
-        format_evm_hex(&b.evm_address)
+        format_evm_hex(&b.evm_address),
+        b.created_at,
+        b.nonce
     );
-    verify_ed25519(&msg, &b.signature, &b.solana_wallet)
+    let sol_bytes = verify_ed25519(&msg, &b.signature, &b.solana_wallet)?;
+    if b.evm_address == [0u8; 20] {
+        if !b.evm_signature.is_empty() {
+            return Err(TallyError::InvalidField(
+                "zero-address unbind must not carry an evm_signature".to_string(),
+            ));
+        }
+    } else if !evm_sig::verify_eip191_signature(msg.as_bytes(), &b.evm_signature, &b.evm_address) {
+        return Err(TallyError::InvalidSignature(b.evm_signature.clone()));
+    }
+    Ok((sol_bytes, created_ts))
 }
 
 pub fn verify_session_delegation(
@@ -874,39 +976,53 @@ pub fn compute_verified_top30(witness: &TallyWitness) -> Result<TallyPublicValue
 
     let mut commitment_leaves: Vec<[u8; 32]> = Vec::new();
 
-    // 1. Verify all EVM payout bindings, commit every unique binding into `commitment_leaves`,
-    //    and apply deterministic latest-wins per-wallet resolution (without poisoning overwritten
-    //    EVM addresses in `used_evm_addrs`).
-    let mut seen_binding_leaves: BTreeSet<(&str, [u8; 20], &str)> = BTreeSet::new();
-    let mut latest_evm_by_wallet: BTreeMap<&str, [u8; 20]> = BTreeMap::new();
+    // 1. Verify all dual-signed EVM payout bindings (H-V4-28), commit every unique binding into
+    //    `commitment_leaves`, and resolve the latest binding per wallet deterministically by
+    //    `(created_ts, nonce, evm_address, signature, evm_signature)` independent of witness order.
+    let mut seen_binding_leaves: BTreeSet<(&str, [u8; 20], &str, &str, &str, &str)> = BTreeSet::new();
+    let mut latest_evm_by_wallet: BTreeMap<
+        &str,
+        (ParsedUtcTimestamp, &str, [u8; 20], &str, &str),
+    > = BTreeMap::new();
     for binding in &witness.evm_bindings {
-        verify_evm_binding(binding)?;
+        let (_sol_bytes, created_ts) = verify_evm_binding(binding)?;
+        if created_ts >= window_end {
+            return Err(TallyError::TimestampOutOfEpoch(
+                binding.solana_wallet.clone(),
+            ));
+        }
         if seen_binding_leaves.insert((
             binding.solana_wallet.as_str(),
             binding.evm_address,
+            binding.created_at.as_str(),
+            binding.nonce.as_str(),
             binding.signature.as_str(),
+            binding.evm_signature.as_str(),
         )) {
             commitment_leaves.push(leaf_hash_len_prefixed(
                 b"evm_binding",
                 &[
                     binding.solana_wallet.as_bytes(),
                     &binding.evm_address,
+                    binding.created_at.as_bytes(),
+                    binding.nonce.as_bytes(),
                     binding.signature.as_bytes(),
+                    binding.evm_signature.as_bytes(),
                 ],
             ));
         }
-        if binding.evm_address == [0u8; 20] {
-            latest_evm_by_wallet.remove(binding.solana_wallet.as_str());
-        } else {
-            latest_evm_by_wallet.insert(binding.solana_wallet.as_str(), binding.evm_address);
-        }
-    }
-    // Enforce cross-wallet EVM address uniqueness in canonical sorted wallet order.
-    let mut verified_evm_by_wallet: BTreeMap<&str, [u8; 20]> = BTreeMap::new();
-    let mut used_evm_addrs: BTreeSet<[u8; 20]> = BTreeSet::new();
-    for (wallet, addr) in latest_evm_by_wallet {
-        if addr != [0u8; 20] && used_evm_addrs.insert(addr) {
-            verified_evm_by_wallet.insert(wallet, addr);
+        let cand = (
+            created_ts,
+            binding.nonce.as_str(),
+            binding.evm_address,
+            binding.signature.as_str(),
+            binding.evm_signature.as_str(),
+        );
+        match latest_evm_by_wallet.get(binding.solana_wallet.as_str()) {
+            Some(&prev) if cand <= prev => {}
+            _ => {
+                latest_evm_by_wallet.insert(binding.solana_wallet.as_str(), cand);
+            }
         }
     }
 
@@ -979,19 +1095,23 @@ pub fn compute_verified_top30(witness: &TallyWitness) -> Result<TallyPublicValue
         signer: &'a str,
         signer_bytes: [u8; 32],
         action_ts: ParsedUtcTimestamp,
-    ) -> (&'a str, [u8; 32]) {
+    ) -> Option<(&'a str, [u8; 32])> {
         if let Some(&(owner_wallet, owner_bytes, expires_ts)) = verified_delegations.get(signer) {
             if action_ts <= expires_ts {
-                return (owner_wallet, owner_bytes);
+                return Some((owner_wallet, owner_bytes));
             }
+            // M-V4-30: Never fall back to an independent identity when a known delegated
+            // session key acts after `expires_at` (prevents double-voting and self-voting).
+            return None;
         }
-        (signer, signer_bytes)
+        Some((signer, signer_bytes))
     }
 
     // 2. Verify and uniformly deduplicate `comments` + `forced_comments`.
     //    Enforce exact 08:00 UTC epoch window, target pool scope, and reject duplicate IDs/signatures.
     //    Value tuple: (comment, canonical_owner_wallet, canonical_owner_bytes).
     let mut comments_by_id: BTreeMap<&str, (&SignedCommentV1, &str, [u8; 32])> = BTreeMap::new();
+    let mut seen_all_comments: BTreeMap<&str, &SignedCommentV1> = BTreeMap::new();
     let mut seen_comment_sigs: BTreeSet<(&str, &str)> = BTreeSet::new();
 
     for c in &witness.comments {
@@ -1001,14 +1121,18 @@ pub fn compute_verified_top30(witness: &TallyWitness) -> Result<TallyPublicValue
             return Err(TallyError::TimestampOutOfEpoch(c.comment_id.clone()));
         }
         comment_matches_pool_scope(c, &witness.pool_topic_type, &witness.pool_topic_key)?;
-        if comments_by_id.contains_key(c.comment_id.as_str()) {
+        if seen_all_comments.contains_key(c.comment_id.as_str()) {
             return Err(TallyError::DuplicateCommentId(c.comment_id.clone()));
         }
         if !seen_comment_sigs.insert((c.author.as_str(), c.signature.as_str())) {
             return Err(TallyError::DuplicateCommentSignature(c.comment_id.clone()));
         }
-        let (owner_wallet, owner_bytes) =
-            resolve_delegated_owner(&verified_delegations, c.author.as_str(), author_bytes, ts);
+        seen_all_comments.insert(c.comment_id.as_str(), c);
+        let Some((owner_wallet, owner_bytes)) =
+            resolve_delegated_owner(&verified_delegations, c.author.as_str(), author_bytes, ts)
+        else {
+            continue;
+        };
         comments_by_id.insert(c.comment_id.as_str(), (c, owner_wallet, owner_bytes));
     }
 
@@ -1019,7 +1143,7 @@ pub fn compute_verified_top30(witness: &TallyWitness) -> Result<TallyPublicValue
             return Err(TallyError::TimestampOutOfEpoch(c.comment_id.clone()));
         }
         comment_matches_pool_scope(c, &witness.pool_topic_type, &witness.pool_topic_key)?;
-        if let Some((existing, _, _)) = comments_by_id.get(c.comment_id.as_str()) {
+        if let Some(&existing) = seen_all_comments.get(c.comment_id.as_str()) {
             if existing.target_hash == c.target_hash
                 && existing.cid_hash == c.cid_hash
                 && existing.author == c.author
@@ -1032,13 +1156,17 @@ pub fn compute_verified_top30(witness: &TallyWitness) -> Result<TallyPublicValue
         if !seen_comment_sigs.insert((c.author.as_str(), c.signature.as_str())) {
             return Err(TallyError::DuplicateCommentSignature(c.comment_id.clone()));
         }
-        let (owner_wallet, owner_bytes) =
-            resolve_delegated_owner(&verified_delegations, c.author.as_str(), author_bytes, ts);
+        seen_all_comments.insert(c.comment_id.as_str(), c);
+        let Some((owner_wallet, owner_bytes)) =
+            resolve_delegated_owner(&verified_delegations, c.author.as_str(), author_bytes, ts)
+        else {
+            continue;
+        };
         comments_by_id.insert(c.comment_id.as_str(), (c, owner_wallet, owner_bytes));
     }
 
     // Emit one canonical length-prefixed leaf per uniformly deduplicated comment.
-    for (c, _, _) in comments_by_id.values() {
+    for c in seen_all_comments.values() {
         commitment_leaves.push(leaf_hash_len_prefixed(
             b"comment",
             &[
@@ -1079,8 +1207,11 @@ pub fn compute_verified_top30(witness: &TallyWitness) -> Result<TallyPublicValue
                 ],
             ));
         }
-        let (deleter_owner, _) =
-            resolve_delegated_owner(&verified_delegations, d.author.as_str(), deleter_bytes, ts);
+        let Some((deleter_owner, _)) =
+            resolve_delegated_owner(&verified_delegations, d.author.as_str(), deleter_bytes, ts)
+        else {
+            continue;
+        };
         if let Some((target, target_owner, _)) = comments_by_id.get(d.comment_id.as_str()) {
             if (*target_owner == deleter_owner || target.author == d.author)
                 && target.cid_hash == d.comment_cid_hash
@@ -1130,8 +1261,11 @@ pub fn compute_verified_top30(witness: &TallyWitness) -> Result<TallyPublicValue
         if target.cid_hash != v.comment_cid_hash {
             continue;
         }
-        let (voter_owner, _) =
-            resolve_delegated_owner(&verified_delegations, v.voter.as_str(), voter_bytes, v_ts);
+        let Some((voter_owner, _)) =
+            resolve_delegated_owner(&verified_delegations, v.voter.as_str(), voter_bytes, v_ts)
+        else {
+            continue;
+        };
         if voter_owner == *target_owner || v.voter == target.author {
             continue;
         }
@@ -1204,16 +1338,32 @@ pub fn compute_verified_top30(witness: &TallyWitness) -> Result<TallyPublicValue
     });
     ranked.truncate(MAX_TOP_N);
 
+    // H-V4-28: Enforce cross-wallet `evm_address` uniqueness strictly across the final Top-30
+    // in canonical rank order `(score DESC, comment_count DESC, wallet ASC)`.
+    let mut used_top30_evm_addrs: BTreeSet<[u8; 20]> = BTreeSet::new();
     let winners = ranked
         .into_iter()
         .enumerate()
-        .map(|(idx, (w, bytes, sc, cnt))| RankedWinner {
-            rank: (idx + 1) as u8,
-            wallet: w.to_string(),
-            wallet_bytes: bytes,
-            evm_address: verified_evm_by_wallet.get(w).copied().unwrap_or([0u8; 20]),
-            score: sc,
-            comment_count: cnt,
+        .map(|(idx, (w, bytes, sc, cnt))| {
+            let candidate_evm = latest_evm_by_wallet
+                .get(w)
+                .map(|entry| entry.2)
+                .unwrap_or([0u8; 20]);
+            let evm_address = if candidate_evm != [0u8; 20]
+                && used_top30_evm_addrs.insert(candidate_evm)
+            {
+                candidate_evm
+            } else {
+                [0u8; 20]
+            };
+            RankedWinner {
+                rank: (idx + 1) as u8,
+                wallet: w.to_string(),
+                wallet_bytes: bytes,
+                evm_address,
+                score: sc,
+                comment_count: cnt,
+            }
         })
         .collect();
 
@@ -1263,8 +1413,8 @@ mod tests {
             client
         );
         let sig = bs58::encode(sk.sign(msg.as_bytes()).to_bytes()).into_string();
-        SignedCommentV1 {
-            comment_id: id.to_string(),
+        let mut comment = SignedCommentV1 {
+            comment_id: String::new(),
             cid,
             cid_hash,
             protocol: "comment-protocol".to_string(),
@@ -1281,7 +1431,9 @@ mod tests {
             nonce,
             client,
             signature: sig,
-        }
+        };
+        comment.comment_id = compute_comment_id(&comment);
+        comment
     }
 
     fn make_comment_at(sk: &SigningKey, id: &str, body: &str, created_at: &str) -> SignedCommentV1 {
@@ -1340,20 +1492,69 @@ mod tests {
         make_delete_at(sk, c, "2026-12-14T09:00:00.000Z")
     }
 
-    fn make_evm_binding(sk: &SigningKey, evm_address: [u8; 20]) -> SignedEvmBindingV1 {
+    fn evm_priv(seed: u8) -> [u8; 32] {
+        let mut key = [0u8; 32];
+        key[31] = seed.max(1);
+        key[0] = seed.wrapping_mul(37).max(1);
+        key
+    }
+
+    fn make_evm_binding_at(
+        sk: &SigningKey,
+        evm_privkey: &[u8; 32],
+        created_at: &str,
+        nonce: &str,
+    ) -> SignedEvmBindingV1 {
         let solana_wallet = pk_b58(sk);
+        let evm_address = evm_sig::test_evm_address_from_privkey(evm_privkey);
         let msg = format!(
-            "{}\n{}\n{}",
+            "{}\n{}\n{}\n{}\n{}",
             EVM_LINK_SIG_DOMAIN,
             solana_wallet,
-            format_evm_hex(&evm_address)
+            format_evm_hex(&evm_address),
+            created_at,
+            nonce
+        );
+        let sig = bs58::encode(sk.sign(msg.as_bytes()).to_bytes()).into_string();
+        let evm_signature = evm_sig::test_sign_eip191(evm_privkey, msg.as_bytes());
+        SignedEvmBindingV1 {
+            solana_wallet,
+            evm_address,
+            created_at: created_at.to_string(),
+            nonce: nonce.to_string(),
+            signature: sig,
+            evm_signature,
+        }
+    }
+
+    fn make_evm_unbind_at(
+        sk: &SigningKey,
+        created_at: &str,
+        nonce: &str,
+    ) -> SignedEvmBindingV1 {
+        let solana_wallet = pk_b58(sk);
+        let evm_address = [0u8; 20];
+        let msg = format!(
+            "{}\n{}\n{}\n{}\n{}",
+            EVM_LINK_SIG_DOMAIN,
+            solana_wallet,
+            format_evm_hex(&evm_address),
+            created_at,
+            nonce
         );
         let sig = bs58::encode(sk.sign(msg.as_bytes()).to_bytes()).into_string();
         SignedEvmBindingV1 {
             solana_wallet,
             evm_address,
+            created_at: created_at.to_string(),
+            nonce: nonce.to_string(),
             signature: sig,
+            evm_signature: String::new(),
         }
+    }
+
+    fn make_evm_binding(sk: &SigningKey, evm_privkey: &[u8; 32]) -> SignedEvmBindingV1 {
+        make_evm_binding_at(sk, evm_privkey, "2026-12-14T08:00:00.000Z", "evm-bind-1")
     }
 
     fn make_session_delegation(
@@ -1430,13 +1631,15 @@ mod tests {
             ],
             vec![make_delete(&a3, &c3)],
         );
-        witness.evm_bindings = vec![make_evm_binding(&a2, [0xABu8; 20])];
+        let a2_eth_priv = evm_priv(2);
+        let a2_eth_addr = evm_sig::test_evm_address_from_privkey(&a2_eth_priv);
+        witness.evm_bindings = vec![make_evm_binding(&a2, &a2_eth_priv)];
 
         let out = compute_verified_top30(&witness).expect("tally must verify");
         assert_ne!(out.daily_vote_root, [0u8; 32]);
         assert_eq!(out.winners.len(), 2);
         assert_eq!(out.winners[0].wallet, pk_b58(&a2));
-        assert_eq!(out.winners[0].evm_address, [0xABu8; 20]);
+        assert_eq!(out.winners[0].evm_address, a2_eth_addr);
         assert_eq!(out.winners[0].score, 3);
         assert_eq!(out.winners[1].wallet, pk_b58(&a1));
         assert_eq!(out.winners[1].score, 1);
@@ -1446,7 +1649,7 @@ mod tests {
         let decoded = journal::decode_journal(&encoded).expect("journal decode");
         assert_eq!(decoded.epoch_yyyymmdd, 20261214);
         assert_eq!(decoded.daily_vote_root, out.daily_vote_root);
-        assert_eq!(decoded.winners[0].evm_address, [0xABu8; 20]);
+        assert_eq!(decoded.winners[0].evm_address, a2_eth_addr);
     }
 
     #[test]
@@ -1476,7 +1679,7 @@ mod tests {
         ));
 
         // 3. Forged EVM address binding (prover swaps evm_address after signature)
-        let mut forged_bind = make_evm_binding(&a1, [0x11u8; 20]);
+        let mut forged_bind = make_evm_binding(&a1, &evm_priv(11));
         forged_bind.evm_address = [0x99u8; 20];
         let mut bad_bind = witness_for("2026-12-14", "domain", "example.com", vec![c1], vec![], vec![]);
         bad_bind.evm_bindings = vec![forged_bind];
@@ -1564,11 +1767,11 @@ mod tests {
         let attacker = kp(7);
         let original = make_comment(&attacker, "cmt_real", "one signature");
         let mut cloned = original.clone();
-        cloned.comment_id = "cmt_fake_clone_2".to_string();
+        cloned.comment_id = sha256_hex("cmt_fake_clone_2");
         cloned.cid = "QmFakeCloneCid000000000000000000000000000002".to_string();
         cloned.cid_hash = sha256_hex(&cloned.cid);
 
-        // Cloning a signature under a fabricated comment_id in `comments` MUST fail
+        // C-V4-08: Fabricated comment_id not matching sha256(canonical_comment_json) is rejected immediately!
         let witness = witness_for(
             "2026-12-14",
             "domain",
@@ -1579,7 +1782,7 @@ mod tests {
         );
         assert!(matches!(
             compute_verified_top30(&witness),
-            Err(TallyError::DuplicateCommentSignature(_))
+            Err(TallyError::CommentIdMismatch(_))
         ));
 
         // Same attack split across `comments` and `forced_comments` MUST also fail
@@ -1594,7 +1797,7 @@ mod tests {
         split_witness.forced_comments = vec![cloned];
         assert!(matches!(
             compute_verified_top30(&split_witness),
-            Err(TallyError::DuplicateCommentSignature(_))
+            Err(TallyError::CommentIdMismatch(_))
         ));
     }
 
@@ -1679,10 +1882,16 @@ mod tests {
         let c1 = make_comment(&a1, "cmt_1", "one");
         let c2 = make_comment(&a2, "cmt_2", "two");
 
-        // Wallet a1 binds 0x11, then updates to 0x22; wallet a2 binds 0x11 (must NOT be poisoned!)
-        let b_a1_old = make_evm_binding(&a1, [0x11u8; 20]);
-        let b_a1_new = make_evm_binding(&a1, [0x22u8; 20]);
-        let b_a2 = make_evm_binding(&a2, [0x11u8; 20]);
+        let eth1 = evm_priv(11);
+        let eth2 = evm_priv(22);
+        let addr1 = evm_sig::test_evm_address_from_privkey(&eth1);
+        let addr2 = evm_sig::test_evm_address_from_privkey(&eth2);
+
+        // Wallet a1 binds addr1 at T1, then updates to addr2 at T2; wallet a2 binds addr1 at T1
+        // (must NOT be poisoned, AND resolution must be independent of witness array order!)
+        let b_a1_old = make_evm_binding_at(&a1, &eth1, "2026-12-14T08:00:00.000Z", "n1");
+        let b_a1_new = make_evm_binding_at(&a1, &eth2, "2026-12-14T09:00:00.000Z", "n2");
+        let b_a2 = make_evm_binding_at(&a2, &eth1, "2026-12-14T08:30:00.000Z", "n3");
 
         let mut w_with_bindings = witness_for(
             "2026-12-14",
@@ -1692,7 +1901,12 @@ mod tests {
             vec![],
             vec![],
         );
-        w_with_bindings.evm_bindings = vec![b_a1_old, b_a1_new, b_a2];
+        // Deliberately place older binding AFTER newer binding to prove order-independence!
+        w_with_bindings.evm_bindings = vec![b_a1_new.clone(), b_a1_old.clone(), b_a2.clone()];
+
+        let mut w_reordered = w_with_bindings.clone();
+        w_reordered.evm_bindings = vec![b_a2, b_a1_old, b_a1_new];
+
         let w_without_bindings = witness_for(
             "2026-12-14",
             "domain",
@@ -1703,8 +1917,12 @@ mod tests {
         );
 
         let out_bound = compute_verified_top30(&w_with_bindings).expect("bound tally");
+        let out_reordered = compute_verified_top30(&w_reordered).expect("reordered tally");
         let out_unbound = compute_verified_top30(&w_without_bindings).expect("unbound tally");
 
+        // Order-independent deterministic root & winners
+        assert_eq!(out_bound.daily_vote_root, out_reordered.daily_vote_root);
+        assert_eq!(out_bound.winners, out_reordered.winners);
         // Dropping EVM bindings MUST change daily_vote_root!
         assert_ne!(out_bound.daily_vote_root, out_unbound.daily_vote_root);
 
@@ -1718,8 +1936,8 @@ mod tests {
             .iter()
             .find(|w| w.wallet == pk_b58(&a2))
             .unwrap();
-        assert_eq!(w_a1.evm_address, [0x22u8; 20]);
-        assert_eq!(w_a2.evm_address, [0x11u8; 20]);
+        assert_eq!(w_a1.evm_address, addr2);
+        assert_eq!(w_a2.evm_address, addr1);
     }
 
     #[test]
@@ -1944,7 +2162,9 @@ mod tests {
             vec![self_v_owner.clone(), self_v_sess.clone(), v_up_1.clone(), v_up_2.clone()],
             vec![],
         );
-        w_up.evm_bindings = vec![make_evm_binding(&owner, [0xEFu8; 20])];
+        let owner_eth = evm_priv(99);
+        let owner_eth_addr = evm_sig::test_evm_address_from_privkey(&owner_eth);
+        w_up.evm_bindings = vec![make_evm_binding(&owner, &owner_eth)];
         w_up.session_delegations = vec![
             make_session_delegation(&owner, &sess_a, "2026-12-16T00:00:00Z"),
             make_session_delegation(&owner, &sess_b, "2026-12-16T00:00:00Z"),
@@ -1957,7 +2177,7 @@ mod tests {
         // Winner is canonical `owner` (NOT ephemeral `sess_a`), inherits `owner` EVM address,
         // and score is 2 (1 base + 1 deduplicated external upvote; both self-votes blocked!).
         assert_eq!(out_up.winners[0].wallet, pk_b58(&owner));
-        assert_eq!(out_up.winners[0].evm_address, [0xEFu8; 20]);
+        assert_eq!(out_up.winners[0].evm_address, owner_eth_addr);
         assert_eq!(out_up.winners[0].score, 2);
 
         // Now voter retracts (`value = 0`) -> score drops cleanly from 2 back to 1 (comment remains eligible!)
@@ -2239,5 +2459,223 @@ mod tests {
             )),
             Err(TallyError::PoolScopeMismatch(_))
         ));
+    }
+
+    #[test]
+    fn c_v4_07_and_c_v4_08_canonical_comment_id_binding_blocks_vote_theft_and_delete_evasion() {
+        // C-V4-07: Cross-system SHA-256 topic hash vector matching Solidity PrizePoolVault
+        let hash = compute_pool_topic_hash("domain", "example.com");
+        let hex_hash: String = hash.iter().map(|b| format!("{:02x}", b)).collect();
+        assert_eq!(
+            hex_hash,
+            "f2c8245fa66ff7643d4271d315ecd7b7eacd32bcbbb5be2dcd1b88f07db4dc26"
+        );
+
+        // C-V4-08: Exact cross-language parity with `@commentzrus/protocol-sdk` canonicalJson & computeContentAddressedCommentId
+        let parity_comment = SignedCommentV1 {
+            comment_id: String::new(),
+            cid: "QmParity".to_string(),
+            cid_hash: sha256_hex("QmParity"),
+            protocol: "comment-protocol".to_string(),
+            schema: "comment.v1".to_string(),
+            author: "11111111111111111111111111111111".to_string(),
+            target: CommentTarget {
+                target_type: "url".to_string(),
+                id: "https://example.com/article".to_string(),
+            },
+            target_hash: "aa".repeat(32),
+            parent: None,
+            body: "hello \"world\"\nline2\\tab\tctrl\x01".to_string(),
+            created_at: "2026-12-14T08:00:00.000Z".to_string(),
+            nonce: "n-1".to_string(),
+            client: "zk-test".to_string(),
+            signature: "sig123".to_string(),
+        };
+        assert_eq!(
+            compute_comment_id(&parity_comment),
+            "2f3f9fc41643d12fa16f55ea83610eb8b7fa812e1b4399b8cddf17dbd1282443"
+        );
+
+        // Vote theft attack: attacker assigns victim's (comment_id, cid, cid_hash) to attacker's own signed comment
+        let victim = kp(60);
+        let attacker = kp(61);
+        let voter = kp(62);
+        let c_victim = make_comment(&victim, "victim_popular", "great insight");
+        let v_for_victim = make_vote(&voter, &c_victim, 1, "2026-12-14T09:00:00.000Z", "v1");
+
+        let mut c_attacker_steal = make_comment(&attacker, "attacker_spam", "spam");
+        c_attacker_steal.comment_id = c_victim.comment_id.clone();
+        c_attacker_steal.cid = c_victim.cid.clone();
+        c_attacker_steal.cid_hash = c_victim.cid_hash.clone();
+
+        let w_theft = witness_for(
+            "2026-12-14",
+            "domain",
+            "example.com",
+            vec![c_attacker_steal],
+            vec![v_for_victim],
+            vec![],
+        );
+        assert!(matches!(
+            compute_verified_top30(&w_theft),
+            Err(TallyError::CommentIdMismatch(_))
+        ));
+
+        // Delete/downvote evasion: relabeling a deleted comment's comment_id MUST fail
+        let mut c_evade = c_victim.clone();
+        c_evade.comment_id = sha256_hex("evaded-id");
+        let d_victim = make_delete(&victim, &c_victim);
+        let w_evade = witness_for(
+            "2026-12-14",
+            "domain",
+            "example.com",
+            vec![c_evade],
+            vec![],
+            vec![d_victim],
+        );
+        assert!(matches!(
+            compute_verified_top30(&w_evade),
+            Err(TallyError::CommentIdMismatch(_))
+        ));
+    }
+
+    #[test]
+    fn h_v4_28_dual_signed_evm_binding_blocks_hijack_replay_and_dedups_top30_in_rank_order() {
+        let winner = kp(70);
+        let low_rank = kp(71);
+        let non_commenter = kp(72);
+        let voter1 = kp(73);
+        let voter2 = kp(74);
+
+        let shared_eth_priv = evm_priv(77);
+        let shared_eth_addr = evm_sig::test_evm_address_from_privkey(&shared_eth_priv);
+        let other_eth_priv = evm_priv(88);
+
+        let c_win = make_comment(&winner, "win_1", "top ranked");
+        let c_low = make_comment(&low_rank, "low_1", "runner up");
+        let v1 = make_vote(&voter1, &c_win, 1, "2026-12-14T09:00:00.000Z", "v1");
+        let v2 = make_vote(&voter2, &c_win, 1, "2026-12-14T09:05:00.000Z", "v2");
+
+        // 1. Missing or wrong-ETH-key evm_signature MUST fail (blocks vanity 1... Solana hijack!)
+        let mut hijacked = make_evm_binding_at(
+            &non_commenter,
+            &other_eth_priv,
+            "2026-12-14T08:00:00.000Z",
+            "hijack-1",
+        );
+        hijacked.evm_address = shared_eth_addr;
+        // Re-sign ONLY the Solana side without owning `shared_eth_priv`
+        let hijack_msg = format!(
+            "{}\n{}\n{}\n{}\n{}",
+            EVM_LINK_SIG_DOMAIN,
+            hijacked.solana_wallet,
+            format_evm_hex(&shared_eth_addr),
+            hijacked.created_at,
+            hijacked.nonce
+        );
+        hijacked.signature =
+            bs58::encode(non_commenter.sign(hijack_msg.as_bytes()).to_bytes()).into_string();
+        let mut w_hijack = witness_for(
+            "2026-12-14",
+            "domain",
+            "example.com",
+            vec![c_win.clone()],
+            vec![v1.clone(), v2.clone()],
+            vec![],
+        );
+        w_hijack.evm_bindings = vec![hijacked];
+        assert!(matches!(
+            compute_verified_top30(&w_hijack),
+            Err(TallyError::InvalidSignature(_))
+        ));
+
+        // 2. Historical unbind replayed at end of witness.evm_bindings CANNOT wipe a newer binding!
+        let old_unbind = make_evm_unbind_at(&winner, "2026-12-14T08:00:00.000Z", "unbind-old");
+        let new_bind = make_evm_binding_at(
+            &winner,
+            &shared_eth_priv,
+            "2026-12-14T10:00:00.000Z",
+            "bind-new",
+        );
+
+        // 3. Even if `non_commenter` and `low_rank` BOTH legitimately control `shared_eth_priv`,
+        //    cross-wallet uniqueness is enforced strictly on final Top-30 in rank order:
+        //    Rank #1 (`winner`, score 3) keeps `shared_eth_addr`, while Rank #2 (`low_rank`, score 1) gets 0!
+        let b_non_commenter = make_evm_binding_at(
+            &non_commenter,
+            &shared_eth_priv,
+            "2026-12-14T08:01:00.000Z",
+            "nc-1",
+        );
+        let b_low_rank = make_evm_binding_at(
+            &low_rank,
+            &shared_eth_priv,
+            "2026-12-14T08:02:00.000Z",
+            "lr-1",
+        );
+
+        let mut w_rank_dedup = witness_for(
+            "2026-12-14",
+            "domain",
+            "example.com",
+            vec![c_win, c_low],
+            vec![v1, v2],
+            vec![],
+        );
+        // Put old_unbind AFTER new_bind to prove witness-order independence
+        w_rank_dedup.evm_bindings = vec![b_non_commenter, b_low_rank, new_bind, old_unbind];
+
+        let out = compute_verified_top30(&w_rank_dedup).expect("rank-order dedup succeeds");
+        assert_eq!(out.winners.len(), 2);
+        assert_eq!(out.winners[0].wallet, pk_b58(&winner));
+        assert_eq!(out.winners[0].score, 3);
+        assert_eq!(out.winners[0].evm_address, shared_eth_addr);
+        assert_eq!(out.winners[1].wallet, pk_b58(&low_rank));
+        assert_eq!(out.winners[1].score, 1);
+        assert_eq!(out.winners[1].evm_address, [0u8; 20]);
+    }
+
+    #[test]
+    fn m_v4_30_expired_delegated_session_key_cannot_double_vote_self_vote_comment_or_delete() {
+        let author_owner = kp(80);
+        let author_sess = kp(81);
+        let voter_owner = kp(82);
+        let voter_sess = kp(83);
+
+        let expiry = "2026-12-14T10:00:00.000Z";
+        let c_valid = make_comment_at(&author_sess, "valid_c", "posted before expiry", "2026-12-14T09:00:00.000Z");
+        // Comment posted by `author_sess` AFTER expiry MUST be skipped (not credited to owner OR session_pubkey!)
+        let c_expired = make_comment_at(&author_sess, "expired_c", "posted after expiry", "2026-12-14T11:00:00.000Z");
+
+        // 1. `voter_sess` votes BEFORE expiry (credited to voter_owner -> +1) AND votes AGAIN AFTER expiry
+        //    (MUST NOT fall back to voter_sess as a second distinct voter!).
+        let v_before = make_vote(&voter_sess, &c_valid, 1, "2026-12-14T09:30:00.000Z", "vb1");
+        let v_after = make_vote(&voter_sess, &c_valid, 1, "2026-12-14T11:30:00.000Z", "va1");
+
+        // 2. `author_sess` tries to self-vote on `c_valid` AFTER expiry (MUST NOT fall back to independent voter!).
+        let self_v_after = make_vote(&author_sess, &c_valid, 1, "2026-12-14T11:45:00.000Z", "sva1");
+
+        // 3. `author_sess` tries to delete `c_valid` AFTER expiry (MUST be skipped!).
+        let d_after = make_delete_at(&author_sess, &c_valid, "2026-12-14T12:00:00.000Z");
+
+        let mut witness = witness_for(
+            "2026-12-14",
+            "domain",
+            "example.com",
+            vec![c_valid, c_expired],
+            vec![v_before, v_after, self_v_after],
+            vec![d_after],
+        );
+        witness.session_delegations = vec![
+            make_session_delegation(&author_owner, &author_sess, expiry),
+            make_session_delegation(&voter_owner, &voter_sess, expiry),
+        ];
+
+        let out = compute_verified_top30(&witness).expect("tally succeeds skipping expired actions");
+        assert_eq!(out.winners.len(), 1);
+        assert_eq!(out.winners[0].wallet, pk_b58(&author_owner));
+        // Only c_valid counted (1 comment), only v_before counted (+1): score == 2 (not 3, not 4, not deleted!)
+        assert_eq!(out.winners[0].comment_count, 1);
+        assert_eq!(out.winners[0].score, 2);
     }
 }

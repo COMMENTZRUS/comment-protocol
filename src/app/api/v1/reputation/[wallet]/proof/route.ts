@@ -65,7 +65,10 @@ export async function GET(
   return withV1Cors(
     NextResponse.json(proof, {
       headers: {
-        "Cache-Control": "public, max-age=60, s-maxage=60",
+        // C-V4-12: Historical epoch proofs are immutable; latest proof caches safely at the edge
+        "Cache-Control": epochDate
+          ? "public, max-age=300, s-maxage=3600, stale-while-revalidate=86400"
+          : "public, max-age=60, s-maxage=300, stale-while-revalidate=3600",
       },
     }),
     origin,

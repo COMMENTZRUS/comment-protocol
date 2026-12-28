@@ -1,7 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { applyEdgeCacheHeaders } from "@/lib/api-helpers";
 import { getAuthedDbUser } from "@/lib/auth-user";
 import { v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
+import {
+  PRIVATE_TOPNEWS_BOARDS,
+  resolveTopNewsBoardInfo,
+} from "@/lib/protocol/category";
 import {
   deriveSolanaPoolAddresses,
   ETH_PRIZE_CHAIN_ID,
@@ -19,6 +24,16 @@ import {
 } from "@/lib/prize-pools/config";
 
 export const dynamic = "force-dynamic";
+
+function isPrivateBoardPool(topicType: string, topicKey: string): boolean {
+  if (topicType !== "board") return false;
+  const lower = topicKey.trim().toLowerCase();
+  if (!lower.startsWith("topnews:")) return false;
+  const rawSlug = lower.slice("topnews:".length);
+  if (PRIVATE_TOPNEWS_BOARDS.has(rawSlug)) return true;
+  const info = resolveTopNewsBoardInfo(rawSlug);
+  return Boolean(info && PRIVATE_TOPNEWS_BOARDS.has(info.slug));
+}
 
 export async function OPTIONS(req: NextRequest) {
   return v1CorsPreflight(req);
@@ -50,8 +65,10 @@ export async function GET(req: NextRequest) {
     take: 200,
   });
 
+  const publicPools = pools.filter((p) => !isPrivateBoardPool(p.topicType, p.topicKey));
+
   // Sort by combined USDC balance descending, then total distributed descending
-  const sorted = [...pools].sort((a, b) => {
+  const sorted = [...publicPools].sort((a, b) => {
     const balA = a.solanaBalanceMicroUsdc + a.ethBalanceMicroUsdc;
     const balB = b.solanaBalanceMicroUsdc + b.ethBalanceMicroUsdc;
     if (balB !== balA) return balB > balA ? 1 : -1;
@@ -109,15 +126,23 @@ export async function GET(req: NextRequest) {
   if (authHeader) {
     const user = await getAuthedDbUser(authHeader).catch(() => null);
     if (user) {
-      const earnings = await prisma.prizePoolEarning.findMany({
+      // L-V4-09: Account for partial `collectedMicroUsdc` on accrued/claiming earnings
+      const earningGroups = await prisma.prizePoolEarning.groupBy({
+        by: ["status"],
         where: { userId: user.id },
-        select: { status: true, amountMicroUsdc: true },
+        _sum: { amountMicroUsdc: true, collectedMicroUsdc: true },
       });
       let accrued = BigInt(0);
       let claimed = BigInt(0);
-      for (const e of earnings) {
-        if (e.status === "accrued" || e.status === "claiming") accrued += e.amountMicroUsdc;
-        else if (e.status === "claimed") claimed += e.amountMicroUsdc;
+      for (const e of earningGroups) {
+        const amt = e._sum.amountMicroUsdc ?? BigInt(0);
+        if (e.status === "accrued" || e.status === "claiming") {
+          const partial = e._sum.collectedMicroUsdc ?? BigInt(0);
+          accrued += amt > partial ? amt - partial : BigInt(0);
+          claimed += partial;
+        } else if (e.status === "claimed") {
+          claimed += amt;
+        }
       }
       me = {
         userId: user.id,
@@ -130,31 +155,33 @@ export async function GET(req: NextRequest) {
     }
   }
 
-  return withV1Cors(
-    NextResponse.json({
-      summary: {
-        poolCount: serialized.length,
-        totalTvlMicroUsdc: (totalSolana + totalEth).toString(),
-        totalSolanaMicroUsdc: totalSolana.toString(),
-        totalEthMicroUsdc: totalEth.toString(),
-        totalDistributedMicroUsdc: totalDistributed.toString(),
-        poolShareBps: PRIZE_POOL_SHARE_BPS,
-        protocolFeeBps: PRIZE_POOL_FEE_BPS,
-        minActivationMicroUsdc: MIN_POOL_DISTRIBUTION_MICRO_USDC.toString(),
-      },
-      rails: {
-        solanaUsdcMint: SOLANA_USDC_MINT,
-        solanaTreasury: getSolanaPrizeTreasuryAddress(),
-        solanaRevenueAddress: getSolanaFeeAddress(),
-        solanaSplitterProgramId: getSolanaSplitterProgramId(),
-        ethUsdcAddress: ETH_USDC_ADDRESS,
-        ethChainId: ETH_PRIZE_CHAIN_ID,
-        ethTreasury: getEthPrizeTreasuryAddress(),
-        ethRevenueAddress: getEthFeeAddress(),
-      },
-      pools: serialized,
-      me,
-    }),
-    origin
+  const res = NextResponse.json({
+    summary: {
+      poolCount: serialized.length,
+      totalTvlMicroUsdc: (totalSolana + totalEth).toString(),
+      totalSolanaMicroUsdc: totalSolana.toString(),
+      totalEthMicroUsdc: totalEth.toString(),
+      totalDistributedMicroUsdc: totalDistributed.toString(),
+      poolShareBps: PRIZE_POOL_SHARE_BPS,
+      protocolFeeBps: PRIZE_POOL_FEE_BPS,
+      minActivationMicroUsdc: MIN_POOL_DISTRIBUTION_MICRO_USDC.toString(),
+    },
+    rails: {
+      solanaUsdcMint: SOLANA_USDC_MINT,
+      solanaTreasury: getSolanaPrizeTreasuryAddress(),
+      solanaRevenueAddress: getSolanaFeeAddress(),
+      solanaSplitterProgramId: getSolanaSplitterProgramId(),
+      ethUsdcAddress: ETH_USDC_ADDRESS,
+      ethChainId: ETH_PRIZE_CHAIN_ID,
+      ethTreasury: getEthPrizeTreasuryAddress(),
+      ethRevenueAddress: getEthFeeAddress(),
+    },
+    pools: serialized,
+    me,
+  });
+  return applyEdgeCacheHeaders(
+    withV1Cors(res, origin),
+    req,
+    "public, s-maxage=30, stale-while-revalidate=120",
   );
 }

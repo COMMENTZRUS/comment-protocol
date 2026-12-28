@@ -1,6 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
 import { v1CorsHeaders, v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
-import { ingestForceIncludeTxSignature } from "@/lib/protocol/force-include";
+import {
+  ingestForceIncludeTxSignature,
+  isValidSolanaSignature,
+} from "@/lib/protocol/force-include";
+import {
+  PayloadTooLargeError,
+  readRequestTextWithLimit,
+} from "@/lib/protocol/request-body";
+import { redactRpcError } from "@/lib/protocol/rpc";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 
 export const dynamic = "force-dynamic";
@@ -23,23 +31,21 @@ export async function POST(req: NextRequest) {
     return rateLimitResponse(rl.retryAfterSeconds, v1CorsHeaders(origin));
   }
 
-  const contentLength = Number(req.headers.get("content-length") || "0");
-  if (Number.isFinite(contentLength) && contentLength > MAX_INGEST_BODY_BYTES) {
-    return withV1Cors(
-      NextResponse.json({ error: "Request body too large" }, { status: 413 }),
-      origin,
-    );
-  }
-
-  let body: { txSignature?: unknown };
+  let rawText: string;
   try {
-    const rawText = await req.text();
-    if (Buffer.byteLength(rawText, "utf8") > MAX_INGEST_BODY_BYTES) {
+    rawText = await readRequestTextWithLimit(req, MAX_INGEST_BODY_BYTES);
+  } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
       return withV1Cors(
         NextResponse.json({ error: "Request body too large" }, { status: 413 }),
         origin,
       );
     }
+    return withV1Cors(NextResponse.json({ error: "Invalid JSON" }, { status: 400 }), origin);
+  }
+
+  let body: { txSignature?: unknown };
+  try {
     const parsed = JSON.parse(rawText) as unknown;
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       return withV1Cors(NextResponse.json({ error: "Invalid JSON" }, { status: 400 }), origin);
@@ -49,9 +55,13 @@ export async function POST(req: NextRequest) {
     return withV1Cors(NextResponse.json({ error: "Invalid JSON" }, { status: 400 }), origin);
   }
 
-  if (typeof body.txSignature !== "string" || !body.txSignature.trim()) {
+  if (
+    typeof body.txSignature !== "string" ||
+    !body.txSignature.trim() ||
+    !isValidSolanaSignature(body.txSignature)
+  ) {
     return withV1Cors(
-      NextResponse.json({ error: "txSignature is required" }, { status: 400 }),
+      NextResponse.json({ error: "Valid Solana txSignature is required" }, { status: 400 }),
       origin,
     );
   }
@@ -62,7 +72,7 @@ export async function POST(req: NextRequest) {
   } catch (err) {
     return withV1Cors(
       NextResponse.json(
-        { error: err instanceof Error ? err.message : "Failed to ingest force-include tx" },
+        { error: redactRpcError(err) || "Failed to ingest force-include tx" },
         { status: 400 },
       ),
       origin,

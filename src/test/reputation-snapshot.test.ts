@@ -32,6 +32,7 @@ const mockPrisma = vi.hoisted(() => ({
   reputationSnapshotEntry: {
     createMany: vi.fn(),
     findFirst: vi.fn(),
+    findMany: vi.fn(),
   },
   $transaction: vi.fn(),
 }));
@@ -106,6 +107,7 @@ import {
   MIN_SNAPSHOT_FEED_SECRET_LENGTH,
   TOPNEWS_FEED_TIMEOUT_MS,
   createAndAnchorReputationSnapshot,
+  resolveSnapshotEntryMerkleProof,
   resolveTopNewsFeedConfig,
 } from "@/lib/protocol/reputation-snapshot";
 
@@ -776,8 +778,8 @@ describe("createAndAnchorReputationSnapshot end-to-end aggregation & anchoring",
       slot: 310_000_000,
     });
 
-    let persistedEntries: Array<Record<string, unknown>> = [];
-    mockPrisma.$transaction.mockImplementationOnce(
+    const persistedEntries: Array<Record<string, unknown>> = [];
+    mockPrisma.$transaction.mockImplementation(
       async (fn: (tx: typeof mockPrisma) => Promise<unknown>) => {
         const tx = {
           ...mockPrisma,
@@ -792,7 +794,7 @@ describe("createAndAnchorReputationSnapshot end-to-end aggregation & anchoring",
           reputationSnapshotEntry: {
             ...mockPrisma.reputationSnapshotEntry,
             createMany: vi.fn(async ({ data }) => {
-              persistedEntries = data;
+              persistedEntries.push(...data);
               return { count: data.length };
             }),
           },
@@ -843,12 +845,28 @@ describe("createAndAnchorReputationSnapshot end-to-end aggregation & anchoring",
     expect(bob.commentCount).toBe(110);
     expect(bob.pohEligible).toBe(false);
 
-    // Every persisted entry MUST pass isomorphic WebCrypto Merkle proof verification
+    // Persisted entries omit bulky Merkle proofs (computed on-demand to avoid ~75-90 GB/yr bloat)
+    // and every entry's on-demand proof MUST pass isomorphic WebCrypto Merkle verification.
+    mockPrisma.reputationSnapshotEntry.findMany.mockImplementation(async () =>
+      persistedEntries.map((e) => ({
+        leafIndex: Number(e.leafIndex),
+        leafHash: String(e.leafHash),
+      })),
+    );
     for (const entry of persistedEntries) {
+      expect(entry.merkleProof).toEqual([]);
+      const onDemandProof = await resolveSnapshotEntryMerkleProof({
+        snapshotId: "snap_1",
+        leafIndex: Number(entry.leafIndex),
+        leafHash: String(entry.leafHash),
+        storedProof: entry.merkleProof,
+        expectedRoot: summary.reputationRoot,
+        leafCount: summary.leafCount,
+      });
       const check = await verifyReputationLeafProofAsync(
         String(entry.leafHex),
         Number(entry.leafIndex),
-        entry.merkleProof as string[],
+        onDemandProof,
         summary.reputationRoot,
       );
       expect(check.valid).toBe(true);
@@ -892,18 +910,9 @@ describe("createAndAnchorReputationSnapshot end-to-end aggregation & anchoring",
       secretSource: "TOPNEWS_SNAPSHOT_FEED_SECRET",
     });
 
-    // 4. Short L2_RANKING_SYNC_SECRET falls back to >=24-char CRON_SECRET
+    // 4. Short L2_RANKING_SYNC_SECRET is rejected with structured alert and does NOT fall back to CRON_SECRET (H-V4-29)
     delete process.env.TOPNEWS_SNAPSHOT_FEED_SECRET;
     process.env.L2_RANKING_SYNC_SECRET = "x".repeat(23);
-    expect(resolveTopNewsFeedConfig()).toEqual({
-      url: "https://topnews.test/pools/reputation-snapshot-feed",
-      secret: validCron,
-      secretSource: "CRON_SECRET",
-    });
-
-    // 5. Short CRON_SECRET (<24 chars) is rejected with structured alert (never leaking secret value)
-    delete process.env.L2_RANKING_SYNC_SECRET;
-    process.env.CRON_SECRET = "y".repeat(23);
     expect(resolveTopNewsFeedConfig()).toBeNull();
     expect(errSpy).toHaveBeenCalledTimes(1);
     const misconfigLog = JSON.parse(String(errSpy.mock.calls[0][1]));
@@ -911,9 +920,16 @@ describe("createAndAnchorReputationSnapshot end-to-end aggregation & anchoring",
       alert: "topnews_snapshot_feed_misconfigured",
       reason: "secret_too_short",
       minLength: 24,
-      skippedVars: ["CRON_SECRET"],
+      skippedVars: ["L2_RANKING_SYNC_SECRET"],
     });
-    expect(JSON.stringify(errSpy.mock.calls[0])).not.toContain("short-cron-secret-23ch!");
+    expect(JSON.stringify(errSpy.mock.calls[0])).not.toContain("x".repeat(23));
+
+    // 5. CRON_SECRET alone (even >=24 chars) is NEVER transmitted outbound to TopNews (H-V4-29)
+    errSpy.mockClear();
+    delete process.env.L2_RANKING_SYNC_SECRET;
+    process.env.CRON_SECRET = validCron;
+    expect(resolveTopNewsFeedConfig()).toBeNull();
+    expect(errSpy).not.toHaveBeenCalled();
 
     // 6. Non-2xx response from TopNews feed logs structured console.error alert and fails open
     errSpy.mockClear();
@@ -956,7 +972,7 @@ describe("createAndAnchorReputationSnapshot end-to-end aggregation & anchoring",
       sig: "5MockSolanaSig2222222222222222222222222222222",
       slot: 310_000_001,
     });
-    mockPrisma.$transaction.mockImplementationOnce(
+    mockPrisma.$transaction.mockImplementation(
       async (fn: (tx: typeof mockPrisma) => Promise<unknown>) => {
         const tx = {
           ...mockPrisma,
@@ -1027,7 +1043,7 @@ describe("createAndAnchorReputationSnapshot end-to-end aggregation & anchoring",
       sig: "5MockSolanaSig3333333333333333333333333333333",
       slot: 310_000_002,
     });
-    mockPrisma.$transaction.mockImplementationOnce(
+    mockPrisma.$transaction.mockImplementation(
       async (fn: (tx: typeof mockPrisma) => Promise<unknown>) => {
         const tx = {
           ...mockPrisma,

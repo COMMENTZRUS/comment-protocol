@@ -22,13 +22,16 @@ import { emitFtdpCommentEvent } from "@/lib/ftdp/client";
 
 /**
  * Links browser-extension comments (target.type = "url" | "domain") back to the
- * domain's RewardPool & PrizePool. If no Domain row exists yet on the Websites
- * homepage for this hostname, automatically creates a new $0.00 prize pool domain
- * thread so the discussion appears on `/` immediately.
+ * domain's RewardPool & PrizePool.
+ * H-V4-09: Never auto-creates `Domain`, `RewardPool`, or `PrizePool` rows on
+ * unauthenticated comments — unauthenticated posts only increment an existing
+ * `RewardPool` counter so disposable keys cannot bypass the paid domain-mint gate
+ * or evict paid domains from `GET /api/domains`.
  */
 async function syncExtensionCommentToDomainPool(
   targetType: string,
-  targetId: string
+  targetId: string,
+  isAuthenticated: boolean
 ): Promise<void> {
   const host = extractApexHostFromTarget(targetType, targetId);
   if (!host) return;
@@ -49,6 +52,9 @@ async function syncExtensionCommentToDomainPool(
   });
 
   if (!domain) {
+    if (!isAuthenticated) {
+      return;
+    }
     try {
       domain = await prisma.domain.create({
         data: {
@@ -78,6 +84,15 @@ async function syncExtensionCommentToDomainPool(
         throw err;
       }
     }
+  }
+
+  if (!isAuthenticated) {
+    // Only bump an already-existing RewardPool row; never create RewardPool or PrizePool unauthed.
+    await prisma.rewardPool.updateMany({
+      where: { domainId: domain.id },
+      data: { commentCount: { increment: 1 } },
+    });
+    return;
   }
 
   await Promise.allSettled([
@@ -202,32 +217,39 @@ export async function POST(req: NextRequest) {
     // Sync browser extension URL/domain comments into any matching domain's prize pool.
     // Skip TopNews board comments/headlines so they don't double-count into `domain:topnews.network`.
     if (appId !== "topnews") {
-      await syncExtensionCommentToDomainPool(signed.target.type, signed.target.id).catch(
-        () => {}
-      );
+      await syncExtensionCommentToDomainPool(
+        signed.target.type,
+        signed.target.id,
+        Boolean(authed),
+      ).catch(() => {});
     }
-    // Non-blocking fail-open FTDP L1 dual-write via Next.js after() (gated on Consent Bit 4)
-    const rawHeaderConsent = req.headers.get("x-ftdp-consent-flags")?.trim();
-    const bodyConsent =
-      typeof (body as { ftdpConsentFlags?: unknown }).ftdpConsentFlags === "string"
-        ? (body as { ftdpConsentFlags: string }).ftdpConsentFlags.trim()
-        : typeof (body as { ftdpConsentFlags?: unknown }).ftdpConsentFlags === "number"
-          ? (body as { ftdpConsentFlags: number }).ftdpConsentFlags
-          : null;
-    const consentFlagsHeader =
-      rawHeaderConsent && rawHeaderConsent.length > 0
-        ? rawHeaderConsent
-        : bodyConsent !== "" && bodyConsent !== null
-          ? bodyConsent
-          : null;
-    scheduleBackgroundWork(() =>
-      emitFtdpCommentEvent({
-        appId,
-        targetHash: result.targetHash,
-        authorWallet: signed.author,
-        consentFlags: consentFlagsHeader,
-      }),
-    );
+    // Non-blocking fail-open FTDP L1 dual-write via Next.js after() (gated on authenticated session
+    // + explicit Consent Bit 4 so unauthenticated callers cannot spoof consent headers, M-V4-31).
+    if (authed) {
+      const rawHeaderConsent = req.headers.get("x-ftdp-consent-flags")?.trim();
+      const bodyConsent =
+        typeof (body as { ftdpConsentFlags?: unknown }).ftdpConsentFlags === "string"
+          ? (body as { ftdpConsentFlags: string }).ftdpConsentFlags.trim()
+          : typeof (body as { ftdpConsentFlags?: unknown }).ftdpConsentFlags === "number"
+            ? (body as { ftdpConsentFlags: number }).ftdpConsentFlags
+            : null;
+      const consentFlagsHeader =
+        rawHeaderConsent && rawHeaderConsent.length > 0
+          ? rawHeaderConsent
+          : bodyConsent !== "" && bodyConsent !== null
+            ? bodyConsent
+            : null;
+      if (consentFlagsHeader !== null) {
+        scheduleBackgroundWork(() =>
+          emitFtdpCommentEvent({
+            appId,
+            targetHash: result.targetHash,
+            authorWallet: signed.author,
+            consentFlags: consentFlagsHeader,
+          }),
+        );
+      }
+    }
     return withV1Cors(
       NextResponse.json(
         {

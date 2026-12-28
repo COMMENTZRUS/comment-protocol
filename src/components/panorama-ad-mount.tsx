@@ -140,7 +140,7 @@ export function PanoramaAdMount({
           </span>
         </label>
       ) : null}
-      {!apiConfigured && showConfigMessage ? (
+      {!apiConfigured && showConfigMessage && process.env.NODE_ENV !== "production" ? (
         <p className="text-xs text-zinc-500">
           Panorama ads are disabled until <code className="font-mono">NEXT_PUBLIC_PANORAMA_MARKET_API</code> is set.
         </p>
@@ -184,11 +184,11 @@ export function PanoramaAdFilmStrip({
             no personal data in the payload).
           </span>
         </label>
-      ) : (
+      ) : process.env.NODE_ENV !== "production" ? (
         <p className="mb-3 text-xs text-zinc-500">
           Panorama ads are disabled until <code className="font-mono">NEXT_PUBLIC_PANORAMA_MARKET_API</code> is set.
         </p>
-      )}
+      ) : null}
 
       <div
         className="panorama-filmstrip overflow-x-auto border-y-[7px] border-[#1b1447] px-[10px] py-[6px]"

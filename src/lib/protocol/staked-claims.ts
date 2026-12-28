@@ -31,6 +31,10 @@ export async function createStakedClaim(input: {
 
   try {
     return await prisma.$transaction(async (tx) => {
+      // H-V4-31: Serialize per-user staking & slashing via transaction-scoped advisory lock
+      // so concurrent requests cannot over-stake beyond available reputation.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`stake:${input.userId}`}))`;
+
       const user = await tx.user.findUnique({
         where: { id: input.userId },
         select: { protocolReputationScore: true, walletAddress: true },
@@ -107,6 +111,9 @@ export async function slashStakedClaim(claimId: string) {
       throw new StakeError("Stake has no linked user", 400);
     }
 
+    // H-V4-31: Serialize slashing with concurrent stake creation for this user.
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`stake:${claim.userId}`}))`;
+
     const updated = await tx.protocolStakedClaim.updateMany({
       where: { id: claimId, status: "active" },
       data: { status: "slashed", slashedAt: new Date() },
@@ -115,18 +122,15 @@ export async function slashStakedClaim(claimId: string) {
       throw new StakeError("Active stake already slashed", 409);
     }
 
-    const user = await tx.user.findUnique({
-      where: { id: claim.userId },
-      select: { protocolReputationScore: true },
-    });
-    if (!user) throw new StakeError("User not found", 404);
-
-    const newScore = Math.max(0, user.protocolReputationScore - claim.stakeReputation);
-
-    await tx.user.update({
-      where: { id: claim.userId },
-      data: { protocolReputationScore: newScore },
-    });
+    // H-V4-31: Atomic floor at 0 prevents negative reputation under concurrent updates.
+    const updatedUsers = await tx.$executeRaw`
+      UPDATE "User"
+      SET "protocolReputationScore" = GREATEST(0, "protocolReputationScore" - ${claim.stakeReputation})
+      WHERE "id" = ${claim.userId}
+    `;
+    if (updatedUsers === 0) {
+      throw new StakeError("User not found", 404);
+    }
 
     return tx.protocolStakedClaim.findUnique({
       where: { id: claimId },

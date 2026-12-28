@@ -7,7 +7,7 @@ import { CommentThreadClient } from "@/components/comment-thread-client";
 import { CommentForm } from "@/components/comment-form";
 import { PrizePoolPanel } from "@/components/prize-pool-panel";
 import { prisma } from "@/lib/prisma";
-import { buildCommentTree } from "@/lib/comments";
+import { fetchScopedComments } from "@/lib/api-helpers";
 import { isSafePodcastEmbedUrl } from "@/lib/podcast-link";
 
 export const dynamic = "force-dynamic";
@@ -21,45 +21,33 @@ export default async function PodcastsPage({
   const id = typeof sp.id === "string" ? sp.id.trim() : "";
   const replyId = typeof sp.reply === "string" && sp.reply.length > 0 ? sp.reply : null;
 
-  const podcasts = await prisma.podcast.findMany({
-    orderBy: { createdAt: "desc" },
-    take: 24,
-  });
-
-  const selected = id
-    ? await prisma.podcast.findUnique({
-        where: { id },
-      })
-    : podcasts[0] ?? null;
-
-  let tree: ReturnType<typeof buildCommentTree> = [];
+  let podcasts: Awaited<ReturnType<typeof prisma.podcast.findMany>> = [];
+  let selected: Awaited<ReturnType<typeof prisma.podcast.findUnique>> = null;
+  let tree: Awaited<ReturnType<typeof fetchScopedComments>>["tree"] = [];
   let parentId: string | null = null;
-  if (selected) {
-    const rows = await prisma.comment.findMany({
-      where: {
-        podcastId: selected.id,
-        domainId: null,
-        mapPlaceId: null,
-        starObjectId: null,
-        kalshiMarketId: null,
-        chainTransactionId: null,
-      },
-      include: {
-        user: {
-          select: {
-            id: true,
-            username: true,
-            karma: true,
-            humanityTier: true,
-            protocolReputationScore: true,
-          },
-        },
-      },
-      orderBy: { createdAt: "asc" },
-      take: 500,
+  let dbDegraded = false;
+
+  try {
+    podcasts = await prisma.podcast.findMany({
+      orderBy: { createdAt: "desc" },
+      take: 24,
     });
-    tree = buildCommentTree(rows);
-    parentId = replyId && rows.some((r) => r.id === replyId) ? replyId : null;
+
+    selected = id
+      ? await prisma.podcast.findUnique({
+          where: { id },
+        })
+      : podcasts[0] ?? null;
+
+    if (selected) {
+      const scoped = await fetchScopedComments("podcastId", selected.id);
+      tree = scoped.tree;
+      parentId =
+        replyId && scoped.rows.some((r) => r.id === replyId) ? replyId : null;
+    }
+  } catch (e) {
+    console.error("[PodcastsPage] DB query failed:", e);
+    dbDegraded = true;
   }
 
   const threadContext = selected
@@ -82,6 +70,12 @@ export default async function PodcastsPage({
       </div>
 
       <PodcastsSubmit />
+
+      {dbDegraded ? (
+        <div className="card card-warn text-left text-xs">
+          Podcast threads are temporarily unavailable due to a brief database hiccup. Please refresh in a moment.
+        </div>
+      ) : null}
 
       <div className="card p-4">
         <h2 className="mb-2 text-xs font-bold uppercase tracking-wider text-zinc-600">

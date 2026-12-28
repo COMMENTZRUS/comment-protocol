@@ -182,29 +182,89 @@ export function resolveTopNewsBoardInfo(rawBoard: string): {
   };
 }
 
+function decodePathSegmentSafely(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
+function decodeSegmentUpToTwice(raw: string): string | null {
+  const once = decodePathSegmentSafely(raw);
+  if (once === null) return null;
+  const twice = decodePathSegmentSafely(once);
+  return (twice ?? once).trim().toLowerCase();
+}
+
+/**
+ * Returns true when `targetId` points to a private TopNews board (`PRIVATE_TOPNEWS_BOARDS`)
+ * regardless of port, case, or single/double percent-encoding (H-V4-14).
+ */
+export function isPrivateTopNewsBoardTarget(targetId: string): boolean {
+  try {
+    const url = new URL(targetId);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+    if (!isTopNewsHost(url.hostname)) return false;
+    const rawParts = url.pathname.split("/").filter(Boolean);
+    for (const part of rawParts) {
+      const decoded = decodeSegmentUpToTwice(part);
+      if (decoded === null) continue;
+      if (PRIVATE_TOPNEWS_BOARDS.has(decoded)) return true;
+      const info = resolveTopNewsBoardInfo(decoded);
+      if (info && PRIVATE_TOPNEWS_BOARDS.has(info.slug)) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Extracts a canonical TopNews `categoryTag` ONLY from `http:`/`https:` URLs hosted on
- * `topnews.network` or `toptop.network` (with optional `www.`, default ports only) and
- * strictly matching hub-scoped board paths (no cross-hub mixing like `/degen/crypto/`).
+ * `topnews.network` or `toptop.network` (with optional `www.`, default ports only — except
+ * private boards which are always detected regardless of port or percent-encoding, H-V4-14)
+ * and strictly matching hub-scoped board paths (no cross-hub mixing like `/degen/crypto/`).
  */
 export function categoryTagFromTargetId(targetId: string): string | null {
   try {
     const url = new URL(targetId);
     if (url.protocol !== "http:" && url.protocol !== "https:") return null;
-    if (url.port !== "") return null;
     if (!isTopNewsHost(url.hostname)) return null;
-    const parts = url.pathname.split("/").filter(Boolean);
-    if (parts.length === 0) return null;
+    const rawParts = url.pathname.split("/").filter(Boolean);
+    if (rawParts.length === 0) return null;
+
+    // Decode percent-encoded path segments safely (reject malformed `%` sequences, H-V4-14).
+    const parts: string[] = [];
+    for (const rawSeg of rawParts) {
+      const decoded = decodePathSegmentSafely(rawSeg);
+      if (decoded === null) return null;
+      // Reject path separators hidden inside percent-encoding (e.g. `%2f`).
+      if (decoded.includes("/") || decoded.includes("\\")) return null;
+      parts.push(decoded);
+    }
+
     const first = parts[0].toLowerCase();
+    let resolved: string | null;
     if (first === "denizen") {
       if (!parts[1]) return null;
-      return DENIZEN_BOARD_MAP.get(parts[1].toLowerCase()) ?? null;
-    }
-    if (first === "degen") {
+      resolved = DENIZEN_BOARD_MAP.get(parts[1].toLowerCase()) ?? null;
+    } else if (first === "degen") {
       if (!parts[1]) return null;
-      return DEGEN_BOARD_MAP.get(parts[1].toLowerCase()) ?? null;
+      resolved = DEGEN_BOARD_MAP.get(parts[1].toLowerCase()) ?? null;
+    } else {
+      resolved = MAIN_BOARD_MAP.get(first) ?? null;
     }
-    return MAIN_BOARD_MAP.get(first) ?? null;
+
+    // Always detect private boards even on non-default ports or double-encoded paths (H-V4-14).
+    if (resolved && PRIVATE_TOPNEWS_BOARDS.has(resolved.toLowerCase())) {
+      return resolved;
+    }
+    if (isPrivateTopNewsBoardTarget(targetId)) {
+      return "a-rich-mans-news";
+    }
+    if (url.port !== "") return null;
+    return resolved;
   } catch {
     return null;
   }
@@ -231,7 +291,13 @@ export function parseTopNewsTargetUrl(targetId: string): {
     const boardInfo = resolveTopNewsBoardInfo(categoryTag);
     if (!boardInfo) return null;
 
-    const parts = url.pathname.split("/").filter(Boolean);
+    const rawParts = url.pathname.split("/").filter(Boolean);
+    const parts: string[] = [];
+    for (const rawSeg of rawParts) {
+      const decoded = decodePathSegmentSafely(rawSeg);
+      if (decoded === null || decoded.includes("/") || decoded.includes("\\")) return null;
+      parts.push(decoded);
+    }
     if (parts.length < 3 || parts.length > 4) return null;
     const first = parts[0].toLowerCase();
     let expectedKindIdx: number;
@@ -267,8 +333,20 @@ export function isTopNewsHeadlineTarget(
   if (typeof client === "string" && client.trim().toLowerCase() === "topnews-headline") {
     return true;
   }
-  if (typeof targetId === "string" && targetId.toLowerCase().includes("/headline/")) {
-    return true;
+  // H-V4-14: Scope `/headline/` detection strictly to TopNews hosts so third-party URLs
+  // containing `/headline/` (e.g. news sites) are never falsely rejected.
+  if (typeof targetId === "string") {
+    try {
+      const parsed = new URL(targetId);
+      if (!isTopNewsHost(parsed.hostname)) return false;
+      const segments = parsed.pathname.split("/").filter(Boolean);
+      return segments.some((seg) => {
+        const decoded = decodePathSegmentSafely(seg);
+        return (decoded ?? seg).toLowerCase() === "headline";
+      });
+    } catch {
+      return false;
+    }
   }
   return false;
 }
@@ -276,7 +354,19 @@ export function isTopNewsHeadlineTarget(
 export const EXCLUDE_HEADLINE_MIRROR_WHERE = {
   NOT: [
     { client: { equals: "topnews-headline", mode: "insensitive" as const } },
-    { targetId: { contains: "/headline/", mode: "insensitive" as const } },
+    {
+      AND: [
+        {
+          OR: [
+            { appId: "topnews" },
+            { targetDomain: { in: ["topnews.network", "toptop.network"] } },
+            { targetId: { contains: "topnews.network/", mode: "insensitive" as const } },
+            { targetId: { contains: "toptop.network/", mode: "insensitive" as const } },
+          ],
+        },
+        { targetId: { contains: "/headline/", mode: "insensitive" as const } },
+      ],
+    },
   ],
 };
 

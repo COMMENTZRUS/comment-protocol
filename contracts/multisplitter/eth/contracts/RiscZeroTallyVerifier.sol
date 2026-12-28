@@ -21,6 +21,10 @@ contract RiscZeroTallyVerifier {
     uint256 public constant WINNER_SLOT_LEN = 64; // 32 (solPubkey) + 20 (evmAddr) + 8 (score) + 4 (commentCount)
     uint256 public constant JOURNAL_TOTAL_LEN = JOURNAL_HEADER_LEN + MAX_TOP_N * WINNER_SLOT_LEN; // 1,989 bytes
     uint64 public constant IMAGE_ID_TIMELOCK = 48 hours;
+    /// @notice Daily prize pool epoch cutoff: 08:00 UTC (Midnight PST), matching zk-tally guest & config.ts.
+    uint256 public constant EPOCH_CUTOFF_OFFSET = 8 hours;
+    /// @notice Bounded catch-up window permitting out-of-order proving/settlement without forfeiting delayed days.
+    uint256 public constant MAX_CATCHUP_DAYS = 30;
 
     address public owner;
     address public pendingOwner;
@@ -92,7 +96,8 @@ contract RiscZeroTallyVerifier {
     error InvalidJournalLength(uint256 actual, uint256 expected);
     error InvalidWinnerCount(uint8 count);
     error InvalidEpochDate(uint32 epochYyyymmdd);
-    error FutureEpochNotAllowed(uint32 epochYyyymmdd, uint256 currentUtcDay);
+    error FutureEpochNotAllowed(uint32 epochYyyymmdd, uint256 currentTimestamp);
+    error EpochExpired(bytes32 poolTopicHash, uint32 epochYyyymmdd, uint256 deadline);
     error StaleOrDuplicateEpoch(bytes32 poolTopicHash, uint32 epochYyyymmdd, uint32 lastEpoch);
     error NonZeroTrailingJournalBytes();
     error InvalidWinnerSlot(uint256 index);
@@ -135,8 +140,26 @@ contract RiscZeroTallyVerifier {
         emit DaCommitterUpdated(prev, newCommitter);
     }
 
-    /// @notice Anchors the canonical Arweave/Solana `dailyVoteRoot` for a completed UTC epoch.
-    ///         Prevents permissionless same-day or cherry-picked witness front-running in `verifyAndRecordTally`.
+    /// @notice Returns the exact UTC close timestamp for `epochYyyymmdd`:
+    ///         `(epochUnixDay + 1) * 1 days + 8 hours` (08:00 UTC / Midnight PST on day D+1).
+    function epochCloseTimestamp(uint32 epochYyyymmdd) public pure returns (uint256) {
+        uint256 epochUnixDay = _validateAndEpochToUnixDay(epochYyyymmdd);
+        return (epochUnixDay + 1) * 1 days + EPOCH_CUTOFF_OFFSET;
+    }
+
+    function _validateEpochWindow(bytes32 poolTopicHash, uint32 epochYyyymmdd) internal view {
+        uint256 epochCloseTs = epochCloseTimestamp(epochYyyymmdd);
+        if (block.timestamp < epochCloseTs) {
+            revert FutureEpochNotAllowed(epochYyyymmdd, block.timestamp);
+        }
+        uint256 deadline = epochCloseTs + MAX_CATCHUP_DAYS * 1 days;
+        if (block.timestamp > deadline) {
+            revert EpochExpired(poolTopicHash, epochYyyymmdd, deadline);
+        }
+    }
+
+    /// @notice Anchors the canonical Arweave/Solana `dailyVoteRoot` for a completed PST/08:00-UTC epoch.
+    ///         Prevents premature finalization before 08:00 UTC and bounds catch-up to `MAX_CATCHUP_DAYS`.
     function recordDailyVoteRoot(
         bytes32 poolTopicHash,
         uint32 epochYyyymmdd,
@@ -144,10 +167,9 @@ contract RiscZeroTallyVerifier {
     ) external onlyCommitterOrOwner {
         if (poolTopicHash == bytes32(0)) revert InvalidPoolTopicHash();
         if (dailyVoteRoot == bytes32(0)) revert InvalidVoteRoot();
-        uint256 epochUnixDay = _validateAndEpochToUnixDay(epochYyyymmdd);
-        uint256 currentUtcDay = block.timestamp / 1 days;
-        if (epochUnixDay >= currentUtcDay) {
-            revert FutureEpochNotAllowed(epochYyyymmdd, currentUtcDay);
+        _validateEpochWindow(poolTopicHash, epochYyyymmdd);
+        if (provenEpochs[poolTopicHash][epochYyyymmdd].verifiedAt != 0) {
+            revert EpochAlreadyProven(poolTopicHash, epochYyyymmdd);
         }
         if (recordedVoteRoots[poolTopicHash][epochYyyymmdd] != bytes32(0)) {
             revert VoteRootAlreadyRecorded(poolTopicHash, epochYyyymmdd);
@@ -157,7 +179,7 @@ contract RiscZeroTallyVerifier {
     }
 
     /// @notice Allows the owner to correct a mis-anchored `dailyVoteRoot` strictly BEFORE a proof
-    ///         has been verified for that epoch (prevents stranding a day on committer bot error).
+    ///         has been verified for that epoch and while within the 30-day catch-up window.
     function correctDailyVoteRoot(
         bytes32 poolTopicHash,
         uint32 epochYyyymmdd,
@@ -168,11 +190,7 @@ contract RiscZeroTallyVerifier {
         if (provenEpochs[poolTopicHash][epochYyyymmdd].verifiedAt != 0) {
             revert EpochAlreadyProven(poolTopicHash, epochYyyymmdd);
         }
-        uint256 epochUnixDay = _validateAndEpochToUnixDay(epochYyyymmdd);
-        uint256 currentUtcDay = block.timestamp / 1 days;
-        if (epochUnixDay >= currentUtcDay) {
-            revert FutureEpochNotAllowed(epochYyyymmdd, currentUtcDay);
-        }
+        _validateEpochWindow(poolTopicHash, epochYyyymmdd);
         bytes32 oldRoot = recordedVoteRoots[poolTopicHash][epochYyyymmdd];
         recordedVoteRoots[poolTopicHash][epochYyyymmdd] = newDailyVoteRoot;
         emit DailyVoteRootCorrected(poolTopicHash, epochYyyymmdd, oldRoot, newDailyVoteRoot);
@@ -324,23 +342,17 @@ contract RiscZeroTallyVerifier {
             revert InvalidWinnerCount(winnerCount);
         }
 
-        {
-            uint256 epochUnixDay = _validateAndEpochToUnixDay(epochYyyymmdd);
-            uint256 currentUtcDay = block.timestamp / 1 days;
-            // Only completed past UTC days can be settled (prevents same-day front-running at 00:00:01 UTC)
-            if (epochUnixDay >= currentUtcDay) {
-                revert FutureEpochNotAllowed(epochYyyymmdd, currentUtcDay);
-            }
-        }
+        _validateEpochWindow(poolTopicHash, epochYyyymmdd);
 
         bytes32 expectedVoteRoot = recordedVoteRoots[poolTopicHash][epochYyyymmdd];
         if (expectedVoteRoot == bytes32(0) || dailyVoteRoot != expectedVoteRoot) {
             revert VoteRootMismatch(expectedVoteRoot, dailyVoteRoot);
         }
 
-        uint32 prevEpoch = lastProvenEpoch[poolTopicHash];
-        if (epochYyyymmdd <= prevEpoch) {
-            revert StaleOrDuplicateEpoch(poolTopicHash, epochYyyymmdd, prevEpoch);
+        // M-V4-28: Deduplicate per-epoch rather than enforcing a scalar monotonic watermark so
+        // permissionless out-of-order proofs within the 30-day catch-up window never forfeit prior days.
+        if (provenEpochs[poolTopicHash][epochYyyymmdd].verifiedAt != 0) {
+            revert EpochAlreadyProven(poolTopicHash, epochYyyymmdd);
         }
 
         _validateJournalWinners(journal, winnerCount);
@@ -348,7 +360,9 @@ contract RiscZeroTallyVerifier {
         bytes32 digest = sha256(journal);
         riscZeroVerifier.verify(seal, imageId, digest);
 
-        lastProvenEpoch[poolTopicHash] = epochYyyymmdd;
+        if (epochYyyymmdd > lastProvenEpoch[poolTopicHash]) {
+            lastProvenEpoch[poolTopicHash] = epochYyyymmdd;
+        }
         provenEpochs[poolTopicHash][epochYyyymmdd] = ProvenEpoch({
             dailyVoteRoot: dailyVoteRoot,
             journalDigest: digest,

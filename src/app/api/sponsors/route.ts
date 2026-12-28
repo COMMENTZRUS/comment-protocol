@@ -1,12 +1,19 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { applyEdgeCacheHeaders } from "@/lib/api-helpers";
 import { getAuthedDbUser } from "@/lib/auth-user";
 import { formatTxtRecordValue, getTxtRecordHosts } from "@/lib/domain-sponsor";
 import { stripWww } from "@/lib/hostname";
+import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 
 export const dynamic = "force-dynamic";
 
 export async function GET(req: NextRequest) {
+  const rl = await checkRateLimit(`sponsors:list:${getClientIp(req)}`, 60, 60);
+  if (!rl.allowed) {
+    return rateLimitResponse(rl.retryAfterSeconds);
+  }
+
   const authHeader = req.headers.get("authorization");
   const authedUser = authHeader ? await getAuthedDbUser(authHeader) : null;
 
@@ -127,8 +134,12 @@ export async function GET(req: NextRequest) {
     };
   });
 
-  return NextResponse.json({
-    sponsors,
-    myClaims,
-  });
+  return applyEdgeCacheHeaders(
+    NextResponse.json({
+      sponsors,
+      myClaims,
+    }),
+    req,
+    "public, s-maxage=60, stale-while-revalidate=300"
+  );
 }

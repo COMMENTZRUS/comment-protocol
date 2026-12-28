@@ -272,6 +272,7 @@ function OwnerPdaSyncControls({
     getAccessToken,
     linkWallet,
     solanaWalletAddress,
+    isExternalSolanaWallet,
     sendPrivySolanaTransaction,
   } = useAppAuth();
 
@@ -338,8 +339,14 @@ function OwnerPdaSyncControls({
         injectedSol?.publicKey?.toBase58?.() ??
         injectedSol?.publicKey?.toString?.() ??
         null;
+      const useExternalPrivy = Boolean(
+        sendPrivySolanaTransaction && solanaWalletAddress && isExternalSolanaWallet
+      );
       const initialFeePayer =
-        solanaWalletAddress || injectedPubkey || wallet;
+        (useExternalPrivy ? solanaWalletAddress : null) ||
+        injectedPubkey ||
+        solanaWalletAddress ||
+        wallet;
 
       setStatusMsg("Preparing verified snapshot sync transaction…");
       let prepared = await requestPreparedSyncTx(initialFeePayer, token);
@@ -364,7 +371,7 @@ function OwnerPdaSyncControls({
       const connection = new Connection(getBrowserSolanaRpcUrl(), "confirmed");
 
       let sig: string;
-      if (sendPrivySolanaTransaction && solanaWalletAddress) {
+      if (sendPrivySolanaTransaction && solanaWalletAddress && isExternalSolanaWallet) {
         if (solanaWalletAddress !== initialFeePayer) {
           prepared = await requestPreparedSyncTx(solanaWalletAddress, token);
         }
@@ -399,6 +406,16 @@ function OwnerPdaSyncControls({
         setStatusMsg("Approve the Solana PDA sync transaction in your wallet…");
         const sent = await injectedSol.signAndSendTransaction(tx);
         sig = typeof sent === "string" ? sent : sent.signature;
+      } else if (sendPrivySolanaTransaction && solanaWalletAddress) {
+        if (solanaWalletAddress !== initialFeePayer) {
+          prepared = await requestPreparedSyncTx(solanaWalletAddress, token);
+        }
+        const rawBytes = Uint8Array.from(atob(prepared.transaction), (c) =>
+          c.charCodeAt(0)
+        );
+        const tx = Transaction.from(rawBytes);
+        setStatusMsg("Approve the Solana PDA sync transaction in your Privy wallet…");
+        sig = await sendPrivySolanaTransaction(tx, connection);
       } else {
         setStatusMsg(null);
         setNeedsWalletConnect(true);
@@ -430,6 +447,7 @@ function OwnerPdaSyncControls({
     authenticated,
     getAccessToken,
     solanaWalletAddress,
+    isExternalSolanaWallet,
     wallet,
     requestPreparedSyncTx,
     sendPrivySolanaTransaction,

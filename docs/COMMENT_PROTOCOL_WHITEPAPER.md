@@ -4,7 +4,7 @@
 
 **Version:** 3.0 (Plain-English Edition — 3-Phase Decentralization)  
 **Permanent Storage & Receipts:** Arweave (ArDrive Turbo) + IPFS + Solana SPL Memo v2  
-**Browser Light Client:** Chrome / Brave / Edge / Opera / Firefox Extension `v0.6.0`  
+**Browser Light Client:** Chrome / Brave / Edge / Opera / Firefox (Desktop + Android) Extension `v0.7.1`  
 **Zero-Knowledge Settlement:** RISC Zero (Dual-Chain Solana `alt_bn128` + Ethereum Groth16)  
 **Live App:** [www.commentprotocol.com](https://www.commentprotocol.com)
 
@@ -45,8 +45,8 @@ Every 10 minutes, our committer bundles all new signed comments and signed actio
 
 > **The True Exit Guarantee:** Even if `commentprotocol.com` and every Pinata IPFS pin vanished tomorrow, **nothing is lost**. Anyone can run our zero-dependency, open-source **Community Indexer** (`indexer/` — one command, no database required) using only **Solana + Arweave** to rebuild every comment thread, verify every signature, and serve the entire network independently.
 
-### Step 3: Your Browser Extension Is a Verifying Light Client (`v0.6.0`)
-Most web apps ask you to blindly trust whatever the server sends to your screen. Our `v0.6.0` browser extension **checks the math locally on your own computer**:
+### Step 3: Your Browser Extension Is a Verifying Light Client (`v0.7.1`)
+Most web apps ask you to blindly trust whatever the server sends to your screen. Our `v0.7.1` browser extension (available on Desktop Chrome/Brave/Edge/Opera/Firefox plus Firefox for Android and extension-capable Android Chromium browsers) **checks the math locally on your own device**:
 - **Local Signature & Proof Verification:** Every time you open a thread, the extension verifies each comment's Ed25519 signature, checks that the comment actually belongs to the exact webpage you're viewing (preventing cross-page spoofing), and checks its Merkle inclusion proof right in your browser — showing a real **`✓ Verified Locally`** badge (or a red **`⚠ Unverified`** warning if a server ever tries to tamper with a comment).
 - **Switch Indexers Anytime:** Open the **⚙ Settings** icon in the side panel and point the extension at **any Community Indexer URL** (even one running on your own laptop). Your private login token is strictly isolated and **never** sent to third-party indexers.
 - **Censorship Watchdog:** The extension remembers the signed comments you recently posted. If an indexer ever quietly drops one of your posts, the Watchdog alerts you and gives you a **1-click Escape Hatch**.
@@ -118,7 +118,7 @@ We believe in being 100% transparent about what is live in production today vers
 | **Signed comments, votes & deletes** | **Live (Mainnet)** | Every post, vote, and delete is Ed25519-signed with 1-click UX and content-addressed IDs. |
 | **Permanent Arweave + IPFS + Solana DA** | **Live (Mainnet)** | Every 10 minutes, full signed comment batches, action bundles, and daily receipts are permanently archived on Arweave (ArDrive Turbo) + IPFS and stamped on Solana. |
 | **Solana Force-Include Escape Hatch** | **Live (Mainnet)** | Users can bypass any censoring server by stamping a ~200B Memo directly onto Solana L1. |
-| **Browser Extension Light Client (`v0.6.0`)** | **Live (Packaged)** | Verifies signatures & Merkle proofs locally in your browser, watches for censorship, and connects to custom Community Indexers. |
+| **Browser Extension Light Client (`v0.7.1`)** | **Live (Packaged)** | Verifies signatures & Merkle proofs locally in your browser (desktop + Android), watches for censorship, and connects to custom Community Indexers. |
 | **Standalone Community Indexer (`indexer/`)** | **Live (Open Source)** | 1-command zero-Postgres node that syncs the entire protocol purely from Solana + Arweave + IPFS. |
 | **Daily 1% USDC Multi-Splitter Pools** | **Live (Mainnet)** | Active USDC prize pool vaults on Solana (`DtrDjzhj...`) & Ethereum, unified with partner L2s like TopNews. |
 | **On-Chain Groth16 ZK Lock (`set_zk_enforced`)** | **Built & Unit-Tested (Devnet-First)** | Full BN254 Groth16 verifier & permissionless settlement built and audited (22/22 Rust tests passing); intentionally staged for Devnet verification before upgrading live mainnet vaults. |
@@ -127,7 +127,7 @@ We believe in being 100% transparent about what is live in production today vers
 
 ## 6. Ways to Use Comment Protocol
 
-1. **Browser Extension (`v0.6.0` — Chrome, Brave, Edge, Opera, Firefox):** Press `Alt+C` on any webpage to read locally verified comments, quick-vote (`u`), tip USDC (`t`), add a Prize Pool, or point **⚙ Settings** at your own Community Indexer.
+1. **Browser Extension (`v0.7.1` — Chrome, Brave, Edge, Opera, Firefox, Firefox for Android & Android Chromium):** Press `Alt+C` on desktop (or tap the extension icon on Android) on any webpage to read locally verified comments, quick-vote (`u`), tip USDC (`t`), add a Prize Pool, or point **⚙ Settings** at your own Community Indexer.
 2. **Website Directory ([commentprotocol.com](https://www.commentprotocol.com)):** Explore active domains, live prize pools, Hall of Fame earners, FAQs, and claim your domain as a DNS-verified **Domain Sponsor** (`/sponsors`).
 3. **Embeddable Comments & Open APIs (`/developers`):** Drop one `<script src="https://www.commentprotocol.com/embed.js">` tag onto any website, call our CORS-enabled REST & Force-Include APIs, or spin up your own **Community Indexer** in 30 seconds.
 4. **Partner L2 Ecosystem:** Partner apps like **TopNews** (`topnews.network`), **Streamy**, and **RateMyVideo** sit directly on top of Comment Protocol's unified comment, identity, and USDC prize pool layer.

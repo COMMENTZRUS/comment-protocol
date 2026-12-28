@@ -157,6 +157,17 @@ function isExternalSolana(wallet: {
   return Boolean(name && !name.includes("privy"));
 }
 
+function isEmbeddedEthWallet(wallet: {
+  walletClientType?: string | null;
+  connectorType?: string | null;
+}): boolean {
+  return (
+    wallet.walletClientType === "privy" ||
+    wallet.walletClientType === "privy-v2" ||
+    wallet.connectorType === "embedded"
+  );
+}
+
 function PrivyBridge({ children }: { children: ReactNode }) {
   const privy = usePrivy();
   const { wallets: solanaWallets } = useSolanaWallets();
@@ -173,7 +184,7 @@ function PrivyBridge({ children }: { children: ReactNode }) {
     ? isExternalSolana(activeSolWallet)
     : false;
   const activeEthWallet =
-    ethWallets.find((w) => w.walletClientType !== "privy") ??
+    ethWallets.find((w) => !isEmbeddedEthWallet(w)) ??
     ethWallets[0] ??
     null;
 
@@ -207,32 +218,35 @@ function PrivyBridge({ children }: { children: ReactNode }) {
       value?: bigint;
       chainId?: number;
     }): Promise<string> => {
+      const targetChainId =
+        typeof params.chainId === "number" &&
+        Number.isInteger(params.chainId) &&
+        params.chainId > 0
+          ? params.chainId
+          : 1;
+
       // Embedded Privy Ethereum wallet: use Privy native sendTransaction modal
-      if (activeEthWallet && activeEthWallet.walletClientType === "privy") {
+      if (activeEthWallet && isEmbeddedEthWallet(activeEthWallet)) {
         const res = await privySendEth({
           to: params.to,
           ...(params.data ? { data: params.data } : {}),
           ...(params.value !== undefined ? { value: params.value } : {}),
-          ...(params.chainId ? { chainId: params.chainId } : {}),
+          chainId: targetChainId,
         });
         return res.hash;
       }
       // External Ethereum wallet connected via Privy (MetaMask, Coinbase, Rainbow, Phantom ETH)
       if (activeEthWallet) {
-        if (params.chainId) {
-          await activeEthWallet.switchChain(params.chainId);
-        }
+        await activeEthWallet.switchChain(targetChainId);
         const provider = await activeEthWallet.getEthereumProvider();
-        if (params.chainId) {
-          const targetHex = `0x${params.chainId.toString(16)}`;
-          const currentHex = String(
-            (await provider.request({ method: "eth_chainId" })) ?? ""
-          ).toLowerCase();
-          if (currentHex !== targetHex) {
-            throw new Error(
-              `Please switch your Ethereum wallet to chain ${targetHex} before sending.`
-            );
-          }
+        const targetHex = `0x${targetChainId.toString(16)}`;
+        const currentHex = String(
+          (await provider.request({ method: "eth_chainId" })) ?? ""
+        ).toLowerCase();
+        if (currentHex !== targetHex) {
+          throw new Error(
+            `Please switch your Ethereum wallet to chain ${targetHex} before sending.`
+          );
         }
         const valueHex =
           params.value !== undefined && params.value > BigInt(0)
@@ -256,7 +270,7 @@ function PrivyBridge({ children }: { children: ReactNode }) {
         to: params.to,
         ...(params.data ? { data: params.data } : {}),
         ...(params.value !== undefined ? { value: params.value } : {}),
-        ...(params.chainId ? { chainId: params.chainId } : {}),
+        chainId: targetChainId,
       });
       return res.hash;
     },
@@ -274,10 +288,10 @@ function PrivyBridge({ children }: { children: ReactNode }) {
       if (!addr) continue;
       const norm = acct.chainType === "ethereum" ? addr.toLowerCase() : addr;
       const clientType = acct.walletClientType ?? "unknown";
-      const isEmbedded =
-        clientType === "privy" ||
-        clientType === "privy-v2" ||
-        acct.connectorType === "embedded";
+      const isEmbedded = isEmbeddedEthWallet({
+        walletClientType: clientType,
+        connectorType: acct.connectorType,
+      });
       map.set(`${acct.chainType}:${norm}`, {
         address: addr,
         chainType: acct.chainType,
@@ -318,7 +332,7 @@ function PrivyBridge({ children }: { children: ReactNode }) {
       if (existing) {
         existing.connectedNow = true;
       } else {
-        const isEmbedded = ew.walletClientType === "privy";
+        const isEmbedded = isEmbeddedEthWallet(ew);
         map.set(key, {
           address: addr,
           chainType: "ethereum",
@@ -436,8 +450,5 @@ export function AppAuthProvider({ children }: { children: ReactNode }) {
 
 export function useAppAuth(): AppAuthContextValue {
   const v = useContext(AppAuthContext);
-  if (!v) {
-    throw new Error("useAppAuth must be used within AppAuthProvider");
-  }
-  return v;
+  return v ?? stubAuth;
 }

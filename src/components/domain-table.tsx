@@ -3,10 +3,20 @@ import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { getUniqueMemberCountsByDomain } from "@/lib/domain-members";
 import { formatMicroUsdc, pctFromBps } from "@/lib/format";
-import { extractApexHostFromTarget, stripWww } from "@/lib/hostname";
+import { stripWww } from "@/lib/hostname";
 import { getTopNewsBoardPoolsTotalMicroUsdc } from "@/lib/prize-pools/topnews-aggregate";
 
+const IS_DEV = process.env.NODE_ENV !== "production";
+
 function schemaMissingMessage() {
+  if (!IS_DEV) {
+    return (
+      <div className="card card-warn text-center">
+        Active domains are temporarily unavailable while storage finishes
+        initializing. Please refresh in a moment.
+      </div>
+    );
+  }
   return (
     <div className="card card-warn text-center">
       Database tables are missing (Prisma{" "}
@@ -26,6 +36,19 @@ function schemaMissingMessage() {
   );
 }
 
+function degradedMessage() {
+  return (
+    <div className="card card-warn text-center">
+      <p className="font-semibold text-zinc-900">
+        Active domains are temporarily unavailable.
+      </p>
+      <p className="mt-1 text-xs text-zinc-700">
+        The database is currently unreachable or busy. Please refresh in a moment.
+      </p>
+    </div>
+  );
+}
+
 export async function DomainTable() {
   let domains: Awaited<
     ReturnType<typeof prisma.domain.findMany<{ include: { pool: true } }>>
@@ -38,96 +61,70 @@ export async function DomainTable() {
   }> = [];
 
   try {
-    domains = await prisma.domain.findMany({
-      orderBy: { hostname: "asc" },
-      include: { pool: true },
-    });
-
-    // Ensure any domain touched by browser extension comments exists on `/` with a $0.00 pool
-    const extRows = await prisma.protocolComment
-      .findMany({
-        where: {
-          appId: "extension",
-          hidden: false,
-          targetType: { in: ["url", "domain"] },
-        },
-        select: { targetType: true, targetId: true },
-        take: 500,
-      })
-      .catch(() => []);
-
-    if (extRows.length > 0) {
-      const existingApex = new Set(
-        domains.map((d) => stripWww(d.hostname))
-      );
-      const missingCounts = new Map<string, number>();
-      for (const r of extRows) {
-        const apex = extractApexHostFromTarget(r.targetType, r.targetId);
-        if (!apex || existingApex.has(apex)) continue;
-        missingCounts.set(apex, (missingCounts.get(apex) ?? 0) + 1);
-      }
-      if (missingCounts.size > 0) {
-        for (const [host, count] of missingCounts.entries()) {
-          try {
-            const created = await prisma.domain.create({
-              data: {
-                hostname: host,
-                creationTxSignature: null,
-                pool: {
-                  create: {
-                    memberCount: 0,
-                    commentCount: count,
-                    dailyDistributionBps: 100,
-                    prizePoolCents: 0,
-                  },
-                },
-              },
-              include: { pool: true },
-            });
-            domains.push(created);
-          } catch {
-            /* ignore race if created concurrently */
-          }
-        }
-      }
-    }
-
-    prizePools = await prisma.prizePool
-      .findMany({
-        where: { topicType: "domain" },
-        select: {
-          topicKey: true,
-          dailyDistributionBps: true,
-          solanaBalanceMicroUsdc: true,
-          ethBalanceMicroUsdc: true,
-        },
-      })
-      .catch(() => []);
+    [domains, prizePools] = await Promise.all([
+      prisma.domain.findMany({
+        orderBy: { hostname: "asc" },
+        include: { pool: true },
+        take: 200,
+      }),
+      prisma.prizePool
+        .findMany({
+          where: { topicType: "domain" },
+          select: {
+            topicKey: true,
+            dailyDistributionBps: true,
+            solanaBalanceMicroUsdc: true,
+            ethBalanceMicroUsdc: true,
+          },
+          orderBy: [
+            { solanaBalanceMicroUsdc: "desc" },
+            { ethBalanceMicroUsdc: "desc" },
+          ],
+          take: 200,
+        })
+        .catch(() => []),
+    ]);
   } catch (e) {
     if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === "P2021") {
       return schemaMissingMessage();
     }
-    throw e;
+    console.error("[DomainTable] Failed to query domains:", e);
+    return degradedMessage();
   }
 
   if (domains.length === 0) {
     return (
       <div className="card text-center">
         <p className="info-text">
-          No domains yet. Run{" "}
-          <code className="rounded bg-zinc-100 px-1 font-mono text-xs">
-            npx prisma migrate deploy
-          </code>{" "}
-          then{" "}
-          <code className="rounded bg-zinc-100 px-1 font-mono text-xs">npm run db:seed</code>.
+          {IS_DEV ? (
+            <>
+              No domains yet. Run{" "}
+              <code className="rounded bg-zinc-100 px-1 font-mono text-xs">
+                npx prisma migrate deploy
+              </code>{" "}
+              then{" "}
+              <code className="rounded bg-zinc-100 px-1 font-mono text-xs">
+                npm run db:seed
+              </code>
+              .
+            </>
+          ) : (
+            "No active domains yet. Mint the first domain thread above."
+          )}
         </p>
       </div>
     );
   }
 
   const [memberCounts, topNewsBoardsMicroUsdc] = await Promise.all([
-    getUniqueMemberCountsByDomain(domains),
-    getTopNewsBoardPoolsTotalMicroUsdc(),
+    getUniqueMemberCountsByDomain(domains).catch((e) => {
+      console.error("[DomainTable] getUniqueMemberCountsByDomain error:", e);
+      return new Map<string, number>();
+    }),
+    getTopNewsBoardPoolsTotalMicroUsdc().catch((e) => {
+      console.error("[DomainTable] getTopNewsBoardPoolsTotalMicroUsdc error:", e);
+      return BigInt(0);
+    }),
   ]);
 
   const prizeByHost = new Map(

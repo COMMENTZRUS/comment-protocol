@@ -25,7 +25,11 @@ export default function HallOfFamePage() {
               height={548}
             />
             <figcaption>
-              <a href="https://solscan.io/token/D4hkNYJ6qTG69jmhDgPEqAsVWmBqqM8CuWhs19JbCiVJ">
+              <a
+                href="https://solscan.io/token/D4hkNYJ6qTG69jmhDgPEqAsVWmBqqM8CuWhs19JbCiVJ"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
                 2026 permanent NFT
               </a>
             </figcaption>

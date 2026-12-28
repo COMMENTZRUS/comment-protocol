@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { getAuthedDbUser } from "@/lib/auth-user";
-import { parseJsonObject } from "@/lib/api-helpers";
+import { applyEdgeCacheHeaders, parseJsonObject } from "@/lib/api-helpers";
 import { isValidEthAddress } from "@/lib/format";
 import { hnFrontpageRank } from "@/lib/hn-rank";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
@@ -73,11 +73,14 @@ async function ensureSeedMemesOnce(): Promise<string> {
   return seedCheckPromise;
 }
 
-export async function GET() {
+export async function GET(req: NextRequest) {
   await ensureSeedMemesOnce();
 
   const memes = await prisma.meme.findMany({
-    include: { user: { select: { id: true, username: true } } },
+    include: {
+      user: { select: { id: true, username: true } },
+      _count: { select: { comments: true } },
+    },
     orderBy: [{ score: "desc" }, { createdAt: "desc" }],
     take: 100,
   });
@@ -88,7 +91,7 @@ export async function GET() {
       hnFrontpageRank(a.score, a.createdAt, now)
   );
 
-  return NextResponse.json({
+  const res = NextResponse.json({
     memes: rankedMemes.map((meme) => ({
       id: meme.id,
       title: meme.title,
@@ -98,8 +101,15 @@ export async function GET() {
       createdAt: meme.createdAt.toISOString(),
       authorLabel: meme.user.username ?? "anon",
       authorUsername: meme.user.username ?? null,
+      commentCount: meme._count.comments,
+      _count: { comments: meme._count.comments },
     })),
   });
+  return applyEdgeCacheHeaders(
+    res,
+    req,
+    "public, s-maxage=30, stale-while-revalidate=300"
+  );
 }
 
 export async function POST(req: NextRequest) {
@@ -158,8 +168,15 @@ export async function POST(req: NextRequest) {
   } catch {
     return NextResponse.json({ error: "imageUrl must be a valid URL" }, { status: 400 });
   }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    return NextResponse.json({ error: "imageUrl must be http(s)" }, { status: 400 });
+  // L-V4-08: Require strictly https:// image URLs without embedded credentials.
+  if (parsed.protocol !== "https:") {
+    return NextResponse.json({ error: "imageUrl must use https://" }, { status: 400 });
+  }
+  if (parsed.username || parsed.password) {
+    return NextResponse.json(
+      { error: "imageUrl cannot contain embedded credentials" },
+      { status: 400 }
+    );
   }
 
   if (authorWalletAddressRaw && !isValidEthAddress(authorWalletAddressRaw)) {

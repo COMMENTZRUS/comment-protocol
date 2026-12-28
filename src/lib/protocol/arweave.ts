@@ -1,11 +1,12 @@
 import { createPrivateKey, sign } from "node:crypto";
+import { isIP } from "node:net";
 import { Keypair } from "@solana/web3.js";
+import { isPrivateHostname } from "@commentzrus/protocol-sdk";
 import {
   ARDRIVE_TURBO_ENDPOINTS,
   ARWEAVE_GATEWAY_BASE,
   arweaveTxUrl as daArweaveTxUrl,
   buildAns104SigningPayload,
-  fetchJsonFromArweave as daFetchJsonFromArweave,
   isValidArweaveTxId,
   parseSolanaEd25519Keypair,
   serializeAns104Tags,
@@ -14,9 +15,19 @@ import {
   type Ans104Signer,
   type Ans104Tag,
 } from "@ftdp/da-anchor";
+import { isPrivateOrReservedIp } from "@/lib/ftdp/client";
 
 const MAX_ARWEAVE_FETCH_BYTES = 512_000;
 const ED25519_PKCS8_PREFIX = Buffer.from("302e020100300506032b657004220420", "hex");
+
+const DEFAULT_ARWEAVE_ALLOWED_HOSTS = [
+  "arweave.net",
+  "ar-io.dev",
+  "g8way.io",
+  "permagate.io",
+] as const;
+
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
 export type ArweaveTag = Ans104Tag;
 
@@ -28,19 +39,125 @@ export type ArweaveUploadResult = {
 
 export { isValidArweaveTxId, serializeAns104Tags };
 
+function normalizeHostForAllowlist(hostname: string): string {
+  return hostname.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+}
+
+function isAllowedGatewayHost(
+  hostname: string,
+  allowedSuffixes: readonly string[],
+): boolean {
+  const host = normalizeHostForAllowlist(hostname);
+  if (!host) return false;
+  if (isPrivateHostname(host)) return false;
+  if (isIP(host) !== 0) {
+    // Reject all private/loopback/link-local/reserved IPs AND raw IP redirects not on allowlist.
+    if (isPrivateOrReservedIp(host)) return false;
+    return false;
+  }
+  return allowedSuffixes.some(
+    (allowed) => host === allowed || host.endsWith(`.${allowed}`),
+  );
+}
+
+/**
+ * Shared SSRF-safe HTTPS fetch with manual redirect resolution (`<= 2` hops) strictly
+ * enforcing HTTPS, no embedded credentials, private/loopback/link-local IP rejection,
+ * and an explicit gateway hostname allowlist on EVERY hop (H-V4-15, L-V4-26).
+ */
+export async function fetchWithSafeGatewayRedirects(
+  initialUrl: string,
+  opts: {
+    allowedHostSuffixes: readonly string[];
+    headers?: HeadersInit;
+    maxHops?: number;
+    timeoutMs?: number;
+  },
+): Promise<Response | null> {
+  const maxHops = Math.min(2, Math.max(0, opts.maxHops ?? 2));
+  const timeoutMs = Math.max(1_000, opts.timeoutMs ?? 12_000);
+  let currentUrl = initialUrl;
+
+  for (let hop = 0; hop <= maxHops; hop += 1) {
+    let parsed: URL;
+    try {
+      parsed = new URL(currentUrl);
+    } catch {
+      return null;
+    }
+    if (parsed.protocol !== "https:") {
+      return null;
+    }
+    if (parsed.username || parsed.password) {
+      return null;
+    }
+    if (!isAllowedGatewayHost(parsed.hostname, opts.allowedHostSuffixes)) {
+      return null;
+    }
+
+    const res = await fetch(parsed.toString(), {
+      headers: opts.headers,
+      redirect: "manual",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+
+    if (REDIRECT_STATUSES.has(res.status)) {
+      await res.body?.cancel().catch(() => {});
+      if (hop >= maxHops) {
+        return null;
+      }
+      const location = res.headers.get("location");
+      if (!location) {
+        return null;
+      }
+      try {
+        currentUrl = new URL(location, parsed).toString();
+      } catch {
+        return null;
+      }
+      continue;
+    }
+
+    return res;
+  }
+
+  return null;
+}
+
 export function getArweaveGatewayUrl(): string {
   const raw = (process.env.ARWEAVE_GATEWAY_URL || ARWEAVE_GATEWAY_BASE)
     .trim()
     .replace(/\/+$/, "");
   try {
     const parsed = new URL(raw);
-    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+    const host = normalizeHostForAllowlist(parsed.hostname);
+    if (
+      parsed.protocol === "https:" &&
+      !parsed.username &&
+      !parsed.password &&
+      !isPrivateHostname(host) &&
+      (isIP(host) === 0 || !isPrivateOrReservedIp(host))
+    ) {
       return parsed.toString().replace(/\/+$/, "");
     }
   } catch {
     /* fallback */
   }
   return ARWEAVE_GATEWAY_BASE;
+}
+
+function getArweaveAllowedHostSuffixes(): string[] {
+  const hosts = new Set<string>(DEFAULT_ARWEAVE_ALLOWED_HOSTS);
+  try {
+    const parsed = new URL(getArweaveGatewayUrl());
+    const host = normalizeHostForAllowlist(parsed.hostname);
+    if (host && !isPrivateHostname(host) && isIP(host) === 0) {
+      hosts.add(host);
+    }
+  } catch {
+    /* ignore */
+  }
+  return Array.from(hosts);
 }
 
 export function arweaveTxUrl(txId: string): string {
@@ -242,11 +359,15 @@ export async function fetchJsonFromArweaveDetailed<T = unknown>(
   }
   const url = `${getArweaveGatewayUrl()}/${cleanId}`;
   try {
-    const res = await fetch(url, {
+    const res = await fetchWithSafeGatewayRedirects(url, {
+      allowedHostSuffixes: getArweaveAllowedHostSuffixes(),
       headers: { Accept: "application/json" },
-      redirect: "follow",
-      signal: AbortSignal.timeout(12_000),
+      maxHops: 2,
+      timeoutMs: 12_000,
     });
+    if (!res) {
+      return { status: "transient_error" };
+    }
     if (res.status === 400 || res.status === 404 || res.status === 410) {
       await res.body?.cancel().catch(() => {});
       return { status: "not_found" };
@@ -308,16 +429,13 @@ export async function fetchJsonFromArweaveDetailed<T = unknown>(
 }
 
 /**
- * Fetches a JSON artifact directly from Arweave gateway via `@ftdp/da-anchor`
- * with strict ID, redirect, and streaming size bounds.
+ * Fetches a JSON artifact directly from Arweave gateway using the shared safe
+ * redirect resolver and streaming size bounds (H-V4-15, L-V4-26).
  */
 export async function fetchJsonFromArweave<T = unknown>(
   txId: string,
   maxBytes = MAX_ARWEAVE_FETCH_BYTES,
 ): Promise<T | null> {
-  return daFetchJsonFromArweave<T>(txId, {
-    gatewayBase: getArweaveGatewayUrl(),
-    maxBytes,
-    timeoutMs: 12_000,
-  });
+  const res = await fetchJsonFromArweaveDetailed<T>(txId, maxBytes);
+  return res.status === "ok" ? res.data : null;
 }

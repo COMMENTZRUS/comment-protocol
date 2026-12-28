@@ -570,15 +570,34 @@ function constantTimeEqual32(a: Uint8Array, b: Uint8Array): boolean {
 }
 
 /**
+ * Computes the exact RFC-6962 bottom-up Merkle tree depth (`ceil(log2(leafCount))`)
+ * produced by `buildRfc6962MerkleTree` for a non-empty snapshot of `leafCount` leaves (M-V4-36).
+ */
+export function expectedMerkleDepth(leafCount: number): number {
+  if (!Number.isInteger(leafCount) || leafCount <= 0 || leafCount > U32_MAX) {
+    throw new Error(`Invalid leafCount: ${leafCount}`);
+  }
+  let depth = 0;
+  let width = leafCount;
+  while (width > 1) {
+    width = Math.ceil(width / 2);
+    depth += 1;
+  }
+  return depth;
+}
+
+/**
  * Verifies a 77-byte `REPUTATION_LEAF_V1` leaf and its RFC-6962 Merkle proof against
  * `expectedRootHex` using WebCrypto (`globalThis.crypto.subtle`), working identically
- * in browsers and Node.js 20+.
+ * in browsers and Node.js 20+. When `leafCount` is supplied, enforces exact tree depth
+ * `expectedMerkleDepth(leafCount)` and `leafIndex < leafCount` (M-V4-36).
  */
 export async function verifyReputationLeafProofAsync(
   leafHex: string,
   leafIndex: number,
   merkleProof: readonly string[],
   expectedRootHex: string,
+  leafCount?: number,
 ): Promise<ReputationLeafProofVerificationResult> {
   let leafBytes: Uint8Array;
   let decoded: ReputationLeafV1;
@@ -638,6 +657,34 @@ export async function verifyReputationLeafProofAsync(
     };
   }
 
+  if (leafCount !== undefined) {
+    if (!Number.isInteger(leafCount) || leafCount <= 0 || leafCount > U32_MAX) {
+      return {
+        valid: false,
+        leafHashHex,
+        decoded,
+        reason: "Invalid leafCount",
+      };
+    }
+    if (leafIndex >= leafCount) {
+      return {
+        valid: false,
+        leafHashHex,
+        decoded,
+        reason: `leafIndex ${leafIndex} out of bounds for leafCount ${leafCount}`,
+      };
+    }
+    const requiredDepth = expectedMerkleDepth(leafCount);
+    if (merkleProof.length !== requiredDepth) {
+      return {
+        valid: false,
+        leafHashHex,
+        decoded,
+        reason: `Merkle proof depth ${merkleProof.length} does not match expected depth ${requiredDepth} for leafCount ${leafCount}`,
+      };
+    }
+  }
+
   let acc = leafHashBytes;
   let idx = leafIndex;
   for (let i = 0; i < merkleProof.length; i++) {
@@ -682,4 +729,24 @@ export async function verifyReputationLeafProofAsync(
     leafHashHex,
     decoded,
   };
+}
+
+/**
+ * Verifies an RFC-6962 reputation Merkle inclusion proof while strictly enforcing
+ * `expectedMerkleDepth(leafCount)` (M-V4-36).
+ */
+export async function verifyReputationMerkleProof(params: {
+  leafHex: string;
+  leafIndex: number;
+  leafCount: number;
+  merkleProof: readonly string[];
+  expectedRootHex: string;
+}): Promise<ReputationLeafProofVerificationResult> {
+  return verifyReputationLeafProofAsync(
+    params.leafHex,
+    params.leafIndex,
+    params.merkleProof,
+    params.expectedRootHex,
+    params.leafCount,
+  );
 }

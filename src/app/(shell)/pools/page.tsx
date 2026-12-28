@@ -18,7 +18,7 @@ export const metadata: Metadata = {
     "Fund any webpage, domain, or discussion topic in USDC (Solana or Ethereum) — 1% distributes daily to the Top 30 commenters.",
 };
 
-export const dynamic = "force-dynamic";
+export const revalidate = 30;
 
 type PoolsSearchParams = {
   scope?: string;
@@ -58,17 +58,22 @@ export default async function PoolsPage({
         scope: "page",
         pageUrl: canonicalUrl,
         domainHost,
-        defaultOpenDonate: wantDonate || true,
+        defaultOpenDonate: wantDonate,
       };
     }
   } else if (scope === "domain" && sp.domain) {
     const apex = cleanHostParam(sp.domain);
     if (apex) {
-      const existingDomain = await prisma.domain.findFirst({
-        where: { hostname: { in: apexHostCandidates(apex) } },
-        select: { hostname: true },
-        orderBy: { createdAt: "asc" },
-      });
+      let existingDomain: { hostname: string } | null = null;
+      try {
+        existingDomain = await prisma.domain.findFirst({
+          where: { hostname: { in: apexHostCandidates(apex) } },
+          select: { hostname: true },
+          orderBy: { createdAt: "asc" },
+        });
+      } catch (e) {
+        console.error("[PoolsPage] Failed to lookup domain:", e);
+      }
       const canonicalHost = existingDomain?.hostname ?? apex;
       const validPageUrl = sp.url ? normalizePageUrl(sp.url) : null;
       const canonicalPageUrl = validPageUrl ? normalizeTargetId("url", validPageUrl) : undefined;
@@ -79,7 +84,7 @@ export default async function PoolsPage({
         scope: "domain",
         pageUrl: canonicalPageUrl,
         domainHost: canonicalHost,
-        defaultOpenDonate: wantDonate || true,
+        defaultOpenDonate: wantDonate,
       };
     }
   } else if (sp.topicType && sp.topicKey) {
@@ -89,16 +94,20 @@ export default async function PoolsPage({
       const normalizedKey = normalizeTopicKey(rawType, rawKey);
       let resolvedLabel = sp.label?.trim() || normalizedKey;
       if (!sp.label?.trim()) {
-        const existing = await prisma.prizePool.findUnique({
-          where: {
-            topicType_topicKey: {
-              topicType: rawType,
-              topicKey: normalizedKey,
+        try {
+          const existing = await prisma.prizePool.findUnique({
+            where: {
+              topicType_topicKey: {
+                topicType: rawType,
+                topicKey: normalizedKey,
+              },
             },
-          },
-          select: { label: true },
-        });
-        if (existing?.label) resolvedLabel = existing.label;
+            select: { label: true },
+          });
+          if (existing?.label) resolvedLabel = existing.label;
+        } catch (e) {
+          console.error("[PoolsPage] Failed to lookup prize pool label:", e);
+        }
       }
       const isPageUrlLabel = Boolean(normalizePageUrl(resolvedLabel));
       let domainHost: string | undefined;

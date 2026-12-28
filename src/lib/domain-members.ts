@@ -1,5 +1,7 @@
+import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
-import { extractApexHostFromTarget, stripWww } from "@/lib/hostname";
+import { stripWww } from "@/lib/hostname";
+import { sha256Hex, targetHash } from "@/lib/protocol/target";
 
 export type CommentAuthorLike = {
   userId?: string | null;
@@ -56,6 +58,83 @@ export async function getUniqueMemberCountsByDomain(
     if (apex) targetApexSet.add(apex);
   }
 
+  const targetApexList = Array.from(targetApexSet);
+  const legacyDomainTargets = Array.from(
+    new Set(targetApexList.flatMap((apex) => [apex, `www.${apex}`]))
+  );
+  const legacyDomainHashes = Array.from(
+    new Set(
+      targetApexList.flatMap((apex) => [
+        targetHash("domain", apex),
+        sha256Hex(`domain:www.${apex}`),
+      ])
+    )
+  );
+
+  type ProtoMemberRow = {
+    apex: string | null;
+    userId: string | null;
+    authorWallet: string | null;
+  };
+
+  const fetchProtocolMembers = async (): Promise<ProtoMemberRow[]> => {
+    if (targetApexList.length === 0) return [];
+    if (typeof prisma.$queryRaw === "function") {
+      // C-V4-12: Scoped SQL GROUP BY filtered strictly to the requested normalized
+      // hostnames via indexed `targetDomain` plus an indexed `targetHash` legacy
+      // fallback for pre-backfill `targetType = 'domain'` rows (never a full-table scan).
+      return prisma.$queryRaw<ProtoMemberRow[]>`
+        SELECT
+          LOWER("targetDomain") AS "apex",
+          "userId",
+          "authorWallet"
+        FROM "ProtocolComment"
+        WHERE "hidden" = false
+          AND "targetDomain" IN (${Prisma.join(targetApexList)})
+        GROUP BY 1, "userId", "authorWallet"
+        UNION
+        SELECT
+          REGEXP_REPLACE(LOWER("targetId"), '^www\\.', '') AS "apex",
+          "userId",
+          "authorWallet"
+        FROM "ProtocolComment"
+        WHERE "hidden" = false
+          AND "targetDomain" IS NULL
+          AND "targetType" = 'domain'
+          AND "targetHash" IN (${Prisma.join(legacyDomainHashes)})
+          AND LOWER("targetId") IN (${Prisma.join(legacyDomainTargets)})
+        GROUP BY 1, "userId", "authorWallet"
+      `;
+    }
+    const rows = await prisma.protocolComment.findMany({
+      where: {
+        hidden: false,
+        OR: [
+          { targetDomain: { in: targetApexList } },
+          {
+            targetDomain: null,
+            targetType: "domain",
+            targetHash: { in: legacyDomainHashes },
+          },
+        ],
+      },
+      select: {
+        targetDomain: true,
+        targetId: true,
+        userId: true,
+        authorWallet: true,
+      },
+      distinct: ["targetDomain", "targetId", "userId", "authorWallet"],
+    });
+    return rows.map((r) => ({
+      apex: r.targetDomain
+        ? stripWww(r.targetDomain)
+        : stripWww(r.targetId),
+      userId: r.userId,
+      authorWallet: r.authorWallet,
+    }));
+  };
+
   const [webAuthorPairs, protoAuthors] = await Promise.all([
     prisma.comment
       .findMany({
@@ -64,21 +143,7 @@ export async function getUniqueMemberCountsByDomain(
         distinct: ["domainId", "userId"],
       })
       .catch(() => []),
-    prisma.protocolComment
-      .findMany({
-        where: {
-          hidden: false,
-          targetType: { in: ["url", "domain"] },
-        },
-        select: {
-          targetType: true,
-          targetId: true,
-          userId: true,
-          authorWallet: true,
-        },
-        distinct: ["targetType", "targetId", "userId", "authorWallet"],
-      })
-      .catch(() => []),
+    fetchProtocolMembers().catch(() => [] as ProtoMemberRow[]),
   ]);
 
   const membersByDomainId = new Map<string, Set<string>>();
@@ -96,23 +161,14 @@ export async function getUniqueMemberCountsByDomain(
 
   const membersByApex = new Map<string, Set<string>>();
   for (const row of protoAuthors) {
-    const apex = extractApexHostFromTarget(row.targetType, row.targetId);
-    if (!apex) continue;
-    let matchedApex: string | null = targetApexSet.has(apex) ? apex : null;
-    if (!matchedApex) {
-      const parts = apex.split(".");
-      if (parts.length > 2) {
-        const parent = parts.slice(-2).join(".");
-        if (targetApexSet.has(parent)) matchedApex = parent;
-      }
-    }
-    if (!matchedApex) continue;
+    const apex = row.apex ? stripWww(row.apex) : null;
+    if (!apex || !targetApexSet.has(apex)) continue;
     const key = authorMemberKey(row);
     if (!key) continue;
-    let set = membersByApex.get(matchedApex);
+    let set = membersByApex.get(apex);
     if (!set) {
       set = new Set<string>();
-      membersByApex.set(matchedApex, set);
+      membersByApex.set(apex, set);
     }
     set.add(key);
   }

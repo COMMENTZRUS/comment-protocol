@@ -9,6 +9,7 @@ export type ThreadContext =
 export type EmbedNavigationOptions = {
   embedMode?: boolean;
   embedTheme?: "light" | "dark";
+  embedId?: string;
 };
 
 export function commentVotesUrl(ctx: ThreadContext): string {
@@ -41,6 +42,9 @@ export function threadReplyUrl(
     const q = new URLSearchParams();
     if (embedOptions?.embedMode && embedOptions.embedTheme === "dark") {
       q.set("theme", "dark");
+    }
+    if (embedOptions?.embedMode && embedOptions.embedId) {
+      q.set("embedId", embedOptions.embedId);
     }
     if (ctx.pageUrl) q.set("url", ctx.pageUrl);
     q.set("reply", replyToCommentId);
@@ -93,6 +97,9 @@ export function threadBaseUrl(
     const q = new URLSearchParams();
     if (embedOptions?.embedMode && embedOptions.embedTheme === "dark") {
       q.set("theme", "dark");
+    }
+    if (embedOptions?.embedMode && embedOptions.embedId) {
+      q.set("embedId", embedOptions.embedId);
     }
     if (ctx.pageUrl) q.set("url", ctx.pageUrl);
     const prefix = embedOptions?.embedMode ? "/embed" : "/thread";

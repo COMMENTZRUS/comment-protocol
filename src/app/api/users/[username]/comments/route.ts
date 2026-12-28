@@ -1,11 +1,18 @@
 import { NextRequest, NextResponse } from "next/server";
+import { applyEdgeCacheHeaders } from "@/lib/api-helpers";
+import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 import { getUserPublicProfile } from "@/lib/user-comment-history";
 import { isValidUsername, normalizeUsername } from "@/lib/username";
 
 export async function GET(
-  _req: NextRequest,
+  req: NextRequest,
   context: { params: Promise<{ username: string }> }
 ) {
+  const rl = await checkRateLimit(`users:comments:${getClientIp(req)}`, 60, 60);
+  if (!rl.allowed) {
+    return rateLimitResponse(rl.retryAfterSeconds);
+  }
+
   const { username: raw } = await context.params;
   let decoded: string;
   try {
@@ -23,9 +30,14 @@ export async function GET(
     return NextResponse.json({ error: "User not found" }, { status: 404 });
   }
 
-  return NextResponse.json({
+  const res = NextResponse.json({
     ...profile,
     totalComments: profile.badgeCatalog.totalComments,
     commentCount: profile.badgeCatalog.totalComments,
   });
+  return applyEdgeCacheHeaders(
+    res,
+    req,
+    "public, s-maxage=30, stale-while-revalidate=300",
+  );
 }

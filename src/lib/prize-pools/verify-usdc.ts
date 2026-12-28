@@ -3,6 +3,7 @@ import { getAssociatedTokenAddressSync } from "@solana/spl-token";
 import { jsonRpcPost, solanaRpc } from "@/lib/solana-json-rpc";
 import { getEvmRpcUrl } from "@/lib/evm-chains";
 import { isValidSolanaSignature } from "@/lib/protocol/tips";
+import { redactRpcError } from "@/lib/protocol/rpc";
 import {
   ETH_PRIZE_CHAIN_ID,
   ETH_USDC_ADDRESS,
@@ -24,19 +25,27 @@ type TokenBalanceEntry = {
   uiTokenAmount?: { amount?: string };
 };
 
+type AccountKeyEntry = string | { pubkey?: string; signer?: boolean };
+
 type SolanaTxResult = {
   blockTime?: number | null;
   meta?: {
     err?: unknown;
     preTokenBalances?: TokenBalanceEntry[];
     postTokenBalances?: TokenBalanceEntry[];
+    loadedAddresses?: {
+      writable?: string[];
+      readonly?: string[];
+    };
   } | null;
   transaction?: {
     message?: {
-      accountKeys?: Array<string | { pubkey?: string }>;
+      accountKeys?: AccountKeyEntry[];
     };
   };
 };
+
+export type VerifyDepositFailureCode = "not_confirmed" | "failed" | "mismatch";
 
 export type VerifiedDeposit =
   | {
@@ -46,19 +55,58 @@ export type VerifiedDeposit =
     }
   | {
       ok: false;
+      code: VerifyDepositFailureCode;
       error: string;
     };
 
-function getAccountKey(keys: Array<string | { pubkey?: string }> | undefined, idx: number): string | null {
-  if (!keys || idx < 0 || idx >= keys.length) return null;
-  const entry = keys[idx];
-  if (typeof entry === "string") return entry;
-  return typeof entry?.pubkey === "string" ? entry.pubkey : null;
+function resolveAllAccountKeys(tx: SolanaTxResult): string[] {
+  const keys: string[] = [];
+  for (const entry of tx.transaction?.message?.accountKeys ?? []) {
+    if (typeof entry === "string") {
+      keys.push(entry);
+    } else if (typeof entry?.pubkey === "string") {
+      keys.push(entry.pubkey);
+    } else {
+      keys.push("");
+    }
+  }
+  for (const addr of tx.meta?.loadedAddresses?.writable ?? []) {
+    keys.push(typeof addr === "string" ? addr : "");
+  }
+  for (const addr of tx.meta?.loadedAddresses?.readonly ?? []) {
+    keys.push(typeof addr === "string" ? addr : "");
+  }
+  return keys;
+}
+
+function extractTxSigners(tx: SolanaTxResult): {
+  signers: Set<string>;
+  hasExplicitSignerFlags: boolean;
+} {
+  const staticKeys = tx.transaction?.message?.accountKeys ?? [];
+  const signers = new Set<string>();
+  let hasExplicitSignerFlags = false;
+  for (const entry of staticKeys) {
+    if (entry && typeof entry === "object" && typeof entry.signer === "boolean") {
+      hasExplicitSignerFlags = true;
+      if (entry.signer && typeof entry.pubkey === "string" && entry.pubkey) {
+        signers.add(entry.pubkey);
+      }
+    }
+  }
+  if (!hasExplicitSignerFlags && staticKeys.length > 0) {
+    const first = staticKeys[0];
+    const feePayer = typeof first === "string" ? first : first?.pubkey;
+    if (feePayer) signers.add(feePayer);
+  }
+  return { signers, hasExplicitSignerFlags };
 }
 
 /**
- * Verifies an SPL USDC deposit on Solana by checking confirmed token balance deltas
- * for the pool's reserve owner (or reserve ATA).
+ * Verifies an SPL USDC deposit on Solana by checking finalized token balance deltas
+ * strictly on the recipient's canonical USDC ATA (`expectedAta`), resolving full v0
+ * ALT account keys, inspecting `preTokenBalances` for closed sender accounts, and
+ * verifying that `donorAddress` is a transaction signer (H-V4-17, H-V4-20, H-V4-05).
  */
 export async function verifySolanaUsdcDeposit(params: {
   txSignature: string;
@@ -68,7 +116,11 @@ export async function verifySolanaUsdcDeposit(params: {
 }): Promise<VerifiedDeposit> {
   const sig = params.txSignature.trim();
   if (!isValidSolanaSignature(sig)) {
-    return { ok: false, error: "Invalid Solana transaction signature format." };
+    return {
+      ok: false,
+      code: "mismatch",
+      error: "Invalid Solana transaction signature format.",
+    };
   }
 
   const mint = params.usdcMint ?? SOLANA_USDC_MINT;
@@ -81,7 +133,11 @@ export async function verifySolanaUsdcDeposit(params: {
         true
       ).toBase58();
     } catch {
-      return { ok: false, error: "Invalid Solana recipient configuration." };
+      return {
+        ok: false,
+        code: "mismatch",
+        error: "Invalid Solana recipient configuration.",
+      };
     }
   }
 
@@ -102,18 +158,31 @@ export async function verifySolanaUsdcDeposit(params: {
   } catch (err) {
     return {
       ok: false,
-      error: `Solana RPC lookup failed: ${err instanceof Error ? err.message : "unknown error"}`,
+      code: "not_confirmed",
+      error: `Solana RPC lookup failed: ${redactRpcError(err)}`,
     };
   }
 
   if (!tx) {
-    return { ok: false, error: "Solana transaction is not finalized yet. Wait a few seconds and retry." };
+    return {
+      ok: false,
+      code: "not_confirmed",
+      error: "Solana transaction is not finalized yet. Wait a few seconds and retry.",
+    };
   }
   if (tx.meta?.err != null) {
-    return { ok: false, error: "Solana transaction failed on-chain." };
+    return {
+      ok: false,
+      code: "failed",
+      error: "Solana transaction failed on-chain.",
+    };
   }
   if (typeof tx.blockTime !== "number" || !Number.isFinite(tx.blockTime)) {
-    return { ok: false, error: "Solana transaction is missing a finalized block timestamp." };
+    return {
+      ok: false,
+      code: "mismatch",
+      error: "Solana transaction is missing a finalized block timestamp.",
+    };
   }
   const nowSec = Math.floor(Date.now() / 1000);
   if (
@@ -122,52 +191,102 @@ export async function verifySolanaUsdcDeposit(params: {
   ) {
     return {
       ok: false,
+      code: "mismatch",
       error: "Solana deposit transaction must be finalized within the last 24 hours.",
     };
   }
 
-  const keys = tx.transaction?.message?.accountKeys;
-  const preMap = new Map<number, bigint>();
+  // H-V4-20: Resolve full v0 account keys (static accountKeys + meta.loadedAddresses)
+  const allKeys = resolveAllAccountKeys(tx);
+  const { signers } = extractTxSigners(tx);
+
+  const preMap = new Map<number, { amount: bigint; owner?: string }>();
   for (const b of tx.meta?.preTokenBalances ?? []) {
     if (b.mint === mint && b.uiTokenAmount?.amount) {
-      preMap.set(b.accountIndex, BigInt(b.uiTokenAmount.amount));
+      preMap.set(b.accountIndex, {
+        amount: BigInt(b.uiTokenAmount.amount),
+        owner: b.owner,
+      });
     }
   }
 
+  const postMap = new Map<number, { amount: bigint; owner?: string }>();
+  for (const b of tx.meta?.postTokenBalances ?? []) {
+    if (b.mint === mint && b.uiTokenAmount?.amount) {
+      postMap.set(b.accountIndex, {
+        amount: BigInt(b.uiTokenAmount.amount),
+        owner: b.owner,
+      });
+    }
+  }
+
+  // Union of all token account indices across pre AND post balances (handles closed sender ATAs!)
+  const allTokenIndices = new Set<number>([...preMap.keys(), ...postMap.keys()]);
+
   let receivedDelta = BigInt(0);
-  let donorAddress = getAccountKey(keys, 0) ?? "";
-  let biggestOutflow = BigInt(0);
+  let biggestSignerOutflow = BigInt(0);
+  let biggestAnyOutflow = BigInt(0);
+  let signerDonor = "";
+  let anyDonor = "";
 
-  for (const post of tx.meta?.postTokenBalances ?? []) {
-    if (post.mint !== mint || !post.uiTokenAmount?.amount) continue;
-    const preAmt = preMap.get(post.accountIndex) ?? BigInt(0);
-    const postAmt = BigInt(post.uiTokenAmount.amount);
+  for (const idx of allTokenIndices) {
+    const preEntry = preMap.get(idx);
+    const postEntry = postMap.get(idx);
+    const preAmt = preEntry?.amount ?? BigInt(0);
+    const postAmt = postEntry?.amount ?? BigInt(0);
     const delta = postAmt - preAmt;
-    const acctPubkey = getAccountKey(keys, post.accountIndex);
+    const owner = postEntry?.owner ?? preEntry?.owner ?? "";
+    const acctPubkey = idx >= 0 && idx < allKeys.length ? allKeys[idx] : "";
 
-    const isRecipient =
-      post.owner === params.expectedRecipientOwner ||
-      (expectedAta != null && acctPubkey === expectedAta);
-
-    if (isRecipient && delta > BigInt(0)) {
+    // H-V4-20: Require net positive delta STRICTLY on canonical expectedAta
+    if (acctPubkey === expectedAta) {
       receivedDelta += delta;
-    } else if (delta < BigInt(0) && -delta > biggestOutflow) {
-      biggestOutflow = -delta;
-      if (post.owner) donorAddress = post.owner;
+    } else if (delta < BigInt(0)) {
+      const outflow = -delta;
+      if (owner && signers.has(owner) && outflow > biggestSignerOutflow) {
+        biggestSignerOutflow = outflow;
+        signerDonor = owner;
+      }
+      if (owner && outflow > biggestAnyOutflow) {
+        biggestAnyOutflow = outflow;
+        anyDonor = owner;
+      }
     }
   }
 
   if (receivedDelta <= BigInt(0)) {
     return {
       ok: false,
+      code: "mismatch",
       error: `No incoming Solana USDC transfer to ${params.expectedRecipientOwner} was found in this transaction.`,
+    };
+  }
+
+  const feePayer = allKeys[0] || "";
+  const donorAddress = signerDonor || (anyDonor && signers.size === 0 ? anyDonor : "") || feePayer;
+
+  // H-V4-20: Verify donorAddress is an actual transaction signer
+  if (!donorAddress || (signers.size > 0 && !signers.has(donorAddress))) {
+    return {
+      ok: false,
+      code: "mismatch",
+      error: "Solana deposit sender must be a transaction signer.",
+    };
+  }
+
+  // If a USDC outflow came from a specific token owner, verify that donor is a signer
+  if (anyDonor && !signerDonor && signers.size > 0 && !signers.has(anyDonor)) {
+    return {
+      ok: false,
+      code: "mismatch",
+      error: "Solana USDC outflow account owner must be a transaction signer.",
     };
   }
 
   return {
     ok: true,
     amountMicroUsdc: receivedDelta,
-    donorAddress: donorAddress || params.expectedRecipientOwner,
+    donorAddress,
   };
 }
 
@@ -194,7 +313,8 @@ function decodeTopicAddress(topic: string | undefined): string | null {
 /**
  * Verifies an ERC-20 USDC Transfer log on Ethereum (or configured EVM chain)
  * directly against `eth_getTransactionReceipt`, enforcing `eth_chainId`,
- * `receipt.removed !== true`, `>= 12` confirmations, and `<= 24h` freshness.
+ * `receipt.removed !== true`, `>= 12` confirmations, `<= 24h` freshness, and
+ * rejecting multi-sender incoming Transfer bundles (H-V4-17, H-V4-20, H-V4-05).
  */
 export async function verifyEthUsdcDeposit(params: {
   txHash: string;
@@ -204,7 +324,11 @@ export async function verifyEthUsdcDeposit(params: {
 }): Promise<VerifiedDeposit> {
   const hash = params.txHash.trim();
   if (!/^0x[0-9a-fA-F]{64}$/.test(hash)) {
-    return { ok: false, error: "Invalid Ethereum transaction hash format." };
+    return {
+      ok: false,
+      code: "mismatch",
+      error: "Invalid Ethereum transaction hash format.",
+    };
   }
 
   const chainId = params.chainId ?? ETH_PRIZE_CHAIN_ID;
@@ -227,13 +351,15 @@ export async function verifyEthUsdcDeposit(params: {
   } catch (err) {
     return {
       ok: false,
-      error: `Ethereum RPC lookup failed: ${err instanceof Error ? err.message : "unknown error"}`,
+      code: "not_confirmed",
+      error: `Ethereum RPC lookup failed: ${redactRpcError(err)}`,
     };
   }
 
   if (!rpcChainIdHex || !HEX_NUM_RE.test(rpcChainIdHex) || BigInt(rpcChainIdHex) !== BigInt(chainId)) {
     return {
       ok: false,
+      code: "mismatch",
       error: `Ethereum RPC chainId mismatch (expected ${chainId}).`,
     };
   }
@@ -241,17 +367,30 @@ export async function verifyEthUsdcDeposit(params: {
   if (!receipt) {
     return {
       ok: false,
+      code: "not_confirmed",
       error: "Ethereum transaction receipt not found yet. Wait for 12 confirmations and retry.",
     };
   }
   if (receipt.removed === true) {
-    return { ok: false, error: "Ethereum transaction was removed due to a chain reorganization." };
+    return {
+      ok: false,
+      code: "failed",
+      error: "Ethereum transaction was removed due to a chain reorganization.",
+    };
   }
   if (receipt.status !== "0x1") {
-    return { ok: false, error: "Ethereum transaction reverted on-chain." };
+    return {
+      ok: false,
+      code: "failed",
+      error: "Ethereum transaction reverted on-chain.",
+    };
   }
   if (!receipt.blockNumber || !HEX_NUM_RE.test(receipt.blockNumber)) {
-    return { ok: false, error: "Ethereum transaction is missing a confirmed block number." };
+    return {
+      ok: false,
+      code: "mismatch",
+      error: "Ethereum transaction is missing a confirmed block number.",
+    };
   }
 
   let latestBlockHex: string | null;
@@ -269,24 +408,34 @@ export async function verifyEthUsdcDeposit(params: {
   } catch (err) {
     return {
       ok: false,
-      error: `Ethereum confirmation check failed: ${err instanceof Error ? err.message : "unknown error"}`,
+      code: "not_confirmed",
+      error: `Ethereum confirmation check failed: ${redactRpcError(err)}`,
     };
   }
 
   if (!latestBlockHex || !HEX_NUM_RE.test(latestBlockHex)) {
-    return { ok: false, error: "Unable to verify Ethereum confirmation depth." };
+    return {
+      ok: false,
+      code: "not_confirmed",
+      error: "Unable to verify Ethereum confirmation depth.",
+    };
   }
   const txBlockNum = BigInt(receipt.blockNumber);
   const latestBlockNum = BigInt(latestBlockHex);
   if (latestBlockNum < txBlockNum || latestBlockNum - txBlockNum < MIN_ETH_CONFIRMATIONS) {
     return {
       ok: false,
+      code: "not_confirmed",
       error: "Ethereum transaction requires at least 12 confirmations before crediting.",
     };
   }
 
   if (!block?.timestamp || !HEX_NUM_RE.test(block.timestamp)) {
-    return { ok: false, error: "Unable to verify Ethereum block timestamp." };
+    return {
+      ok: false,
+      code: "mismatch",
+      error: "Unable to verify Ethereum block timestamp.",
+    };
   }
   const blockTs = Number(BigInt(block.timestamp));
   const nowSec = Math.floor(Date.now() / 1000);
@@ -297,12 +446,13 @@ export async function verifyEthUsdcDeposit(params: {
   ) {
     return {
       ok: false,
+      code: "mismatch",
       error: "Ethereum deposit transaction must be confirmed within the last 24 hours.",
     };
   }
 
   let received = BigInt(0);
-  let donor = receipt.from?.toLowerCase() ?? "";
+  const incomingSenders = new Set<string>();
 
   for (const log of receipt.logs ?? []) {
     if (log.removed === true) continue;
@@ -312,22 +462,34 @@ export async function verifyEthUsdcDeposit(params: {
     if (topics[0]?.toLowerCase() !== ERC20_TRANSFER_TOPIC) continue;
     const fromAddr = decodeTopicAddress(topics[1]);
     const toAddr = decodeTopicAddress(topics[2]);
-    if (toAddr !== recipient || fromAddr === recipient) continue;
+    if (toAddr !== recipient || !fromAddr || fromAddr === recipient) continue;
     if (!log.data || !/^0x[0-9a-fA-F]+$/.test(log.data)) continue;
 
     const amount = BigInt(log.data);
     if (amount > BigInt(0)) {
       received += amount;
-      if (fromAddr) donor = fromAddr;
+      incomingSenders.add(fromAddr);
     }
   }
 
-  if (received <= BigInt(0)) {
+  if (received <= BigInt(0) || incomingSenders.size === 0) {
     return {
       ok: false,
+      code: "mismatch",
       error: `No incoming Ethereum USDC transfer to ${params.expectedRecipientAddress} was found in this transaction.`,
     };
   }
+
+  // H-V4-20: Reject multi-sender ERC-4337 / multicall bundles to prevent victim transfer hijacking
+  if (incomingSenders.size > 1) {
+    return {
+      ok: false,
+      code: "mismatch",
+      error: "Multi-sender batched Ethereum USDC deposits are not supported.",
+    };
+  }
+
+  const donor = Array.from(incomingSenders)[0];
 
   return {
     ok: true,

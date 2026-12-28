@@ -269,6 +269,8 @@ export async function getTopCommentersForPool(
         ...whereClause,
         ...(createdAtFilter ? { createdAt: createdAtFilter } : {}),
       },
+      orderBy: { createdAt: "desc" },
+      take: 10_000,
       select: {
         userId: true,
         score: true,
@@ -322,17 +324,21 @@ export async function getTopCommentersForPool(
               hidden: false,
               ...(createdAtFilter ? { createdAt: createdAtFilter } : {}),
               OR: [
+                { targetDomain: normDomain },
                 { targetType: "domain", targetId: { in: domainCandidates } },
                 {
                   targetType: "domain",
                   targetId: { endsWith: `.${normDomain}`, mode: "insensitive" },
                 },
                 {
+                  targetDomain: null,
                   targetType: "url",
                   targetId: { contains: normDomain, mode: "insensitive" },
                 },
               ],
             },
+      orderBy: { createdAt: "desc" },
+      take: 10_000,
       select: {
         userId: true,
         score: true,
@@ -429,7 +435,9 @@ export async function getTopCommentersForPool(
         scoresByUser.set(resolvedUser.id, {
           userId: resolvedUser.id,
           username: resolvedUser.username,
-          walletAddress: resolvedUser.walletAddress ?? pc.authorWallet,
+          // H-V4-18: NEVER fall back to ephemeral delegated session key `pc.authorWallet`;
+          // users without a linked persistent `walletAddress` accrue safely off-chain.
+          walletAddress: resolvedUser.walletAddress ?? null,
           ethWalletAddress: resolvedUser.ethWalletAddress,
           preferredPayoutChain:
             resolvedUser.preferredPayoutChain === "ethereum"
@@ -474,11 +482,11 @@ export async function getTopCommentersForPool(
 
 /**
  * Exact BigInt split for the Top N (default 30) commenters receiving 1% of the pool daily:
- * - Each ranked commenter receives 1/30th of the 1% daily budget (`floor(fullDaily / topN)`).
+ * - Each ranked commenter receives exactly 1/30th of the 1% daily budget (`floor(fullDaily / topN)`),
+ *   matching the on-chain Multi-Splitter equal-share (`shares = 1`) allocation with zero Rank #1
+ *   unclaimable dust divergence (M-V4-21).
  * - If fewer than 30 commenters exist (N < 30), each gets exactly 1/30th of 1%, and the
  *   remaining (30 - N)/30 stays untouched in the prize pool reserve.
- * - If all 30 slots are filled (N === 30), any sub-cent rounding dust (< 30 micro-USDC)
- *   goes to rank #1 so sum(allocations) === exact 1% daily budget.
  */
 export function computeTopNPoolSplit(
   ranked: RankedCommenter[],
@@ -495,13 +503,6 @@ export function computeTopNPoolSplit(
     ...r,
     amountMicroUsdc: perSlot,
   }));
-
-  if (rows.length === Number(slots)) {
-    const dust = fullDailyPayoutMicroUsdc - perSlot * slots;
-    if (dust > BigInt(0)) {
-      rows[0].amountMicroUsdc += dust;
-    }
-  }
 
   return rows.filter((r) => r.amountMicroUsdc > BigInt(0));
 }

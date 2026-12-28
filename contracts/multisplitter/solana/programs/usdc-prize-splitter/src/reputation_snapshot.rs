@@ -165,14 +165,37 @@ pub fn rfc6962_node_hash(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
     hashv(&[&[0x01u8], left, right]).to_bytes()
 }
 
-/// Verifies an RFC-6962 SHA-256 Merkle inclusion proof in constant time.
+/// Computes the exact Merkle proof depth for a duplicating RFC-6962 binary tree with `leaf_count`
+/// leaves (`depth(1) = 0`, `depth(n) = ceil(log2(n))`). Returns `None` for `leaf_count == 0`.
+pub fn expected_merkle_depth(leaf_count: u32) -> Option<usize> {
+    if leaf_count == 0 {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut width = leaf_count as u64;
+    while width > 1 {
+        width = (width + 1) / 2;
+        depth += 1;
+    }
+    Some(depth)
+}
+
+/// Verifies an RFC-6962 SHA-256 Merkle inclusion proof in constant time, enforcing exact
+/// tree depth `expected_merkle_depth(leaf_count)` and `leaf_index < leaf_count`.
 pub fn verify_rfc6962_merkle_proof(
     leaf_hash: [u8; 32],
     leaf_index: u32,
+    leaf_count: u32,
     proof: &[[u8; 32]],
     expected_root: [u8; 32],
 ) -> bool {
-    if proof.len() > MAX_SNAPSHOT_MERKLE_DEPTH {
+    let Some(expected_depth) = expected_merkle_depth(leaf_count) else {
+        return false;
+    };
+    if leaf_index >= leaf_count
+        || proof.len() != expected_depth
+        || proof.len() > MAX_SNAPSHOT_MERKLE_DEPTH
+    {
         return false;
     }
     let mut acc = leaf_hash;
@@ -404,7 +427,14 @@ mod tests {
 
             for i in 0..count {
                 let proof = extract_test_proof(&layers, i);
-                assert!(verify_rfc6962_merkle_proof(hashes[i], i as u32, &proof, root));
+                assert_eq!(proof.len(), expected_merkle_depth(count as u32).unwrap());
+                assert!(verify_rfc6962_merkle_proof(
+                    hashes[i],
+                    i as u32,
+                    count as u32,
+                    &proof,
+                    root
+                ));
 
                 // Wrong root fails
                 let mut wrong_root = root;
@@ -412,6 +442,7 @@ mod tests {
                 assert!(!verify_rfc6962_merkle_proof(
                     hashes[i],
                     i as u32,
+                    count as u32,
                     &proof,
                     wrong_root
                 ));
@@ -422,6 +453,7 @@ mod tests {
                 assert!(!verify_rfc6962_merkle_proof(
                     bad_leaf,
                     i as u32,
+                    count as u32,
                     &proof,
                     root
                 ));
@@ -429,8 +461,25 @@ mod tests {
                 // Oversized index leaving non-zero remainder fails
                 let bad_index = (i as u32) | (1u32 << proof.len().min(31));
                 if proof.len() < 32 {
-                    assert!(!verify_rfc6962_merkle_proof(hashes[i], bad_index, &proof, root));
+                    assert!(!verify_rfc6962_merkle_proof(
+                        hashes[i],
+                        bad_index,
+                        count as u32,
+                        &proof,
+                        root
+                    ));
                 }
+
+                // Wrong proof depth fails
+                let mut padded_proof = proof.clone();
+                padded_proof.push([0x55u8; 32]);
+                assert!(!verify_rfc6962_merkle_proof(
+                    hashes[i],
+                    i as u32,
+                    count as u32,
+                    &padded_proof,
+                    root
+                ));
 
                 // Tampered sibling fails (when proof non-empty)
                 if !proof.is_empty() {
@@ -439,6 +488,7 @@ mod tests {
                     assert!(!verify_rfc6962_merkle_proof(
                         hashes[i],
                         i as u32,
+                        count as u32,
                         &bad_proof,
                         root
                     ));
@@ -452,6 +502,7 @@ mod tests {
         assert!(!verify_rfc6962_merkle_proof(
             leaf_h,
             0,
+            1,
             &oversized_proof,
             leaf_h
         ));

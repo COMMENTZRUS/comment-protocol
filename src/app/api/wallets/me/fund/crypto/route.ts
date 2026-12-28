@@ -1,9 +1,18 @@
 import { NextRequest, NextResponse } from "next/server";
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
-import { getAuthedDbUser } from "@/lib/auth-user";
+import {
+  extensionBearerRejectedResponse,
+  getAuthedPrivyUser,
+  isExtensionBearerRejected,
+} from "@/lib/auth-user";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
-import { v1CorsHeaders, v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
+import {
+  firstPartyCorsHeaders,
+  firstPartyCorsPreflight,
+  withFirstPartyCors,
+} from "@/lib/protocol/cors";
+import { redactRpcError } from "@/lib/protocol/rpc";
 import {
   ETH_PRIZE_CHAIN_ID,
   ETH_USDC_ADDRESS,
@@ -31,21 +40,31 @@ const FUNDABLE_WALLETS = new Set(["reputation", "tip_jar"]);
 const EVM_TX_RE = /^0x[0-9a-f]{64}$/;
 
 export async function OPTIONS(req: NextRequest) {
-  return v1CorsPreflight(req);
+  return firstPartyCorsPreflight(req);
 }
 
 export async function POST(req: NextRequest) {
   const origin = req.headers.get("origin");
-  const corsHeaders = v1CorsHeaders(origin);
-  const respond = (payload: unknown, status = 200) =>
-    withV1Cors(NextResponse.json(payload, { status }), origin);
+  const corsHeaders = firstPartyCorsHeaders(origin);
+  const respond = (payload: unknown, status = 200) => {
+    const res = NextResponse.json(payload, { status });
+    res.headers.set("Cache-Control", "private, no-store");
+    return withFirstPartyCors(res, origin);
+  };
 
-  const rl = await checkRateLimit(`wallet-fund-crypto:${getClientIp(req)}`, 15, 60);
+  const rl = await checkRateLimit(`wallet-fund-crypto:${getClientIp(req)}`, 15, 60, {
+    failClosed: true,
+  });
   if (!rl.allowed) {
     return rateLimitResponse(rl.retryAfterSeconds, corsHeaders);
   }
 
-  const user = await getAuthedDbUser(req.headers.get("authorization"));
+  const authHeader = req.headers.get("authorization");
+  if (isExtensionBearerRejected(authHeader)) {
+    return extensionBearerRejectedResponse(corsHeaders);
+  }
+
+  const user = await getAuthedPrivyUser(authHeader);
   if (!user) {
     return respond({ error: "Unauthorized" }, 401);
   }
@@ -152,7 +171,7 @@ export async function POST(req: NextRequest) {
   }
 
   if (!verified.ok) {
-    return respond({ error: verified.error }, 400);
+    return respond({ error: redactRpcError(verified.error) }, 400);
   }
 
   const ownsDonorWallet = await verifyUserOwnsDepositWallet(

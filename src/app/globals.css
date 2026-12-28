@@ -646,6 +646,7 @@ body:has(.cp-embed-root) {
 
 .btn-mock-auth--purple {
   background: #7c3aed;
+  color: #ffffff;
 }
 
 .btn-mock-auth--green {
@@ -907,10 +908,18 @@ body:has(.cp-embed-root) {
 
 .meme-tip-modal {
   width: min(22rem, calc(100vw - 1.25rem));
+  max-height: calc(100vh - 2rem);
+  overflow-y: auto;
   border: 2px solid #d4d4d8;
   background: #fff;
   color: #18181b;
   padding: 0.75rem;
+}
+
+.meme-tip-modal .meme-board-error {
+  color: #b91c1c;
+  text-align: left;
+  margin: 0.25rem 0;
 }
 
 .meme-tip-modal h4 {

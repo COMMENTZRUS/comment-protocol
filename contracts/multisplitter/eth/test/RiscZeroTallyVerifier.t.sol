@@ -360,4 +360,160 @@ contract RiscZeroTallyVerifierTest {
             "expected EpochAlreadyProven"
         );
     }
+
+    function testHV428_Enforces0800UtcEpochCutoffAcrossRecordCorrectAndVerify() public {
+        bytes32 poolHash = sha256(abi.encodePacked("comment-protocol:pool:v1:domain:example.com"));
+        bytes32 voteRoot = keccak256("root-20261213");
+        bytes memory journal = _encodeJournal(
+            20261213,
+            poolHash,
+            voteRoot,
+            bytes32(uint256(1)),
+            address(0x1111),
+            10,
+            1
+        );
+
+        // Epoch 2026-12-13 closes at 2026-12-14T08:00:00Z = 1_797_235_200
+        uint256 closeTs = verifier.epochCloseTimestamp(20261213);
+        require(closeTs == 1_797_235_200, "exact 08:00 UTC close timestamp");
+
+        // At 00:00:01 UTC (8 hours early) and 07:59:59 UTC (1 second early), ALL 3 entrypoints MUST revert
+        uint256[2] memory earlyTimes = [closeTs - 8 hours + 1, closeTs - 1];
+        for (uint256 i = 0; i < 2; i++) {
+            vm.warp(earlyTimes[i]);
+
+            (bool recOk, bytes memory recRet) = address(verifier).call(
+                abi.encodeWithSelector(
+                    RiscZeroTallyVerifier.recordDailyVoteRoot.selector,
+                    poolHash,
+                    20261213,
+                    voteRoot
+                )
+            );
+            require(
+                !recOk && bytes4(recRet) == RiscZeroTallyVerifier.FutureEpochNotAllowed.selector,
+                "recordDailyVoteRoot must reject before 08:00 UTC"
+            );
+
+            (bool corOk, bytes memory corRet) = address(verifier).call(
+                abi.encodeWithSelector(
+                    RiscZeroTallyVerifier.correctDailyVoteRoot.selector,
+                    poolHash,
+                    20261213,
+                    voteRoot
+                )
+            );
+            require(
+                !corOk && bytes4(corRet) == RiscZeroTallyVerifier.FutureEpochNotAllowed.selector,
+                "correctDailyVoteRoot must reject before 08:00 UTC"
+            );
+
+            (bool verOk, bytes memory verRet) = address(verifier).call(
+                abi.encodeWithSelector(
+                    RiscZeroTallyVerifier.verifyAndRecordTally.selector,
+                    hex"deadbeef",
+                    journal
+                )
+            );
+            require(
+                !verOk && bytes4(verRet) == RiscZeroTallyVerifier.FutureEpochNotAllowed.selector,
+                "verifyAndRecordTally must reject before 08:00 UTC"
+            );
+        }
+
+        // At exact 2026-12-14T08:00:00Z, record + verify succeed!
+        vm.warp(closeTs);
+        verifier.recordDailyVoteRoot(poolHash, 20261213, voteRoot);
+        verifier.verifyAndRecordTally(hex"deadbeef", journal);
+        require(verifier.lastProvenEpoch(poolHash) == 20261213, "proven at 08:00 UTC");
+    }
+
+    function testMV428_OutOfOrderProvingWithin30DayCatchupWindowAndExpiryGuard() public {
+        // Warp to 2026-12-16T12:00:00Z -> 20261213 and 20261214 both closed
+        vm.warp(1_797_422_400);
+        bytes32 poolHash = sha256(abi.encodePacked("comment-protocol:pool:v1:domain:catchup.test"));
+        bytes32 root13 = keccak256("root-13");
+        bytes32 root14 = keccak256("root-14");
+
+        verifier.recordDailyVoteRoot(poolHash, 20261213, root13);
+        verifier.recordDailyVoteRoot(poolHash, 20261214, root14);
+
+        // Prove Day 2 (20261214) FIRST
+        verifier.verifyAndRecordTally(
+            hex"deadbeef",
+            _encodeJournal(20261214, poolHash, root14, bytes32(uint256(2)), address(0x2222), 20, 2)
+        );
+        require(verifier.lastProvenEpoch(poolHash) == 20261214, "high water mark is 20261214");
+
+        // Out-of-order proof for Day 1 (20261213) STILL SUCCEEDS (no forfeiture!)
+        verifier.verifyAndRecordTally(
+            hex"deadbeef",
+            _encodeJournal(20261213, poolHash, root13, bytes32(uint256(1)), address(0x1111), 10, 1)
+        );
+        require(verifier.lastProvenEpoch(poolHash) == 20261214, "high water mark stays 20261214");
+
+        // Replaying Day 1 MUST revert with EpochAlreadyProven
+        {
+            (bool replayOk, bytes memory replayRet) = address(verifier).call(
+                abi.encodeWithSelector(
+                    RiscZeroTallyVerifier.verifyAndRecordTally.selector,
+                    hex"deadbeef",
+                    _encodeJournal(20261213, poolHash, root13, bytes32(uint256(1)), address(0x1111), 10, 1)
+                )
+            );
+            require(
+                !replayOk && bytes4(replayRet) == RiscZeroTallyVerifier.EpochAlreadyProven.selector,
+                "duplicate proof must revert with EpochAlreadyProven"
+            );
+        }
+
+        // Warp past 30-day catch-up deadline for 20261212: record, correct, and verify MUST revert EpochExpired
+        vm.warp(verifier.epochCloseTimestamp(20261212) + 30 days + 1);
+        bytes32 root12 = keccak256("root-12");
+
+        {
+            (bool expRecOk, bytes memory expRecRet) = address(verifier).call(
+                abi.encodeWithSelector(
+                    RiscZeroTallyVerifier.recordDailyVoteRoot.selector,
+                    poolHash,
+                    20261212,
+                    root12
+                )
+            );
+            require(
+                !expRecOk && bytes4(expRecRet) == RiscZeroTallyVerifier.EpochExpired.selector,
+                "expired recordDailyVoteRoot must revert EpochExpired"
+            );
+        }
+
+        {
+            (bool expCorOk, bytes memory expCorRet) = address(verifier).call(
+                abi.encodeWithSelector(
+                    RiscZeroTallyVerifier.correctDailyVoteRoot.selector,
+                    poolHash,
+                    20261212,
+                    root12
+                )
+            );
+            require(
+                !expCorOk && bytes4(expCorRet) == RiscZeroTallyVerifier.EpochExpired.selector,
+                "expired correctDailyVoteRoot must revert EpochExpired"
+            );
+        }
+
+        {
+            (bool expVerOk, bytes memory expVerRet) = address(verifier).call(
+                abi.encodeWithSelector(
+                    RiscZeroTallyVerifier.verifyAndRecordTally.selector,
+                    hex"deadbeef",
+                    _encodeJournal(20261212, poolHash, root12, bytes32(uint256(3)), address(0x3333), 5, 1)
+                )
+            );
+            require(
+                !expVerOk && bytes4(expVerRet) == RiscZeroTallyVerifier.EpochExpired.selector,
+                "expired verifyAndRecordTally must revert EpochExpired"
+            );
+        }
+    }
 }

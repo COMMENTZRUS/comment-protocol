@@ -149,7 +149,7 @@ function savePendingMint(mint: PendingMint | null) {
   }
 }
 
-export function AddDomainForm() {
+export function AddDomainForm({ initialDomain = "" }: { initialDomain?: string } = {}) {
   const {
     ready,
     authenticated,
@@ -164,7 +164,7 @@ export function AddDomainForm() {
   } = useAppAuth();
   const router = useRouter();
 
-  const [host, setHost] = useState("");
+  const [host, setHost] = useState(initialDomain);
   const [amountInput, setAmountInput] = useState(DEFAULT_MINT_AMOUNT_STR);
   const [payChain, setPayChain] = useState<PayoutChain>("solana");
   const [mintConfig, setMintConfig] = useState<MintConfig | null>(null);
@@ -189,6 +189,19 @@ export function AddDomainForm() {
       setPendingMint(saved);
       setHost((cur) => cur || saved.hostname);
       setPayChain(saved.paymentChain);
+    }
+    if (typeof window !== "undefined") {
+      const domainParam = new URLSearchParams(window.location.search)
+        .get("domain")
+        ?.trim();
+      if (domainParam) {
+        const cleaned = normalizeHostnameInput(domainParam) ?? domainParam;
+        setHost((cur) => cur || cleaned);
+        const section = document.getElementById("add-domain");
+        if (section) {
+          section.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }
+      }
     }
   }, []);
 
@@ -263,7 +276,11 @@ export function AddDomainForm() {
         if (res.status === 401 && authenticated) {
           const st = await getPrivyStatus();
           if (st && !st.serverSecretConfigured) {
-            setMsg(PRIVY_SERVER_SECRET_MISSING);
+            setMsg(
+              process.env.NODE_ENV !== "production"
+                ? PRIVY_SERVER_SECRET_MISSING
+                : "Authentication is temporarily unavailable. Please try again shortly."
+            );
             return false;
           }
         }
@@ -365,7 +382,9 @@ export function AddDomainForm() {
         // Ethereum USDC (ERC-20)
         if (!cfg.ethTreasury) {
           setMsg(
-            "Ethereum USDC treasury address is not configured yet. Switch to USDC (Solana) or set NEXT_PUBLIC_ETH_PRIZE_TREASURY_ADDRESS."
+            process.env.NODE_ENV !== "production"
+              ? "Ethereum USDC treasury address is not configured yet. Switch to USDC (Solana) or set NEXT_PUBLIC_ETH_PRIZE_TREASURY_ADDRESS."
+              : "Ethereum USDC minting is temporarily unavailable. Please switch to USDC (Solana)."
           );
           return null;
         }
@@ -782,7 +801,7 @@ export function AddDomainForm() {
                       ? "Paste confirmed Ethereum 0x tx hash…"
                       : "Paste confirmed Solana signature…"
                   }
-                  className="min-w-[220px] flex-1 rounded border border-zinc-400 bg-white px-2 py-1 font-mono text-[11px] text-zinc-900"
+                  className="min-w-0 w-full flex-1 rounded border border-zinc-400 bg-white px-2 py-1 font-mono text-[11px] text-zinc-900 sm:min-w-[220px]"
                 />
                 <button
                   type="button"

@@ -27,7 +27,18 @@ export default function WhitepaperPage() {
         <Link href="/" className="whitepaper-page__back">
           ← Comment Protocol
         </Link>
-        <ReactMarkdown remarkPlugins={[remarkGfm]}>{markdown}</ReactMarkdown>
+        <ReactMarkdown
+          remarkPlugins={[remarkGfm]}
+          components={{
+            table: ({ children, ...props }) => (
+              <div className="whitepaper-table-wrap">
+                <table {...props}>{children}</table>
+              </div>
+            ),
+          }}
+        >
+          {markdown}
+        </ReactMarkdown>
       </article>
     </div>
   );

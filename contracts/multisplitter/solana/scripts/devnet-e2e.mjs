@@ -438,6 +438,10 @@ async function main() {
     [Buffer.from("user_share"), poolPda.toBuffer(), winner1.toBuffer()],
     PROGRAM_ID,
   );
+  const [snapshotStatePda] = PublicKey.findProgramAddressSync(
+    [Buffer.from("snapshot_state"), poolPda.toBuffer()],
+    PROGRAM_ID,
+  );
   await expectFailIx(
     "set_user_shares after set_zk_enforced(true) -> blocked",
     new TransactionInstruction({
@@ -450,6 +454,7 @@ async function main() {
         { pubkey: userSharePda, isSigner: false, isWritable: true },
         { pubkey: splitterVault, isSigner: false, isWritable: false },
         { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+        { pubkey: snapshotStatePda, isSigner: false, isWritable: false },
       ],
       data: Buffer.concat([ixDiscriminator("set_user_shares"), u64le(1n)]),
     }),

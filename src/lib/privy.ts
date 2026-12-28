@@ -1,8 +1,11 @@
+import { createHash } from "node:crypto";
 import { PrivyClient } from "@privy-io/node";
+import { getRedis } from "@/lib/redis";
 
 const EVM_ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
 const SOLANA_ADDRESS_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
-const ACCOUNTS_SUMMARY_TTL_MS = 2 * 60_000;
+const ACCOUNTS_SUMMARY_TTL_SEC = 2 * 60;
+const ACCOUNTS_SUMMARY_TTL_MS = ACCOUNTS_SUMMARY_TTL_SEC * 1000;
 const ACCOUNTS_SUMMARY_MAX_ENTRIES = 2_000;
 
 export type PrivyUserAccountsSummary = {
@@ -45,16 +48,24 @@ function getPrivyCredentials(): {
   return { appId, appSecret, jwtVerificationKey };
 }
 
+let cachedPrivyClient: { key: string; client: PrivyClient } | null = null;
+
 function getPrivyClient(): PrivyClient | null {
   const creds = getPrivyCredentials();
   if (!creds) return null;
-  return new PrivyClient({
+  const cacheKey = `${creds.appId}\0${creds.appSecret}\0${creds.jwtVerificationKey ?? ""}`;
+  if (cachedPrivyClient && cachedPrivyClient.key === cacheKey) {
+    return cachedPrivyClient.client;
+  }
+  const client = new PrivyClient({
     appId: creds.appId,
     appSecret: creds.appSecret,
     ...(creds.jwtVerificationKey
       ? { jwtVerificationKey: creds.jwtVerificationKey }
       : {}),
   });
+  cachedPrivyClient = { key: cacheKey, client };
+  return client;
 }
 
 export function isPrivyApiConfigured(): boolean {
@@ -85,6 +96,24 @@ function setCachedAccountsSummary(
   });
 }
 
+function accountsSummaryRedisKey(did: string): string {
+  const digest = createHash("sha256").update(did, "utf8").digest("hex").slice(0, 32);
+  return `privy:accounts:v1:${digest}`;
+}
+
+function isValidAccountsSummary(raw: unknown): raw is PrivyUserAccountsSummary {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+  const obj = raw as Record<string, unknown>;
+  return (
+    typeof obj.twitterConnected === "boolean" &&
+    (obj.twitterUsername === null || typeof obj.twitterUsername === "string") &&
+    Array.isArray(obj.solanaWallets) &&
+    obj.solanaWallets.every((w) => typeof w === "string") &&
+    Array.isArray(obj.evmWallets) &&
+    obj.evmWallets.every((w) => typeof w === "string")
+  );
+}
+
 function getCachedAccountsSummary(did: string): PrivyUserAccountsSummary | null {
   const cached = accountsSummaryCache.get(did);
   if (!cached) return null;
@@ -93,6 +122,45 @@ function getCachedAccountsSummary(did: string): PrivyUserAccountsSummary | null 
     return null;
   }
   return cached.summary;
+}
+
+async function getDistributedAccountsSummary(
+  did: string,
+): Promise<PrivyUserAccountsSummary | null> {
+  const mem = getCachedAccountsSummary(did);
+  if (mem) return mem;
+
+  const redis = getRedis();
+  if (!redis) return null;
+  try {
+    const raw = await redis.get(accountsSummaryRedisKey(did));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!isValidAccountsSummary(parsed)) return null;
+    setCachedAccountsSummary(did, parsed);
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+async function setDistributedAccountsSummary(
+  did: string,
+  summary: PrivyUserAccountsSummary,
+): Promise<void> {
+  setCachedAccountsSummary(did, summary);
+  const redis = getRedis();
+  if (!redis) return;
+  try {
+    await redis.set(
+      accountsSummaryRedisKey(did),
+      JSON.stringify(summary),
+      "EX",
+      ACCOUNTS_SUMMARY_TTL_SEC,
+    );
+  } catch {
+    /* optional distributed cache */
+  }
 }
 
 function parseLinkedAccounts(
@@ -163,9 +231,10 @@ function parseLinkedAccounts(
 export async function verifyBearerAccessToken(
   authorization: string | null
 ): Promise<{ userId: string } | null> {
-  const token =
-    authorization?.startsWith("Bearer ") ? authorization.slice(7).trim() : null;
-  if (!token) return null;
+  if (!authorization) return null;
+  const match = /^Bearer\s+(.+)$/i.exec(authorization.trim());
+  const token = match?.[1]?.trim() || null;
+  if (!token || token.startsWith("ext_v1.")) return null;
   const privy = getPrivyClient();
   if (!privy) return null;
   try {
@@ -204,7 +273,7 @@ export async function fetchPrivyUserAccountsStrict(
     };
   }
   if (!bypassCache) {
-    const cached = getCachedAccountsSummary(did);
+    const cached = await getDistributedAccountsSummary(did);
     if (cached) {
       return { configured: true, ok: true, summary: cached };
     }
@@ -213,7 +282,7 @@ export async function fetchPrivyUserAccountsStrict(
   try {
     const user = await privy.users()._get(did);
     const summary = parseLinkedAccounts(user?.linked_accounts);
-    setCachedAccountsSummary(did, summary);
+    await setDistributedAccountsSummary(did, summary);
     return { configured: true, ok: true, summary };
   } catch {
     return {
@@ -252,12 +321,18 @@ export async function getPrivyUserSolanaWallets(
 
 export async function verifyPrivyUserOwnsSolanaWallet(
   privyDid: string,
-  walletAddress: string
+  walletAddress: string,
+  bypassCache = true
 ): Promise<boolean> {
   const target = walletAddress.trim();
   if (!target) return false;
-  const wallets = await getPrivyUserSolanaWallets(privyDid);
-  return wallets.includes(target);
+  const wallets = await getPrivyUserSolanaWallets(privyDid, bypassCache);
+  if (wallets.includes(target)) return true;
+  if (!bypassCache) {
+    const freshWallets = await getPrivyUserSolanaWallets(privyDid, true);
+    return freshWallets.includes(target);
+  }
+  return false;
 }
 
 function privyUserMatchesEmail(user: unknown, cleanEmail: string): boolean {

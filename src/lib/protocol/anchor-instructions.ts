@@ -475,14 +475,36 @@ export function buildRecordReputationSnapshotInstruction(params: {
 }
 
 /**
- * Builds the permissionless `sync_user_profile_from_snapshot` Anchor instruction for `comment-protocol`:
+ * Derives the companion `UserProfileSnapshotState` PDA for `comment-protocol`
+ * enforcing monotonic `last_synced_epoch` (C-V4-10):
+ * seeds = `[b"profile_snapshot", config_pda, owner_pubkey]`.
+ */
+export function findUserProfileSnapshotStatePda(
+  programId: PublicKey,
+  configPda: PublicKey,
+  owner: PublicKey,
+): PublicKey {
+  return PublicKey.findProgramAddressSync(
+    [Buffer.from("profile_snapshot"), configPda.toBuffer(), owner.toBuffer()],
+    programId,
+  )[0];
+}
+
+/**
+ * Builds the `sync_user_profile_from_snapshot` Anchor instruction for `comment-protocol`:
  * `sync_user_profile_from_snapshot(epoch_yyyymmdd: u32, leaf_bytes: [u8; 77], leaf_index: u32, merkle_proof: Vec<[u8; 32]>)`.
+ *
+ * When `payer` + `profileSnapshotStatePda` (or `userOwner`) are provided, emits the full 6-account
+ * C-V4-10 monotonic ABI `[config, reputation_snapshot, user_profile, payer, profile_snapshot_state, system_program]`.
  */
 export function buildSyncUserProfileFromSnapshotInstruction(params: {
   programId: PublicKey;
   configPda: PublicKey;
   reputationSnapshotPda?: PublicKey;
   userProfilePda: PublicKey;
+  payer?: PublicKey;
+  userOwner?: PublicKey;
+  profileSnapshotStatePda?: PublicKey;
   epochYyyymmdd: number;
   leafBytes: Uint8Array;
   leafIndex: number;
@@ -526,13 +548,29 @@ export function buildSyncUserProfileFromSnapshotInstruction(params: {
     ...params.merkleProof.map((node) => Buffer.from(node)),
   ]);
 
+  const keys = [
+    { pubkey: params.configPda, isSigner: false, isWritable: false },
+    { pubkey: snapshotPda, isSigner: false, isWritable: false },
+    { pubkey: params.userProfilePda, isSigner: false, isWritable: true },
+  ];
+
+  const snapshotStatePda =
+    params.profileSnapshotStatePda ??
+    (params.userOwner
+      ? findUserProfileSnapshotStatePda(params.programId, params.configPda, params.userOwner)
+      : undefined);
+
+  if (params.payer && snapshotStatePda) {
+    keys.push(
+      { pubkey: params.payer, isSigner: true, isWritable: true },
+      { pubkey: snapshotStatePda, isSigner: false, isWritable: true },
+      { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+    );
+  }
+
   return new TransactionInstruction({
     programId: params.programId,
-    keys: [
-      { pubkey: params.configPda, isSigner: false, isWritable: false },
-      { pubkey: snapshotPda, isSigner: false, isWritable: false },
-      { pubkey: params.userProfilePda, isSigner: false, isWritable: true },
-    ],
+    keys,
     data,
   });
 }

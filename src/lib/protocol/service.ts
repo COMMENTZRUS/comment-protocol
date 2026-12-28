@@ -1,5 +1,7 @@
 import crypto from "node:crypto";
+import { after } from "next/server";
 import { stableStringifyAppContext } from "@commentzrus/protocol-sdk";
+import { extractApexHostFromTarget } from "@/lib/hostname";
 import { prisma } from "@/lib/prisma";
 import {
   fetchPrivyUserAccountsStrict,
@@ -18,6 +20,7 @@ import { MAX_BODY_LENGTH, MAX_COMMENT_JSON_BYTES } from "./constants";
 
 import {
   attachSignature,
+  canonicalJson,
   computeContentAddressedCommentId,
   isContentAddressedCommentId,
   UNSAFE_SINGLE_LINE_RE,
@@ -37,6 +40,7 @@ import {
   canonicalizeCategoryTag,
   categoryTagFromTargetId,
   EXCLUDE_HEADLINE_MIRROR_WHERE,
+  isPrivateTopNewsBoardTarget,
   isTopNewsHeadlineTarget,
   parseTopNewsTargetUrl,
   PRIVATE_TOPNEWS_BOARDS,
@@ -61,7 +65,7 @@ import {
   resolveAuthorDisplaysBatch,
 } from "./identity";
 
-import { pinCommentObject, verifyCidHash } from "./ipfs";
+import * as ipfs from "./ipfs";
 
 import {
   isCanonicalBase58Ed25519Signature,
@@ -69,7 +73,7 @@ import {
   verifyCommentSignature,
 } from "./signature";
 
-import { normalizeTargetId, targetHash } from "./target";
+import { normalizeTargetId, sha256Hex, targetHash } from "./target";
 
 
 
@@ -407,10 +411,37 @@ function rowToNodeSync(
   };
 }
 
+function isLocalCidSafe(cid: string): boolean {
+  try {
+    if (typeof ipfs.isLocalCommentCid === "function") {
+      return ipfs.isLocalCommentCid(cid);
+    }
+  } catch {
+    /* partial test mock of ./ipfs */
+  }
+  return /^cpv1_[a-f0-9]{64}$/.test(cid);
+}
+
+function computeLocalCidSafe(signed: CanonicalCommentV1): { cid: string; cidHash: string } {
+  try {
+    if (typeof ipfs.computeLocalCommentCid === "function") {
+      return ipfs.computeLocalCommentCid(signed);
+    }
+  } catch {
+    /* partial test mock of ./ipfs */
+  }
+  const cid = `cpv1_${sha256Hex(canonicalJson(signed))}`;
+  return { cid, cidHash: sha256Hex(cid) };
+}
+
 async function resolveSignedCreatedAtByCid(rows: CommentRow[]): Promise<Map<string, string>> {
   const out = new Map<string, string>();
   const cids = Array.from(
-    new Set(rows.filter((r) => !r.signedCreatedAt && r.cid).map((r) => r.cid)),
+    new Set(
+      rows
+        .filter((r) => !r.signedCreatedAt && r.cid && !isLocalCidSafe(r.cid))
+        .map((r) => r.cid),
+    ),
   );
   if (cids.length === 0) return out;
   const blobs = await prisma.protocolIpfsBlob.findMany({
@@ -431,12 +462,13 @@ async function resolveSignedCreatedAtByCid(rows: CommentRow[]): Promise<Map<stri
 }
 
 async function buildTree(rows: CommentRow[], stakedIds?: Set<string>): Promise<ProtocolCommentTreeNode[]> {
-  // H-11: Public GET reads must never trigger write-on-read Privy lookups.
+  // H-11 / C-V4-13: Public GET reads must never trigger write-on-read or live Privy lookups.
   const [authorMap, signedCreatedAtByCid, badgeMap] = await Promise.all([
     resolveAuthorDisplaysBatch(rows),
     resolveSignedCreatedAtByCid(rows),
     computeAuthorBadgeSummariesBatch(
       rows.map((r) => ({ userId: r.userId, walletAddress: r.authorWallet })),
+      { includePrivy: false },
     ),
   ]);
   const map = new Map<string, ProtocolCommentTreeNode>();
@@ -459,6 +491,65 @@ async function buildTree(rows: CommentRow[], stakedIds?: Set<string>): Promise<P
   }
 
   return roots;
+}
+
+const COMMENT_NODE_SELECT = {
+  id: true,
+  appId: true,
+  targetHash: true,
+  targetType: true,
+  targetId: true,
+  authorWallet: true,
+  userId: true,
+  parentId: true,
+  body: true,
+  bodyFormat: true,
+  cid: true,
+  cidHash: true,
+  signature: true,
+  nonce: true,
+  client: true,
+  score: true,
+  upvotes: true,
+  downvotes: true,
+  commitmentStatus: true,
+  categoryTag: true,
+  createdAt: true,
+  hidden: true,
+  onChainBatchId: true,
+  commitTxSignature: true,
+  leafIndex: true,
+  leafHash: true,
+  merkleRoot: true,
+  merkleProof: true,
+  arweaveTxId: true,
+  source: true,
+  forceIncludeTxSig: true,
+  signedCreatedAt: true,
+  commentKind: true,
+  agentDid: true,
+  user: {
+    select: {
+      humanityTier: true,
+      protocolReputationScore: true,
+      walletAddress: true,
+      ethWalletAddress: true,
+    },
+  },
+  protocolBatch: { select: { arweaveTxId: true } },
+} as const;
+
+function schedulePostIngestWork(fn: () => Promise<unknown>, label: string): void {
+  const run = () =>
+    fn().catch((err) => {
+      console.warn(`[protocol/service] post-ingest ${label} failed:`, err);
+    });
+  try {
+    after(run);
+  } catch {
+    // Fallback when invoked outside Next.js request scope (e.g., cron or unit tests).
+    void run();
+  }
 }
 
 
@@ -517,25 +608,62 @@ const DEFAULT_CLOCK_SKEW_MS = 10 * 60 * 1000;
 
 function verifyOptionalHeadlineAttestation(
   attestation: string | null | undefined,
-  targetId: string,
-  authorWallet: string,
+  input: {
+    targetId: string;
+    authorWallet: string;
+    body: string;
+    createdAt: string;
+    nonce: string;
+  },
 ): boolean {
   const secret = process.env.TOPNEWS_HEADLINE_ATTESTATION_SECRET?.trim();
+  const isProd = process.env.NODE_ENV === "production";
   if (!secret) {
-    // Fail closed when strict attestation enforcement is explicitly enabled;
-    // otherwise preserve live TopNews browser headline submissions until TopNews emits attestations.
+    // Fail closed whenever strict attestation enforcement is enabled (H-V4-13).
     if (process.env.TOPNEWS_HEADLINE_ATTESTATION_REQUIRED === "true") {
       return false;
     }
     return true;
   }
-  if (!attestation || !/^[a-f0-9]{64}$/i.test(attestation.trim())) return false;
-  const expected = crypto
+
+  const raw = attestation?.trim() ?? "";
+  if (!raw) return false;
+
+  // H-V4-13: Verify `topnews-headline-v2` binding targetId, authorWallet, sha256(body), createdAt, and nonce.
+  const bodyHash = sha256Hex(input.body);
+  const expectedV2 = crypto
     .createHmac("sha256", secret)
-    .update(`topnews-headline-v1:${targetId}:${authorWallet}`, "utf8")
+    .update(
+      `topnews-headline-v2:${input.targetId}:${input.authorWallet}:${bodyHash}:${input.createdAt}:${input.nonce}`,
+      "utf8",
+    )
     .digest();
-  const actual = Buffer.from(attestation.trim(), "hex");
-  return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
+
+  const v2Candidate = raw.startsWith("v2:") ? raw.slice(3) : raw;
+  if (/^[a-f0-9]{64}$/i.test(v2Candidate)) {
+    const actualV2 = Buffer.from(v2Candidate, "hex");
+    if (actualV2.length === expectedV2.length && crypto.timingSafeEqual(actualV2, expectedV2)) {
+      return true;
+    }
+  }
+
+  // Optional legacy v1 transition support when explicitly configured (or non-prod default).
+  const allowV1 =
+    !raw.startsWith("v2:") &&
+    (process.env.TOPNEWS_HEADLINE_ATTESTATION_ALLOW_V1 === "true" ||
+      (!isProd && process.env.TOPNEWS_HEADLINE_ATTESTATION_ALLOW_V1 !== "false"));
+  if (allowV1 && /^[a-f0-9]{64}$/i.test(raw)) {
+    const expectedV1 = crypto
+      .createHmac("sha256", secret)
+      .update(`topnews-headline-v1:${input.targetId}:${input.authorWallet}`, "utf8")
+      .digest();
+    const actualV1 = Buffer.from(raw, "hex");
+    if (actualV1.length === expectedV1.length && crypto.timingSafeEqual(actualV1, expectedV1)) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 export async function ingestSignedComment(
@@ -610,9 +738,12 @@ export async function ingestSignedComment(
 
   }
 
-  // H-13: Reject private TopNews boards (`a-rich-mans-news`) unconditionally for ALL `url`
-  // targets matching `categoryTagFromTargetId(signed.target.id)` regardless of `appId`.
+  // H-13 / H-V4-14: Reject private TopNews boards (`a-rich-mans-news`) unconditionally for ALL
+  // `url` targets regardless of `appId`, port, or percent-encoding.
   if (signed.target.type === "url") {
+    if (isPrivateTopNewsBoardTarget(signed.target.id)) {
+      throw new PermanentValidationError("Private board comments are not permitted on public protocol");
+    }
     const urlCategoryTag = categoryTagFromTargetId(signed.target.id);
     const urlBoardInfo = urlCategoryTag ? resolveTopNewsBoardInfo(urlCategoryTag) : null;
     if (
@@ -655,7 +786,13 @@ export async function ingestSignedComment(
         throw new PermanentValidationError("Authentication required for TopNews headline root");
       }
       if (
-        !verifyOptionalHeadlineAttestation(opts.headlineAttestation, signed.target.id, signed.author)
+        !verifyOptionalHeadlineAttestation(opts.headlineAttestation, {
+          targetId: signed.target.id,
+          authorWallet: signed.author,
+          body: signed.body,
+          createdAt: signed.created_at,
+          nonce: signed.nonce,
+        })
       ) {
         throw new PermanentValidationError("Invalid headline attestation");
       }
@@ -698,6 +835,7 @@ export async function ingestSignedComment(
   let reputation = 0;
   let shouldLinkWallet = false;
   let shouldSyncPrivyOwnerWallets = false;
+  let isVerifiedExtKey = false;
   let authedUserPrivyDid: string | null = null;
   let authedUserSolWallet: string | null = null;
   let authedUserEthWallet: string | null = null;
@@ -715,7 +853,7 @@ export async function ingestSignedComment(
     if (!u) {
       throw new WalletOwnershipError("Authenticated user not found");
     }
-    const isVerifiedExtKey =
+    isVerifiedExtKey =
       Boolean(opts.verifiedExtPubkey) && opts.verifiedExtPubkey === signed.author;
     const ownsWallet =
       u.walletAddress === signed.author ||
@@ -733,14 +871,36 @@ export async function ingestSignedComment(
     reputation = u.protocolReputationScore ?? 0;
   }
 
+  // M-V4-02: Sync missing canonical owner wallet BEFORE gate check so delegated session
+  // commenters pass token/NFT gates & Tier-2 wallet-age checks using their canonical wallet.
+  if (opts.userId && shouldSyncPrivyOwnerWallets) {
+    const synced = await syncMissingUserWalletsFromPrivy(
+      opts.userId,
+      authedUserPrivyDid,
+      authedUserSolWallet,
+      authedUserEthWallet,
+    );
+    authedUserSolWallet = synced.walletAddress;
+    authedUserEthWallet = synced.ethWalletAddress;
+  }
+
+  const isDelegatedSigner = Boolean(
+    isVerifiedExtKey && (!authedUserSolWallet || authedUserSolWallet !== signed.author),
+  );
+  const gateWallet = authedUserSolWallet ?? signed.author;
+
   const gate = await checkThreadGate({
     appId: opts.appId,
     targetHash: expectedTargetHash,
     humanityTier,
     reputation,
-    authorWallet: signed.author,
+    authorWallet: gateWallet,
   });
   if (!gate.allowed) {
+    // M-V4-03: Throw retryable error on transient RPC/DAS failure so force-include retries.
+    if (gate.transient) {
+      throw new Error(gate.reason ?? "Token balance check failed");
+    }
     throw new PermanentValidationError(gate.reason ?? "Thread gate denied");
   }
 
@@ -755,104 +915,66 @@ export async function ingestSignedComment(
   }
 
   if (opts.userId && shouldLinkWallet) {
-
     await linkWalletToUser(opts.userId, signed.author);
-
-  } else if (opts.userId && shouldSyncPrivyOwnerWallets) {
-    await syncMissingUserWalletsFromPrivy(
-      opts.userId,
-      authedUserPrivyDid,
-      authedUserSolWallet,
-      authedUserEthWallet,
-    );
   }
 
   if (opts.parentProtocolId) {
-
     const parent = await prisma.protocolComment.findFirst({
-
       where: {
-
         id: opts.parentProtocolId,
-
         appId: opts.appId,
-
         targetHash: expectedTargetHash,
-
       },
-
+      select: { id: true },
     });
 
     if (!parent) throw new PermanentValidationError("Parent comment not found");
-
   }
 
-  const { cid, cidHash } = await pinCommentObject(signed);
+  // Compute deterministic local comment CID (`cpv1_<sha256>`) in <1ms with zero Pinata
+  // HTTP calls and zero `ProtocolIpfsBlob` dual-writes; full signed comments are pinned
+  // once per 10-min batch bundle asynchronously in `committer.ts`.
+  const { cid, cidHash } = computeLocalCidSafe(signed);
 
-  if (!verifyCidHash(cid, cidHash)) {
-
+  if (!ipfs.verifyCidHash(cid, cidHash)) {
     throw new PermanentValidationError("CID hash mismatch");
-
   }
 
   const categoryTag =
-
     signed.target.type === "url" ? categoryTagFromTargetId(signed.target.id) : null;
+  const targetDomain = extractApexHostFromTarget(signed.target.type, signed.target.id);
 
   let row;
   try {
     row = await prisma.protocolComment.create({
-
       data: {
-
         id: contentAddressedId,
-
         appId: opts.appId,
-
         targetHash: expectedTargetHash,
-
         targetType: signed.target.type,
-
         targetId: signed.target.id,
-
+        targetDomain,
         categoryTag,
-
         authorWallet: signed.author,
-
+        isDelegatedSigner,
         userId: opts.userId ?? null,
-
         parentId: opts.parentProtocolId ?? null,
-
         cid,
-
         cidHash,
-
         signature: signed.signature,
-
         nonce: signed.nonce,
-
         body: signed.body,
-
         bodyFormat: signed.body_format,
-
         client: signed.client,
-
         commentKind,
-
         agentDid: commentKind === "agent" ? agentDid : null,
-
         commitmentStatus: "pending",
-
         arweaveTxId: opts.arweaveTxId ?? null,
-
         source: opts.source ?? "api",
-
         forceIncludeTxSig: opts.forceIncludeTxSig ?? null,
-
         signedCreatedAt: signed.created_at,
-
       },
-
+      select: { id: true },
     });
   } catch (err) {
     if ((err as { code?: string })?.code === "P2002") {
@@ -885,100 +1007,73 @@ export async function ingestSignedComment(
     throw err;
   }
 
-  void bumpReputationOnComment(opts.userId, categoryTag, { commentKind });
-  void maybeBumpWalletAgedTier(opts.userId, signed.author);
+  // M-V4-37 / M-V4-02: Schedule post-ingest reputation & wallet-age updates inside Next.js after().
+  schedulePostIngestWork(
+    () => bumpReputationOnComment(opts.userId, categoryTag, { commentKind }),
+    "bumpReputationOnComment",
+  );
+  schedulePostIngestWork(
+    () => maybeBumpWalletAgedTier(opts.userId, gateWallet),
+    "maybeBumpWalletAgedTier",
+  );
 
   return { id: row.id, cid, targetHash: expectedTargetHash };
-
 }
 
-
-
 export async function getThreadByTargetHash(
-
   appId: string,
-
   targetHashValue: string,
-
   opts?: { sort?: string; filter?: string; lens?: string },
-
 ): Promise<ProtocolCommentTreeNode[]> {
-
   const sort = (opts?.sort ?? "reputation") as ThreadSort;
-
-  let filter = (opts?.filter ?? "all") as ThreadFilter;
-
+  const filter = (opts?.filter ?? "all") as ThreadFilter;
   const lensRules = opts?.lens ? await getLensRules(appId, opts.lens) : null;
 
-  if (lensRules?.minHumanityTier && lensRules.minHumanityTier >= 1) {
+  const [rows, reported] = await Promise.all([
+    prisma.protocolComment.findMany({
+      where: { appId, targetHash: targetHashValue, hidden: false },
+      orderBy: { createdAt: "asc" },
+      take: 1000,
+      select: COMMENT_NODE_SELECT,
+    }),
+    lensRules?.hideReported
+      ? commentIdsWithOpenReports(appId, targetHashValue)
+      : Promise.resolve(null),
+  ]);
 
-    filter = "verified_human";
-
-  }
-
-  const rows = await prisma.protocolComment.findMany({
-
-    where: { appId, targetHash: targetHashValue, hidden: false },
-
-    orderBy: { createdAt: "asc" },
-
-    include: {
-
-      user: { select: { privyDid: true, humanityTier: true, protocolReputationScore: true, walletAddress: true, ethWalletAddress: true } },
-
-      protocolBatch: { select: { arweaveTxId: true } },
-
-    },
-
-  });
-
-  let filteredRows = rows as CommentRow[];
-
-  if (lensRules?.minReputation && lensRules.minReputation > 0) {
-
-    filteredRows = filteredRows.filter(
-
-      (r) => (r.user?.protocolReputationScore ?? 0) >= lensRules.minReputation!,
-
-    );
-
-  }
-
-  if (lensRules?.hideReported) {
-
-    const reported = await commentIdsWithOpenReports(appId, targetHashValue);
-
-    filteredRows = filteredRows.filter((r) => !reported.has(r.id));
-
-  }
-
-  const staked = await prisma.protocolStakedClaim.findMany({
-    where: {
-      commentId: { in: filteredRows.map((r) => r.id) },
-      status: "active",
-    },
-    select: { commentId: true },
-  });
+  const staked =
+    rows.length > 0
+      ? await prisma.protocolStakedClaim.findMany({
+          where: {
+            commentId: { in: rows.map((r) => r.id) },
+            status: "active",
+          },
+          select: { commentId: true },
+        })
+      : [];
   const stakedIds = new Set(staked.map((s) => s.commentId));
 
-  const tree = (await buildTree(filteredRows, stakedIds)) as TrustEnrichedNode[];
+  // Build full tree first, then apply lens & filter rules on the tree so orphaned replies
+  // under lens filters are pruned rather than promoted to root comments (M-V4-14, L-V4-26).
+  const tree = (await buildTree(rows as CommentRow[], stakedIds)) as TrustEnrichedNode[];
 
-  const filtered = filterCommentTree(tree, filter);
+  const filtered = filterCommentTree(tree, filter, {
+    minHumanityTier: lensRules?.minHumanityTier ?? null,
+    minReputation: lensRules?.minReputation ?? null,
+    excludedIds: reported,
+  });
 
   sortCommentTree(filtered, sort);
 
   return filtered;
-
 }
-
-
 
 export async function getCommentById(commentId: string): Promise<ProtocolCommentTreeNode | null> {
   const row = await prisma.protocolComment.findUnique({
     where: { id: commentId },
-    include: {
-      user: { select: { privyDid: true, humanityTier: true, protocolReputationScore: true, walletAddress: true, ethWalletAddress: true } },
-      protocolBatch: { select: { arweaveTxId: true } },
+    select: {
+      ...COMMENT_NODE_SELECT,
+      authorDeletedAt: true,
     },
   });
 
@@ -987,10 +1082,8 @@ export async function getCommentById(commentId: string): Promise<ProtocolComment
   const children = await prisma.protocolComment.findMany({
     where: { parentId: commentId, hidden: false, authorDeletedAt: null },
     orderBy: { createdAt: "asc" },
-    include: {
-      user: { select: { privyDid: true, humanityTier: true, protocolReputationScore: true, walletAddress: true, ethWalletAddress: true } },
-      protocolBatch: { select: { arweaveTxId: true } },
-    },
+    take: 500,
+    select: COMMENT_NODE_SELECT,
   });
 
   const allRows = [row as CommentRow, ...(children as CommentRow[])];
@@ -999,6 +1092,7 @@ export async function getCommentById(commentId: string): Promise<ProtocolComment
     resolveSignedCreatedAtByCid(allRows),
     computeAuthorBadgeSummariesBatch(
       allRows.map((r) => ({ userId: r.userId, walletAddress: r.authorWallet })),
+      { includePrivy: false },
     ),
   ]);
   const node = rowToNodeSync(
@@ -1436,7 +1530,8 @@ export async function getRecentComments(input: {
     typeof input.page === "number" && Number.isFinite(input.page)
       ? Math.floor(input.page)
       : 1;
-  const page = Math.max(1, rawPage);
+  // L-V4-14: Cap deep pagination to prevent multi-million-row OFFSET scans.
+  const page = Math.min(50, Math.max(1, rawPage));
 
   const rawLimit =
     typeof input.limit === "number" && Number.isFinite(input.limit)
@@ -1447,7 +1542,7 @@ export async function getRecentComments(input: {
 
   const sort = input.sort ?? "newest";
   const canonicalCategory = input.category
-    ? (canonicalizeCategoryTag(input.category) ?? input.category.trim())
+    ? (canonicalizeCategoryTag(input.category) ?? input.category.trim().toLowerCase())
     : null;
 
   const parseOptionalDate = (val: Date | string | null | undefined): Date | undefined => {
@@ -1457,6 +1552,10 @@ export async function getRecentComments(input: {
   };
   const sinceDate = parseOptionalDate(input.since);
   const untilDate = parseOptionalDate(input.until);
+  // L-V4-14: Reject invalid inverted date windows cleanly.
+  if (sinceDate && untilDate && sinceDate.getTime() >= untilDate.getTime()) {
+    return [];
+  }
   const createdAtFilter =
     sinceDate || untilDate
       ? {
@@ -1470,21 +1569,43 @@ export async function getRecentComments(input: {
     hidden: false,
     ...(input.includeReplies ? {} : { parentId: null }),
     ...EXCLUDE_HEADLINE_MIRROR_WHERE,
-    ...(canonicalCategory
-      ? { categoryTag: { equals: canonicalCategory, mode: "insensitive" as const } }
-      : {}),
+    // M-V4-37: Exact equality uses the composite (appId, categoryTag, createdAt) B-tree index.
+    ...(canonicalCategory ? { categoryTag: canonicalCategory } : {}),
     ...(createdAtFilter ? { createdAt: createdAtFilter } : {}),
   };
 
-  const fetchLimit = sort === "reputation" ? Math.min(limit * 4, 200) : limit;
+  // L-V4-14: Bound reputation window up to 1,000 rows so pagination beyond offset 200 works cleanly.
+  const fetchLimit = sort === "reputation" ? Math.min(Math.max(offset + limit, limit * 4), 1000) : limit;
+  if (sort === "reputation" && offset >= 1000) {
+    return [];
+  }
 
   const rows = await prisma.protocolComment.findMany({
     where,
     orderBy: { createdAt: "desc" },
     skip: sort === "newest" ? offset : 0,
     take: sort === "newest" ? limit : fetchLimit,
-    include: {
-      user: { select: { privyDid: true, humanityTier: true, protocolReputationScore: true, walletAddress: true, ethWalletAddress: true } },
+    select: {
+      id: true,
+      authorWallet: true,
+      userId: true,
+      parentId: true,
+      body: true,
+      createdAt: true,
+      score: true,
+      targetId: true,
+      categoryTag: true,
+      commitmentStatus: true,
+      onChainBatchId: true,
+      commitTxSignature: true,
+      user: {
+        select: {
+          humanityTier: true,
+          protocolReputationScore: true,
+          walletAddress: true,
+          ethWalletAddress: true,
+        },
+      },
     },
   });
 
@@ -1499,6 +1620,7 @@ export async function getRecentComments(input: {
       : Promise.resolve([]),
     computeAuthorBadgeSummariesBatch(
       rows.map((r) => ({ userId: r.userId, walletAddress: r.authorWallet })),
+      { includePrivy: false },
     ),
   ]);
 
@@ -1603,6 +1725,16 @@ export async function getCommentsByUserId(userId: string) {
     },
     orderBy: { createdAt: "desc" },
     take: 200,
+    select: {
+      id: true,
+      body: true,
+      createdAt: true,
+      score: true,
+      categoryTag: true,
+      targetId: true,
+      authorWallet: true,
+      userId: true,
+    },
   });
 
   const authorMap = await resolveAuthorDisplaysBatch(rows);

@@ -1,12 +1,20 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getAuthedDbUser } from "@/lib/auth-user";
+import {
+  extensionBearerRejectedResponse,
+  getAuthedPrivyUser,
+  isExtensionBearerRejected,
+} from "@/lib/auth-user";
 import { invalidateUserBadgeCache } from "@/lib/badges";
 import {
   GitcoinPassportError,
   verifyGitcoinPassportForUser,
 } from "@/lib/poh/gitcoin-passport";
 import { getHumanVerificationStatus } from "@/lib/poh/human-verification";
-import { v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
+import {
+  firstPartyCorsHeaders,
+  firstPartyCorsPreflight,
+  withFirstPartyCors,
+} from "@/lib/protocol/cors";
 import {
   checkRateLimit,
   getClientIp,
@@ -14,38 +22,62 @@ import {
 } from "@/lib/rate-limit";
 
 export async function OPTIONS(req: NextRequest) {
-  return v1CorsPreflight(req);
+  return firstPartyCorsPreflight(req);
 }
 
 export async function POST(req: NextRequest) {
   const origin = req.headers.get("origin");
-  const ip = getClientIp(req);
-  const rl = await checkRateLimit(`humanity-gitcoin-verify:${ip}`, 15, 60);
-  if (!rl.allowed) {
-    return withV1Cors(rateLimitResponse(rl.retryAfterSeconds), origin);
-  }
-
-  const user = await getAuthedDbUser(req.headers.get("authorization"));
-  if (!user) {
-    return withV1Cors(
-      NextResponse.json({ error: "Unauthorized" }, { status: 401 }),
-      origin
-    );
-  }
-
-  const body = (await req.json().catch(() => null)) as {
-    address?: unknown;
-  } | null;
-  const address =
-    typeof body?.address === "string" && body.address.trim()
-      ? body.address.trim()
-      : undefined;
-
   try {
+    const ip = getClientIp(req);
+    const rl = await checkRateLimit(`humanity-gitcoin-verify:${ip}`, 15, 60);
+    if (!rl.allowed) {
+      return rateLimitResponse(rl.retryAfterSeconds, firstPartyCorsHeaders(origin));
+    }
+
+    const authHeader = req.headers.get("authorization");
+    if (isExtensionBearerRejected(authHeader)) {
+      return extensionBearerRejectedResponse(firstPartyCorsHeaders(origin));
+    }
+
+    const user = await getAuthedPrivyUser(authHeader);
+    if (!user) {
+      return withFirstPartyCors(
+        NextResponse.json({ error: "Unauthorized" }, { status: 401 }),
+        origin
+      );
+    }
+
+    const body = (await req.json().catch(() => null)) as {
+      address?: unknown;
+    } | null;
+    const address =
+      typeof body?.address === "string" && body.address.trim()
+        ? body.address.trim()
+        : undefined;
+
+    // M-V4-16: Early guard against overwriting an already-bound Gitcoin Passport address.
+    if (
+      address &&
+      user.gitcoinPassportAddress &&
+      user.gitcoinPassportAddress.trim().toLowerCase() !== address.toLowerCase()
+    ) {
+      return withFirstPartyCors(
+        NextResponse.json(
+          {
+            error:
+              "Your account is already verified with a different Gitcoin Passport address.",
+            code: "GITCOIN_ADDRESS_IMMUTABLE",
+          },
+          { status: 409 }
+        ),
+        origin
+      );
+    }
+
     const result = await verifyGitcoinPassportForUser(user.id, address);
     invalidateUserBadgeCache(user.id);
     const humanVerification = await getHumanVerificationStatus(user.id);
-    return withV1Cors(
+    return withFirstPartyCors(
       NextResponse.json({
         ok: true,
         score: result.score,
@@ -59,7 +91,7 @@ export async function POST(req: NextRequest) {
     );
   } catch (err) {
     if (err instanceof GitcoinPassportError) {
-      return withV1Cors(
+      return withFirstPartyCors(
         NextResponse.json(
           {
             error: err.message,
@@ -71,6 +103,13 @@ export async function POST(req: NextRequest) {
         origin
       );
     }
-    throw err;
+    console.error("[api/v1/humanity/gitcoin/verify] unexpected error:", err);
+    return withFirstPartyCors(
+      NextResponse.json(
+        { error: "Could not complete Gitcoin Passport verification." },
+        { status: 500 }
+      ),
+      origin
+    );
   }
 }

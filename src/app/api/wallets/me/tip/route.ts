@@ -75,15 +75,10 @@ export async function POST(req: NextRequest) {
 
   // Resolve recipient user: explicit userId -> commentId author -> username -> walletAddress
   let recipient: { id: string; username: string | null; walletAddress: string | null } | null = null;
+  let commentAuthor: { id: string; username: string | null; walletAddress: string | null } | null = null;
+  let commentFound = false;
 
-  if (recipientUserId) {
-    recipient = await prisma.user.findUnique({
-      where: { id: recipientUserId },
-      select: { id: true, username: true, walletAddress: true },
-    });
-  }
-
-  if (!recipient && commentId) {
+  if (commentId) {
     const [webComment, protoComment] = await Promise.all([
       prisma.comment.findUnique({
         where: { id: commentId },
@@ -97,21 +92,52 @@ export async function POST(req: NextRequest) {
         },
       }),
     ]);
+    if (webComment || protoComment) {
+      commentFound = true;
+    }
     if (webComment?.user) {
-      recipient = webComment.user;
+      commentAuthor = webComment.user;
     } else if (protoComment?.user) {
-      recipient = protoComment.user;
+      commentAuthor = protoComment.user;
     } else if (protoComment?.authorWallet) {
-      recipient = await prisma.user.findFirst({
+      commentAuthor = await prisma.user.findFirst({
         where: { walletAddress: protoComment.authorWallet },
         select: { id: true, username: true, walletAddress: true },
       });
     }
   }
 
+  if (recipientUserId) {
+    recipient = await prisma.user.findUnique({
+      where: { id: recipientUserId },
+      select: { id: true, username: true, walletAddress: true },
+    });
+    // When both recipientUserId and commentId are supplied, verify comment belongs to recipientUserId
+    if (commentId) {
+      if (!commentFound) {
+        return withV1Cors(
+          NextResponse.json({ error: "Comment was not found." }, { status: 404 }),
+          origin
+        );
+      }
+      if (!commentAuthor || commentAuthor.id !== recipientUserId) {
+        return withV1Cors(
+          NextResponse.json(
+            { error: "Specified comment does not belong to the recipient." },
+            { status: 400 }
+          ),
+          origin
+        );
+      }
+    }
+  } else if (commentAuthor) {
+    recipient = commentAuthor;
+  }
+
   if (!recipient && recipientUsername) {
-    recipient = await prisma.user.findFirst({
-      where: { username: { equals: recipientUsername, mode: "insensitive" } },
+    const normalizedUsername = recipientUsername.toLowerCase();
+    recipient = await prisma.user.findUnique({
+      where: { username: normalizedUsername },
       select: { id: true, username: true, walletAddress: true },
     });
   }

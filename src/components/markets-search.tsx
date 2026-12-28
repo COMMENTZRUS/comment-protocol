@@ -1,7 +1,7 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { dollarsToCentsLabel } from "@/lib/kalshi-public";
 
 type MarketHit = {
@@ -21,28 +21,46 @@ export function MarketsSearch() {
   const [hits, setHits] = useState<MarketHit[]>([]);
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
   const runSearch = useCallback(async (term: string) => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
     setLoading(true);
     setErr(null);
     try {
       const res = await fetch(
         `/api/markets/kalshi/search?q=${encodeURIComponent(term.trim())}&limit=40`,
-        { cache: "no-store" }
+        { cache: "no-store", signal: controller.signal }
       );
-      const j = (await res.json()) as { markets?: MarketHit[]; error?: string };
+      const j = (await res.json().catch(() => ({}))) as {
+        markets?: MarketHit[];
+        error?: string;
+      };
+      if (controller.signal.aborted) return;
       if (!res.ok) {
         setHits([]);
         setErr(j.error ?? "Search failed");
         return;
       }
       setHits(j.markets ?? []);
-    } catch {
+    } catch (e) {
+      if (e instanceof DOMException && e.name === "AbortError") return;
+      if (controller.signal.aborted) return;
       setHits([]);
       setErr("Network error");
     } finally {
-      setLoading(false);
+      if (abortRef.current === controller) {
+        setLoading(false);
+      }
     }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
   }, []);
 
   useEffect(() => {

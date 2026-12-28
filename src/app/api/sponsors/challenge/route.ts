@@ -1,7 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
-import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
-import { getAuthedDbUser } from "@/lib/auth-user";
+import {
+  extensionBearerRejectedResponse,
+  getAuthedPrivyUser,
+  isExtensionBearerRejected,
+} from "@/lib/auth-user";
 import { parseJsonObject } from "@/lib/api-helpers";
 import { apexHostCandidates } from "@/lib/hostname";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
@@ -20,7 +23,11 @@ export async function POST(req: NextRequest) {
     return rateLimitResponse(rl.retryAfterSeconds);
   }
 
-  const user = await getAuthedDbUser(req.headers.get("authorization"));
+  const authHeader = req.headers.get("authorization");
+  if (isExtensionBearerRejected(authHeader)) {
+    return extensionBearerRejectedResponse();
+  }
+  const user = await getAuthedPrivyUser(authHeader);
   if (!user) {
     return NextResponse.json(
       { error: "Sign in with Privy to claim a domain." },
@@ -39,7 +46,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json(
       {
         error:
-          "Enter a valid public domain name (e.g. yoursite.com). Localhost and IP addresses cannot be claimed.",
+          "Enter a valid public domain name (e.g. yoursite.com). Localhost, IP addresses, and shared hosting suffixes cannot be claimed.",
       },
       { status: 400 }
     );
@@ -55,44 +62,18 @@ export async function POST(req: NextRequest) {
   const [txtHost, fallbackTxtHost] = getTxtRecordHosts(apex);
   const txtValue = formatTxtRecordValue(token);
 
-  let existing = await prisma.domainSponsor.findFirst({
+  const existing = await prisma.domainSponsor.findFirst({
     where: domain
       ? { OR: [{ hostname: apex }, { domainId: domain.id }] }
       : { hostname: apex },
   });
 
+  // L-V4-05: Never insert an unverified DomainSponsor row on challenge (prevents global
+  // squatting before DNS proof). Only treat the domain as claimed by another user when
+  // `existing.verified === true && existing.ownerUserId !== user.id`.
   let verified = false;
-  let isOwner = false;
+  let isOwner = true;
   let alreadyClaimedByOther = false;
-
-  if (!existing) {
-    if (domain) {
-      // Only persist a pending DomainSponsor row if the Domain already exists.
-      // Never create a Domain row before DNS ownership is proven.
-      try {
-        await prisma.domainSponsor.create({
-          data: {
-            domainId: domain.id,
-            hostname: apex,
-            ownerUserId: user.id,
-            verificationToken: token,
-            verified: false,
-          },
-        });
-        isOwner = true;
-      } catch (err) {
-        if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
-          existing = await prisma.domainSponsor.findFirst({
-            where: { OR: [{ hostname: apex }, { domainId: domain.id }] },
-          });
-        } else {
-          throw err;
-        }
-      }
-    } else {
-      isOwner = true;
-    }
-  }
 
   if (existing) {
     if (existing.ownerUserId === user.id) {
@@ -104,9 +85,15 @@ export async function POST(req: NextRequest) {
           data: { verificationToken: token },
         });
       }
+    } else if (existing.verified) {
+      isOwner = false;
+      verified = false;
+      alreadyClaimedByOther = true;
     } else {
-      // Another user has a row (pending or verified). Never clobber it before DNS proof succeeds.
-      alreadyClaimedByOther = existing.verified;
+      // Unverified legacy row from another user does NOT block the legitimate owner.
+      isOwner = true;
+      verified = false;
+      alreadyClaimedByOther = false;
     }
   }
 

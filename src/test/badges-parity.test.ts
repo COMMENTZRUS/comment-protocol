@@ -465,23 +465,32 @@ describe("Unified TopNews-parity streaks, badges, passport & v1 user badges APIs
 
     mocks.prisma.user.findFirst.mockResolvedValueOnce(userRow);
     mocks.prisma.user.findUnique.mockResolvedValueOnce(userRow);
+    // H-V4-30: getReputationPassport uses count + groupBy + aggregate instead of findMany
+    mocks.prisma.protocolComment.count
+      .mockResolvedValueOnce(1) // getReputationPassport
+      .mockResolvedValueOnce(1); // computeUserBadges
+    mocks.prisma.protocolComment.groupBy.mockResolvedValueOnce([
+      { appId: "topnews" },
+    ]);
     mocks.prisma.protocolComment.findMany
-      .mockResolvedValueOnce([{ appId: "topnews", id: "pc-1" }]) // passport comments
-      .mockResolvedValueOnce([]) // distinct categories
-      .mockResolvedValueOnce([]); // streak protocol comments
-    mocks.prisma.protocolCommentTip.findMany.mockResolvedValueOnce([]);
+      .mockResolvedValueOnce([]) // distinct categories (computeUserBadges)
+      .mockResolvedValueOnce([]); // streak protocol comments (computeUserBadges)
     mocks.prisma.protocolCommunityNote.count.mockResolvedValueOnce(0);
     mocks.prisma.protocolReport.count.mockResolvedValueOnce(0);
     mocks.prisma.comment.count.mockResolvedValueOnce(2);
-    mocks.prisma.protocolComment.count.mockResolvedValueOnce(1);
     mocks.prisma.commentVote.count.mockResolvedValueOnce(0);
     mocks.prisma.memeVote.count.mockResolvedValueOnce(0);
     mocks.prisma.protocolCommentVote.count.mockResolvedValueOnce(0);
     mocks.prisma.userWalletLedger.groupBy.mockResolvedValueOnce([]);
-    mocks.prisma.protocolCommentTip.aggregate.mockResolvedValueOnce({
-      _count: { _all: 0 },
-      _sum: { amountMicroUsdc: null },
-    });
+    mocks.prisma.protocolCommentTip.aggregate
+      .mockResolvedValueOnce({
+        _count: { _all: 0 },
+        _sum: { amountLamports: null },
+      }) // getReputationPassport
+      .mockResolvedValueOnce({
+        _count: { _all: 0 },
+        _sum: { amountMicroUsdc: null },
+      }); // computeUserBadges
     mocks.prisma.protocolCommentTip.count.mockResolvedValueOnce(0);
     mocks.prisma.prizePoolEarning.count.mockResolvedValueOnce(0);
     mocks.prisma.prizePoolDonation.count.mockResolvedValueOnce(0);

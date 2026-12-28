@@ -16,6 +16,44 @@ import {
 import { normalizeUrlTarget, targetHash } from "@/lib/protocol/target";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 
+/**
+ * Applies CDN edge caching headers to public GET responses (C-V4-12).
+ * Whenever an `Authorization` header is present, forces `Cache-Control: private, no-store`
+ * so authenticated responses are never shared at the edge, and ALWAYS merges `Origin`
+ * and `Authorization` into `Vary` without clobbering existing `Vary` values.
+ *
+ * Call AFTER `withV1Cors` / `withFirstPartyCors` so `Vary: Origin` is preserved.
+ */
+export function applyEdgeCacheHeaders<T extends Response>(
+  res: T,
+  req: Request,
+  publicCacheControl: string
+): T {
+  const hasAuth = Boolean(req.headers.get("authorization")?.trim());
+  res.headers.set(
+    "Cache-Control",
+    hasAuth ? "private, no-store" : publicCacheControl
+  );
+  const existingVary = res.headers.get("vary") ?? "";
+  const varyParts = new Set(
+    existingVary
+      .split(",")
+      .map((v) => v.trim())
+      .filter(Boolean)
+  );
+  const lowerSet = new Set(Array.from(varyParts, (v) => v.toLowerCase()));
+  if (!lowerSet.has("origin")) {
+    varyParts.add("Origin");
+    lowerSet.add("origin");
+  }
+  if (!lowerSet.has("authorization")) {
+    varyParts.add("Authorization");
+    lowerSet.add("authorization");
+  }
+  res.headers.set("Vary", Array.from(varyParts).join(", "));
+  return res;
+}
+
 export const COMMENT_MAX_BODY = 8000;
 
 export const COMMENT_USER_SELECT = {
@@ -194,6 +232,7 @@ export async function fetchScopedComments(
         walletAddress: r.user?.walletAddress ?? null,
         username: r.user?.username ?? null,
       })),
+      { includePrivy: false },
     );
     enrichCommentTreeWithBadges(tree, summaryMap);
   }
@@ -270,22 +309,32 @@ export async function loadDomainThreadData(
 
   const normalizedPageTarget = pageUrl ? normalizeUrlTarget(pageUrl) : null;
   const pageTargetHash = pageUrl ? targetHash("url", pageUrl) : null;
+  const domainTargetHash = targetHash("domain", apex);
 
-  const protocolWhere: Prisma.ProtocolCommentWhereInput = pageUrl && normalizedPageTarget && pageTargetHash
-    ? {
-        hidden: false,
-        targetType: "url",
-        OR: [
-          { targetHash: pageTargetHash },
-          { targetId: normalizedPageTarget },
-          ...(pageUrl !== normalizedPageTarget ? [{ targetId: pageUrl }] : []),
-        ],
-      }
-    : {
-        hidden: false,
-        targetType: "url",
-        targetId: { contains: apex, mode: "insensitive" },
-      };
+  const protocolWhere: Prisma.ProtocolCommentWhereInput =
+    pageUrl && normalizedPageTarget && pageTargetHash
+      ? {
+          hidden: false,
+          targetType: "url",
+          targetHash: pageTargetHash,
+        }
+      : {
+          hidden: false,
+          targetType: { in: ["url", "domain"] },
+          OR: [
+            { targetDomain: apex },
+            {
+              targetDomain: null,
+              targetType: "domain",
+              targetHash: domainTargetHash,
+            },
+            {
+              targetDomain: null,
+              targetType: "url",
+              targetId: { contains: apex, mode: "insensitive" },
+            },
+          ],
+        };
 
   const [rows, rawProtocolComments, sponsor] = await Promise.all([
     prisma.comment.findMany({
@@ -299,7 +348,21 @@ export async function loadDomainThreadData(
     }),
     prisma.protocolComment.findMany({
       where: protocolWhere,
-      include: {
+      select: {
+        id: true,
+        body: true,
+        createdAt: true,
+        parentId: true,
+        targetType: true,
+        targetId: true,
+        targetHash: true,
+        targetDomain: true,
+        authorWallet: true,
+        userId: true,
+        score: true,
+        cidHash: true,
+        commitmentStatus: true,
+        onChainBatchId: true,
         user: {
           select: {
             id: true,
@@ -317,11 +380,26 @@ export async function loadDomainThreadData(
         verified: true,
         OR: [{ domainId }, { hostname: apex }],
       },
+      select: {
+        id: true,
+        hostname: true,
+        brandName: true,
+        description: true,
+        ctaLabel: true,
+        ctaUrl: true,
+        pinnedNote: true,
+        verifiedAt: true,
+      },
     }),
   ]);
 
   const protocolComments = rawProtocolComments.filter((c) => {
-    if (!targetUrlMatchesHost(c.targetId, apex)) return false;
+    const matchesDomain =
+      c.targetDomain === apex ||
+      (c.targetType === "domain"
+        ? stripWww(c.targetId) === apex
+        : targetUrlMatchesHost(c.targetId, apex));
+    if (!matchesDomain) return false;
     if (pageUrl && normalizedPageTarget && pageTargetHash) {
       return (
         c.targetHash === pageTargetHash ||
@@ -338,18 +416,21 @@ export async function loadDomainThreadData(
     for (const pc of protocolComments) {
       if (pc.authorWallet) walletByCommentId.set(pc.id, pc.authorWallet);
     }
-    const summaryMap = await computeAuthorBadgeSummariesBatch([
-      ...rows.map((r) => ({
-        userId: r.userId,
-        walletAddress: r.user?.walletAddress ?? null,
-        username: r.user?.username ?? null,
-      })),
-      ...protocolComments.map((pc) => ({
-        userId: pc.userId,
-        walletAddress: pc.authorWallet,
-        username: pc.user?.username ?? null,
-      })),
-    ]);
+    const summaryMap = await computeAuthorBadgeSummariesBatch(
+      [
+        ...rows.map((r) => ({
+          userId: r.userId,
+          walletAddress: r.user?.walletAddress ?? null,
+          username: r.user?.username ?? null,
+        })),
+        ...protocolComments.map((pc) => ({
+          userId: pc.userId,
+          walletAddress: pc.authorWallet,
+          username: pc.user?.username ?? null,
+        })),
+      ],
+      { includePrivy: false },
+    );
     enrichCommentTreeWithBadges(tree, summaryMap, walletByCommentId);
   }
 

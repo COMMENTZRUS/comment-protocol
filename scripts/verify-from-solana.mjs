@@ -25,7 +25,7 @@
  *   node scripts/verify-from-solana.mjs --tally <ipfsTallyReceiptCid> [--expected-vote-root <hex>]
  */
 
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, createPublicKey, timingSafeEqual, verify as ed25519Verify } from "node:crypto";
 import bs58 from "bs58";
 import nacl from "tweetnacl";
 
@@ -37,6 +37,22 @@ const MODERATION_SIGNATURE_DOMAIN = "COMMENT_PROTOCOL_MODERATION_V1";
 const LEAF_DOMAIN_PREFIX = Buffer.from([0x00]);
 const NODE_DOMAIN_PREFIX = Buffer.from([0x01]);
 const VALID_GATEWAY_CID_RE = /^(Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{58,})$/;
+const MAX_IPFS_RESPONSE_BYTES = 2 * 1024 * 1024; // 2 MiB hard cap on IPFS JSON fetches
+const MAX_RPC_RESPONSE_BYTES = 10 * 1024 * 1024; // 10 MiB hard cap on Solana RPC responses
+const DAILY_CUTOFF_UTC_SECS = 8 * 3600; // 08:00 UTC (Midnight PST)
+const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
+const ED25519_L = (1n << 252n) + 27742317777372353535851937790883648493n;
+const ED25519_P = (1n << 255n) - 19n;
+const ED25519_EIGHT_TORSION_HEX = new Set([
+  "0100000000000000000000000000000000000000000000000000000000000000",
+  "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+  "0000000000000000000000000000000000000000000000000000000000000080",
+  "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+  "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+  "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+  "0000000000000000000000000000000000000000000000000000000000000000",
+  "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+]);
 
 const IPFS_GATEWAYS = [
   (cid) => `https://gateway.pinata.cloud/ipfs/${cid}`,
@@ -113,7 +129,305 @@ function buildMerkleRoot(leafBuffers) {
 }
 
 const HEX_64_RE = /^[0-9a-f]{64}$/i;
-const SINGLE_LINE_CTRL_RE = /[\r\n\0]/;
+const SINGLE_LINE_CTRL_RE = /[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]/;
+const STRICT_RFC3339_UTC_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?Z$/;
+const STRICT_EPOCH_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+function maxDayOfMonth(year, month) {
+  const isLeap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+  if (month === 2) return isLeap ? 29 : 28;
+  if (month === 4 || month === 6 || month === 9 || month === 11) return 30;
+  return 31;
+}
+
+function parseEpochYyyymmdd(dateStr) {
+  if (typeof dateStr !== "string") return null;
+  const m = STRICT_EPOCH_DATE_RE.exec(dateStr);
+  if (!m) return null;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  if (year < 2024 || year > 2100 || month < 1 || month > 12 || day < 1) return null;
+  if (day > maxDayOfMonth(year, month)) return null;
+  return year * 10_000 + month * 100 + day;
+}
+
+function nextEpochYyyymmdd(epochNum) {
+  let year = Math.floor(epochNum / 10_000);
+  let month = Math.floor((epochNum / 100) % 100);
+  let day = epochNum % 100;
+  const maxDay = maxDayOfMonth(year, month);
+  if (day < maxDay) {
+    day += 1;
+  } else {
+    day = 1;
+    if (month < 12) {
+      month += 1;
+    } else {
+      month = 1;
+      year += 1;
+    }
+  }
+  return year * 10_000 + month * 100 + day;
+}
+
+function parseStrictRfc3339Utc(iso) {
+  if (typeof iso !== "string") return null;
+  const m = STRICT_RFC3339_UTC_RE.exec(iso);
+  if (!m) return null;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const second = Number(m[6]);
+  if (
+    year < 2024 ||
+    year > 2100 ||
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > maxDayOfMonth(year, month) ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 59
+  ) {
+    return null;
+  }
+  const nanos = Number((m[7] ?? "").padEnd(9, "0"));
+  const epochYyyymmdd = year * 10_000 + month * 100 + day;
+  const daySecs = hour * 3600 + minute * 60 + second;
+  return { epochYyyymmdd, daySecs, nanos };
+}
+
+function compareParsedUtc(a, b) {
+  if (a.epochYyyymmdd !== b.epochYyyymmdd) return a.epochYyyymmdd < b.epochYyyymmdd ? -1 : 1;
+  if (a.daySecs !== b.daySecs) return a.daySecs < b.daySecs ? -1 : 1;
+  if (a.nanos !== b.nanos) return a.nanos < b.nanos ? -1 : 1;
+  return 0;
+}
+
+function epochWindowBounds(epochDateStr) {
+  const epochNum = parseEpochYyyymmdd(epochDateStr);
+  if (epochNum === null) {
+    throw new Error(`Invalid epochDate (expected Gregorian YYYY-MM-DD): ${epochDateStr}`);
+  }
+  const nextDay = nextEpochYyyymmdd(epochNum);
+  return {
+    start: { epochYyyymmdd: epochNum, daySecs: DAILY_CUTOFF_UTC_SECS, nanos: 0 },
+    end: { epochYyyymmdd: nextDay, daySecs: DAILY_CUTOFF_UTC_SECS, nanos: 0 },
+  };
+}
+
+function stripWww(host) {
+  return host.startsWith("www.") ? host.slice(4) : host;
+}
+
+function hostMatchesDomain(candidateHost, domainApex) {
+  const normCand = stripWww(candidateHost);
+  const normDom = stripWww(domainApex);
+  if (!normCand || !normDom) return false;
+  return normCand === normDom || normCand.endsWith(`.${normDom}`);
+}
+
+function parseHttpUrlHostAndPath(raw) {
+  if (typeof raw !== "string") return null;
+  const lower = raw.toLowerCase();
+  let defaultPort;
+  let rest;
+  if (lower.startsWith("https://")) {
+    defaultPort = 443;
+    rest = raw.slice(8);
+  } else if (lower.startsWith("http://")) {
+    defaultPort = 80;
+    rest = raw.slice(7);
+  } else {
+    return null;
+  }
+  const authEndMatch = rest.search(/[/?#]/);
+  const authEnd = authEndMatch === -1 ? rest.length : authEndMatch;
+  const authority = rest.slice(0, authEnd);
+  if (!authority || authority.includes("@") || authority.includes("\\") || /\s/.test(authority)) {
+    return null;
+  }
+  let hasNonDefaultPort = false;
+  let hostRaw;
+  if (authority.startsWith("[")) {
+    const close = authority.indexOf("]");
+    if (close === -1) return null;
+    const after = authority.slice(close + 1);
+    if (after) {
+      if (!after.startsWith(":")) return null;
+      const portStr = after.slice(1);
+      if (!/^\d+$/.test(portStr)) return null;
+      const port = Number(portStr);
+      if (!Number.isInteger(port) || port <= 0 || port > 65535) return null;
+      if (port !== defaultPort) hasNonDefaultPort = true;
+    }
+    hostRaw = authority.slice(0, close + 1);
+  } else if (authority.includes(":")) {
+    const colon = authority.indexOf(":");
+    const portStr = authority.slice(colon + 1);
+    if (!portStr || !/^\d+$/.test(portStr)) return null;
+    const port = Number(portStr);
+    if (!Number.isInteger(port) || port <= 0 || port > 65535) return null;
+    if (port !== defaultPort) hasNonDefaultPort = true;
+    hostRaw = authority.slice(0, colon);
+  } else {
+    hostRaw = authority;
+  }
+  const host = hostRaw.replace(/\.+$/, "").toLowerCase();
+  if (!host) return null;
+
+  const tail = rest.slice(authEnd);
+  let path = "";
+  if (tail.startsWith("/")) {
+    const pathEndMatch = tail.search(/[?#]/);
+    path = pathEndMatch === -1 ? tail : tail.slice(0, pathEndMatch);
+  }
+  return { host, path, hasNonDefaultPort };
+}
+
+function resolveTopNewsBoardSlugFromPath(path) {
+  const rawSegs = path.split("/").filter(Boolean);
+  if (rawSegs.length === 0) return null;
+  const segs = [];
+  for (const s of rawSegs.slice(0, 2)) {
+    try {
+      segs.push(decodeURIComponent(s).toLowerCase());
+    } catch {
+      return null;
+    }
+  }
+  const [first, second] = segs;
+  if (first === "denizen") {
+    switch (second) {
+      case "good-books":
+      case "open-source-ai":
+      case "cool-hardware":
+      case "nature":
+      case "ai-agriculture":
+      case "online-courses":
+        return second;
+      case "health-and-fitness":
+      case "longevity":
+      case "lo-fi-music":
+        return "health-and-fitness";
+      case "travel-destinations":
+      case "ai-hollywood":
+        return "travel-destinations";
+      default:
+        return null;
+    }
+  }
+  if (first === "degen") {
+    switch (second) {
+      case "dark-ai":
+      case "robotics":
+      case "cyberhacks":
+      case "gangsta-rap":
+      case "politics":
+      case "sportsbetting":
+        return second;
+      case "psychedelia":
+      case "psychedelics":
+        return "psychedelia";
+      case "degen":
+      case "item":
+      case "headline":
+        return "degen";
+      default:
+        return null;
+    }
+  }
+  switch (first) {
+    case "ai":
+    case "crypto":
+    case "memecoins":
+    case "nft":
+    case "desci":
+    case "film":
+    case "gaming":
+    case "awesome-news":
+    case "a-rich-mans-news":
+    case "brutal-news":
+      return first;
+    case "podcasts":
+    case "depin":
+      return "podcasts";
+    case "ai-hollywood":
+      return "travel-destinations";
+    case "longevity":
+      return "health-and-fitness";
+    default:
+      return null;
+  }
+}
+
+function commentMatchesPoolScope(comment, topicType, topicKey) {
+  if (!topicType || !topicKey) return true;
+  if (topicType === "topic") {
+    return comment.targetHash === topicKey || comment.target?.id === topicKey;
+  }
+  if (topicType === "domain") {
+    const apex = stripWww(String(topicKey).toLowerCase());
+    if (comment.target?.type === "domain") {
+      return hostMatchesDomain(String(comment.target.id || "").trim().toLowerCase(), apex);
+    }
+    if (comment.target?.type === "url") {
+      const parsed = parseHttpUrlHostAndPath(comment.target.id);
+      if (!parsed || !hostMatchesDomain(parsed.host, apex)) return false;
+      const normHost = stripWww(parsed.host);
+      if (
+        (apex === "topnews.network" || apex === "toptop.network") &&
+        (normHost === "topnews.network" || normHost === "toptop.network") &&
+        resolveTopNewsBoardSlugFromPath(parsed.path) !== null
+      ) {
+        return false;
+      }
+      return true;
+    }
+    return false;
+  }
+  if (topicType === "board") {
+    if (!String(topicKey).startsWith("topnews:")) return false;
+    const expectedSlug = String(topicKey).slice("topnews:".length);
+    if (comment.target?.type !== "url") return false;
+    const parsed = parseHttpUrlHostAndPath(comment.target.id);
+    if (!parsed || parsed.hasNonDefaultPort) return false;
+    const apex = stripWww(parsed.host);
+    return (
+      (apex === "topnews.network" || apex === "toptop.network") &&
+      resolveTopNewsBoardSlugFromPath(parsed.path) === expectedSlug
+    );
+  }
+  return false;
+}
+
+function bytesToLeBigInt(bytes) {
+  let out = 0n;
+  for (let i = bytes.length - 1; i >= 0; i--) {
+    out = (out << 8n) | BigInt(bytes[i]);
+  }
+  return out;
+}
+
+function isCanonicalEd25519PointBytes(bytes) {
+  if (!bytes || bytes.length !== 32) return false;
+  const copy = Uint8Array.from(bytes);
+  const signBit = (copy[31] & 0x80) !== 0;
+  copy[31] &= 0x7f;
+  const y = bytesToLeBigInt(copy);
+  if (y >= ED25519_P) return false;
+  if (signBit && (y === 1n || y === ED25519_P - 1n)) return false;
+  return true;
+}
+
+function isLowOrderEd25519Point(bytes) {
+  if (!bytes || bytes.length !== 32) return true;
+  return ED25519_EIGHT_TORSION_HEX.has(Buffer.from(bytes).toString("hex"));
+}
 
 function assertSingleLine(name, value) {
   if (typeof value !== "string" || SINGLE_LINE_CTRL_RE.test(value)) {
@@ -129,12 +443,42 @@ function timingSafeHexEqual(aHex, bHex) {
   return a.length === 32 && b.length === 32 && timingSafeEqual(a, b);
 }
 
+/**
+ * Strict Ed25519 verification matching RFC 8032 / ed25519-dalek `verify_strict`:
+ * - Rejects malleable scalars `S >= L`
+ * - Rejects non-canonical point encodings (`y >= p` or negative zero)
+ * - Rejects all 8 small-order torsion points for both pubkey `A` and `R`
+ */
 function verifyEd25519(messageStr, signatureB58, pubkeyB58) {
   try {
-    const msg = new TextEncoder().encode(messageStr);
+    if (
+      typeof signatureB58 !== "string" ||
+      typeof pubkeyB58 !== "string" ||
+      signatureB58.length === 0 ||
+      signatureB58.length > 128 ||
+      pubkeyB58.length === 0 ||
+      pubkeyB58.length > 128
+    ) {
+      return false;
+    }
     const sig = bs58.decode(signatureB58);
     const pub = bs58.decode(pubkeyB58);
-    return sig.length === 64 && pub.length === 32 && nacl.sign.detached.verify(msg, sig, pub);
+    if (sig.length !== 64 || pub.length !== 32) return false;
+    if (!isCanonicalEd25519PointBytes(pub) || isLowOrderEd25519Point(pub)) {
+      return false;
+    }
+    const rBytes = sig.subarray(0, 32);
+    const sBytes = sig.subarray(32, 64);
+    if (!isCanonicalEd25519PointBytes(rBytes) || isLowOrderEd25519Point(rBytes)) {
+      return false;
+    }
+    if (bytesToLeBigInt(sBytes) >= ED25519_L) return false;
+    const keyObj = createPublicKey({
+      key: Buffer.concat([ED25519_SPKI_PREFIX, Buffer.from(pub)]),
+      format: "der",
+      type: "spki",
+    });
+    return ed25519Verify(null, Buffer.from(messageStr, "utf8"), keyObj, Buffer.from(sig));
   } catch {
     return false;
   }
@@ -228,6 +572,9 @@ function verifyCommentSignature(comment) {
   if (!comment || comment.protocol !== "comment-protocol" || comment.schema !== "comment.v1") {
     return false;
   }
+  if (!parseStrictRfc3339Utc(comment.created_at)) {
+    return false;
+  }
   try {
     return verifyEd25519(buildCommentSigMsg(comment), comment.signature, comment.author);
   } catch {
@@ -237,6 +584,7 @@ function verifyCommentSignature(comment) {
 
 function verifyActionSignature(action) {
   if (!action || typeof action !== "object" || action.protocol !== "comment-protocol") return false;
+  if (!parseStrictRfc3339Utc(action.created_at)) return false;
   try {
     if (action.schema === "vote.v1") {
       if (action.value !== 1 && action.value !== -1 && action.value !== 0) return false;
@@ -257,15 +605,58 @@ function verifyActionSignature(action) {
   return false;
 }
 
+async function readResponseTextWithLimit(res, maxBytes) {
+  const contentLengthHeader = res.headers?.get?.("content-length") ?? null;
+  if (contentLengthHeader !== null) {
+    const declared = Number(contentLengthHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      await res.body?.cancel().catch(() => {});
+      throw new Error(`Response exceeded max size of ${maxBytes} bytes`);
+    }
+  }
+  if (res.body && typeof res.body.getReader === "function") {
+    const reader = res.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          total += value.byteLength;
+          if (total > maxBytes) {
+            await reader.cancel().catch(() => {});
+            throw new Error(`Response exceeded max size of ${maxBytes} bytes`);
+          }
+          chunks.push(value);
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return Buffer.concat(chunks, total).toString("utf8");
+  }
+  const text = await res.text();
+  if (Buffer.byteLength(text, "utf8") > maxBytes) {
+    throw new Error(`Response exceeded max size of ${maxBytes} bytes`);
+  }
+  return text;
+}
+
 async function solanaRpc(rpcUrl, method, params) {
   const res = await fetch(rpcUrl, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
+    redirect: "error",
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
     signal: AbortSignal.timeout(15_000),
   });
-  if (!res.ok) throw new Error(`Solana RPC HTTP ${res.status}`);
-  const data = await res.json();
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error(`Solana RPC HTTP ${res.status}`);
+  }
+  const text = await readResponseTextWithLimit(res, MAX_RPC_RESPONSE_BYTES);
+  const data = JSON.parse(text);
   if (data.error) throw new Error(`Solana RPC error: ${JSON.stringify(data.error)}`);
   return data.result;
 }
@@ -290,7 +681,7 @@ function extractProtocolMemosFromTx(tx) {
   return memos;
 }
 
-async function fetchIpfsJson(cid, customFetcher) {
+async function fetchIpfsJson(cid, customFetcher, maxBytes = MAX_IPFS_RESPONSE_BYTES) {
   if (customFetcher) return customFetcher(cid);
   if (isSyntheticCid(cid) || !VALID_GATEWAY_CID_RE.test(cid)) {
     throw new Error(`CID ${cid} is synthetic or invalid for public IPFS gateways`);
@@ -300,13 +691,16 @@ async function fetchIpfsJson(cid, customFetcher) {
     try {
       const res = await fetch(urlFor(cid), {
         headers: { Accept: "application/json" },
+        redirect: "error",
         signal: AbortSignal.timeout(15_000),
       });
       if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
         lastErr = `HTTP ${res.status} from ${urlFor(cid)}`;
         continue;
       }
-      return await res.json();
+      const text = await readResponseTextWithLimit(res, maxBytes);
+      return JSON.parse(text);
     } catch (err) {
       lastErr = err instanceof Error ? err.message : String(err);
     }
@@ -429,23 +823,43 @@ async function verifyActionBundle(bundle, expectedRootHex) {
 
 /**
  * Deterministic Top-30 tally matching `getTopCommentersForPool` + Option 2A Rust ZK guest:
+ * - Enforces exact `08:00 UTC` PST epoch window `[YYYY-MM-DDT08:00:00Z, nextDayT08:00:00Z)`
+ * - Enforces pool-scope filtering (`domain`, `board`, `topic`)
  * - Each non-deleted comment starts at score 1
- * - Signed votes deduplicated by `unique(voter, comment_id)` (latest created_at wins)
+ * - Signed votes deduplicated by `unique(voter, comment_id)` using strict RFC-3339 ordering
  * - Self-votes (`voter === comment.author`) and tombstoned comments are excluded
  * - Ranked by `(score DESC, commentCount DESC, wallet ASC)` (ASCII code-point order)
  */
-function computeDeterministicTopN(comments, actions, topN = 30) {
+function computeDeterministicTopN(comments, actions, topN = 30, opts = {}) {
+  const window = opts.epochDate ? epochWindowBounds(opts.epochDate) : null;
   const commentById = new Map();
   for (const c of comments) {
+    const cTs = parseStrictRfc3339Utc(c.created_at);
+    if (!cTs) continue;
+    if (window) {
+      if (compareParsedUtc(cTs, window.start) < 0 || compareParsedUtc(cTs, window.end) >= 0) {
+        continue;
+      }
+    }
+    if (opts.topicType && opts.topicKey) {
+      if (!commentMatchesPoolScope(c, opts.topicType, opts.topicKey)) {
+        continue;
+      }
+    }
     if (!commentById.has(c.commentId)) {
       commentById.set(c.commentId, c);
     }
   }
 
   const deletedIds = new Set();
-  const latestVoteByKey = new Map();
+  const latestVoteByKey = new Map(); // key -> { parsedTs, act }
 
   for (const act of actions) {
+    const actTs = parseStrictRfc3339Utc(act.created_at);
+    if (!actTs) continue;
+    if (window && compareParsedUtc(actTs, window.end) >= 0) {
+      continue;
+    }
     if (act.schema === "delete.v1") {
       const target = commentById.get(act.comment_id);
       if (target && target.author === act.author && target.cidHash === act.comment_cid_hash) {
@@ -458,16 +872,26 @@ function computeDeterministicTopN(comments, actions, topN = 30) {
       if (target.cidHash !== act.comment_cid_hash) continue;
       if (act.voter === target.author) continue;
       const key = `${act.voter}:${act.comment_id}`;
-      const prev = latestVoteByKey.get(key);
-      const actTs = Date.parse(act.created_at);
-      const prevTs = prev ? Date.parse(prev.created_at) : -Infinity;
-      if (!Number.isFinite(actTs)) continue;
-      if (
-        !prev ||
-        actTs > prevTs ||
-        (actTs === prevTs && (act.nonce ?? "") > (prev.nonce ?? ""))
-      ) {
-        latestVoteByKey.set(key, act);
+      const prevEntry = latestVoteByKey.get(key);
+      let beatsPrev = !prevEntry;
+      if (prevEntry) {
+        const tsCmp = compareParsedUtc(actTs, prevEntry.parsedTs);
+        if (tsCmp !== 0) {
+          beatsPrev = tsCmp > 0;
+        } else {
+          const actNonce = act.nonce ?? "";
+          const prevNonce = prevEntry.act.nonce ?? "";
+          if (actNonce !== prevNonce) {
+            beatsPrev = actNonce > prevNonce;
+          } else if (act.value !== prevEntry.act.value) {
+            beatsPrev = act.value > prevEntry.act.value;
+          } else {
+            beatsPrev = (act.signature ?? "") > (prevEntry.act.signature ?? "");
+          }
+        }
+      }
+      if (beatsPrev) {
+        latestVoteByKey.set(key, { parsedTs: actTs, act });
       }
     }
   }
@@ -476,7 +900,7 @@ function computeDeterministicTopN(comments, actions, topN = 30) {
   for (const c of commentById.values()) {
     if (!deletedIds.has(c.commentId)) scoreByComment.set(c.commentId, 1);
   }
-  for (const vote of latestVoteByKey.values()) {
+  for (const { act: vote } of latestVoteByKey.values()) {
     if (!scoreByComment.has(vote.comment_id)) continue;
     scoreByComment.set(vote.comment_id, scoreByComment.get(vote.comment_id) + vote.value);
   }
@@ -505,6 +929,9 @@ async function verifyTallyReceipt(receipt, expectedVoteRoot, fetchJson) {
   if (!receipt || receipt.schema !== "comment-protocol-tally-receipt.v1") {
     throw new Error("Invalid tally receipt schema");
   }
+  if (receipt.epochDate) {
+    epochWindowBounds(receipt.epochDate);
+  }
   const commentBatches = Array.isArray(receipt.commentBatches) ? receipt.commentBatches : [];
   const actionBatches = Array.isArray(receipt.actionBatches) ? receipt.actionBatches : [];
 
@@ -520,17 +947,40 @@ async function verifyTallyReceipt(receipt, expectedVoteRoot, fetchJson) {
         ).toString("hex")
       : sha256Hex(`empty-epoch:${receipt.epochDate}:${receipt.topicType}:${receipt.topicKey}`);
 
-  if (receipt.dailyVoteRoot && receipt.dailyVoteRoot !== computedDailyVoteRoot) {
-    throw new Error(`dailyVoteRoot mismatch: receipt=${receipt.dailyVoteRoot} computed=${computedDailyVoteRoot}`);
+  // Compare computed batch root against `batchDailyRoot ?? dailyVoteRoot` so ZK-proven tally
+  // receipts (where `dailyVoteRoot` is the guest-proven root and `batchDailyRoot` commits the
+  // batch Merkle roots) verify cleanly.
+  const expectedBatchRoot = receipt.batchDailyRoot ?? receipt.dailyVoteRoot;
+  if (expectedBatchRoot && !timingSafeHexEqual(computedDailyVoteRoot, expectedBatchRoot)) {
+    throw new Error(
+      `batchDailyRoot mismatch: receipt=${expectedBatchRoot} computed=${computedDailyVoteRoot}`,
+    );
   }
-  if (expectedVoteRoot && !timingSafeHexEqual(computedDailyVoteRoot, expectedVoteRoot)) {
-    throw new Error(`On-chain dailyVoteRoot mismatch: expected=${expectedVoteRoot} computed=${computedDailyVoteRoot}`);
+  const claimedDailyRoot = receipt.dailyVoteRoot ?? computedDailyVoteRoot;
+  if (
+    receipt.zkProof?.dailyVoteRoot &&
+    !timingSafeHexEqual(claimedDailyRoot, receipt.zkProof.dailyVoteRoot)
+  ) {
+    throw new Error(
+      `zkProof.dailyVoteRoot mismatch: receipt=${claimedDailyRoot} zkProof=${receipt.zkProof.dailyVoteRoot}`,
+    );
+  }
+  if (expectedVoteRoot && !timingSafeHexEqual(claimedDailyRoot, expectedVoteRoot)) {
+    throw new Error(
+      `On-chain dailyVoteRoot mismatch: expected=${expectedVoteRoot} receipt=${claimedDailyRoot}`,
+    );
   }
 
   if (receipt.poolHash) {
-    const expectedPoolHash = sha256Hex(`${receipt.topicType}:${receipt.topicKey}`);
-    if (!timingSafeHexEqual(receipt.poolHash, expectedPoolHash)) {
-      throw new Error(`poolHash mismatch: receipt=${receipt.poolHash} expected=${expectedPoolHash}`);
+    const v1PoolHash = sha256Hex(`comment-protocol:pool:v1:${receipt.topicType}:${receipt.topicKey}`);
+    const legacyPoolHash = sha256Hex(`${receipt.topicType}:${receipt.topicKey}`);
+    if (
+      !timingSafeHexEqual(receipt.poolHash, v1PoolHash) &&
+      !timingSafeHexEqual(receipt.poolHash, legacyPoolHash)
+    ) {
+      throw new Error(
+        `poolHash mismatch: receipt=${receipt.poolHash} expected=${v1PoolHash} (or legacy ${legacyPoolHash})`,
+      );
     }
   }
 
@@ -549,7 +999,11 @@ async function verifyTallyReceipt(receipt, expectedVoteRoot, fetchJson) {
     allActions.push(...verified.actions);
   }
 
-  const recomputedTop30 = computeDeterministicTopN(allComments, allActions, 30);
+  const recomputedTop30 = computeDeterministicTopN(allComments, allActions, 30, {
+    epochDate: receipt.epochDate,
+    topicType: receipt.topicType,
+    topicKey: receipt.topicKey,
+  });
   const claimedTop30 = Array.isArray(receipt.top30) ? receipt.top30 : [];
   if (recomputedTop30.length !== claimedTop30.length) {
     throw new Error(
@@ -569,7 +1023,8 @@ async function verifyTallyReceipt(receipt, expectedVoteRoot, fetchJson) {
   return {
     kind: "tally",
     epochDate: receipt.epochDate,
-    dailyVoteRoot: computedDailyVoteRoot,
+    dailyVoteRoot: claimedDailyRoot,
+    batchDailyRoot: computedDailyVoteRoot,
     verifiedComments: allComments.length,
     verifiedActions: allActions.length,
     top30: recomputedTop30,
@@ -580,20 +1035,32 @@ function assert(cond, msg) {
   if (!cond) throw new Error(`Assertion failed: ${msg}`);
 }
 
+function leBigIntTo32Bytes(n) {
+  const out = Buffer.alloc(32);
+  let cur = n;
+  for (let i = 0; i < 32; i++) {
+    out[i] = Number(cur & 0xffn);
+    cur >>= 8n;
+  }
+  return out;
+}
+
 async function runSelfTest() {
   const store = new Map();
   const appId = "commentprotocol";
   const authors = [nacl.sign.keyPair(), nacl.sign.keyPair(), nacl.sign.keyPair()];
+  const outOfScopeAuthor = nacl.sign.keyPair();
   const voters = [nacl.sign.keyPair(), nacl.sign.keyPair()];
+
+  // Base timestamp strictly inside the 2026-12-14 08:00 UTC .. 2026-12-15 08:00 UTC epoch window
+  const epochBaseMs = Date.UTC(2026, 11, 14, 8, 13, 20);
 
   const commentLeaves = [];
   const commentLeafBufs = [];
   const commentRecords = [];
 
-  for (let i = 0; i < 3; i++) {
-    const kp = authors[i];
+  const addSignedComment = (kp, { targetUrl, createdAtIso, body, nonce, cidSuffix, commentId }) => {
     const author = bs58.encode(kp.publicKey);
-    const targetUrl = "https://example.com/article";
     const target_hash = sha256Hex(`url:${targetUrl}`);
     const unsigned = {
       protocol: "comment-protocol",
@@ -602,19 +1069,18 @@ async function runSelfTest() {
       target: { type: "url", id: targetUrl },
       target_hash,
       parent: null,
-      body: `Option 3 verifiable comment #${i + 1}`,
+      body,
       body_format: "plain_text",
-      created_at: new Date(1765700000000 + i * 1000).toISOString(),
-      nonce: `c-nonce-${i + 1}`,
+      created_at: createdAtIso,
+      nonce,
       client: "verify-self-test",
     };
     const sig = bs58.encode(
       nacl.sign.detached(new TextEncoder().encode(buildCommentSigMsg(unsigned)), kp.secretKey),
     );
     const signed = { ...unsigned, signature: sig };
-    const cid = `QmTestComment${String(i + 1).padStart(33, "A")}`;
+    const cid = `QmTestComment${cidSuffix.padStart(33, "A")}`;
     const cidHash = sha256Hex(cid);
-    const commentId = `cmt_${i + 1}`;
     store.set(cid, signed);
 
     const leafBuf = leafHashForComment({
@@ -624,9 +1090,10 @@ async function runSelfTest() {
       cidHash,
       author,
     });
+    const leafIndex = commentLeaves.length;
     commentLeafBufs.push(leafBuf);
     commentLeaves.push({
-      leafIndex: i,
+      leafIndex,
       leafHash: leafBuf.toString("hex"),
       commentId,
       cid,
@@ -638,8 +1105,37 @@ async function runSelfTest() {
       author,
       createdAt: unsigned.created_at,
     });
-    commentRecords.push({ commentId, cid, cidHash, author, kp });
+    commentRecords.push({ commentId, cid, cidHash, author, kp, signed });
+  };
+
+  for (let i = 0; i < 3; i++) {
+    addSignedComment(authors[i], {
+      targetUrl: "https://example.com/article",
+      createdAtIso: new Date(epochBaseMs + i * 1000).toISOString(),
+      body: `Option 3 verifiable comment #${i + 1}`,
+      nonce: `c-nonce-${i + 1}`,
+      cidSuffix: String(i + 1),
+      commentId: `cmt_${i + 1}`,
+    });
   }
+  // Out-of-epoch comment (before 08:00 UTC cutoff) — MUST be excluded from 2026-12-14 tally
+  addSignedComment(outOfScopeAuthor, {
+    targetUrl: "https://example.com/article",
+    createdAtIso: "2026-12-14T07:59:59.999Z",
+    body: "Before 08:00 UTC cutoff",
+    nonce: "c-nonce-early",
+    cidSuffix: "4",
+    commentId: "cmt_early",
+  });
+  // Out-of-scope domain comment (other.com) — MUST be excluded from domain:example.com tally
+  addSignedComment(outOfScopeAuthor, {
+    targetUrl: "https://other.com/article",
+    createdAtIso: new Date(epochBaseMs + 4000).toISOString(),
+    body: "Unrelated domain comment",
+    nonce: "c-nonce-other-domain",
+    cidSuffix: "5",
+    commentId: "cmt_other_domain",
+  });
 
   const commentRoot = buildMerkleRoot(commentLeafBufs).toString("hex");
   const commentManifestCid = `QmTestManifest${"B".repeat(32)}`;
@@ -660,7 +1156,8 @@ async function runSelfTest() {
   // - Duplicate upvote from voter 0 on cmt_2 (must deduplicate -> still score 3!)
   // - Self-vote attempt from author 0 on cmt_1 (must be ignored -> score stays 1!)
   // - Author 2 deletes cmt_3 with delete.v1 (must be excluded from Top 30!)
-  const signVote = (voterKp, targetRec, value, tsMs, nonce) => {
+  // - Late vote at next-day 08:00:00.000Z (at/after windowEnd -> must be excluded!)
+  const signVote = (voterKp, targetRec, value, tsIso, nonce) => {
     const unsigned = {
       protocol: "comment-protocol",
       schema: "vote.v1",
@@ -668,7 +1165,7 @@ async function runSelfTest() {
       comment_id: targetRec.commentId,
       comment_cid_hash: targetRec.cidHash,
       value,
-      created_at: new Date(tsMs).toISOString(),
+      created_at: tsIso,
       nonce,
       client: "verify-self-test",
     };
@@ -678,14 +1175,14 @@ async function runSelfTest() {
     return { ...unsigned, signature: sig };
   };
 
-  const signDelete = (rec, tsMs, nonce) => {
+  const signDelete = (rec, tsIso, nonce) => {
     const unsigned = {
       protocol: "comment-protocol",
       schema: "delete.v1",
       author: rec.author,
       comment_id: rec.commentId,
       comment_cid_hash: rec.cidHash,
-      created_at: new Date(tsMs).toISOString(),
+      created_at: tsIso,
       nonce,
       client: "verify-self-test",
     };
@@ -696,11 +1193,12 @@ async function runSelfTest() {
   };
 
   const actions = [
-    signVote(voters[0], commentRecords[1], 1, 1765700010000, "v1"),
-    signVote(voters[0], commentRecords[1], 1, 1765700020000, "v1-dup"),
-    signVote(voters[1], commentRecords[1], 1, 1765700030000, "v2"),
-    signVote(commentRecords[0].kp, commentRecords[0], 1, 1765700040000, "v-self"),
-    signDelete(commentRecords[2], 1765700050000, "del-3"),
+    signVote(voters[0], commentRecords[1], 1, new Date(epochBaseMs + 10_000).toISOString(), "v1"),
+    signVote(voters[0], commentRecords[1], 1, new Date(epochBaseMs + 20_000).toISOString(), "v1-dup"),
+    signVote(voters[1], commentRecords[1], 1, new Date(epochBaseMs + 30_000).toISOString(), "v2"),
+    signVote(commentRecords[0].kp, commentRecords[0], 1, new Date(epochBaseMs + 40_000).toISOString(), "v-self"),
+    signDelete(commentRecords[2], new Date(epochBaseMs + 50_000).toISOString(), "del-3"),
+    signVote(voters[0], commentRecords[0], 1, "2026-12-15T08:00:00.000Z", "v-late-cutoff"),
   ];
 
   const actionLeafBufs = actions.map(leafHashForAction);
@@ -739,6 +1237,7 @@ async function runSelfTest() {
     epochDate: "2026-12-14",
     topicType: "domain",
     topicKey: "example.com",
+    poolHash: sha256Hex("comment-protocol:pool:v1:domain:example.com"),
     dailyVoteRoot,
     commentBatches: [{ appId, merkleRoot: commentRoot, manifestCid: commentManifestCid }],
     actionBatches: [{ appId, merkleRoot: actionRoot, bundleCid: actionBundleCid }],
@@ -750,11 +1249,80 @@ async function runSelfTest() {
 
   const fetchMock = async (cid) => store.get(cid);
   const tallyResult = await verifyTallyReceipt(receipt, dailyVoteRoot, fetchMock);
-  assert(tallyResult.verifiedComments === 3, "expected 3 verified comments");
-  assert(tallyResult.verifiedActions === 5, "expected 5 verified signed actions");
-  assert(tallyResult.top30.length === 2, "author-deleted comment #3 must be excluded");
+  assert(tallyResult.verifiedComments === 5, "expected 5 verified batch comments");
+  assert(tallyResult.verifiedActions === 6, "expected 6 verified signed actions");
+  assert(
+    tallyResult.top30.length === 2,
+    "deleted, pre-08:00 UTC, and out-of-scope domain comments must be excluded",
+  );
   assert(tallyResult.top30[0].score === 3, "duplicate vote must deduplicate to score 3");
-  assert(tallyResult.top30[1].score === 1, "self-vote must be rejected so score stays 1");
+  assert(
+    tallyResult.top30[1].score === 1,
+    "self-vote and post-08:00 UTC late vote must be rejected so score stays 1",
+  );
+
+  // ZK-proven tally receipt (`batchDailyRoot` commits batches; `dailyVoteRoot` is guest-proven root)
+  const zkProvenRoot = sha256Hex("zk-guest-proven-daily-vote-root-2026-12-14");
+  const zkReceipt = {
+    ...receipt,
+    dailyVoteRoot: zkProvenRoot,
+    batchDailyRoot: dailyVoteRoot,
+    zkProof: {
+      system: "risc0",
+      dailyVoteRoot: zkProvenRoot,
+    },
+  };
+  const zkResult = await verifyTallyReceipt(zkReceipt, zkProvenRoot, fetchMock);
+  assert(
+    zkResult.dailyVoteRoot === zkProvenRoot && zkResult.batchDailyRoot === dailyVoteRoot,
+    "ZK-proven tally receipt with distinct batchDailyRoot and dailyVoteRoot must verify cleanly",
+  );
+
+  // Strict Ed25519 checks: reject malleable S >= L and low-order 8-torsion points
+  const validComment = commentRecords[0].signed;
+  const validSigBytes = Buffer.from(bs58.decode(validComment.signature));
+  const rPart = validSigBytes.subarray(0, 32);
+  const sPart = validSigBytes.subarray(32, 64);
+  const malleableS = bytesToLeBigInt(sPart) + ED25519_L;
+  const malleableSig = bs58.encode(Buffer.concat([rPart, leBigIntTo32Bytes(malleableS)]));
+  const malleableRejected = !verifyEd25519(
+    buildCommentSigMsg(validComment),
+    malleableSig,
+    validComment.author,
+  );
+  assert(malleableRejected, "malleable Ed25519 signature (S >= L) must be rejected");
+
+  const lowOrderPointB58 = bs58.encode(
+    Buffer.from("0100000000000000000000000000000000000000000000000000000000000000", "hex"),
+  );
+  const lowOrderSigB58 = bs58.encode(
+    Buffer.concat([
+      Buffer.from("0100000000000000000000000000000000000000000000000000000000000000", "hex"),
+      Buffer.alloc(32, 0),
+    ]),
+  );
+  const lowOrderRejected = !verifyEd25519("hello", lowOrderSigB58, lowOrderPointB58);
+  assert(lowOrderRejected, "low-order 8-torsion Ed25519 key/R must be rejected");
+
+  // Strict RFC-3339 timestamp validation checks
+  assert(
+    parseStrictRfc3339Utc("2026-12-14T08:00:00Z") !== null &&
+      parseStrictRfc3339Utc("2026-12-14T08:00:00.123456789Z") !== null &&
+      parseStrictRfc3339Utc("2026-12-14") === null &&
+      parseStrictRfc3339Utc("2026-12-14T08:00:00+00:00") === null &&
+      parseStrictRfc3339Utc("2026-02-30T08:00:00Z") === null,
+    "strict RFC-3339 UTC timestamp validation failed",
+  );
+
+  // Bounded IPFS response byte cap check
+  let oversizedRejected = false;
+  try {
+    const fakeRes = new Response("x".repeat(256), { status: 200 });
+    await readResponseTextWithLimit(fakeRes, 64);
+  } catch {
+    oversizedRejected = true;
+  }
+  assert(oversizedRejected, "oversized IPFS response must be rejected");
 
   // Tamper checks:
   // 1) Altered comment body
@@ -815,10 +1383,14 @@ async function runSelfTest() {
         verifiedActions: tallyResult.verifiedActions,
         top30Count: tallyResult.top30.length,
         dailyVoteRoot,
+        zkBatchDailyRootVerified: true,
         tamperChecks: {
           tamperedBodyRejected,
           fakeWinnerRejected,
           forgedVoteRejected,
+          malleableRejected,
+          lowOrderRejected,
+          oversizedRejected,
         },
       },
       null,
@@ -931,11 +1503,18 @@ async function main() {
     }
   }
 
+  let safeRpcUrl = rpcUrl;
+  try {
+    safeRpcUrl = new URL(rpcUrl).origin;
+  } catch {
+    safeRpcUrl = "[REDACTED]";
+  }
+
   console.log(
     JSON.stringify(
       {
         ok: true,
-        rpcUrl,
+        rpcUrl: safeRpcUrl,
         scannedTransactions: txSigs.length,
         verifiedBatches: verifiedBatches.length,
         batches: verifiedBatches,

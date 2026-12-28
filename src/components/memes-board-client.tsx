@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { useAppAuth } from "@/components/app-auth-context";
 import { PrizePoolPanel } from "@/components/prize-pool-panel";
@@ -17,6 +17,8 @@ type MemeItem = {
   authorUsername: string | null;
   authorWalletAddress?: string | null;
   score: number;
+  commentCount?: number;
+  _count?: { comments?: number };
 };
 
 const ETH_DECIMAL_RE = /^(?:\d+(?:\.\d{1,18})?|\.\d{1,18})$/;
@@ -45,6 +47,7 @@ export function MemesBoardClient() {
   const [draftByMeme, setDraftByMeme] = useState<Record<string, string>>({});
   const [postingFor, setPostingFor] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [commentError, setCommentError] = useState<string | null>(null);
   const [commentMemeId, setCommentMemeId] = useState<string | null>(null);
   const [donateMemeId, setDonateMemeId] = useState<string | null>(null);
   const [tipMemeId, setTipMemeId] = useState<string | null>(null);
@@ -54,6 +57,7 @@ export function MemesBoardClient() {
   const [tipSuccess, setTipSuccess] = useState<string | null>(null);
   const [votedMemeIds, setVotedMemeIds] = useState<Set<string>>(() => new Set());
   const [scoreOverride, setScoreOverride] = useState<Record<string, number>>({});
+  const votingIdsRef = useRef<Set<string>>(new Set());
 
   const loadMemes = useCallback(async () => {
     setLoadingMemes(true);
@@ -107,17 +111,6 @@ export function MemesBoardClient() {
     };
   }, [authenticated, getAccessToken]);
 
-  useEffect(() => {
-    if (memes.length === 0) return;
-    void Promise.all(
-      memes.map(async (meme) => {
-        if (commentsByMeme[meme.id]) return;
-        await loadCommentsForMeme(meme.id);
-      })
-    );
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [memes]);
-
   const highlightMemeId = searchParams.get("meme")?.trim() ?? "";
 
   useEffect(() => {
@@ -137,7 +130,11 @@ export function MemesBoardClient() {
       const res = await fetch(`/api/memes/${encodeURIComponent(memeId)}/comments`, {
         cache: "no-store",
       });
-      if (!res.ok) return;
+      if (!res.ok) {
+        const j = (await res.json().catch(() => null)) as { error?: string } | null;
+        setCommentError(j?.error ?? `Could not load comments (${res.status}).`);
+        return;
+      }
       const data = (await res.json().catch(() => null)) as
         | { comments?: CommentNode[] }
         | null;
@@ -145,17 +142,19 @@ export function MemesBoardClient() {
         setCommentsByMeme((prev) => ({ ...prev, [memeId]: data.comments ?? [] }));
       }
     } catch {
-      // Non-fatal comment count prefetch
+      setCommentError("Network error while loading comments.");
     }
   }
 
   async function onOpenComments(memeId: string) {
+    setCommentError(null);
     setCommentMemeId(memeId);
     if (commentsByMeme[memeId]) return;
     await loadCommentsForMeme(memeId);
   }
 
   async function postComment(memeId: string) {
+    if (postingFor === memeId) return;
     const text = (draftByMeme[memeId] ?? "").trim();
     if (!text) return;
     if (!authenticated) {
@@ -163,6 +162,7 @@ export function MemesBoardClient() {
       return;
     }
     setPostingFor(memeId);
+    setCommentError(null);
     setError(null);
     try {
       const token = await getAccessToken();
@@ -176,11 +176,13 @@ export function MemesBoardClient() {
       });
       if (!res.ok) {
         const j = (await res.json().catch(() => null)) as { error?: string } | null;
-        setError(j?.error ?? "Could not post comment");
+        setCommentError(j?.error ?? "Could not post comment.");
         return;
       }
       setDraftByMeme((prev) => ({ ...prev, [memeId]: "" }));
       await loadCommentsForMeme(memeId);
+    } catch {
+      setCommentError("Network error while posting comment. Please try again.");
     } finally {
       setPostingFor(null);
     }
@@ -191,19 +193,33 @@ export function MemesBoardClient() {
       login();
       return;
     }
-    if (votedMemeIds.has(memeId)) return;
-    const token = await getAccessToken();
-    if (!token) return;
-    const res = await fetch(`/api/memes/${encodeURIComponent(memeId)}/vote`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    const payload = (await res.json().catch(() => null)) as { score?: number; error?: string } | null;
-    if (!res.ok && res.status !== 409) return;
-    if (typeof payload?.score === "number") {
-      setScoreOverride((prev) => ({ ...prev, [memeId]: payload.score as number }));
+    if (votedMemeIds.has(memeId) || votingIdsRef.current.has(memeId)) return;
+    votingIdsRef.current.add(memeId);
+    setError(null);
+    try {
+      const token = await getAccessToken();
+      if (!token) return;
+      const res = await fetch(`/api/memes/${encodeURIComponent(memeId)}/vote`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const payload = (await res.json().catch(() => null)) as {
+        score?: number;
+        error?: string;
+      } | null;
+      if (!res.ok && res.status !== 409) {
+        setError(payload?.error ?? "Could not record upvote. Please try again.");
+        return;
+      }
+      if (typeof payload?.score === "number") {
+        setScoreOverride((prev) => ({ ...prev, [memeId]: payload.score as number }));
+      }
+      setVotedMemeIds((prev) => new Set(prev).add(memeId));
+    } catch {
+      setError("Network error while recording upvote. Please try again.");
+    } finally {
+      votingIdsRef.current.delete(memeId);
     }
-    setVotedMemeIds((prev) => new Set(prev).add(memeId));
   }
 
   async function submitTip() {
@@ -240,6 +256,7 @@ export function MemesBoardClient() {
       const hash = await sendPrivyEthTransaction({
         to: recipient as `0x${string}`,
         value: wei,
+        chainId: 1,
       });
       setTipSuccess(`Sent: ${hash}`);
       setTipAmount("");
@@ -284,7 +301,12 @@ export function MemesBoardClient() {
                   className="meme-first-header-image"
                 />
               ) : null}
-              <img src={meme.imageUrl} alt={meme.title} className="meme-image" />
+              <img
+                src={meme.imageUrl}
+                alt={meme.title}
+                referrerPolicy="no-referrer"
+                className="meme-image"
+              />
             </div>
             <div className="meme-caption">
               <p className="meme-caption-title">{meme.title}</p>
@@ -348,8 +370,11 @@ export function MemesBoardClient() {
               </button>
             </div>
             <p className="meme-stats-inline">
-              💬 {totalComments(commentsByMeme[meme.id] ?? [])} · ⬆️{" "}
-              {scoreOverride[meme.id] ?? meme.score}
+              💬{" "}
+              {commentsByMeme[meme.id]
+                ? totalComments(commentsByMeme[meme.id])
+                : (meme.commentCount ?? meme._count?.comments ?? 0)}{" "}
+              · ⬆️ {scoreOverride[meme.id] ?? meme.score}
             </p>
           </article>
         ))}
@@ -393,6 +418,7 @@ export function MemesBoardClient() {
               <CommentList nodes={commentsByMeme[commentMemeId] ?? []} />
             </div>
             <div className="meme-inline-comment-form">
+              {commentError ? <p className="meme-board-error">{commentError}</p> : null}
               <textarea
                 className="meme-inline-textarea"
                 rows={3}

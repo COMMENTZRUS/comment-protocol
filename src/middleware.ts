@@ -22,7 +22,7 @@ export function buildContentSecurityPolicy(
 
   const directives = [
     "default-src 'self'",
-    "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://challenges.cloudflare.com https://auth.privy.io https://*.privy.io https://js.hcaptcha.com https://hcaptcha.com https://*.hcaptcha.com https://maps.googleapis.com https://maps.gstatic.com https://js.stripe.com https://va.vercel-scripts.com https://vitals.vercel-insights.com https://panoramaprotocol.com",
+    "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://challenges.cloudflare.com https://auth.privy.io https://*.privy.io https://js.hcaptcha.com https://hcaptcha.com https://*.hcaptcha.com https://maps.googleapis.com https://maps.gstatic.com https://js.stripe.com https://va.vercel-scripts.com https://vitals.vercel-insights.com",
     "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
     "img-src 'self' data: blob: https:",
     "font-src 'self' data: https://fonts.gstatic.com https://fonts.reown.com https://auth.privy.io https://*.privy.io",
@@ -34,7 +34,11 @@ export function buildContentSecurityPolicy(
     "base-uri 'self'",
     "form-action 'self'",
     ...(isProduction ? ["upgrade-insecure-requests"] : []),
-    pathname.startsWith("/embed/") ? "frame-ancestors https:" : "frame-ancestors 'none'",
+    pathname.startsWith("/embed/")
+      ? isProduction
+        ? "frame-ancestors https:"
+        : "frame-ancestors 'self' https: http://localhost:* http://127.0.0.1:*"
+      : "frame-ancestors 'none'",
   ];
   return directives.join("; ");
 }
@@ -73,5 +77,5 @@ export function middleware(req: NextRequest) {
 }
 
 export const config = {
-  matcher: ["/((?!_next|favicon.ico|robots.txt|sitemap.xml).*)"],
+  matcher: ["/((?!_next/|favicon\\.ico$|robots\\.txt$|sitemap\\.xml$).*)"],
 };

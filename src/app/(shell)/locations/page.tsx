@@ -8,7 +8,7 @@ import { LocationsMapDynamic } from "@/components/locations-map-dynamic";
 import { PlaceThreadStrip } from "@/components/context-thread-strip";
 import { PrizePoolPanel } from "@/components/prize-pool-panel";
 import { prisma } from "@/lib/prisma";
-import { buildCommentTree } from "@/lib/comments";
+import { fetchScopedComments } from "@/lib/api-helpers";
 import {
   formatPlaceKey,
   LOCATIONS_DEFAULT_CENTER,
@@ -46,9 +46,25 @@ export default async function LocationsPage({
   const roundedLat = roundCoord(rawLat);
   const roundedLng = roundCoord(rawLng);
 
-  const place = await prisma.mapPlace.findUnique({
-    where: { placeKey },
-  });
+  let place: Awaited<ReturnType<typeof prisma.mapPlace.findUnique>> = null;
+  let tree: Awaited<ReturnType<typeof fetchScopedComments>>["tree"] = [];
+  let parentId: string | null = null;
+  let dbDegraded = false;
+
+  try {
+    place = await prisma.mapPlace.findUnique({
+      where: { placeKey },
+    });
+    if (place) {
+      const scoped = await fetchScopedComments("mapPlaceId", place.id);
+      tree = scoped.tree;
+      parentId =
+        replyId && scoped.rows.some((r) => r.id === replyId) ? replyId : null;
+    }
+  } catch (e) {
+    console.error("[LocationsPage] DB query failed:", e);
+    dbDegraded = true;
+  }
 
   const placeLat = place ? place.lat : roundedLat;
   const placeLng = place ? place.lng : roundedLng;
@@ -57,34 +73,6 @@ export default async function LocationsPage({
     (usingDefaultCenter
       ? LOCATIONS_DEFAULT_CENTER.label
       : labelFromQuery || `${placeLat.toFixed(5)}, ${placeLng.toFixed(5)}`);
-
-  const rows = place
-    ? await prisma.comment.findMany({
-        where: {
-          mapPlaceId: place.id,
-          domainId: null,
-          starObjectId: null,
-          kalshiMarketId: null,
-          chainTransactionId: null,
-        },
-        include: {
-          user: {
-            select: {
-              id: true,
-              username: true,
-              karma: true,
-              humanityTier: true,
-              protocolReputationScore: true,
-            },
-          },
-        },
-        orderBy: { createdAt: "asc" },
-        take: 500,
-      })
-    : [];
-  const tree = buildCommentTree(rows);
-  const parentId =
-    replyId && rows.some((r) => r.id === replyId) ? replyId : null;
 
   const threadContext = {
     mode: "place" as const,
@@ -168,6 +156,11 @@ export default async function LocationsPage({
               <h2 className="mb-3 text-xs font-bold uppercase tracking-wider text-zinc-300">
                 Discussion
               </h2>
+              {dbDegraded ? (
+                <p className="mb-3 rounded border border-amber-300/60 bg-amber-950/60 px-3 py-2 text-xs text-amber-200">
+                  Comments are temporarily unavailable. Please refresh in a moment.
+                </p>
+              ) : null}
               <CommentThreadClient
                 nodes={tree}
                 context={threadContext}

@@ -142,8 +142,7 @@ export async function GET(req: NextRequest) {
       claimedMicroUsdc: p.claimedMicroUsdc.toString(),
     }));
 
-  return withV1Cors(
-    NextResponse.json({
+  const res = NextResponse.json({
     username: user.username,
     walletAddress: user.walletAddress,
     ethWalletAddress: user.ethWalletAddress,
@@ -185,7 +184,7 @@ export async function GET(req: NextRequest) {
       payoutTxHash: w.payoutTxHash,
       createdAt: w.createdAt.toISOString(),
     })),
-  }),
-    origin
-  );
+  });
+  res.headers.set("Cache-Control", "private, no-store");
+  return withV1Cors(res, origin);
 }

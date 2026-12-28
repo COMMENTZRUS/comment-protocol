@@ -20,6 +20,9 @@ const prismaMocks = vi.hoisted(() => ({
   poolExternalRanking: {
     upsert: vi.fn(),
   },
+  prizePool: {
+    findMany: vi.fn(async () => []),
+  },
 }));
 
 const serviceMocks = vi.hoisted(() => ({
@@ -68,26 +71,59 @@ describe("v3 audit fixes — CSP middleware & v1 API routes", () => {
     vi.clearAllMocks();
   });
 
-  it("H-V3-2: CSP allows podcast embeds & PanoramaAdMount and gates HSTS/upgrade-insecure-requests on production", () => {
+  it("H-V3-2 / M-V4-19: CSP drops unused panoramaprotocol.com, parses directives individually, and gates HSTS/upgrade-insecure-requests on production", () => {
+    const parseDirectives = (csp: string): Map<string, string> => {
+      const map = new Map<string, string>();
+      for (const raw of csp.split(";")) {
+        const trimmed = raw.trim();
+        if (!trimmed) continue;
+        const idx = trimmed.indexOf(" ");
+        if (idx === -1) {
+          map.set(trimmed, "");
+        } else {
+          map.set(trimmed.slice(0, idx), trimmed.slice(idx + 1).trim());
+        }
+      }
+      return map;
+    };
+
     const prodCsp = buildContentSecurityPolicy("/podcasts", true);
-    expect(prodCsp).toContain("https://panoramaprotocol.com");
-    expect(prodCsp).toContain("https://maps.gstatic.com");
-    expect(prodCsp).toContain("https://player.vimeo.com");
-    expect(prodCsp).toContain("https://open.spotify.com");
-    expect(prodCsp).toContain("https://w.soundcloud.com");
-    expect(prodCsp).toContain("https://m.stripe.network");
-    expect(prodCsp).toContain("upgrade-insecure-requests");
+    expect(prodCsp).not.toContain("https://panoramaprotocol.com");
+
+    const prodMap = parseDirectives(prodCsp);
+    const scriptSrc = prodMap.get("script-src") ?? "";
+    expect(scriptSrc).not.toContain("https://panoramaprotocol.com");
+    expect(scriptSrc).toContain("https://maps.gstatic.com");
+    expect(scriptSrc).toContain("https://js.stripe.com");
+    expect(scriptSrc).toContain("https://*.privy.io");
+    expect(scriptSrc).not.toContain("https://player.vimeo.com");
+
+    const frameSrc = prodMap.get("frame-src") ?? "";
+    expect(frameSrc).toContain("https://player.vimeo.com");
+    expect(frameSrc).toContain("https://open.spotify.com");
+    expect(frameSrc).toContain("https://w.soundcloud.com");
+    expect(frameSrc).toContain("https://m.stripe.network");
 
     // child-src stays aligned with frame-src + blob:
-    const childSrc = prodCsp
-      .split(";")
-      .map((s) => s.trim())
-      .find((s) => s.startsWith("child-src "));
+    const childSrc = prodMap.get("child-src") ?? "";
     expect(childSrc).toContain("blob:");
     expect(childSrc).toContain("https://player.vimeo.com");
     expect(childSrc).toContain("https://open.spotify.com");
     expect(childSrc).toContain("https://w.soundcloud.com");
     expect(childSrc).toContain("https://m.stripe.network");
+
+    expect(prodMap.has("upgrade-insecure-requests")).toBe(true);
+    expect(prodMap.get("frame-ancestors")).toBe("'none'");
+
+    // /api and /api/* receive strict sandboxed CSP
+    expect(buildContentSecurityPolicy("/api", true)).toBe("default-src 'none'; sandbox");
+    expect(buildContentSecurityPolicy("/api/v1/health", true)).toBe("default-src 'none'; sandbox");
+
+    // /embed/* allows HTTPS framing in prod and omits X-Frame-Options
+    const embedProdMap = parseDirectives(buildContentSecurityPolicy("/embed/thread", true));
+    expect(embedProdMap.get("frame-ancestors")).toBe("https:");
+    const embedDevMap = parseDirectives(buildContentSecurityPolicy("/embed/thread", false));
+    expect(embedDevMap.get("frame-ancestors")).toContain("http://localhost:*");
 
     const devCsp = buildContentSecurityPolicy("/podcasts", false);
     expect(devCsp).not.toContain("upgrade-insecure-requests");
@@ -96,7 +132,25 @@ describe("v3 audit fixes — CSP middleware & v1 API routes", () => {
     const req = new NextRequest("http://localhost:3000/podcasts");
     const res = middleware(req);
     expect(res.headers.get("Strict-Transport-Security")).toBeNull();
+    expect(res.headers.get("X-Frame-Options")).toBe("DENY");
     expect(res.headers.get("Content-Security-Policy")).not.toContain("upgrade-insecure-requests");
+
+    // In production NODE_ENV, middleware sets HSTS and upgrade-insecure-requests, and omits X-Frame-Options on /embed/*
+    vi.stubEnv("NODE_ENV", "production");
+    try {
+      const prodRes = middleware(new NextRequest("https://www.commentprotocol.com/podcasts"));
+      expect(prodRes.headers.get("Strict-Transport-Security")).toBe(
+        "max-age=31536000; includeSubDomains",
+      );
+      expect(prodRes.headers.get("X-Frame-Options")).toBe("DENY");
+      expect(prodRes.headers.get("Content-Security-Policy")).toContain("upgrade-insecure-requests");
+
+      const embedRes = middleware(new NextRequest("https://www.commentprotocol.com/embed/demo"));
+      expect(embedRes.headers.get("X-Frame-Options")).toBeNull();
+      expect(embedRes.headers.get("Content-Security-Policy")).toContain("frame-ancestors https:");
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("M-V3-2: GET /api/v1/thread/[targetHash] filters viewerVotedIds strictly with value > 0", async () => {

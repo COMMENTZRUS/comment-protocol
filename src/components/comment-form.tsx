@@ -1,7 +1,7 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import type { ThreadContext } from "@/lib/comment-navigation";
 import { threadBaseUrl } from "@/lib/comment-navigation";
@@ -19,12 +19,14 @@ export function CommentForm({
   visualStyle = "galaxy",
   embedMode,
   embedTheme,
+  embedId,
 }: {
   context: ThreadContext;
   parentId: string | null;
   visualStyle?: "galaxy" | "hn";
   embedMode?: boolean;
   embedTheme?: "light" | "dark";
+  embedId?: string;
 }) {
   const { ready, authenticated, login, getAccessToken, privyClientConfigured } =
     useAppAuth();
@@ -35,9 +37,14 @@ export function CommentForm({
   const [humanityStatus, setHumanityStatus] =
     useState<HumanityStatusPayload | null>(null);
   const [pohBannerDismissed, setPohBannerDismissed] = useState(false);
+  const submittingRef = useRef(false);
 
   useEffect(() => {
-    if (!ready || !authenticated) {
+    if (!ready) {
+      return;
+    }
+    if (!authenticated) {
+      setHumanityStatus(null);
       return;
     }
 
@@ -78,15 +85,17 @@ export function CommentForm({
 
   const base = threadBaseUrl(
     context,
-    embedMode ? { embedMode, embedTheme } : undefined
+    embedMode ? { embedMode, embedTheme, embedId } : undefined
   );
   const isDarkHn = visualStyle === "hn" && embedTheme === "dark";
 
   async function onSubmit(e: React.FormEvent) {
     e.preventDefault();
+    if (submittingRef.current) return;
     setError(null);
     const text = body.trim();
     if (!text) return;
+    submittingRef.current = true;
     setPending(true);
     try {
       const token = await getAccessToken();
@@ -185,7 +194,11 @@ export function CommentForm({
         if (authenticated) {
           const st = await getPrivyStatus();
           if (st && !st.serverSecretConfigured) {
-            setError(PRIVY_SERVER_SECRET_MISSING);
+            setError(
+              process.env.NODE_ENV !== "production"
+                ? PRIVY_SERVER_SECRET_MISSING
+                : "Authentication is temporarily unavailable. Please try again shortly."
+            );
             return;
           }
         }
@@ -211,7 +224,10 @@ export function CommentForm({
       });
       router.push(base);
       router.refresh();
+    } catch {
+      setError("Network error while posting comment. Please check your connection and try again.");
     } finally {
+      submittingRef.current = false;
       setPending(false);
     }
   }

@@ -1,4 +1,7 @@
+import { createHash } from "node:crypto";
+import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
+import { getRedis } from "@/lib/redis";
 
 export const DAILY_CUTOFF_UTC_HOUR = 8;
 export const PST_OFFSET_MS = DAILY_CUTOFF_UTC_HOUR * 60 * 60 * 1000;
@@ -167,7 +170,8 @@ export function computeCurrentStreakDays(
   return computeStreakSummaryFromTimestamps(timestamps, now).currentStreak;
 }
 
-const STREAK_CACHE_TTL_MS = 60_000;
+const STREAK_CACHE_TTL_SEC = 5 * 60; // 5 minutes
+const STREAK_CACHE_TTL_MS = STREAK_CACHE_TTL_SEC * 1000;
 const STREAK_CACHE_MAX_ENTRIES = 2_000;
 
 type CachedStreakEntry = {
@@ -176,6 +180,28 @@ type CachedStreakEntry = {
 };
 
 const streakSummaryCache = new Map<string, CachedStreakEntry>();
+
+function streakRedisKey(userId: string): string {
+  const safeId =
+    userId.length <= 96
+      ? userId
+      : createHash("sha256").update(userId, "utf8").digest("hex").slice(0, 32);
+  return `streak:v1:${safeId}`;
+}
+
+function isValidStreakSummary(raw: unknown): raw is UserStreakSummary {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+  const obj = raw as Record<string, unknown>;
+  return (
+    typeof obj.currentStreak === "number" &&
+    Number.isFinite(obj.currentStreak) &&
+    typeof obj.longestStreak === "number" &&
+    Number.isFinite(obj.longestStreak) &&
+    typeof obj.activeToday === "boolean" &&
+    typeof obj.activeDaysTotal === "number" &&
+    Number.isFinite(obj.activeDaysTotal)
+  );
+}
 
 function getCachedStreak(userId: string): UserStreakSummary | null {
   const hit = streakSummaryCache.get(userId);
@@ -206,8 +232,35 @@ function setCachedStreak(userId: string, summary: UserStreakSummary): void {
   });
 }
 
+async function writeStreaksToRedis(
+  entries: Array<{ userId: string; summary: UserStreakSummary }>,
+): Promise<void> {
+  if (entries.length === 0) return;
+  const redis = getRedis();
+  if (!redis) return;
+  try {
+    const pipe = redis.pipeline();
+    for (const entry of entries) {
+      pipe.set(
+        streakRedisKey(entry.userId),
+        JSON.stringify(entry.summary),
+        "EX",
+        STREAK_CACHE_TTL_SEC,
+      );
+    }
+    await pipe.exec();
+  } catch {
+    /* optional distributed cache */
+  }
+}
+
 export function invalidateUserStreakCache(userId: string): void {
-  if (userId) streakSummaryCache.delete(userId);
+  if (!userId) return;
+  streakSummaryCache.delete(userId);
+  const redis = getRedis();
+  if (redis) {
+    void redis.del(streakRedisKey(userId)).catch(() => {});
+  }
 }
 
 export function clearStreakCache(): void {
@@ -222,7 +275,7 @@ export interface StreakTargetUser {
 
 /**
  * Batched streak computation across web `Comment` and `ProtocolComment` timestamps
- * with a 60s in-memory TTL cache (zero N+1 queries).
+ * with a 5-min unified Redis + in-memory L1 TTL cache (zero N+1 queries).
  */
 export async function computeUserStreaksBatch(
   users: StreakTargetUser[],
@@ -250,7 +303,7 @@ export async function computeUserStreaksBatch(
     }
   }
 
-  const missing: StreakTargetUser[] = [];
+  const l1Missing: StreakTargetUser[] = [];
   for (const u of deduped.values()) {
     if (!bypassCache) {
       const cached = getCachedStreak(u.id);
@@ -259,7 +312,40 @@ export async function computeUserStreaksBatch(
         continue;
       }
     }
-    missing.push(u);
+    l1Missing.push(u);
+  }
+  if (l1Missing.length === 0) return out;
+
+  let missing: StreakTargetUser[] = l1Missing;
+  if (!bypassCache) {
+    const redis = getRedis();
+    if (redis) {
+      try {
+        const redisKeys = l1Missing.map((u) => streakRedisKey(u.id));
+        const values = await redis.mget(...redisKeys);
+        const stillMissing: StreakTargetUser[] = [];
+        for (let i = 0; i < l1Missing.length; i += 1) {
+          const u = l1Missing[i];
+          const raw = values[i];
+          if (raw) {
+            try {
+              const parsed = JSON.parse(raw) as unknown;
+              if (isValidStreakSummary(parsed)) {
+                setCachedStreak(u.id, parsed);
+                out.set(u.id, parsed);
+                continue;
+              }
+            } catch {
+              /* ignore corrupt cache entry */
+            }
+          }
+          stillMissing.push(u);
+        }
+        missing = stillMissing;
+      } catch {
+        /* fallback to Postgres on Redis errors */
+      }
+    }
   }
   if (missing.length === 0) return out;
 
@@ -283,10 +369,87 @@ export async function computeUserStreaksBatch(
   const distinctWallets = Array.from(
     new Set(
       missing
-        .flatMap((u) => [u.walletAddress?.trim(), u.ethWalletAddress?.trim()])
+        .flatMap((u) => {
+          const sol = u.walletAddress?.trim();
+          const eth = u.ethWalletAddress?.trim();
+          return [sol, eth, eth?.toLowerCase()];
+        })
         .filter((w): w is string => Boolean(w)),
     ),
   );
+
+  if (typeof prisma.$queryRaw === "function") {
+    // C-V4-13: Select distinct UTC calendar days directly in Postgres instead of
+    // transferring unbounded 90d/365d raw comment rows over the wire.
+    const [userDays, unlinkedWalletDays] = await Promise.all([
+      prisma.$queryRaw<Array<{ userId: string; day: string }>>`
+        SELECT DISTINCT
+          "userId",
+          TO_CHAR(DATE(("createdAt" AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'), 'YYYY-MM-DD') AS "day"
+        FROM "Comment"
+        WHERE "userId" IN (${Prisma.join(missingIds)})
+          ${since ? Prisma.sql`AND "createdAt" >= ${since}` : Prisma.empty}
+        UNION
+        SELECT DISTINCT
+          "userId",
+          TO_CHAR(DATE(("createdAt" AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'), 'YYYY-MM-DD') AS "day"
+        FROM "ProtocolComment"
+        WHERE "hidden" = false
+          AND "userId" IN (${Prisma.join(missingIds)})
+          ${since ? Prisma.sql`AND "createdAt" >= ${since}` : Prisma.empty}
+      `,
+      distinctWallets.length > 0
+        ? prisma.$queryRaw<Array<{ authorWallet: string; day: string }>>`
+            SELECT DISTINCT
+              "authorWallet",
+              TO_CHAR(DATE(("createdAt" AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'), 'YYYY-MM-DD') AS "day"
+            FROM "ProtocolComment"
+            WHERE "hidden" = false
+              AND "userId" IS NULL
+              AND "authorWallet" IN (${Prisma.join(distinctWallets)})
+              ${since ? Prisma.sql`AND "createdAt" >= ${since}` : Prisma.empty}
+          `
+        : Promise.resolve([] as Array<{ authorWallet: string; day: string }>),
+    ]);
+
+    const daysByUserId = new Map<string, Set<string>>();
+    for (const u of missing) {
+      daysByUserId.set(u.id, new Set<string>());
+    }
+    for (const row of userDays) {
+      if (row.userId && row.day) {
+        daysByUserId.get(row.userId)?.add(row.day);
+      }
+    }
+    for (const row of unlinkedWalletDays) {
+      if (!row.authorWallet || !row.day) continue;
+      const resolvedUserId =
+        walletToUserId.get(row.authorWallet) ??
+        walletToUserId.get(row.authorWallet.toLowerCase());
+      if (resolvedUserId) {
+        daysByUserId.get(resolvedUserId)?.add(row.day);
+      }
+    }
+
+    const redisWrites: Array<{ userId: string; summary: UserStreakSummary }> = [];
+    for (const u of missing) {
+      const summary = computeStreakFromDates(
+        daysByUserId.get(u.id) ?? [],
+        now,
+        { useUtcToday: true },
+      );
+      out.set(u.id, summary);
+      if (!bypassCache) {
+        setCachedStreak(u.id, summary);
+        redisWrites.push({ userId: u.id, summary });
+      }
+    }
+    if (redisWrites.length > 0) {
+      await writeStreaksToRedis(redisWrites);
+    }
+
+    return out;
+  }
 
   const [webComments, protocolComments] = await Promise.all([
     prisma.comment.findMany({
@@ -330,6 +493,7 @@ export async function computeUserStreaksBatch(
     }
   }
 
+  const fallbackRedisWrites: Array<{ userId: string; summary: UserStreakSummary }> = [];
   for (const u of missing) {
     const summary = computeStreakSummaryFromTimestamps(
       timestampsByUserId.get(u.id) ?? [],
@@ -338,7 +502,11 @@ export async function computeUserStreaksBatch(
     out.set(u.id, summary);
     if (!bypassCache) {
       setCachedStreak(u.id, summary);
+      fallbackRedisWrites.push({ userId: u.id, summary });
     }
+  }
+  if (fallbackRedisWrites.length > 0) {
+    await writeStreaksToRedis(fallbackRedisWrites);
   }
 
   return out;

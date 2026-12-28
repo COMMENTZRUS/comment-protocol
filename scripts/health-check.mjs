@@ -6,9 +6,12 @@
 const CP = process.env.COMMENT_PROTOCOL_URL || "https://commentprotocol.com";
 const TN = process.env.TOPNEWS_URL || "https://topnews.network";
 const TN_API = process.env.TOPNEWS_API_URL || "https://topnews-api-production.up.railway.app";
-const PROGRAM_ID = "6T9t151KH4VKSVhPkmDmPp8vbqBe7Wyd8YEXnNkFZXGA";
+const PROGRAM_ID =
+  process.env.COMMENT_PROTOCOL_PROGRAM_ID?.trim() ||
+  "3ft8KQ6hA98SdfH3j8RDVpfpFCHpzoZn4zsVRUzVaPdY";
 const CONFIG_ID = process.env.COMMENT_PROTOCOL_CONFIG_ID?.trim() || "commentzrus-prod";
-const MAINNET_RPC = "https://api.mainnet-beta.solana.com";
+const MAINNET_RPC = process.env.SOLANA_RPC_URL?.trim() || "https://api.mainnet-beta.solana.com";
+const FETCH_TIMEOUT_MS = 10_000;
 
 function labelToBytes32(label) {
   const buf = Buffer.alloc(32);
@@ -39,7 +42,10 @@ function record(category, name, ok, detail = "") {
 }
 
 async function fetchJson(url, init) {
-  const res = await fetch(url, init);
+  const res = await fetch(url, {
+    ...init,
+    signal: init?.signal ?? AbortSignal.timeout(FETCH_TIMEOUT_MS),
+  });
   const text = await res.text();
   let json = null;
   try {
@@ -55,6 +61,7 @@ async function solanaRpc(method, params) {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
   const data = await res.json();
   return data.result;
@@ -119,15 +126,19 @@ async function solanaRpc(method, params) {
 
 // --- CORS (TopNews origin) ---
 {
+  const expectedOrigin = "https://topnews.network";
   const r = await fetch(`${CP}/api/v1/apps/topnews/comments/recent?limit=1`, {
-    headers: { Origin: "https://topnews.network" },
+    headers: { Origin: expectedOrigin },
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
   const acao = r.headers.get("access-control-allow-origin");
   record(
     "Comment Protocol",
     "CORS for topnews.network",
-    acao === "https://topnews.network" || acao === "*",
-    acao ?? "no ACAO header",
+    acao === expectedOrigin,
+    acao === "*"
+      ? "wildcard '*' rejected (exact origin reflection required)"
+      : acao ?? "no ACAO header",
   );
 }
 
@@ -200,6 +211,7 @@ for (const [label, addr] of [
   if (jwt) {
     const r = await fetch("https://api.pinata.cloud/data/testAuthentication", {
       headers: { Authorization: `Bearer ${jwt}` },
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     });
     record("IPFS", "Pinata JWT valid", r.ok, r.ok ? "authenticated" : `HTTP ${r.status}`);
   } else {
@@ -264,6 +276,7 @@ for (const [label, addr] of [
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({}),
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
   record(
     "Comment Protocol",
@@ -419,7 +432,9 @@ for (const [label, addr] of [
 }
 
 {
-  const r = await fetch(`${CP}/humanity`);
+  const r = await fetch(`${CP}/humanity`, {
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+  });
   const html = await r.text();
   record(
     "Comment Protocol",

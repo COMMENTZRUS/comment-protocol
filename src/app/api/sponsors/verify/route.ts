@@ -1,13 +1,18 @@
 import { NextRequest, NextResponse } from "next/server";
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
-import { getAuthedDbUser } from "@/lib/auth-user";
+import {
+  extensionBearerRejectedResponse,
+  getAuthedPrivyUser,
+  isExtensionBearerRejected,
+} from "@/lib/auth-user";
 import { parseJsonObject } from "@/lib/api-helpers";
 import { apexHostCandidates } from "@/lib/hostname";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 import {
   computeDomainVerificationToken,
   normalizeSponsorApex,
+  validateSponsorCtaUrl,
   verifyDomainDnsTxt,
 } from "@/lib/domain-sponsor";
 
@@ -19,7 +24,11 @@ export async function POST(req: NextRequest) {
     return rateLimitResponse(rl.retryAfterSeconds);
   }
 
-  const user = await getAuthedDbUser(req.headers.get("authorization"));
+  const authHeader = req.headers.get("authorization");
+  if (isExtensionBearerRejected(authHeader)) {
+    return extensionBearerRejectedResponse();
+  }
+  const user = await getAuthedPrivyUser(authHeader);
   if (!user) {
     return NextResponse.json(
       { error: "Sign in with Privy to verify domain ownership." },
@@ -41,6 +50,14 @@ export async function POST(req: NextRequest) {
     );
   }
 
+  // L-V4-05: If an optional ctaUrl is included in the verify payload, validate it strictly against apex.
+  if (typeof body.ctaUrl === "string" && body.ctaUrl.trim()) {
+    const ctaCheck = validateSponsorCtaUrl(body.ctaUrl, apex);
+    if (!ctaCheck.ok) {
+      return NextResponse.json({ error: ctaCheck.error }, { status: 400 });
+    }
+  }
+
   const expectedToken = computeDomainVerificationToken(apex, user.id);
   const dnsResult = await verifyDomainDnsTxt(apex, expectedToken);
 
@@ -59,114 +76,112 @@ export async function POST(req: NextRequest) {
   }
 
   const candidates = apexHostCandidates(apex);
-  let domain = await prisma.domain.findFirst({
-    where: { hostname: { in: candidates } },
-    orderBy: { createdAt: "asc" },
-  });
-  if (!domain) {
-    try {
-      domain = await prisma.domain.create({
-        data: {
-          hostname: apex,
-          pool: { create: {} },
-        },
-      });
-    } catch (err) {
-      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
-        domain = await prisma.domain.findFirst({
+  const now = new Date();
+
+  try {
+    // H-V4-31: Atomically resolve/create Domain + RewardPool + DomainSponsor inside a
+    // single transaction serialized per apex hostname to prevent concurrent verify races.
+    const { domain, sponsor } = await prisma.$transaction(
+      async (tx) => {
+        if (typeof tx.$executeRaw === "function") {
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`sponsor:${apex}`}))`;
+        }
+
+        let dom = await tx.domain.findFirst({
           where: { hostname: { in: candidates } },
           orderBy: { createdAt: "asc" },
         });
-      } else {
-        throw err;
-      }
-    }
-  }
-  if (!domain) {
-    return NextResponse.json(
-      { error: "Could not resolve domain record. Please retry." },
-      { status: 500 }
-    );
-  }
-
-  const now = new Date();
-  let sponsor;
-  const existing = await prisma.domainSponsor.findFirst({
-    where: {
-      OR: [{ hostname: apex }, { domainId: domain.id }],
-    },
-  });
-
-  if (existing) {
-    sponsor = await prisma.domainSponsor.update({
-      where: { id: existing.id },
-      data: {
-        hostname: apex,
-        domainId: domain.id,
-        ownerUserId: user.id,
-        verificationToken: expectedToken,
-        verified: true,
-        verifiedAt: now,
-      },
-    });
-  } else {
-    try {
-      sponsor = await prisma.domainSponsor.create({
-        data: {
-          domainId: domain.id,
-          hostname: apex,
-          ownerUserId: user.id,
-          verificationToken: expectedToken,
-          verified: true,
-          verifiedAt: now,
-          brandName: apex,
-        },
-      });
-    } catch (err) {
-      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
-        const raced = await prisma.domainSponsor.findFirst({
-          where: { OR: [{ hostname: apex }, { domainId: domain.id }] },
-        });
-        if (!raced) {
-          return NextResponse.json(
-            { error: "Sponsor verification conflict. Please retry." },
-            { status: 409 }
-          );
+        if (!dom) {
+          dom = await tx.domain.create({
+            data: {
+              hostname: apex,
+              pool: { create: {} },
+            },
+          });
+        } else {
+          await tx.rewardPool.upsert({
+            where: { domainId: dom.id },
+            create: { domainId: dom.id },
+            update: {},
+          });
         }
-        sponsor = await prisma.domainSponsor.update({
-          where: { id: raced.id },
-          data: {
-            hostname: apex,
-            domainId: domain.id,
-            ownerUserId: user.id,
-            verificationToken: expectedToken,
-            verified: true,
-            verifiedAt: now,
+
+        const existing = await tx.domainSponsor.findFirst({
+          where: {
+            OR: [{ hostname: apex }, { domainId: dom.id }],
           },
         });
-      } else {
-        throw err;
-      }
-    }
-  }
 
-  return NextResponse.json({
-    ok: true,
-    verified: true,
-    matchedHost: dnsResult.matchedHost,
-    hostname: apex,
-    domainHostname: domain.hostname,
-    sponsor: {
-      id: sponsor.id,
-      hostname: sponsor.hostname,
+        let savedSponsor;
+        if (existing) {
+          const isOwnershipTransfer = existing.ownerUserId !== user.id;
+          savedSponsor = await tx.domainSponsor.update({
+            where: { id: existing.id },
+            data: {
+              hostname: apex,
+              domainId: dom.id,
+              ownerUserId: user.id,
+              verificationToken: expectedToken,
+              verified: true,
+              verifiedAt: now,
+              // Reset stale profile/CTA fields on verified ownership transfer so the
+              // previous owner's banner/CTA cannot persist under the new DNS owner.
+              ...(isOwnershipTransfer
+                ? {
+                    brandName: apex,
+                    description: "",
+                    ctaLabel: "",
+                    ctaUrl: "",
+                    pinnedNote: "",
+                  }
+                : {}),
+            },
+          });
+        } else {
+          savedSponsor = await tx.domainSponsor.create({
+            data: {
+              domainId: dom.id,
+              hostname: apex,
+              ownerUserId: user.id,
+              verificationToken: expectedToken,
+              verified: true,
+              verifiedAt: now,
+              brandName: apex,
+            },
+          });
+        }
+
+        return { domain: dom, sponsor: savedSponsor };
+      },
+      { timeout: 10_000 }
+    );
+
+    return NextResponse.json({
+      ok: true,
+      verified: true,
+      matchedHost: dnsResult.matchedHost,
+      hostname: apex,
       domainHostname: domain.hostname,
-      verified: sponsor.verified,
-      verifiedAt: sponsor.verifiedAt?.toISOString() ?? null,
-      brandName: sponsor.brandName,
-      description: sponsor.description,
-      ctaLabel: sponsor.ctaLabel,
-      ctaUrl: sponsor.ctaUrl,
-      pinnedNote: sponsor.pinnedNote,
-    },
-  });
+      sponsor: {
+        id: sponsor.id,
+        hostname: sponsor.hostname,
+        domainHostname: domain.hostname,
+        verified: sponsor.verified,
+        verifiedAt: sponsor.verifiedAt?.toISOString() ?? null,
+        brandName: sponsor.brandName,
+        description: sponsor.description,
+        ctaLabel: sponsor.ctaLabel,
+        ctaUrl: sponsor.ctaUrl,
+        pinnedNote: sponsor.pinnedNote,
+      },
+    });
+  } catch (err) {
+    if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
+      return NextResponse.json(
+        { error: "Sponsor verification conflict. Please retry." },
+        { status: 409 }
+      );
+    }
+    throw err;
+  }
 }

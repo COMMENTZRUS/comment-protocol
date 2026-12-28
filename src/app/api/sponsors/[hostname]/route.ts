@@ -1,7 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { getAuthedDbUser } from "@/lib/auth-user";
-import { parseJsonObject } from "@/lib/api-helpers";
+import {
+  extensionBearerRejectedResponse,
+  getAuthedPrivyUser,
+  isExtensionBearerRejected,
+} from "@/lib/auth-user";
+import { applyEdgeCacheHeaders, parseJsonObject } from "@/lib/api-helpers";
 import { decodeHostnameParam } from "@/lib/hostname";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 import {
@@ -12,9 +16,14 @@ import {
 export const dynamic = "force-dynamic";
 
 export async function GET(
-  _req: NextRequest,
+  req: NextRequest,
   context: { params: Promise<{ hostname: string }> }
 ) {
+  const rl = await checkRateLimit(`sponsors:get:${getClientIp(req)}`, 60, 60);
+  if (!rl.allowed) {
+    return rateLimitResponse(rl.retryAfterSeconds);
+  }
+
   const { hostname: raw } = await context.params;
   const decoded = decodeHostnameParam(raw);
   const apex = decoded ? normalizeSponsorApex(decoded) : null;
@@ -31,23 +40,31 @@ export async function GET(
   });
 
   if (!sponsor || !sponsor.verified) {
-    return NextResponse.json({ sponsor: null });
+    return applyEdgeCacheHeaders(
+      NextResponse.json({ sponsor: null }),
+      req,
+      "public, s-maxage=30, stale-while-revalidate=120"
+    );
   }
 
-  return NextResponse.json({
-    sponsor: {
-      id: sponsor.id,
-      hostname: sponsor.hostname,
-      domainHostname: sponsor.domain.hostname,
-      brandName: sponsor.brandName || sponsor.hostname,
-      description: sponsor.description,
-      ctaLabel: sponsor.ctaLabel,
-      ctaUrl: sponsor.ctaUrl,
-      pinnedNote: sponsor.pinnedNote,
-      verifiedAt: sponsor.verifiedAt?.toISOString() ?? null,
-      ownerUsername: sponsor.owner.username,
-    },
-  });
+  return applyEdgeCacheHeaders(
+    NextResponse.json({
+      sponsor: {
+        id: sponsor.id,
+        hostname: sponsor.hostname,
+        domainHostname: sponsor.domain.hostname,
+        brandName: sponsor.brandName || sponsor.hostname,
+        description: sponsor.description,
+        ctaLabel: sponsor.ctaLabel,
+        ctaUrl: sponsor.ctaUrl,
+        pinnedNote: sponsor.pinnedNote,
+        verifiedAt: sponsor.verifiedAt?.toISOString() ?? null,
+        ownerUsername: sponsor.owner.username,
+      },
+    }),
+    req,
+    "public, s-maxage=60, stale-while-revalidate=300"
+  );
 }
 
 export async function PATCH(
@@ -59,7 +76,11 @@ export async function PATCH(
     return rateLimitResponse(rl.retryAfterSeconds);
   }
 
-  const user = await getAuthedDbUser(req.headers.get("authorization"));
+  const authHeader = req.headers.get("authorization");
+  if (isExtensionBearerRejected(authHeader)) {
+    return extensionBearerRejectedResponse();
+  }
+  const user = await getAuthedPrivyUser(authHeader);
   if (!user) {
     return NextResponse.json({ error: "Sign in required." }, { status: 401 });
   }
@@ -94,7 +115,8 @@ export async function PATCH(
     return NextResponse.json({ error: "Invalid JSON body." }, { status: 400 });
   }
 
-  const clean = sanitizeSponsorProfileInput(body, existing);
+  // L-V4-05: Enforce same-domain CTA URL validation against the verified sponsor hostname.
+  const clean = sanitizeSponsorProfileInput(body, existing, existing.hostname);
   if (!clean.ok) {
     return NextResponse.json({ error: clean.error }, { status: 400 });
   }

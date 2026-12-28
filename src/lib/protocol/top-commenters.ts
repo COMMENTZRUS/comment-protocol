@@ -15,21 +15,29 @@ export async function getTopCommenters(
   limit = 20,
   categoryTag?: string | null,
 ): Promise<TopCommenter[]> {
-  const canonicalCategory = categoryTag
-    ? (canonicalizeCategoryTag(categoryTag) ?? categoryTag.trim())
-    : null;
+  const safeLimit = Number.isFinite(limit)
+    ? Math.min(100, Math.max(1, Math.trunc(limit)))
+    : 20;
+  const canonicalKnown = categoryTag ? canonicalizeCategoryTag(categoryTag) : null;
+  const canonicalCategory = canonicalKnown ?? (categoryTag?.trim() || null);
+  const categoryVariants = canonicalCategory
+    ? Array.from(new Set([canonicalCategory, canonicalCategory.toLowerCase()]))
+    : [];
+
   const rows = await prisma.protocolComment.groupBy({
     by: ["authorWallet"],
     where: {
       appId,
       hidden: false,
-      ...(canonicalCategory
-        ? { categoryTag: { equals: canonicalCategory, mode: "insensitive" } }
-        : {}),
+      ...(canonicalKnown
+        ? { categoryTag: { in: categoryVariants } }
+        : canonicalCategory
+          ? { categoryTag: { equals: canonicalCategory, mode: "insensitive" } }
+          : {}),
     },
     _count: { id: true },
     orderBy: { _count: { id: "desc" } },
-    take: limit,
+    take: safeLimit,
   });
 
   if (rows.length === 0) return [];

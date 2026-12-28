@@ -4,13 +4,15 @@ import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { Connection, PublicKey, Transaction } from "@solana/web3.js";
 import {
-  createAssociatedTokenAccountInstruction,
+  createAssociatedTokenAccountIdempotentInstruction,
   createTransferInstruction,
   getAssociatedTokenAddressSync,
 } from "@solana/spl-token";
 import { useAppAuth } from "@/components/app-auth-context";
 import type { PayoutChain, PrizePoolTopicType } from "@/lib/prize-pools/config";
 import {
+  CANONICAL_ETH_USDC_CONTRACT,
+  CANONICAL_SOLANA_USDC_MINT,
   formatMicroUsdc,
   parseUsdcToMicro,
   pctFromBps,
@@ -128,6 +130,7 @@ export function PrizePoolPanel({
     authenticated,
     getAccessToken,
     solanaWalletAddress: privySolAddress,
+    isExternalSolanaWallet,
     ethWalletAddress: privyEthAddress,
     sendPrivySolanaTransaction,
     sendPrivyEthTransaction,
@@ -232,64 +235,57 @@ export function PrizePoolPanel({
     setDonateBusy(true);
     try {
       if (donateChain === "solana") {
+        if (data.pool.solanaUsdcMint !== CANONICAL_SOLANA_USDC_MINT) {
+          throw new Error("Unexpected Solana USDC mint configuration.");
+        }
         const connection = new Connection(getBrowserSolanaRpcUrl(), "confirmed");
-        const mintPk = new PublicKey(data.pool.solanaUsdcMint);
+        const mintPk = new PublicKey(CANONICAL_SOLANA_USDC_MINT);
         const destOwnerPk = new PublicKey(data.pool.solanaDepositOwner);
+        const injectedSol = getInjectedSolanaProvider();
 
-        let payerStr: string | undefined;
+        const buildDonationTx = async (payerPk: PublicKey) => {
+          const fromAta = getAssociatedTokenAddressSync(mintPk, payerPk, false);
+          const toAta = getAssociatedTokenAddressSync(mintPk, destOwnerPk, true);
+          const tx = new Transaction().add(
+            createAssociatedTokenAccountIdempotentInstruction(
+              payerPk,
+              toAta,
+              destOwnerPk,
+              mintPk
+            ),
+            createTransferInstruction(fromAta, toAta, payerPk, micro)
+          );
+          const { blockhash } = await connection.getLatestBlockhash("confirmed");
+          tx.recentBlockhash = blockhash;
+          tx.feePayer = payerPk;
+          return tx;
+        };
+
         let sig: string;
 
-        if (sendPrivySolanaTransaction && privySolAddress) {
-          // Primary path: Privy embedded or Privy-connected Solana wallet
-          payerStr = privySolAddress;
+        if (sendPrivySolanaTransaction && privySolAddress && isExternalSolanaWallet) {
+          const payerPk = new PublicKey(privySolAddress);
+          const tx = await buildDonationTx(payerPk);
+          sig = await sendPrivySolanaTransaction(tx, connection);
+        } else if (injectedSol) {
+          const connected = injectedSol.publicKey
+            ? { publicKey: injectedSol.publicKey }
+            : await injectedSol.connect();
+          const payerStr =
+            connected?.publicKey?.toBase58() ?? injectedSol.publicKey?.toBase58();
+          if (!payerStr) throw new Error("Could not read Solana wallet address.");
           const payerPk = new PublicKey(payerStr);
-          const fromAta = getAssociatedTokenAddressSync(mintPk, payerPk);
-          const toAta = getAssociatedTokenAddressSync(mintPk, destOwnerPk, true);
-
-          const tx = new Transaction();
-          const toAtaInfo = await connection.getAccountInfo(toAta);
-          if (!toAtaInfo) {
-            tx.add(
-              createAssociatedTokenAccountInstruction(payerPk, toAta, destOwnerPk, mintPk)
-            );
-          }
-          tx.add(createTransferInstruction(fromAta, toAta, payerPk, micro));
-          const { blockhash } = await connection.getLatestBlockhash("confirmed");
-          tx.recentBlockhash = blockhash;
-          tx.feePayer = payerPk;
-
+          const tx = await buildDonationTx(payerPk);
+          const sent = await injectedSol.signAndSendTransaction(tx);
+          sig = typeof sent === "string" ? sent : sent.signature;
+        } else if (sendPrivySolanaTransaction && privySolAddress) {
+          const payerPk = new PublicKey(privySolAddress);
+          const tx = await buildDonationTx(payerPk);
           sig = await sendPrivySolanaTransaction(tx, connection);
         } else {
-          // Fallback: direct injected Solana browser wallet
-          const provider = getInjectedSolanaProvider();
-          if (!provider) {
-            throw new Error(
-              "Sign in with Privy (embedded Solana wallet) or connect Phantom/Solflare/Backpack. You can also send USDC-SOL to the address below and verify the tx signature."
-            );
-          }
-          const connected = await provider.connect();
-          payerStr =
-            connected?.publicKey?.toBase58() ?? provider.publicKey?.toBase58();
-          if (!payerStr) throw new Error("Could not read Solana wallet address.");
-
-          const payerPk = new PublicKey(payerStr);
-          const fromAta = getAssociatedTokenAddressSync(mintPk, payerPk);
-          const toAta = getAssociatedTokenAddressSync(mintPk, destOwnerPk, true);
-
-          const tx = new Transaction();
-          const toAtaInfo = await connection.getAccountInfo(toAta);
-          if (!toAtaInfo) {
-            tx.add(
-              createAssociatedTokenAccountInstruction(payerPk, toAta, destOwnerPk, mintPk)
-            );
-          }
-          tx.add(createTransferInstruction(fromAta, toAta, payerPk, micro));
-          const { blockhash } = await connection.getLatestBlockhash("confirmed");
-          tx.recentBlockhash = blockhash;
-          tx.feePayer = payerPk;
-
-          const sent = await provider.signAndSendTransaction(tx);
-          sig = typeof sent === "string" ? sent : sent.signature;
+          throw new Error(
+            "Sign in with Privy (embedded Solana wallet) or connect Phantom/Solflare/Backpack. You can also send USDC-SOL to the address below and verify the tx signature."
+          );
         }
 
         setManualTxHash(sig);
@@ -300,18 +296,24 @@ export function PrizePoolPanel({
         const ethRecipient = data.pool.ethDepositAddress;
         if (!ethRecipient) {
           throw new Error(
-            "Ethereum USDC vault address is not configured yet (set NEXT_PUBLIC_ETH_PRIZE_TREASURY_ADDRESS)."
+            process.env.NODE_ENV !== "production"
+              ? "Ethereum USDC vault address is not configured yet (set NEXT_PUBLIC_ETH_PRIZE_TREASURY_ADDRESS)."
+              : "Ethereum USDC donations are temporarily unavailable. Please use USDC (Solana) instead."
           );
         }
+        if (data.pool.ethUsdcAddress.toLowerCase() !== CANONICAL_ETH_USDC_CONTRACT) {
+          throw new Error("Unexpected Ethereum USDC contract configuration.");
+        }
         const calldata = encodeErc20Transfer(ethRecipient, micro);
+        const targetChainId = data.pool.ethChainId || 1;
         let txHash: string;
 
         if (sendPrivyEthTransaction && privyEthAddress) {
           // Primary path: Privy embedded or Privy-connected Ethereum wallet
           txHash = await sendPrivyEthTransaction({
-            to: data.pool.ethUsdcAddress as `0x${string}`,
+            to: CANONICAL_ETH_USDC_CONTRACT as `0x${string}`,
             data: calldata,
-            chainId: data.pool.ethChainId,
+            chainId: targetChainId,
           });
         } else {
           // Fallback: direct injected EVM wallet (MetaMask / Coinbase / Rainbow)
@@ -328,9 +330,9 @@ export function PrizePoolPanel({
           if (!from) throw new Error("Could not connect Ethereum wallet.");
 
           txHash = await ensureEvmChainAndSend(eth, {
-            targetChainId: data.pool.ethChainId,
+            targetChainId,
             from,
-            to: data.pool.ethUsdcAddress,
+            to: CANONICAL_ETH_USDC_CONTRACT,
             data: calldata,
           });
         }
@@ -674,7 +676,9 @@ export function PrizePoolPanel({
                 </>
               ) : (
                 <span className="text-amber-700">
-                  Ethereum USDC treasury vault address not configured yet (set NEXT_PUBLIC_ETH_PRIZE_TREASURY_ADDRESS). Solana USDC donations are live now!
+                  {process.env.NODE_ENV !== "production"
+                    ? "Ethereum USDC treasury vault address not configured yet (set NEXT_PUBLIC_ETH_PRIZE_TREASURY_ADDRESS). Solana USDC donations are live now!"
+                    : "Ethereum USDC donations are temporarily unavailable. Solana USDC donations are live now!"}
                 </span>
               )}
             </p>
@@ -688,7 +692,7 @@ export function PrizePoolPanel({
                     ? "Already sent USDC-SOL? Paste Solana signature to verify…"
                     : "Already sent USDC-ETH? Paste 0x tx hash to verify…"
                 }
-                className="min-w-[240px] flex-1 rounded border border-zinc-300 bg-white px-2 py-1 font-mono text-[11px] text-zinc-900"
+                className="min-w-0 w-full flex-1 rounded border border-zinc-300 bg-white px-2 py-1 font-mono text-[11px] text-zinc-900 sm:min-w-[240px]"
               />
               <button
                 type="button"

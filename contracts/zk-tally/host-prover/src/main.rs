@@ -100,19 +100,30 @@ fn bincode_options() -> impl Options {
         .with_limit(MAX_SEAL_BYTES as u64)
 }
 
-fn resolve_prover_opts(requested_mode: &str) -> (ProverOpts, String) {
-    let raw = if !requested_mode.trim().is_empty() {
-        requested_mode.trim().to_ascii_lowercase()
-    } else {
-        std::env::var("RISC0_PROOF_MODE")
-            .unwrap_or_else(|_| "stark".to_string())
-            .trim()
-            .to_ascii_lowercase()
+fn resolve_prover_opts(requested_mode: &str) -> Result<(ProverOpts, String), String> {
+    let server_policy = std::env::var("RISC0_PROOF_MODE")
+        .unwrap_or_else(|_| "stark".to_string())
+        .trim()
+        .to_ascii_lowercase();
+    let canonical_policy = match server_policy.as_str() {
+        "groth16" | "succinct" | "stark" => server_policy,
+        other => {
+            return Err(format!(
+                "unsupported server RISC0_PROOF_MODE policy: {other}"
+            ))
+        }
     };
-    match raw.as_str() {
-        "groth16" => (ProverOpts::groth16(), "groth16".to_string()),
-        "succinct" => (ProverOpts::succinct(), "succinct".to_string()),
-        _ => (ProverOpts::composite(), "stark".to_string()),
+    let req = requested_mode.trim().to_ascii_lowercase();
+    if !req.is_empty() && req != canonical_policy {
+        return Err(format!(
+            "requested proofMode '{req}' does not match server policy '{canonical_policy}'"
+        ));
+    }
+    match canonical_policy.as_str() {
+        "groth16" => Ok((ProverOpts::groth16(), "groth16".to_string())),
+        "succinct" => Ok((ProverOpts::succinct(), "succinct".to_string())),
+        "stark" => Ok((ProverOpts::composite(), "stark".to_string())),
+        _ => unreachable!(),
     }
 }
 
@@ -138,7 +149,7 @@ fn prove_from_input(input: ProveInput) -> Result<ProveOutput, String> {
         .build()
         .map_err(|e| format!("executor build: {e}"))?;
 
-    let (opts, proof_mode) = resolve_prover_opts(&input.proof_mode);
+    let (opts, proof_mode) = resolve_prover_opts(&input.proof_mode)?;
     let prover = default_prover();
     let receipt = prover
         .prove_with_opts(env, COMMENT_PROTOCOL_RISC0_GUEST_ELF, &opts)
@@ -155,12 +166,16 @@ fn prove_from_input(input: ProveInput) -> Result<ProveOutput, String> {
 
     let journal_hex = hex::encode(&receipt.journal.bytes);
     let journal_hash = sha256_hex(&receipt.journal.bytes);
-    let claim_digest = receipt
+    // M-V4-30: Fail hard if receipt.claim() fails instead of silently substituting journal_hash!
+    let claim = receipt
         .claim()
-        .ok()
-        .and_then(|c| c.digest().as_bytes().try_into().ok())
-        .map(|b: [u8; 32]| hex::encode(b))
-        .unwrap_or_else(|| journal_hash.clone());
+        .map_err(|e| format!("failed to extract receipt claim digest: {e}"))?;
+    let claim_bytes: [u8; 32] = claim
+        .digest()
+        .as_bytes()
+        .try_into()
+        .map_err(|_| "unexpected receipt claim digest length".to_string())?;
+    let claim_digest = hex::encode(claim_bytes);
 
     let seal_bytes = bincode_options()
         .serialize(&receipt)

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { applyEdgeCacheHeaders } from "@/lib/api-helpers";
 import { getAuthedDbUser } from "@/lib/auth-user";
 import { v1CorsHeaders, v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
 import { getThreadByTargetHash, type ProtocolCommentTreeNode } from "@/lib/protocol/service";
@@ -62,7 +63,7 @@ export async function GET(
   const comments = await getThreadByTargetHash(appId, targetHash, { sort, filter, lens });
 
   let viewerVotedIds: string[] = [];
-  const authHeader = req.headers.get("authorization");
+  const authHeader = req.headers.get("authorization")?.trim() || null;
   if (authHeader && comments.length > 0) {
     const viewer = await getAuthedDbUser(authHeader).catch(() => null);
     if (viewer) {
@@ -77,7 +78,7 @@ export async function GET(
     }
   }
 
-  return withV1Cors(
+  const res = withV1Cors(
     NextResponse.json({
       appId,
       targetHash,
@@ -88,5 +89,10 @@ export async function GET(
       viewerVotedIds,
     }),
     origin,
+  );
+  return applyEdgeCacheHeaders(
+    res,
+    req,
+    "public, s-maxage=30, stale-while-revalidate=300",
   );
 }

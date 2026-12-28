@@ -1,9 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
-import { getCronSecrets } from "@/lib/cron-auth";
 import { getPrivyUserEthWallets } from "@/lib/privy";
-import { createHash, timingSafeEqual } from "node:crypto";
 import {
   getDailyWindowForEpochDate,
   isValidEthAddress,
@@ -12,50 +10,22 @@ import {
 } from "@/lib/prize-pools/config";
 import { ensurePrizePool } from "@/lib/prize-pools/service";
 import type { ExternalRankingEntry } from "@/lib/prize-pools/ranking";
-import { resolveTopNewsBoardInfo } from "@/lib/protocol/category";
+import {
+  PRIVATE_TOPNEWS_BOARDS,
+  resolveTopNewsBoardInfo,
+} from "@/lib/protocol/category";
 import { linkWalletToUser } from "@/lib/protocol/identity";
-import { HUMANITY_TIER_PRIVY_AUTH } from "@/lib/protocol/reputation";
+import {
+  HUMANITY_TIER_PRIVY_AUTH,
+  verifyL2SyncBearer,
+} from "@/lib/protocol/reputation";
 
 export const dynamic = "force-dynamic";
+export const maxDuration = 300;
 
 const MAX_BOARDS_PER_SYNC = 50;
 const MAX_ENTRIES_PER_BOARD = 100;
 const MAX_SAFE_SCORE = 1_000_000_000;
-const MIN_L2_SYNC_SECRET_LENGTH = 24;
-
-function sha256Digest(value: string): Buffer {
-  return createHash("sha256").update(value, "utf8").digest();
-}
-
-function verifyL2SyncBearer(authorization: string | null): boolean {
-  // Prefer dedicated L2 sync secrets (>= 24 chars); fall back to admin/cron secrets (>= 24 chars)
-  // only when no valid dedicated secret is configured.
-  const dedicatedSecrets = [
-    process.env.L2_RANKING_SYNC_SECRET?.trim(),
-    process.env.L2_SYNC_SECRET?.trim(),
-  ].filter((s): s is string => Boolean(s && s.length >= MIN_L2_SYNC_SECRET_LENGTH));
-
-  const acceptedSecrets =
-    dedicatedSecrets.length > 0
-      ? dedicatedSecrets
-      : [process.env.PROTOCOL_ADMIN_SECRET?.trim(), ...getCronSecrets()].filter(
-          (s): s is string => Boolean(s && s.length >= MIN_L2_SYNC_SECRET_LENGTH),
-        );
-
-  if (acceptedSecrets.length === 0 || !authorization) return false;
-  const match = authorization.match(/^Bearer\s+(.+)$/i);
-  const token = match?.[1]?.trim();
-  if (!token) return false;
-
-  const presented = sha256Digest(token);
-  let matched = false;
-  for (const secret of acceptedSecrets) {
-    if (timingSafeEqual(presented, sha256Digest(secret))) {
-      matched = true;
-    }
-  }
-  return matched;
-}
 
 type SyncBoardPayload = {
   topicKey?: unknown;
@@ -212,7 +182,13 @@ export async function POST(req: NextRequest) {
     }
   }
 
-  let syncedBoards = 0;
+  // M-V4-26 & M-V4-37: Pre-normalize, filter PRIVATE_TOPNEWS_BOARDS, and batch DB PrizePool lookups
+  const normalizedBoards: Array<{
+    topicKey: string;
+    label: string | undefined;
+    entries: unknown;
+  }> = [];
+
   for (const b of boards) {
     const rawKey = typeof b.topicKey === "string" ? b.topicKey.trim() : "";
     if (!rawKey || rawKey.length > 160) continue;
@@ -223,8 +199,15 @@ export async function POST(req: NextRequest) {
     let topicKey = normalizeTopicKey("board", prefixedKey);
     let canonicalBoardLabel: string | undefined;
     if (topicKey.startsWith("topnews:")) {
-      const boardInfo = resolveTopNewsBoardInfo(topicKey.slice("topnews:".length));
+      const rawBoardSlug = topicKey.slice("topnews:".length).toLowerCase();
+      if (PRIVATE_TOPNEWS_BOARDS.has(rawBoardSlug)) {
+        continue;
+      }
+      const boardInfo = resolveTopNewsBoardInfo(rawBoardSlug);
       if (boardInfo) {
+        if (PRIVATE_TOPNEWS_BOARDS.has(boardInfo.slug)) {
+          continue;
+        }
         topicKey = normalizeTopicKey("board", `topnews:${boardInfo.categoryTag}`);
         canonicalBoardLabel = boardInfo.categoryTag;
       }
@@ -233,8 +216,27 @@ export async function POST(req: NextRequest) {
       typeof b.label === "string" && b.label.trim()
         ? b.label.trim().slice(0, 120)
         : canonicalBoardLabel;
+    normalizedBoards.push({ topicKey, label, entries: b.entries });
+  }
 
-    const pool = await ensurePrizePool("board", topicKey, label);
+  const allBoardTopicKeys = Array.from(new Set(normalizedBoards.map((b) => b.topicKey)));
+  const existingPools =
+    allBoardTopicKeys.length > 0
+      ? await prisma.prizePool.findMany({
+          where: { topicType: "board", topicKey: { in: allBoardTopicKeys } },
+          select: { id: true, topicKey: true },
+        })
+      : [];
+  const poolIdByTopicKey = new Map(existingPools.map((p) => [p.topicKey, p.id]));
+
+  let syncedBoards = 0;
+  for (const b of normalizedBoards) {
+    let poolId = poolIdByTopicKey.get(b.topicKey);
+    if (!poolId) {
+      const ensured = await ensurePrizePool("board", b.topicKey, b.label);
+      poolId = ensured.id;
+      poolIdByTopicKey.set(b.topicKey, poolId);
+    }
 
     const dedupedByIdentity = new Map<string, ExternalRankingEntry>();
     if (Array.isArray(b.entries)) {
@@ -294,9 +296,9 @@ export async function POST(req: NextRequest) {
     const cleanEntries = Array.from(dedupedByIdentity.values());
 
     await prisma.poolExternalRanking.upsert({
-      where: { poolId_epochDate: { poolId: pool.id, epochDate } },
+      where: { poolId_epochDate: { poolId, epochDate } },
       create: {
-        poolId: pool.id,
+        poolId,
         appId,
         epochDate,
         entries: cleanEntries as unknown as Prisma.InputJsonValue,

@@ -235,7 +235,7 @@ export function DevelopersEmbedBuilder({
                     Domain Thread + Prize Pool
                   </div>
                   <div className="mt-0.5 text-[11px] text-zinc-700">
-                    Full comments, sponsor banner, USDC pool &amp; inline composer
+                    Read-only comments, sponsor banner, live USDC pool &amp; full-thread CTA
                   </div>
                 </button>
                 <button
@@ -637,7 +637,7 @@ export function DevelopersEmbedBuilder({
 
           <div className="rounded border-2 border-zinc-900 bg-[#f6f6ef] p-3.5">
             <div className="text-xs font-black uppercase tracking-wide text-zinc-900">
-              2. Browser Light Client (v0.6.0)
+              2. Browser Light Client (v0.7.1)
             </div>
             <p className="mt-1.5 text-xs leading-relaxed text-zinc-700">
               Our browser extension checks Ed25519 signatures, active-page target hashes, and

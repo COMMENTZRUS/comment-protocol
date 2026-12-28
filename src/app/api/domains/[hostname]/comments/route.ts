@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { NextRequest, NextResponse } from "next/server";
+import { after, NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import {
   commentScopeData,
@@ -17,7 +17,22 @@ import {
 import { bumpDomainCommentCount } from "@/lib/redis";
 import { normalizePageUrl } from "@/lib/page-url";
 import { normalizeUrlTarget, targetHash } from "@/lib/protocol/target";
+import { checkThreadGate } from "@/lib/protocol/thread-gate";
 import { isThreadRef, normalizeCorrelationId } from "@/lib/ecosystem-contracts";
+
+function scheduleAfter(task: () => Promise<unknown>): void {
+  try {
+    after(async () => {
+      try {
+        await task();
+      } catch {
+        // non-fatal counter update
+      }
+    });
+  } catch {
+    void task().catch(() => {});
+  }
+}
 
 export async function GET(
   req: NextRequest,
@@ -52,19 +67,30 @@ export async function GET(
     pageUrl,
     replyId: null,
   });
-  return NextResponse.json({
-    domain: {
-      id: domain.id,
-      hostname: domain.hostname,
-      pool: domain.pool,
+  const authHeader = req.headers.get("authorization");
+  return NextResponse.json(
+    {
+      domain: {
+        id: domain.id,
+        hostname: domain.hostname,
+        pool: domain.pool,
+      },
+      comments: tree,
+      pageUrl,
+      ecosystem: {
+        correlationId: correlationId || null,
+        threadRef: isThreadRef(threadRef) ? threadRef : null,
+      },
     },
-    comments: tree,
-    pageUrl,
-    ecosystem: {
-      correlationId: correlationId || null,
-      threadRef: isThreadRef(threadRef) ? threadRef : null,
-    },
-  });
+    {
+      headers: {
+        "Cache-Control": authHeader
+          ? "private, no-store"
+          : "public, s-maxage=15, stale-while-revalidate=60",
+        Vary: "Authorization",
+      },
+    }
+  );
 }
 
 export async function POST(
@@ -151,6 +177,24 @@ export async function POST(
         return NextResponse.json({ error: "Parent comment not found" }, { status: 400 });
       }
 
+      // M-V4-07: Enforce ProtocolThreadGate on web replies targeting a ProtocolComment
+      const gateRes = await checkThreadGate({
+        appId: parentProto.appId,
+        targetHash: parentProto.targetHash,
+        humanityTier: authedUser.humanityTier,
+        reputation: authedUser.protocolReputationScore,
+        authorWallet: authedUser.walletAddress?.trim() || undefined,
+      });
+      if (!gateRes.allowed) {
+        return NextResponse.json(
+          {
+            error: gateRes.reason || "Thread gate requirements not met",
+            gate: gateRes.gate,
+          },
+          { status: 403 }
+        );
+      }
+
       const nonce = randomUUID();
       const authorWallet = authedUser.walletAddress?.trim() || `web:${authedUser.id}`;
       const cidHash = createHash("sha256")
@@ -164,6 +208,7 @@ export async function POST(
             targetHash: parentProto.targetHash,
             targetType: parentProto.targetType,
             targetId: parentProto.targetId,
+            targetDomain: apex,
             categoryTag: parentProto.categoryTag,
             authorWallet,
             userId: authedUser.id,
@@ -187,7 +232,8 @@ export async function POST(
         return created;
       });
 
-      void bumpDomainCommentCount(domain.id);
+      // M-V4-37: Wrap background Redis increment in Next.js `after()`
+      scheduleAfter(() => bumpDomainCommentCount(domain.id));
 
       return NextResponse.json(
         {
@@ -220,7 +266,7 @@ export async function POST(
     return created;
   });
 
-  void bumpDomainCommentCount(domain.id);
+  scheduleAfter(() => bumpDomainCommentCount(domain.id));
 
   return NextResponse.json(
     {

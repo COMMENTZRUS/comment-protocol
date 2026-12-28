@@ -14,7 +14,7 @@ import { countUniqueDomainMembers } from "@/lib/domain-members";
 import { apexHostCandidates, decodeHostnameParam, stripWww } from "@/lib/hostname";
 import { normalizePageUrl } from "@/lib/page-url";
 
-export const dynamic = "force-dynamic";
+export const revalidate = 30;
 
 export default async function ThreadPage({
   params,
@@ -31,19 +31,66 @@ export default async function ThreadPage({
   const pageUrl = normalizePageUrl(sp.url);
 
   const candidates = apexHostCandidates(hostname);
-  const domain = await prisma.domain.findFirst({
-    where: { hostname: { in: candidates } },
-    include: { pool: true },
-    orderBy: { createdAt: "asc" },
-  });
+  let domain: Awaited<
+    ReturnType<typeof prisma.domain.findFirst<{ include: { pool: true } }>>
+  > = null;
+  let dbUnavailable = false;
+  try {
+    domain = await prisma.domain.findFirst({
+      where: { hostname: { in: candidates } },
+      include: { pool: true },
+      orderBy: { createdAt: "asc" },
+    });
+  } catch (e) {
+    console.error("[ThreadPage] Failed to load domain:", e);
+    dbUnavailable = true;
+  }
+
+  if (dbUnavailable) {
+    return (
+      <AppShell wide>
+        <SiteHeader />
+        <NavPills active="domains" />
+        <div className="card card-warn text-center">
+          <p className="font-semibold text-zinc-900">
+            This thread is temporarily unavailable.
+          </p>
+          <p className="mt-1 text-xs text-zinc-700">
+            We couldn&apos;t reach the database for{" "}
+            <span className="font-mono">{hostname}</span>. Please refresh in a moment.
+          </p>
+          <p className="mt-3 text-xs">
+            <Link href="/" className="font-semibold underline">
+              ← Back to Home
+            </Link>
+          </p>
+        </div>
+      </AppShell>
+    );
+  }
   if (!domain) notFound();
 
   const apex = stripWww(domain.hostname);
-  const { rows, protocolComments, sponsor, tree, parentId } =
-    await loadDomainThreadData(domain.id, domain.hostname, {
+  let rows: Awaited<ReturnType<typeof loadDomainThreadData>>["rows"] = [];
+  let protocolComments: Awaited<ReturnType<typeof loadDomainThreadData>>["protocolComments"] = [];
+  let sponsor: Awaited<ReturnType<typeof loadDomainThreadData>>["sponsor"] = null;
+  let tree: Awaited<ReturnType<typeof loadDomainThreadData>>["tree"] = [];
+  let parentId: string | null = null;
+  let threadDegraded = false;
+  try {
+    const loaded = await loadDomainThreadData(domain.id, domain.hostname, {
       pageUrl,
       replyId,
     });
+    rows = loaded.rows;
+    protocolComments = loaded.protocolComments;
+    sponsor = loaded.sponsor;
+    tree = loaded.tree;
+    parentId = loaded.parentId;
+  } catch (e) {
+    console.error("[ThreadPage] Failed to load thread data:", e);
+    threadDegraded = true;
+  }
   const uniqueMemberCount = countUniqueDomainMembers(rows, protocolComments);
 
   return (
@@ -101,6 +148,11 @@ export default async function ThreadPage({
               </Link>
             </div>
           </div>
+          {threadDegraded && (
+            <p className="mb-3 rounded border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+              Comments are temporarily unavailable due to a brief database hiccup. Please refresh in a moment.
+            </p>
+          )}
           <CommentThreadClient
             nodes={tree}
             context={{ mode: "domain", hostname: domain.hostname, ...(pageUrl ? { pageUrl } : {}) }}

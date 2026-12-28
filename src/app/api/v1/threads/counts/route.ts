@@ -1,8 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
-import { v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
+import { v1CorsHeaders, v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
+import {
+  PayloadTooLargeError,
+  readRequestTextWithLimit,
+} from "@/lib/protocol/request-body";
 import { getCommentCountsBatch } from "@/lib/protocol/service";
+import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 
 const MAX_TARGET_HASHES = 100;
+const MAX_COUNTS_BODY_BYTES = 16 * 1024;
 
 export async function OPTIONS(req: NextRequest) {
   return v1CorsPreflight(req);
@@ -10,10 +16,22 @@ export async function OPTIONS(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   const origin = req.headers.get("origin");
+  const rl = await checkRateLimit(`v1:threads:counts:${getClientIp(req)}`, 120, 60);
+  if (!rl.allowed) {
+    return rateLimitResponse(rl.retryAfterSeconds, v1CorsHeaders(origin));
+  }
+
   let body: unknown;
   try {
-    body = await req.json();
-  } catch {
+    const rawText = await readRequestTextWithLimit(req, MAX_COUNTS_BODY_BYTES);
+    body = JSON.parse(rawText);
+  } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
+      return withV1Cors(
+        NextResponse.json({ error: "Request body too large" }, { status: 413 }),
+        origin,
+      );
+    }
     return withV1Cors(NextResponse.json({ error: "Invalid JSON" }, { status: 400 }), origin);
   }
 

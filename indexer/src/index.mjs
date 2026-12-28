@@ -14,6 +14,7 @@
 import http from "node:http";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { generateKeyPairSync, sign as ed25519Sign } from "node:crypto";
@@ -34,50 +35,116 @@ import {
   verifyCanonicalVote,
   verifyMerkleProof,
 } from "./crypto.mjs";
+import {
+  extractCanonicalExtras,
+  IndexerDb,
+  openIndexerDb,
+  reconstructCanonicalComment,
+} from "./db.mjs";
+
+export { IndexerDb, openIndexerDb, reconstructCanonicalComment };
 
 const SOLANA_MEMO_PROGRAM_ID = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr";
 const PORT = Number(process.env.PORT || 8787);
 const DATA_DIR = process.env.DATA_DIR || path.resolve(process.cwd(), "data");
 const STATE_FILE = path.join(DATA_DIR, "indexer-state.json");
+const DB_FILE = process.env.INDEXER_DB_PATH || path.join(DATA_DIR, "indexer.sqlite");
 const DEFAULT_SOLANA_RPC_URL = "https://api.mainnet-beta.solana.com";
 
 export function getSolanaRpcUrl() {
   return process.env.SOLANA_RPC_URL?.trim() || DEFAULT_SOLANA_RPC_URL;
 }
 
+export function getArweaveGatewayUrl() {
+  return (process.env.ARWEAVE_GATEWAY_URL?.trim() || "https://arweave.net").replace(/\/+$/, "");
+}
+
+export function getIpfsGatewayUrl() {
+  return (
+    process.env.IPFS_GATEWAY_URL?.trim() || "https://gateway.pinata.cloud/ipfs"
+  ).replace(/\/+$/, "");
+}
+
 /**
- * Strips query parameters (e.g. Helius `?api-key=...`), hash fragments, and
- * embedded basic-auth credentials from a Solana RPC URL before exposing it in
- * `/health`, `/api/v1/stats`, or logs.
+ * Strips pathnames (QuickNode/Alchemy path tokens), query parameters (Helius `?api-key=...`),
+ * hash fragments, and embedded basic-auth credentials from a URL, returning strictly `parsed.origin`
+ * before exposing it in `/health`, `/api/v1/stats`, or logs.
  */
 export function redactRpcUrl(rawUrl) {
   const trimmed = typeof rawUrl === "string" ? rawUrl.trim() : "";
   if (!trimmed) return "";
   try {
     const parsed = new URL(trimmed);
-    const pathname = parsed.pathname === "/" ? "" : parsed.pathname;
-    return `${parsed.origin}${pathname}`;
+    if (parsed.origin && parsed.origin !== "null") {
+      return parsed.origin;
+    }
+    if (parsed.protocol && parsed.host) {
+      return `${parsed.protocol}//${parsed.host}`;
+    }
+    return "[REDACTED]";
   } catch {
-    return trimmed
-      .replace(/\/\/[^/@\s]+@/g, "//")
-      .replace(/[?#].*$/, "");
+    const stripped = trimmed.replace(/\/\/[^/@\s]+@/g, "//");
+    const match = stripped.match(/^((?:https?|wss?):\/\/[^/?#\s]+)/i);
+    return match ? match[1] : "[REDACTED]";
   }
 }
 
-/** Redacts embedded RPC query strings, credentials, and `api-key` params from error text. */
-export function redactRpcError(err) {
-  const raw = err instanceof Error ? err.message : String(err);
-  return raw
-    .replace(/(https?:\/\/)[^/@\s]+@/gi, "$1")
-    .replace(/(https?:\/\/[^\s?#"'<>]+)[?#][^\s"'<>]*/gi, "$1?[REDACTED]")
-    .replace(/([?&]api[-_]?key=)[^&\s"'<>]+/gi, "$1[REDACTED]");
+function redactRpcString(raw) {
+  return String(raw)
+    .replace(/\b((?:https?|wss?):\/\/)([^\s"'<>)\],;]+)/gi, (_match, scheme, rest) => {
+      try {
+        const parsed = new URL(`${scheme}${rest}`);
+        const origin =
+          parsed.origin && parsed.origin !== "null"
+            ? parsed.origin
+            : `${parsed.protocol}//${parsed.host}`;
+        const hasSecretParts =
+          Boolean(parsed.username || parsed.password || parsed.search || parsed.hash) ||
+          (parsed.pathname && parsed.pathname !== "/");
+        return hasSecretParts ? `${origin}/[REDACTED]` : origin;
+      } catch {
+        const noUserinfo = rest.replace(/^[^/@\s]+@/, "");
+        const hostOnly = noUserinfo.replace(/[/?#].*$/, "");
+        return hostOnly ? `${scheme}${hostOnly}/[REDACTED]` : `${scheme}[REDACTED]`;
+      }
+    })
+    .replace(/([?&]api[-_]?key=)[^&\s"'<>]+/gi, "$1[REDACTED]")
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, "$1[REDACTED]");
 }
-const ARWEAVE_GATEWAY = (
-  process.env.ARWEAVE_GATEWAY_URL || "https://arweave.net"
-).replace(/\/+$/, "");
-const IPFS_GATEWAY = (
-  process.env.IPFS_GATEWAY_URL || "https://gateway.pinata.cloud/ipfs"
-).replace(/\/+$/, "");
+
+/**
+ * Redacts embedded `http(s)://` and `ws(s)://` credentials, path tokens, query/hash params,
+ * `api-key` params, and recursively redacts `err.cause` chains from error objects/strings.
+ */
+export function redactRpcError(err, maxDepth = 4) {
+  if (err === null || err === undefined) return String(err);
+  const parts = [];
+  const seen = new Set();
+  let cur = err;
+  let depth = 0;
+  while (cur !== undefined && cur !== null && depth <= maxDepth) {
+    if (typeof cur === "object") {
+      if (seen.has(cur)) break;
+      seen.add(cur);
+    }
+    const rawMsg =
+      cur instanceof Error
+        ? cur.message || cur.name || "Error"
+        : typeof cur === "object" && "message" in cur && typeof cur.message === "string"
+          ? cur.message
+          : String(cur);
+    const redacted = redactRpcString(rawMsg);
+    if (redacted) parts.push(redacted);
+    if (typeof cur === "object" && "cause" in cur && cur.cause !== undefined && cur.cause !== null) {
+      cur = cur.cause;
+      depth += 1;
+    } else {
+      break;
+    }
+  }
+  if (parts.length === 0) return "Unknown error";
+  return parts.join(" (cause: ") + ")".repeat(parts.length - 1);
+}
 const SYNC_INTERVAL_MS = Math.max(
   15_000,
   Number(process.env.SYNC_INTERVAL_MS || 60_000),
@@ -111,14 +178,47 @@ const WATCH_ADDRESSES = Array.from(
 
 export const MAX_DA_BYTES = 2 * 1024 * 1024; // 2 MB default for manifests/bundles/receipts
 export const MAX_COMMENT_BYTES = 16 * 1024; // 16 KB hard cap for single comments
+export const MAX_RPC_RESPONSE_BYTES = 10 * 1024 * 1024; // 10 MiB cap for Solana JSON-RPC responses
+export const MAX_SEEN_TXS = 50_000;
+export const MAX_ORPHAN_VOTES = 10_000;
+export const MAX_TX_RETRIES = 5;
+const MAX_RETRY_ENTRIES = 5_000;
+const SEEN_TX_SLOT_BUFFER = 64;
+const PERMANENT_DA_HTTP_STATUSES = new Set([400, 404, 410]);
 export const SYNTHETIC_CID_RE = /^bafy[a-f0-9]{56,}$/;
 const VALID_ARWEAVE_TX_RE = /^[A-Za-z0-9_-]{43}$/;
 const VALID_IPFS_CID_RE = /^[a-zA-Z0-9]{16,128}$/;
 const SIG_PAGE_LIMIT = 100;
 const MAX_SIG_PAGES = 10;
 
-// Non-serialized per-state targetHash -> Set<commentId> index for O(thread) queries
+// Non-serialized per-state targetHash -> Set<commentId> index for O(thread) queries (in-memory mode)
 const TARGET_INDEXES = new WeakMap();
+// Optional SQLite WAL backing store attached to persistent runtime states
+const STATE_DBS = new WeakMap();
+// Per-state set of comment IDs needing incremental score recomputation
+const STATE_DIRTY_COMMENT_IDS = new WeakMap();
+// Per-state persistence dirty flag — prevents idle poll ticks from rewriting disk/WAL
+const STATE_PERSIST_DIRTY = new WeakMap();
+
+export function getStateDb(state) {
+  return state && typeof state === "object" ? STATE_DBS.get(state) ?? null : null;
+}
+
+function markStatePersistDirty(state) {
+  if (state && typeof state === "object") {
+    STATE_PERSIST_DIRTY.set(state, true);
+  }
+}
+
+function trackDirtyCommentId(state, commentId) {
+  if (!state || typeof state !== "object" || !commentId) return;
+  let dirtySet = STATE_DIRTY_COMMENT_IDS.get(state);
+  if (!dirtySet) {
+    dirtySet = new Set();
+    STATE_DIRTY_COMMENT_IDS.set(state, dirtySet);
+  }
+  dirtySet.add(commentId);
+}
 
 function indexCommentTarget(state, commentId, targetHash) {
   let idx = TARGET_INDEXES.get(state);
@@ -156,7 +256,9 @@ export function createEmptyState() {
     lastSyncAt: null,
     cursors: {},
     lastSlots: {},
-    seenTxs: {},
+    paginationTokens: {}, // addr -> { slot, filterSlot, paginationToken }
+    retryCounts: {}, // txSig -> consecutive transient failure count
+    seenTxs: {}, // txSig -> { slot, ts } (or legacy numeric ts)
     comments: {}, // commentId -> CommentRecord
     votes: {}, // `${voter}:${commentId}` -> VoteRecord
     deletes: {}, // commentId -> DeleteRecord
@@ -166,55 +268,181 @@ export function createEmptyState() {
   };
 }
 
-function loadState() {
-  try {
-    if (fs.existsSync(STATE_FILE)) {
-      const parsed = JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
-      return { ...createEmptyState(), ...parsed };
+/**
+ * Creates a lightweight SQLite WAL-backed state handle. Entity tables live in
+ * SQLite on disk and are queried on demand so V8 heap stays flat (<100 MB even
+ * at 500k+ comments) while preserving the exact state interface for callers.
+ */
+export function createSqliteState(dbOrPath, options = {}) {
+  const db =
+    dbOrPath instanceof IndexerDb
+      ? dbOrPath
+      : openIndexerDb(dbOrPath, options);
+  const meta = db.loadSyncMetadata();
+  const state = {
+    version: meta.version || 1,
+    lastSyncAt: meta.lastSyncAt,
+    cursors: meta.cursors,
+    lastSlots: meta.lastSlots,
+    paginationTokens: meta.paginationTokens,
+    retryCounts: {},
+    seenTxs: {},
+    comments: {},
+    votes: {},
+    deletes: {},
+    moderations: {},
+    batches: {},
+    receipts: [],
+  };
+  STATE_DBS.set(state, db);
+  STATE_DIRTY_COMMENT_IDS.set(state, new Set());
+  STATE_PERSIST_DIRTY.set(state, false);
+  return state;
+}
+
+export function loadState(dbPath = DB_FILE, legacyJsonPath = STATE_FILE) {
+  const db = openIndexerDb(dbPath, { legacyJsonPath });
+  return createSqliteState(db);
+}
+
+export async function saveState(state, { force = false, stateFile = STATE_FILE } = {}) {
+  const db = getStateDb(state);
+  if (db) {
+    if (!force && !STATE_PERSIST_DIRTY.get(state)) {
+      return false;
     }
-  } catch (err) {
-    console.warn("[indexer] Failed to read existing state, starting fresh:", err.message);
+    db.saveSyncMetadata({
+      cursors: state.cursors,
+      lastSlots: state.lastSlots,
+      paginationTokens: state.paginationTokens,
+      lastSyncAt: state.lastSyncAt,
+    });
+    STATE_PERSIST_DIRTY.set(state, false);
+    return true;
   }
-  return createEmptyState();
-}
-
-async function saveState(state) {
-  await fsp.mkdir(DATA_DIR, { recursive: true });
-  const tmp = `${STATE_FILE}.${process.pid}.${Date.now()}.tmp`;
+  if (!force && !STATE_PERSIST_DIRTY.get(state)) {
+    return false;
+  }
+  await fsp.mkdir(path.dirname(stateFile), { recursive: true });
+  const tmp = `${stateFile}.${process.pid}.${Date.now()}.tmp`;
   await fsp.writeFile(tmp, JSON.stringify(state), "utf8");
-  await fsp.rename(tmp, STATE_FILE);
+  await fsp.rename(tmp, stateFile);
+  STATE_PERSIST_DIRTY.set(state, false);
+  return true;
 }
 
-function saveStateSync(state) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  const tmp = `${STATE_FILE}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(state), "utf8");
-  fs.renameSync(tmp, STATE_FILE);
-}
-
-export async function fetchJsonWithTimeout(
-  url,
-  timeoutMs = 12_000,
-  maxBytes = MAX_DA_BYTES,
-) {
-  const res = await fetch(url, {
-    headers: { Accept: "application/json" },
-    redirect: "error",
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-  if (!res.ok) {
-    await res.body?.cancel().catch(() => {});
-    return null;
+export function saveStateSync(state, { force = false, stateFile = STATE_FILE } = {}) {
+  const db = getStateDb(state);
+  if (db) {
+    if (!force && !STATE_PERSIST_DIRTY.get(state)) {
+      return false;
+    }
+    db.saveSyncMetadata({
+      cursors: state.cursors,
+      lastSlots: state.lastSlots,
+      paginationTokens: state.paginationTokens,
+      lastSyncAt: state.lastSyncAt,
+    });
+    STATE_PERSIST_DIRTY.set(state, false);
+    return true;
   }
-  const contentLengthHeader = res.headers.get("content-length");
+  if (!force && !STATE_PERSIST_DIRTY.get(state)) {
+    return false;
+  }
+  fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+  const tmp = `${stateFile}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(state), "utf8");
+  fs.renameSync(tmp, stateFile);
+  STATE_PERSIST_DIRTY.set(state, false);
+  return true;
+}
+
+export function pruneSeenTxs(state, maxEntries = MAX_SEEN_TXS) {
+  if (!state || typeof state !== "object") return 0;
+
+  // Determine the lowest tracked slot across lastSlots and any in-flight paginationTokens
+  let minTrackedSlot = Infinity;
+  if (state.lastSlots && typeof state.lastSlots === "object") {
+    for (const val of Object.values(state.lastSlots)) {
+      if (typeof val === "number" && Number.isFinite(val) && val < minTrackedSlot) {
+        minTrackedSlot = val;
+      }
+    }
+  }
+  if (state.paginationTokens && typeof state.paginationTokens === "object") {
+    for (const entry of Object.values(state.paginationTokens)) {
+      if (!entry || typeof entry !== "object") continue;
+      for (const candidate of [entry.slot, entry.filterSlot]) {
+        if (typeof candidate === "number" && Number.isFinite(candidate) && candidate < minTrackedSlot) {
+          minTrackedSlot = candidate;
+        }
+      }
+    }
+  }
+
+  const cutoffSlot = Number.isFinite(minTrackedSlot)
+    ? minTrackedSlot - SEEN_TX_SLOT_BUFFER
+    : NaN;
+
+  const db = getStateDb(state);
+  if (db) {
+    const removed = db.pruneSeenTxs(cutoffSlot, maxEntries);
+    if (removed > 0) markStatePersistDirty(state);
+    return removed;
+  }
+
+  if (!state.seenTxs || typeof state.seenTxs !== "object") return 0;
+  let removed = 0;
+
+  if (Number.isFinite(cutoffSlot)) {
+    for (const key of Object.keys(state.seenTxs)) {
+      const entry = state.seenTxs[key];
+      if (entry && typeof entry === "object" && typeof entry.slot === "number" && entry.slot < cutoffSlot) {
+        delete state.seenTxs[key];
+        removed += 1;
+      }
+    }
+  }
+
+  const remainingKeys = Object.keys(state.seenTxs);
+  if (remainingKeys.length > maxEntries) {
+    const sortable = remainingKeys.map((key) => {
+      const entry = state.seenTxs[key];
+      const slot =
+        entry && typeof entry === "object" && typeof entry.slot === "number"
+          ? entry.slot
+          : -1;
+      const ts =
+        entry && typeof entry === "object" && typeof entry.ts === "number"
+          ? entry.ts
+          : typeof entry === "number"
+            ? entry
+            : 0;
+      return { key, slot, ts };
+    });
+    sortable.sort((a, b) => (a.slot !== b.slot ? a.slot - b.slot : a.ts - b.ts));
+    const excess = remainingKeys.length - maxEntries;
+    for (let i = 0; i < excess; i++) {
+      delete state.seenTxs[sortable[i].key];
+      removed += 1;
+    }
+  }
+
+  if (removed > 0) markStatePersistDirty(state);
+  return removed;
+}
+
+async function readResponseTextWithLimit(res, maxBytes) {
+  const contentLengthHeader = res.headers?.get?.("content-length") ?? null;
   if (contentLengthHeader !== null) {
     const declared = Number(contentLengthHeader);
     if (Number.isFinite(declared) && declared > maxBytes) {
       await res.body?.cancel().catch(() => {});
-      return null;
+      const err = new Error(`Response exceeded max size of ${maxBytes} bytes`);
+      err.code = "RESPONSE_TOO_LARGE";
+      throw err;
     }
   }
-  let text;
   if (res.body && typeof res.body.getReader === "function") {
     const reader = res.body.getReader();
     const chunks = [];
@@ -227,7 +455,9 @@ export async function fetchJsonWithTimeout(
           total += value.byteLength;
           if (total > maxBytes) {
             await reader.cancel().catch(() => {});
-            return null;
+            const err = new Error(`Response exceeded max size of ${maxBytes} bytes`);
+            err.code = "RESPONSE_TOO_LARGE";
+            throw err;
           }
           chunks.push(value);
         }
@@ -235,44 +465,117 @@ export async function fetchJsonWithTimeout(
     } finally {
       reader.releaseLock();
     }
-    text = Buffer.concat(chunks, total).toString("utf8");
-  } else {
-    text = await res.text();
-    if (Buffer.byteLength(text, "utf8") > maxBytes) return null;
+    return Buffer.concat(chunks, total).toString("utf8");
   }
-  return JSON.parse(text);
+  const text = await res.text();
+  if (Buffer.byteLength(text, "utf8") > maxBytes) {
+    const err = new Error(`Response exceeded max size of ${maxBytes} bytes`);
+    err.code = "RESPONSE_TOO_LARGE";
+    throw err;
+  }
+  return text;
 }
 
-async function fetchProtocolArtifact({ arweaveTxId, ipfsCid, maxBytes = MAX_DA_BYTES }) {
+/**
+ * Fetches JSON with bounded response bytes and distinguishes permanent failures
+ * (HTTP 400/404/410, oversized payload, malformed JSON) from transient failures
+ * (HTTP 429/5xx, timeouts, network/stream errors).
+ */
+export async function fetchJsonWithStatus(
+  url,
+  timeoutMs = 12_000,
+  maxBytes = MAX_DA_BYTES,
+) {
+  let res;
+  try {
+    res = await fetch(url, {
+      headers: { Accept: "application/json" },
+      redirect: "error",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (err) {
+    return { status: "transient", reason: redactRpcError(err) };
+  }
+
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
+    if (PERMANENT_DA_HTTP_STATUSES.has(res.status)) {
+      return { status: "permanent", httpStatus: res.status, reason: `HTTP ${res.status}` };
+    }
+    return { status: "transient", httpStatus: res.status, reason: `HTTP ${res.status}` };
+  }
+
+  let text;
+  try {
+    text = await readResponseTextWithLimit(res, maxBytes);
+  } catch (err) {
+    if (err && typeof err === "object" && err.code === "RESPONSE_TOO_LARGE") {
+      return { status: "permanent", reason: "oversized" };
+    }
+    return { status: "transient", reason: redactRpcError(err) };
+  }
+
+  try {
+    const data = JSON.parse(text);
+    return { status: "ok", data };
+  } catch {
+    return { status: "permanent", reason: "malformed_json" };
+  }
+}
+
+export async function fetchJsonWithTimeout(
+  url,
+  timeoutMs = 12_000,
+  maxBytes = MAX_DA_BYTES,
+) {
+  const result = await fetchJsonWithStatus(url, timeoutMs, maxBytes);
+  return result.status === "ok" ? result.data : null;
+}
+
+export async function fetchProtocolArtifact({ arweaveTxId, ipfsCid, maxBytes = MAX_DA_BYTES }) {
+  let attempted = 0;
+  let hadTransient = false;
+
   if (typeof arweaveTxId === "string" && VALID_ARWEAVE_TX_RE.test(arweaveTxId)) {
-    try {
-      const fromAr = await fetchJsonWithTimeout(
-        `${ARWEAVE_GATEWAY}/${arweaveTxId}`,
-        12_000,
-        maxBytes,
-      );
-      if (fromAr) return { data: fromAr, daSource: "arweave" };
-    } catch {
-      /* fallback to IPFS */
+    attempted += 1;
+    const fromAr = await fetchJsonWithStatus(
+      `${getArweaveGatewayUrl()}/${arweaveTxId}`,
+      12_000,
+      maxBytes,
+    );
+    if (fromAr.status === "ok" && fromAr.data !== null && fromAr.data !== undefined) {
+      return { status: "ok", data: fromAr.data, daSource: "arweave" };
+    }
+    if (fromAr.status === "transient") {
+      hadTransient = true;
     }
   }
+
   if (
     typeof ipfsCid === "string" &&
     !SYNTHETIC_CID_RE.test(ipfsCid) &&
     VALID_IPFS_CID_RE.test(ipfsCid)
   ) {
-    try {
-      const fromIpfs = await fetchJsonWithTimeout(
-        `${IPFS_GATEWAY}/${ipfsCid}`,
-        12_000,
-        maxBytes,
-      );
-      if (fromIpfs) return { data: fromIpfs, daSource: "ipfs" };
-    } catch {
-      /* unavailable */
+    attempted += 1;
+    const fromIpfs = await fetchJsonWithStatus(
+      `${getIpfsGatewayUrl()}/${ipfsCid}`,
+      12_000,
+      maxBytes,
+    );
+    if (fromIpfs.status === "ok" && fromIpfs.data !== null && fromIpfs.data !== undefined) {
+      return { status: "ok", data: fromIpfs.data, daSource: "ipfs" };
+    }
+    if (fromIpfs.status === "transient") {
+      hadTransient = true;
     }
   }
-  return null;
+
+  if (attempted === 0) {
+    return { status: "permanent", reason: "no_valid_da_pointer" };
+  }
+  return hadTransient
+    ? { status: "transient", reason: "da_transient_failure" }
+    : { status: "permanent", reason: "da_permanent_failure" };
 }
 
 async function solanaRpc(method, params) {
@@ -290,9 +593,21 @@ async function solanaRpc(method, params) {
     throw new Error(`Solana RPC request failed (${redactRpcUrl(rpcUrl)}): ${redactRpcError(err)}`);
   }
   if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
     throw new Error(`Solana RPC HTTP ${res.status} (${redactRpcUrl(rpcUrl)})`);
   }
-  const body = await res.json();
+  let body;
+  try {
+    const text = await readResponseTextWithLimit(res, MAX_RPC_RESPONSE_BYTES);
+    body = JSON.parse(text);
+  } catch (err) {
+    throw new Error(
+      `Solana RPC response decode failed (${redactRpcUrl(rpcUrl)}): ${redactRpcError(err)}`,
+    );
+  }
+  if (!body || typeof body !== "object") {
+    throw new Error(`Solana RPC invalid JSON body (${redactRpcUrl(rpcUrl)})`);
+  }
   if (body.error) {
     const rpcErr = new Error(
       `Solana RPC error: ${redactRpcError(body.error.message ?? "unknown")}`,
@@ -385,7 +700,12 @@ export function compareActionOrder(a, b) {
   return 0;
 }
 
-export function recomputeCommentScores(state) {
+export function recomputeCommentScores(state, commentIds = null) {
+  const db = getStateDb(state);
+  if (db) {
+    db.recomputeCommentScores(commentIds);
+    return;
+  }
   for (const id of Object.keys(state.comments)) {
     const c = state.comments[id];
     c.upvotes = 0;
@@ -411,10 +731,14 @@ export function recomputeCommentScores(state) {
 }
 
 function applyStoredActionsToComment(state, c) {
-  if (state.deletes && Object.hasOwn(state.deletes, c.id)) {
-    const del = state.deletes[c.id];
+  const db = getStateDb(state);
+  const del = db
+    ? db.getDelete(c.id)
+    : state.deletes && Object.hasOwn(state.deletes, c.id)
+      ? state.deletes[c.id]
+      : null;
+  if (del) {
     if (
-      del &&
       del.author === c.authorWallet &&
       c.cidHash &&
       del.comment_cid_hash === c.cidHash
@@ -425,18 +749,20 @@ function applyStoredActionsToComment(state, c) {
       c.deleteSignature = del.signature;
     }
   }
-  if (state.moderations && Object.hasOwn(state.moderations, c.id)) {
-    const mod = state.moderations[c.id];
-    if (mod) {
-      if (mod.action === "hide") {
-        c.hidden = true;
-      } else if (mod.action === "unhide" && !c.deleted) {
-        c.hidden = false;
-      } else if (mod.action === "warn") {
-        c.warned = true;
-      }
-      c.moderationAction = mod.action;
+  const mod = db
+    ? db.getModeration(c.id)
+    : state.moderations && Object.hasOwn(state.moderations, c.id)
+      ? state.moderations[c.id]
+      : null;
+  if (mod) {
+    if (mod.action === "hide") {
+      c.hidden = true;
+    } else if (mod.action === "unhide" && !c.deleted) {
+      c.hidden = false;
+    } else if (mod.action === "warn") {
+      c.warned = true;
     }
+    c.moderationAction = mod.action;
   }
 }
 
@@ -448,7 +774,12 @@ export function ingestVerifiedComment(state, comment, meta = {}) {
     return { ok: false, reason: "content_id_mismatch" };
   }
 
-  const existing = Object.hasOwn(state.comments, id) ? state.comments[id] : null;
+  const db = getStateDb(state);
+  const existing = db
+    ? db.getComment(id)
+    : Object.hasOwn(state.comments, id)
+      ? state.comments[id]
+      : null;
   const alreadyCommitted = Boolean(
     existing &&
       (existing.verifiedOnChain || existing.commitTxSignature || existing.merkleRoot),
@@ -504,6 +835,8 @@ export function ingestVerifiedComment(state, comment, meta = {}) {
       ? existing.treeId
       : meta.treeId ?? existing?.treeId ?? null;
 
+  // Compact record without duplicating the raw `object` payload in RAM or SQLite;
+  // `/proof` reconstructs the canonical `comment.v1` object losslessly on demand.
   const record = {
     id,
     appId,
@@ -551,12 +884,45 @@ export function ingestVerifiedComment(state, comment, meta = {}) {
     agentDid: comment.agent_did || null,
     hasActiveStake: false,
     categoryTag: null,
-    object: existing?.object ?? comment,
   };
 
+  const canonicalExtras = existing?._canonicalExtras ?? extractCanonicalExtras(comment);
+  if (canonicalExtras) {
+    Object.defineProperty(record, "_canonicalExtras", {
+      value: canonicalExtras,
+      enumerable: false,
+      configurable: true,
+      writable: true,
+    });
+  }
+
   applyStoredActionsToComment(state, record);
-  state.comments[id] = record;
-  indexCommentTarget(state, id, record.targetHash);
+  if (db) {
+    db.upsertComment(record);
+    if (meta.source === "solana_force_include" && (meta.forceIncludeTxSig || commitTxSignature)) {
+      const txSig = meta.forceIncludeTxSig || commitTxSignature;
+      db.recordForceInclude({
+        txSignature: txSig,
+        kind: "fc",
+        entityId: id,
+        appId,
+        arweaveTxId: record.arweaveTxId,
+        ipfsCid: cid || null,
+      });
+      db.recordAnchor({
+        txSignature: txSig,
+        kind: "fc",
+        appId,
+        arweaveTxId: record.arweaveTxId,
+        ipfsCid: cid || null,
+      });
+    }
+    trackDirtyCommentId(state, id);
+  } else {
+    state.comments[id] = record;
+    indexCommentTarget(state, id, record.targetHash);
+  }
+  markStatePersistDirty(state);
   return { ok: true, id };
 }
 
@@ -565,26 +931,81 @@ export function ingestVerifiedVote(state, vote, meta = {}) {
   if (!HEX_32_RE.test(vote.comment_cid_hash)) {
     return { ok: false, reason: "bad_cid_hash" };
   }
-  if (Object.hasOwn(state.comments, vote.comment_id)) {
-    const comment = state.comments[vote.comment_id];
-    if (vote.voter === comment.authorWallet) {
+  const db = getStateDb(state);
+  const existingComment = db
+    ? db.getComment(vote.comment_id)
+    : Object.hasOwn(state.comments, vote.comment_id)
+      ? state.comments[vote.comment_id]
+      : null;
+  const hasComment = Boolean(existingComment);
+  if (hasComment) {
+    if (vote.voter === existingComment.authorWallet) {
       return { ok: false, reason: "self_vote" };
     }
-    if (comment.cidHash && vote.comment_cid_hash !== comment.cidHash) {
+    if (existingComment.cidHash && vote.comment_cid_hash !== existingComment.cidHash) {
       return { ok: false, reason: "cid_hash_mismatch" };
     }
   }
   const key = `${vote.voter}:${vote.comment_id}`;
-  const prev = Object.hasOwn(state.votes, key) ? state.votes[key] : null;
+  const prev = db
+    ? db.getVote(key)
+    : Object.hasOwn(state.votes, key)
+      ? state.votes[key]
+      : null;
   if (prev && compareActionOrder(vote, prev) <= 0) {
     return { ok: false, reason: "stale_vote" };
   }
-  state.votes[key] = {
+  if (!hasComment && !prev) {
+    const maxOrphanVotes =
+      typeof meta.maxOrphanVotes === "number" &&
+      Number.isFinite(meta.maxOrphanVotes) &&
+      meta.maxOrphanVotes >= 0
+        ? meta.maxOrphanVotes
+        : MAX_ORPHAN_VOTES;
+    if (db) {
+      if (maxOrphanVotes === 0 || db.countOrphanVotesCapped(maxOrphanVotes) >= maxOrphanVotes) {
+        return { ok: false, reason: "orphan_vote_cap_reached" };
+      }
+    } else {
+      const voteKeys = Object.keys(state.votes);
+      if (voteKeys.length >= maxOrphanVotes) {
+        let orphanCount = 0;
+        for (const existingKey of voteKeys) {
+          const existingVote = state.votes[existingKey];
+          if (existingVote && !Object.hasOwn(state.comments, existingVote.comment_id)) {
+            orphanCount += 1;
+            if (orphanCount >= maxOrphanVotes) {
+              return { ok: false, reason: "orphan_vote_cap_reached" };
+            }
+          }
+        }
+      }
+    }
+  }
+  const voteRecord = {
     ...vote,
     source: meta.source || "solana_anchor",
     commitTxSignature: meta.commitTxSignature || null,
     arweaveTxId: meta.arweaveTxId || null,
   };
+  if (db) {
+    db.upsertVote(key, voteRecord);
+    if (meta.source === "solana_force_include" && meta.commitTxSignature) {
+      db.recordForceInclude({
+        txSignature: meta.commitTxSignature,
+        kind: "fv",
+        entityId: key,
+      });
+      db.recordAnchor({
+        txSignature: meta.commitTxSignature,
+        kind: "fv",
+      });
+    }
+    trackDirtyCommentId(state, vote.comment_id);
+  } else {
+    state.votes[key] = voteRecord;
+  }
+  markStatePersistDirty(state);
   return { ok: true, key };
 }
 
@@ -593,66 +1014,105 @@ export function ingestVerifiedDelete(state, del, meta = {}) {
   if (!HEX_32_RE.test(del.comment_cid_hash)) {
     return { ok: false, reason: "bad_cid_hash" };
   }
-  if (!state.deletes) state.deletes = {};
+  const db = getStateDb(state);
+  if (!db && !state.deletes) state.deletes = {};
 
-  if (Object.hasOwn(state.comments, del.comment_id)) {
-    const comment = state.comments[del.comment_id];
+  const comment = db
+    ? db.getComment(del.comment_id)
+    : Object.hasOwn(state.comments, del.comment_id)
+      ? state.comments[del.comment_id]
+      : null;
+
+  if (comment) {
     if (del.author !== comment.authorWallet) {
       return { ok: false, reason: "author_mismatch" };
     }
     if (!comment.cidHash || del.comment_cid_hash !== comment.cidHash) {
       return { ok: false, reason: "cid_hash_mismatch" };
     }
-    comment.deleted = true;
-    comment.hidden = true;
-    comment.deletedAt = del.created_at;
-    comment.deleteSignature = del.signature;
+    if (db) {
+      db.markCommentDeleted(del.comment_id, del.created_at, del.signature);
+    } else {
+      comment.deleted = true;
+      comment.hidden = true;
+      comment.deletedAt = del.created_at;
+      comment.deleteSignature = del.signature;
+    }
   }
 
-  const prev = Object.hasOwn(state.deletes, del.comment_id)
-    ? state.deletes[del.comment_id]
-    : null;
+  const prev = db
+    ? db.getDelete(del.comment_id)
+    : Object.hasOwn(state.deletes, del.comment_id)
+      ? state.deletes[del.comment_id]
+      : null;
   if (!prev || compareActionOrder(del, prev) > 0) {
-    state.deletes[del.comment_id] = {
+    const delRecord = {
       ...del,
       source: meta.source || "solana_action_batch",
       commitTxSignature: meta.commitTxSignature || null,
       arweaveTxId: meta.arweaveTxId || null,
     };
+    if (db) {
+      db.upsertDelete(del.comment_id, delRecord);
+    } else {
+      state.deletes[del.comment_id] = delRecord;
+    }
   }
+  markStatePersistDirty(state);
   return { ok: true, commentId: del.comment_id };
 }
 
 export function ingestVerifiedModeration(state, mod, meta = {}) {
   if (!verifyCanonicalModeration(mod)) return { ok: false, reason: "bad_mod_sig" };
-  if (!state.moderations) state.moderations = {};
+  const db = getStateDb(state);
+  if (!db && !state.moderations) state.moderations = {};
 
-  const prev = Object.hasOwn(state.moderations, mod.comment_id)
-    ? state.moderations[mod.comment_id]
-    : null;
+  const prev = db
+    ? db.getModeration(mod.comment_id)
+    : Object.hasOwn(state.moderations, mod.comment_id)
+      ? state.moderations[mod.comment_id]
+      : null;
   if (prev && compareActionOrder(mod, prev) <= 0) {
     return { ok: false, reason: "stale_moderation" };
   }
 
-  state.moderations[mod.comment_id] = {
+  const modRecord = {
     ...mod,
     source: meta.source || "solana_action_batch",
     commitTxSignature: meta.commitTxSignature || null,
     arweaveTxId: meta.arweaveTxId || null,
   };
-
-  if (Object.hasOwn(state.comments, mod.comment_id)) {
-    const comment = state.comments[mod.comment_id];
-    if (mod.action === "hide") {
-      comment.hidden = true;
-    } else if (mod.action === "unhide" && !comment.deleted) {
-      comment.hidden = false;
-    } else if (mod.action === "warn") {
-      comment.warned = true;
-    }
-    comment.moderationAction = mod.action;
+  if (db) {
+    db.upsertModeration(mod.comment_id, modRecord);
+  } else {
+    state.moderations[mod.comment_id] = modRecord;
   }
 
+  const comment = db
+    ? db.getComment(mod.comment_id)
+    : Object.hasOwn(state.comments, mod.comment_id)
+      ? state.comments[mod.comment_id]
+      : null;
+  if (comment) {
+    let nextHidden = Boolean(comment.hidden);
+    let nextWarned = Boolean(comment.warned);
+    if (mod.action === "hide") {
+      nextHidden = true;
+    } else if (mod.action === "unhide" && !comment.deleted) {
+      nextHidden = false;
+    } else if (mod.action === "warn") {
+      nextWarned = true;
+    }
+    if (db) {
+      db.updateCommentModeration(mod.comment_id, nextHidden, nextWarned, mod.action);
+    } else {
+      comment.hidden = nextHidden;
+      comment.warned = nextWarned;
+      comment.moderationAction = mod.action;
+    }
+  }
+
+  markStatePersistDirty(state);
   return { ok: true, commentId: mod.comment_id, action: mod.action };
 }
 
@@ -662,6 +1122,17 @@ function isAuthorizedCommitter(options = {}) {
     : COMMITTER_ADDRESS_SET;
   const signers = Array.isArray(options.signers) ? options.signers : [];
   return signers.some((s) => typeof s === "string" && allowSet.has(s));
+}
+
+function isTransientDaFailure(artifact) {
+  if (artifact && typeof artifact === "object" && artifact.status === "permanent") {
+    return false;
+  }
+  if (artifact && typeof artifact === "object" && artifact.status === "transient") {
+    return true;
+  }
+  // Legacy custom fetchers returning `null` default to transient
+  return true;
 }
 
 export async function processProtocolMemo(
@@ -702,7 +1173,13 @@ export async function processProtocolMemo(
       ipfsCid: validCid,
       maxBytes: MAX_COMMENT_BYTES,
     });
-    if (!artifact?.data) return { kind: "fc_missing_da", ok: false, transient: true };
+    if (!artifact?.data) {
+      return {
+        kind: "fc_missing_da",
+        ok: false,
+        transient: isTransientDaFailure(artifact),
+      };
+    }
     const res = ingestVerifiedComment(state, artifact.data, {
       appId: typeof memo.app === "string" && memo.app.trim() ? memo.app.trim() : "extension",
       commentId: memo.id,
@@ -712,7 +1189,10 @@ export async function processProtocolMemo(
       source: "solana_force_include",
       forceIncludeTxSig: txSig,
     });
-    if (!deferRescore && res.ok) recomputeCommentScores(state);
+    if (!deferRescore && res.ok) {
+      const db = getStateDb(state);
+      recomputeCommentScores(state, db ? new Set([res.id]) : null);
+    }
     return { kind: "fc", ...res };
   }
 
@@ -734,7 +1214,10 @@ export async function processProtocolMemo(
       source: "solana_force_include",
       commitTxSignature: txSig,
     });
-    if (!deferRescore && res.ok) recomputeCommentScores(state);
+    if (!deferRescore && res.ok) {
+      const db = getStateDb(state);
+      recomputeCommentScores(state, db ? new Set([vote.comment_id]) : null);
+    }
     return { kind: "fv", ...res };
   }
 
@@ -760,8 +1243,15 @@ export async function processProtocolMemo(
       maxBytes: MAX_DA_BYTES,
     });
     const receipt = artifact?.data;
-    if (!receipt || typeof receipt !== "object") {
-      return { kind: "tally_missing_da", ok: false, transient: true };
+    if (!receipt) {
+      return {
+        kind: "tally_missing_da",
+        ok: false,
+        transient: isTransientDaFailure(artifact),
+      };
+    }
+    if (typeof receipt !== "object" || Array.isArray(receipt)) {
+      return { kind: "tally_invalid_receipt", ok: false };
     }
     if (
       typeof receipt.topicType !== "string" ||
@@ -772,11 +1262,15 @@ export async function processProtocolMemo(
     ) {
       return { kind: "tally_invalid_receipt", ok: false };
     }
-    const expectedPoolHash = sha256Hex(`${receipt.topicType}:${receipt.topicKey}`);
-    if (
-      !expectedPoolHash.startsWith(memo.ph) ||
-      (receipt.poolHash !== undefined && receipt.poolHash !== expectedPoolHash)
-    ) {
+    const v1PoolHash = sha256Hex(`comment-protocol:pool:v1:${receipt.topicType}:${receipt.topicKey}`);
+    const legacyPoolHash = sha256Hex(`${receipt.topicType}:${receipt.topicKey}`);
+    const matchedPoolHash =
+      v1PoolHash.startsWith(memo.ph) && (receipt.poolHash === undefined || receipt.poolHash === v1PoolHash)
+        ? v1PoolHash
+        : legacyPoolHash.startsWith(memo.ph) && (receipt.poolHash === undefined || receipt.poolHash === legacyPoolHash)
+          ? legacyPoolHash
+          : null;
+    if (!matchedPoolHash) {
       return { kind: "tally_pool_hash_mismatch", ok: false };
     }
     if (receipt.dailyVoteRoot !== memo.vr) {
@@ -801,11 +1295,13 @@ export async function processProtocolMemo(
             ),
           ).root.toString("hex")
         : sha256Hex(`empty-epoch:${receipt.epochDate}:${receipt.topicType}:${receipt.topicKey}`);
-    if (computedDailyVoteRoot !== memo.vr) {
+    const expectedBatchRoot =
+      typeof receipt.batchDailyRoot === "string" ? receipt.batchDailyRoot : receipt.dailyVoteRoot;
+    if (computedDailyVoteRoot !== expectedBatchRoot) {
       return {
         kind: "tally_root_mismatch",
         ok: false,
-        expected: memo.vr,
+        expected: expectedBatchRoot,
         computed: computedDailyVoteRoot,
       };
     }
@@ -813,7 +1309,7 @@ export async function processProtocolMemo(
     const entry = {
       txSignature: txSig,
       epochDate: memo.e,
-      poolHash: expectedPoolHash,
+      poolHash: matchedPoolHash,
       poolHashPrefix: memo.ph,
       dailyVoteRoot: memo.vr,
       receiptCid: memo.m || null,
@@ -824,9 +1320,24 @@ export async function processProtocolMemo(
       topicKey: receipt.topicKey,
       top30: Array.isArray(receipt.top30) ? receipt.top30 : [],
     };
-    const dupIdx = state.receipts.findIndex((r) => r.txSignature === txSig);
-    if (dupIdx >= 0) state.receipts[dupIdx] = entry;
-    else state.receipts.push(entry);
+    const db = getStateDb(state);
+    if (db) {
+      db.transaction(() => {
+        db.upsertTally(entry);
+        db.recordAnchor({
+          txSignature: txSig,
+          kind: "tally",
+          merkleRoot: memo.vr,
+          arweaveTxId: memo.ar || null,
+          ipfsCid: memo.m || null,
+        });
+      });
+    } else {
+      const dupIdx = state.receipts.findIndex((r) => r.txSignature === txSig);
+      if (dupIdx >= 0) state.receipts[dupIdx] = entry;
+      else state.receipts.push(entry);
+    }
+    markStatePersistDirty(state);
     return { kind: "tally", ok: true };
   }
 
@@ -844,8 +1355,15 @@ export async function processProtocolMemo(
       maxBytes: MAX_DA_BYTES,
     });
     const bundle = artifact?.data;
-    if (!bundle || !Array.isArray(bundle.leaves) || bundle.leaves.length === 0) {
-      return { kind: "actions_missing_da", ok: false, transient: true };
+    if (!bundle) {
+      return {
+        kind: "actions_missing_da",
+        ok: false,
+        transient: isTransientDaFailure(artifact),
+      };
+    }
+    if (!Array.isArray(bundle.leaves) || bundle.leaves.length === 0) {
+      return { kind: "actions_invalid_bundle", ok: false };
     }
     for (const leaf of bundle.leaves) {
       if (!leaf || !leaf.action || typeof leaf.action !== "object") {
@@ -864,32 +1382,57 @@ export async function processProtocolMemo(
       };
     }
 
+    const db = getStateDb(state);
+    const affectedVoteIds = new Set();
     let applied = 0;
-    for (const leaf of bundle.leaves) {
-      if (leaf.kind === "vote") {
-        const res = ingestVerifiedVote(state, leaf.action, {
-          source: "solana_action_batch",
-          commitTxSignature: txSig,
-          arweaveTxId: memo.ar || null,
-        });
-        if (res.ok) applied += 1;
-      } else if (leaf.kind === "delete") {
-        const res = ingestVerifiedDelete(state, leaf.action, {
-          source: "solana_action_batch",
-          commitTxSignature: txSig,
-          arweaveTxId: memo.ar || null,
-        });
-        if (res.ok) applied += 1;
-      } else if (leaf.kind === "moderation") {
-        const res = ingestVerifiedModeration(state, leaf.action, {
-          source: "solana_action_batch",
-          commitTxSignature: txSig,
-          arweaveTxId: memo.ar || null,
-        });
-        if (res.ok) applied += 1;
+    const applyLeaves = () => {
+      for (const leaf of bundle.leaves) {
+        if (leaf.kind === "vote") {
+          const res = ingestVerifiedVote(state, leaf.action, {
+            source: "solana_action_batch",
+            commitTxSignature: txSig,
+            arweaveTxId: memo.ar || null,
+          });
+          if (res.ok) {
+            applied += 1;
+            affectedVoteIds.add(leaf.action.comment_id);
+          }
+        } else if (leaf.kind === "delete") {
+          const res = ingestVerifiedDelete(state, leaf.action, {
+            source: "solana_action_batch",
+            commitTxSignature: txSig,
+            arweaveTxId: memo.ar || null,
+          });
+          if (res.ok) applied += 1;
+        } else if (leaf.kind === "moderation") {
+          const res = ingestVerifiedModeration(state, leaf.action, {
+            source: "solana_action_batch",
+            commitTxSignature: txSig,
+            arweaveTxId: memo.ar || null,
+          });
+          if (res.ok) applied += 1;
+        }
       }
+      if (db) {
+        db.recordAnchor({
+          txSignature: txSig,
+          kind: "actions",
+          appId: bundle.appId || memo.app || "extension",
+          merkleRoot: computedRoot,
+          arweaveTxId: memo.ar || null,
+          ipfsCid: memo.m || null,
+        });
+      }
+      if (!deferRescore) {
+        recomputeCommentScores(state, db ? affectedVoteIds : null);
+      }
+    };
+    if (db) {
+      db.transaction(applyLeaves);
+    } else {
+      applyLeaves();
     }
-    if (!deferRescore) recomputeCommentScores(state);
+    markStatePersistDirty(state);
     return { kind: "actions", ok: true, merkleRoot: computedRoot, applied };
   }
 
@@ -904,8 +1447,15 @@ export async function processProtocolMemo(
       maxBytes: MAX_DA_BYTES,
     });
     const manifest = artifact?.data;
-    if (!manifest || !Array.isArray(manifest.leaves) || manifest.leaves.length === 0) {
-      return { kind: "batch_missing_da", ok: false, transient: true };
+    if (!manifest) {
+      return {
+        kind: "batch_missing_da",
+        ok: false,
+        transient: isTransientDaFailure(artifact),
+      };
+    }
+    if (!Array.isArray(manifest.leaves) || manifest.leaves.length === 0) {
+      return { kind: "batch_invalid_manifest", ok: false };
     }
 
     const batchAppId = manifest.appId || memo.app || "extension";
@@ -942,7 +1492,7 @@ export async function processProtocolMemo(
       };
     }
 
-    state.batches[computedRoot] = {
+    const batchRecord = {
       merkleRoot: computedRoot,
       appId: batchAppId,
       onChainBatchId: String(memo.b || ""),
@@ -953,7 +1503,8 @@ export async function processProtocolMemo(
       leafCount: manifest.leaves.length,
     };
 
-    let ingested = 0;
+    // Fetch all missing leaf payloads asynchronously BEFORE starting a SQLite transaction
+    const resolvedLeaves = [];
     let transientMisses = 0;
     for (let i = 0; i < manifest.leaves.length; i++) {
       const leaf = manifest.leaves[i];
@@ -971,16 +1522,16 @@ export async function processProtocolMemo(
           Boolean(leaf.arweaveTxId) ||
           (typeof leaf.cid === "string" && !SYNTHETIC_CID_RE.test(leaf.cid));
         if (!hasRealDa) continue;
-        commentObj =
-          (
-            await fetcher({
-              arweaveTxId: leaf.arweaveTxId,
-              ipfsCid: leaf.cid,
-              maxBytes: MAX_COMMENT_BYTES,
-            })
-          )?.data || null;
+        const leafArtifact = await fetcher({
+          arweaveTxId: leaf.arweaveTxId,
+          ipfsCid: leaf.cid,
+          maxBytes: MAX_COMMENT_BYTES,
+        });
+        commentObj = leafArtifact?.data || null;
         if (!commentObj) {
-          transientMisses += 1;
+          if (isTransientDaFailure(leafArtifact)) {
+            transientMisses += 1;
+          }
           continue;
         }
       }
@@ -993,26 +1544,62 @@ export async function processProtocolMemo(
         continue;
       }
 
-      const res = ingestVerifiedComment(state, commentObj, {
-        appId: batchAppId,
-        commentId: leaf.commentId,
-        cid: leaf.cid,
-        cidHash: leaf.cidHash,
-        onChainBatchId: String(memo.b || ""),
-        manifestCid: memo.m || null,
-        treeId: manifest.treeIdHash || null,
-        commitTxSignature: txSig,
-        leafIndex: i,
-        leafHash: leafHex,
-        merkleRoot: computedRoot,
-        merkleProof: proof,
-        arweaveTxId: leaf.arweaveTxId || memo.ar || null,
-        source: "solana_batch",
-      });
-      if (res.ok) ingested += 1;
+      resolvedLeaves.push({ i, leaf, proof, leafHex, commentObj });
     }
 
-    if (!deferRescore) recomputeCommentScores(state);
+    const db = getStateDb(state);
+    let ingested = 0;
+    const affectedCommentIds = new Set();
+    const commitBatch = () => {
+      if (db) {
+        db.upsertBatch(batchRecord);
+        db.recordAnchor({
+          txSignature: txSig,
+          kind: "batch",
+          appId: batchAppId,
+          merkleRoot: computedRoot,
+          arweaveTxId: memo.ar || null,
+          ipfsCid: memo.m || null,
+        });
+      } else {
+        state.batches[computedRoot] = batchRecord;
+      }
+
+      for (const { i, leaf, proof, leafHex, commentObj } of resolvedLeaves) {
+        const res = ingestVerifiedComment(state, commentObj, {
+          appId: batchAppId,
+          commentId: leaf.commentId,
+          cid: leaf.cid,
+          cidHash: leaf.cidHash,
+          onChainBatchId: String(memo.b || ""),
+          manifestCid: memo.m || null,
+          treeId: manifest.treeIdHash || null,
+          commitTxSignature: txSig,
+          leafIndex: i,
+          leafHash: leafHex,
+          merkleRoot: computedRoot,
+          merkleProof: proof,
+          arweaveTxId: leaf.arweaveTxId || memo.ar || null,
+          source: "solana_batch",
+        });
+        if (res.ok) {
+          ingested += 1;
+          affectedCommentIds.add(res.id);
+        }
+      }
+
+      if (!deferRescore) {
+        recomputeCommentScores(state, db ? affectedCommentIds : null);
+      }
+    };
+
+    if (db) {
+      db.transaction(commitBatch);
+    } else {
+      commitBatch();
+    }
+    markStatePersistDirty(state);
+
     return {
       kind: "batch",
       ok: transientMisses === 0,
@@ -1026,19 +1613,26 @@ export async function processProtocolMemo(
 }
 
 export function buildThreadTree(state, targetHash, appId) {
-  const idx = getTargetIndex(state);
-  const idSet = idx.get(targetHash);
-  if (!idSet || idSet.size === 0) return [];
+  const db = getStateDb(state);
+  let matching;
+  if (db) {
+    matching = db.getVisibleCommentsByTarget(targetHash, appId);
+    if (matching.length === 0) return [];
+  } else {
+    const idx = getTargetIndex(state);
+    const idSet = idx.get(targetHash);
+    if (!idSet || idSet.size === 0) return [];
 
-  const matching = [];
-  for (const id of idSet) {
-    if (!Object.hasOwn(state.comments, id)) continue;
-    const c = state.comments[id];
-    if (!c || c.deleted || c.hidden) continue;
-    if (appId && c.appId !== appId) continue;
-    matching.push(c);
+    matching = [];
+    for (const id of idSet) {
+      if (!Object.hasOwn(state.comments, id)) continue;
+      const c = state.comments[id];
+      if (!c || c.deleted || c.hidden) continue;
+      if (appId && c.appId !== appId) continue;
+      matching.push(c);
+    }
+    matching.sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0));
   }
-  matching.sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0));
 
   const byId = new Map();
   for (const c of matching) {
@@ -1060,44 +1654,76 @@ let syncing = false;
 let shuttingDown = false;
 let syncTimer = null;
 const HELIUS_TX_PAGE_LIMIT = 100;
-let heliusGtaUnsupportedRpc = null;
+const HELIUS_GTA_UNSUPPORTED_TTL_MS = 15 * 60 * 1000;
+const heliusGtaUnsupportedCache = new Map(); // rpcUrl -> expiresAtMs
 
-function isUnsupportedRpcMethodError(err) {
+function isHeliusGtaMarkedUnsupported(rpcUrl, now = Date.now()) {
+  const expiresAt = heliusGtaUnsupportedCache.get(rpcUrl);
+  if (expiresAt === undefined) return false;
+  if (now >= expiresAt) {
+    heliusGtaUnsupportedCache.delete(rpcUrl);
+    return false;
+  }
+  return true;
+}
+
+function markHeliusGtaUnsupported(rpcUrl, now = Date.now()) {
+  heliusGtaUnsupportedCache.set(rpcUrl, now + HELIUS_GTA_UNSUPPORTED_TTL_MS);
+}
+
+export function isUnsupportedRpcMethodError(err) {
   if (!err) return false;
   if (typeof err === "object" && "rpcCode" in err && err.rpcCode === -32601) {
     return true;
   }
   const msg = String(err instanceof Error ? err.message : err).toLowerCase();
-  return (
-    msg.includes("method not found") ||
-    msg.includes("not supported") ||
-    msg.includes("unsupported") ||
-    msg.includes("unknown method")
-  );
+  return msg.includes("method not found") || msg.includes("unknown method");
 }
 
-async function fetchSignaturesBackToCursor(addr, cursor, rpcFn = solanaRpc) {
+async function fetchSignaturesBackToCursor(
+  addr,
+  cursor,
+  rpcFn = solanaRpc,
+  maxPages = MAX_SIG_PAGES,
+) {
   const allSigs = [];
   let before;
-  for (let page = 0; page < MAX_SIG_PAGES; page++) {
+  let reachedUntil = false;
+  for (let page = 0; page < maxPages; page++) {
     const opts = { limit: SIG_PAGE_LIMIT };
     if (cursor) opts.until = cursor;
     if (before) opts.before = before;
     const sigs = await rpcFn("getSignaturesForAddress", [addr, opts]);
-    if (!Array.isArray(sigs) || sigs.length === 0) break;
+    if (!Array.isArray(sigs) || sigs.length === 0) {
+      reachedUntil = true;
+      break;
+    }
     allSigs.push(...sigs);
-    if (sigs.length < SIG_PAGE_LIMIT) break;
+    if (sigs.length < SIG_PAGE_LIMIT) {
+      reachedUntil = true;
+      break;
+    }
     before = sigs[sigs.length - 1].signature;
   }
-  return allSigs;
+  return { sigs: allSigs, reachedUntil };
 }
 
-async function fetchFullTransactionsViaHelius(addr, { minSlot, rpcFn = solanaRpc } = {}) {
+async function fetchFullTransactionsViaHelius(
+  addr,
+  { minSlot, startPaginationToken, maxPages = MAX_SIG_PAGES, rpcFn = solanaRpc } = {},
+) {
   const allTxs = [];
   const seenTokens = new Set();
-  let paginationToken;
+  let paginationToken =
+    typeof startPaginationToken === "string" && startPaginationToken.trim().length > 0
+      ? startPaginationToken.trim()
+      : undefined;
+  if (paginationToken) {
+    seenTokens.add(paginationToken);
+  }
+  let nextPaginationToken = null;
 
-  for (let page = 0; page < MAX_SIG_PAGES; page++) {
+  for (let page = 0; page < maxPages; page++) {
     const paramsObj = {
       sortOrder: "asc",
       transactionDetails: "full",
@@ -1130,22 +1756,92 @@ async function fetchFullTransactionsViaHelius(addr, { minSlot, rpcFn = solanaRpc
       typeof res?.paginationToken === "string" &&
       res.paginationToken.trim().length > 0
         ? res.paginationToken.trim()
-        : undefined;
+        : null;
 
-    if (!nextToken || items.length === 0 || seenTokens.has(nextToken)) {
+    if (!nextToken || seenTokens.has(nextToken)) {
+      nextPaginationToken = null;
       break;
     }
     seenTokens.add(nextToken);
     paginationToken = nextToken;
+    nextPaginationToken = nextToken;
   }
 
-  return allTxs;
+  return { txs: allTxs, nextPaginationToken };
 }
 
-async function ingestRpcTransaction(state, tx, sig, fetcher) {
+function hasSeenTx(state, sig) {
+  const db = getStateDb(state);
+  if (db) return db.hasSeenTx(sig);
+  return Boolean(state.seenTxs && Object.hasOwn(state.seenTxs, sig));
+}
+
+function markTxSeen(state, sig, slot) {
+  const db = getStateDb(state);
+  const normalizedSlot = typeof slot === "number" && Number.isFinite(slot) ? slot : null;
+  if (db) {
+    db.upsertSeenTx(sig, normalizedSlot, Date.now());
+    db.deleteRetryCount(sig);
+  } else {
+    state.seenTxs[sig] = {
+      slot: normalizedSlot,
+      ts: Date.now(),
+    };
+    if (state.retryCounts && Object.hasOwn(state.retryCounts, sig)) {
+      delete state.retryCounts[sig];
+    }
+  }
+  markStatePersistDirty(state);
+}
+
+function recordTransientTxFailure(state, sig, slot, maxRetries = MAX_TX_RETRIES) {
+  const db = getStateDb(state);
+  if (db) {
+    const prevRetries = db.getRetryCount(sig);
+    const nextRetries = prevRetries + 1;
+    if (nextRetries >= maxRetries) {
+      markTxSeen(state, sig, slot);
+      console.warn(`[indexer] Dead-lettering tx ${sig} after ${nextRetries} transient failures`);
+      return { transientFailure: false, deadLettered: true };
+    }
+    db.setRetryCount(sig, nextRetries, MAX_RETRY_ENTRIES);
+    markStatePersistDirty(state);
+    return { transientFailure: true, deadLettered: false };
+  }
+  if (!state.retryCounts || typeof state.retryCounts !== "object") {
+    state.retryCounts = {};
+  }
+  const prevRetries = Object.hasOwn(state.retryCounts, sig)
+    ? Number(state.retryCounts[sig]) || 0
+    : 0;
+  const nextRetries = prevRetries + 1;
+  if (nextRetries >= maxRetries) {
+    markTxSeen(state, sig, slot);
+    console.warn(`[indexer] Dead-lettering tx ${sig} after ${nextRetries} transient failures`);
+    return { transientFailure: false, deadLettered: true };
+  }
+  if (!Object.hasOwn(state.retryCounts, sig)) {
+    const retryKeys = Object.keys(state.retryCounts);
+    if (retryKeys.length >= MAX_RETRY_ENTRIES) {
+      delete state.retryCounts[retryKeys[0]];
+    }
+  }
+  state.retryCounts[sig] = nextRetries;
+  markStatePersistDirty(state);
+  return { transientFailure: true, deadLettered: false };
+}
+
+async function ingestRpcTransaction(
+  state,
+  tx,
+  sig,
+  fetcher,
+  { slot, maxRetries = MAX_TX_RETRIES } = {},
+) {
+  const txSlot = typeof tx?.slot === "number" ? tx.slot : slot;
   if (tx?.meta?.err) {
-    state.seenTxs[sig] = Date.now();
-    return { dirty: false, transientFailure: false };
+    markTxSeen(state, sig, txSlot);
+    return { dirty: false, transientFailure: false, deadLettered: false };
   }
   const signers = extractSignersFromRpcTx(tx);
   const memos = extractMemosFromRpcTx(tx);
@@ -1169,92 +1865,192 @@ async function ingestRpcTransaction(state, tx, sig, fetcher) {
   }
 
   if (!txHadTransientFailure) {
-    state.seenTxs[sig] = Date.now();
+    markTxSeen(state, sig, txSlot);
+    return { dirty, transientFailure: false, deadLettered: false };
   }
-  return { dirty, transientFailure: txHadTransientFailure };
+  const retryOutcome = recordTransientTxFailure(state, sig, txSlot, maxRetries);
+  return { dirty, ...retryOutcome };
 }
 
 /**
  * Syncs a single watched Solana address into `state`.
  * Prefers Helius `getTransactionsForAddress` (`sortOrder: "asc"`, `transactionDetails: "full"`)
- * to eliminate N+1 `getTransaction` round-trips, and falls back transparently to
- * `getSignaturesForAddress` + `getTransaction` on standard Solana RPCs.
+ * to eliminate N+1 `getTransaction` round-trips, and falls back to `getSignaturesForAddress` +
+ * `getTransaction` ONLY when the RPC explicitly reports method-not-found (`-32601`).
  */
 export async function syncAddress(state, addr, opts = {}) {
   const rpcFn = opts.rpcFn ?? solanaRpc;
   const fetcher = opts.fetcher ?? fetchProtocolArtifact;
   const useCustomRpcFn = Boolean(opts.rpcFn);
+  const maxPages =
+    typeof opts.maxPages === "number" && Number.isInteger(opts.maxPages) && opts.maxPages > 0
+      ? opts.maxPages
+      : MAX_SIG_PAGES;
+  const maxRetries =
+    typeof opts.maxTxRetries === "number" &&
+    Number.isInteger(opts.maxTxRetries) &&
+    opts.maxTxRetries > 0
+      ? opts.maxTxRetries
+      : MAX_TX_RETRIES;
   const currentRpcUrl = getSolanaRpcUrl();
   const allowHeliusGta =
     opts.allowHeliusGta ??
     (process.env.HELIUS_BACKFILL_ENABLED !== "false" &&
-      (useCustomRpcFn || heliusGtaUnsupportedRpc !== currentRpcUrl));
+      (useCustomRpcFn || !isHeliusGtaMarkedUnsupported(currentRpcUrl)));
 
   if (!state.lastSlots || typeof state.lastSlots !== "object") {
     state.lastSlots = {};
   }
+  if (!state.paginationTokens || typeof state.paginationTokens !== "object") {
+    state.paginationTokens = {};
+  }
+  if (!state.retryCounts || typeof state.retryCounts !== "object") {
+    state.retryCounts = {};
+  }
 
   const cursor = Object.hasOwn(state.cursors, addr) ? state.cursors[addr] : undefined;
-  const lastSlot = Object.hasOwn(state.lastSlots, addr) ? state.lastSlots[addr] : undefined;
+  let lastSlot = Object.hasOwn(state.lastSlots, addr) ? state.lastSlots[addr] : undefined;
+  const prevCursor = cursor;
+  const prevLastSlot = lastSlot;
+  const prevPaginationJson = Object.hasOwn(state.paginationTokens, addr)
+    ? JSON.stringify(state.paginationTokens[addr])
+    : null;
+
+  // L-V4-03: Seed legacy `lastSlots[addr]` once via `getSignatureStatuses([cursor])` when
+  // upgrading an older state file that tracks `cursors[addr]` without `lastSlots[addr]`.
+  if (allowHeliusGta && cursor && lastSlot === undefined) {
+    try {
+      const statusRes = await rpcFn("getSignatureStatuses", [
+        [cursor],
+        { searchTransactionHistory: true },
+      ]);
+      const statusEntry = Array.isArray(statusRes?.value) ? statusRes.value[0] : null;
+      if (statusEntry && typeof statusEntry.slot === "number" && Number.isFinite(statusEntry.slot)) {
+        lastSlot = statusEntry.slot;
+        state.lastSlots[addr] = lastSlot;
+      }
+    } catch {
+      // Best-effort legacy slot seed; fall through to standard_rpc catch-up below.
+    }
+  }
 
   let dirty = false;
+  let txStateChanged = false;
   let contiguousSucceededSig = null;
   let contiguousSucceededSlot = undefined;
   let hitTransientFailure = false;
   let usedHeliusGta = false;
+  let standardReachedUntil = false;
 
   try {
-    // Use Helius ascending full-tx backfill on fresh syncs or once `lastSlots[addr]` is tracked.
-    // If an older persisted state has `cursor` without `lastSlot`, run one cursor catch-up pass
-    // via `getSignaturesForAddress` first to seed `lastSlots[addr]` without re-scanning from slot 0.
     const canTryHeliusGta = allowHeliusGta && (lastSlot !== undefined || !cursor);
+    const savedPagination = Object.hasOwn(state.paginationTokens, addr)
+      ? state.paginationTokens[addr]
+      : null;
+    const resumeToken =
+      savedPagination && typeof savedPagination.paginationToken === "string"
+        ? savedPagination.paginationToken
+        : undefined;
+    const resumeMinSlot =
+      savedPagination && Object.hasOwn(savedPagination, "filterSlot")
+        ? savedPagination.filterSlot ?? undefined
+        : savedPagination && typeof savedPagination.slot === "number"
+          ? savedPagination.slot
+          : lastSlot;
 
+    let gtaResult = null;
     if (canTryHeliusGta) {
       try {
-        const fullTxs = await fetchFullTransactionsViaHelius(addr, {
-          minSlot: lastSlot,
+        gtaResult = await fetchFullTransactionsViaHelius(addr, {
+          minSlot: resumeMinSlot,
+          startPaginationToken: resumeToken,
+          maxPages,
           rpcFn,
         });
         usedHeliusGta = true;
-
-        for (const tx of fullTxs) {
-          if (shuttingDown) break;
-          const sig =
-            typeof tx?.transaction?.signatures?.[0] === "string"
-              ? tx.transaction.signatures[0]
-              : typeof tx?.signature === "string"
-                ? tx.signature
-                : null;
-          if (!sig) continue;
-          const slot = typeof tx?.slot === "number" ? tx.slot : undefined;
-
-          if (Object.hasOwn(state.seenTxs, sig)) {
-            if (!hitTransientFailure) {
-              contiguousSucceededSig = sig;
-              if (slot !== undefined) contiguousSucceededSlot = slot;
-            }
-            continue;
+      } catch (err) {
+        if (isUnsupportedRpcMethodError(err)) {
+          if (!useCustomRpcFn) {
+            markHeliusGtaUnsupported(currentRpcUrl);
           }
+          // Fall back cleanly to standard getSignaturesForAddress + getTransaction below.
+        } else {
+          if (resumeToken) {
+            const msg = String(err instanceof Error ? err.message : err).toLowerCase();
+            if ((typeof err === "object" && err && err.rpcCode === -32602) || msg.includes("pagination")) {
+              delete state.paginationTokens[addr];
+            }
+          }
+          // Rethrow transient Helius errors (429/5xx/timeout/network) so the next cycle
+          // retries from `lastSlot` without skipping backlog via descending `standard_rpc`.
+          throw err;
+        }
+      }
+    }
 
-          const result = await ingestRpcTransaction(state, tx, sig, fetcher);
-          if (result.dirty) dirty = true;
-          if (result.transientFailure) {
-            hitTransientFailure = true;
-          } else if (!hitTransientFailure) {
+    if (usedHeliusGta && gtaResult) {
+      // Ingestion runs OUTSIDE the Helius fetch try/catch so ingestion errors are never
+      // misclassified as unsupported RPC methods or silently swallowed.
+      for (const tx of gtaResult.txs) {
+        if (shuttingDown) break;
+        const sig =
+          typeof tx?.transaction?.signatures?.[0] === "string"
+            ? tx.transaction.signatures[0]
+            : typeof tx?.signature === "string"
+              ? tx.signature
+              : null;
+        if (!sig) continue;
+        const slot = typeof tx?.slot === "number" ? tx.slot : undefined;
+
+        if (hasSeenTx(state, sig)) {
+          if (!hitTransientFailure) {
             contiguousSucceededSig = sig;
             if (slot !== undefined) contiguousSucceededSlot = slot;
           }
+          continue;
         }
-      } catch (err) {
-        if (!useCustomRpcFn && isUnsupportedRpcMethodError(err)) {
-          heliusGtaUnsupportedRpc = currentRpcUrl;
+
+        const result = await ingestRpcTransaction(state, tx, sig, fetcher, {
+          slot,
+          maxRetries,
+        });
+        txStateChanged = true;
+        if (result.dirty) dirty = true;
+        if (result.transientFailure) {
+          hitTransientFailure = true;
+        } else if (!hitTransientFailure) {
+          contiguousSucceededSig = sig;
+          if (slot !== undefined) contiguousSucceededSlot = slot;
         }
-        // Fall back cleanly to standard getSignaturesForAddress + getTransaction below.
+      }
+
+      if (!hitTransientFailure && !shuttingDown) {
+        if (gtaResult.nextPaginationToken) {
+          state.paginationTokens[addr] = {
+            slot: contiguousSucceededSlot ?? resumeMinSlot ?? null,
+            filterSlot: resumeMinSlot ?? null,
+            paginationToken: gtaResult.nextPaginationToken,
+          };
+        } else if (Object.hasOwn(state.paginationTokens, addr)) {
+          delete state.paginationTokens[addr];
+        }
       }
     }
 
     if (!usedHeliusGta) {
-      const sigs = await fetchSignaturesBackToCursor(addr, cursor, rpcFn);
+      const { sigs, reachedUntil } = await fetchSignaturesBackToCursor(
+        addr,
+        cursor,
+        rpcFn,
+        maxPages,
+      );
+      standardReachedUntil = reachedUntil;
+      if (cursor && !reachedUntil) {
+        console.warn(
+          `[indexer] standard_rpc reached MAX_SIG_PAGES (${maxPages}) before until=${cursor} for ${addr}; holding cursor to avoid skipping gap`,
+        );
+      }
+
       for (const info of [...sigs].reverse()) {
         if (shuttingDown) break;
         const slot = typeof info.slot === "number" ? info.slot : undefined;
@@ -1265,7 +2061,7 @@ export async function syncAddress(state, addr, opts = {}) {
           }
           continue;
         }
-        if (Object.hasOwn(state.seenTxs, info.signature)) {
+        if (hasSeenTx(state, info.signature)) {
           if (!hitTransientFailure) {
             contiguousSucceededSig = info.signature;
             if (slot !== undefined) contiguousSucceededSlot = slot;
@@ -1277,11 +2073,27 @@ export async function syncAddress(state, addr, opts = {}) {
           { encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0 },
         ]);
         if (!tx) {
-          hitTransientFailure = true;
+          const retryOutcome = recordTransientTxFailure(
+            state,
+            info.signature,
+            slot,
+            maxRetries,
+          );
+          txStateChanged = true;
+          if (retryOutcome.transientFailure) {
+            hitTransientFailure = true;
+          } else if (!hitTransientFailure) {
+            contiguousSucceededSig = info.signature;
+            if (slot !== undefined) contiguousSucceededSlot = slot;
+          }
           continue;
         }
         const txSlot = typeof tx.slot === "number" ? tx.slot : slot;
-        const result = await ingestRpcTransaction(state, tx, info.signature, fetcher);
+        const result = await ingestRpcTransaction(state, tx, info.signature, fetcher, {
+          slot: txSlot,
+          maxRetries,
+        });
+        txStateChanged = true;
         if (result.dirty) dirty = true;
         if (result.transientFailure) {
           hitTransientFailure = true;
@@ -1292,38 +2104,76 @@ export async function syncAddress(state, addr, opts = {}) {
       }
     }
   } finally {
-    if (contiguousSucceededSig) {
-      state.cursors[addr] = contiguousSucceededSig;
+    const canAdvanceCursor = usedHeliusGta || standardReachedUntil || !cursor;
+    if (canAdvanceCursor) {
+      if (contiguousSucceededSig) {
+        state.cursors[addr] = contiguousSucceededSig;
+      }
+      if (contiguousSucceededSlot !== undefined) {
+        state.lastSlots[addr] = contiguousSucceededSlot;
+      }
     }
-    if (contiguousSucceededSlot !== undefined) {
-      state.lastSlots[addr] = contiguousSucceededSlot;
+    const nextCursor = Object.hasOwn(state.cursors, addr) ? state.cursors[addr] : undefined;
+    const nextLastSlot = Object.hasOwn(state.lastSlots, addr) ? state.lastSlots[addr] : undefined;
+    const nextPaginationJson = Object.hasOwn(state.paginationTokens, addr)
+      ? JSON.stringify(state.paginationTokens[addr])
+      : null;
+    const metaChanged =
+      nextCursor !== prevCursor ||
+      nextLastSlot !== prevLastSlot ||
+      nextPaginationJson !== prevPaginationJson;
+    if (metaChanged) {
+      markStatePersistDirty(state);
+    }
+    if (txStateChanged || nextLastSlot !== prevLastSlot) {
+      pruneSeenTxs(state);
     }
   }
 
   return { dirty, mode: usedHeliusGta ? "helius_gta" : "standard_rpc" };
 }
 
-async function syncOnce(state) {
-  if (syncing || shuttingDown) return;
+export async function syncOnce(state, opts = {}) {
+  if (syncing || shuttingDown) return { synced: false, dirty: false, saved: false };
   syncing = true;
   let dirty = false;
+  let saved = false;
+  const watchAddresses = opts.watchAddresses ?? WATCH_ADDRESSES;
+  const saveFn = opts.saveFn ?? saveState;
   try {
-    for (const addr of WATCH_ADDRESSES) {
+    const beforePersistDirty = Boolean(STATE_PERSIST_DIRTY.get(state));
+    for (const addr of watchAddresses) {
       if (shuttingDown) break;
       try {
-        const res = await syncAddress(state, addr);
+        const res = await syncAddress(state, addr, opts);
         if (res.dirty) dirty = true;
       } catch (err) {
         console.warn(`[indexer] sync warning for ${addr}:`, redactRpcError(err));
       }
     }
+    const db = getStateDb(state);
     if (dirty) {
-      recomputeCommentScores(state);
+      const dirtyIds = STATE_DIRTY_COMMENT_IDS.get(state);
+      if (db && dirtyIds && dirtyIds.size > 0) {
+        recomputeCommentScores(state, dirtyIds);
+        dirtyIds.clear();
+      } else {
+        recomputeCommentScores(state);
+      }
     }
+    const shouldPersist =
+      dirty || beforePersistDirty || Boolean(STATE_PERSIST_DIRTY.get(state));
+    // Refresh in-memory liveness timestamp for /health, but NEVER rewrite disk/SQLite on idle ticks
     state.lastSyncAt = new Date().toISOString();
-    await saveState(state);
+    if (shouldPersist) {
+      await saveFn(state, { force: true });
+      STATE_PERSIST_DIRTY.set(state, false);
+      saved = true;
+    }
+    return { synced: true, dirty, saved };
   } catch (err) {
     console.warn("[indexer] sync cycle error:", redactRpcError(err));
+    return { synced: false, dirty, saved };
   } finally {
     syncing = false;
   }
@@ -1376,25 +2226,30 @@ export function handleRequest(state, req, res) {
     return sendJson(res, 400, { error: "Invalid request URL" }, {}, isHead);
   }
   const pathname = url.pathname;
+  const db = getStateDb(state);
 
   if (pathname === "/health" || pathname === "/api/v1/stats") {
+    const counts = db
+      ? db.getCounts()
+      : {
+          comments: Object.keys(state.comments).length,
+          votes: Object.keys(state.votes).length,
+          batches: Object.keys(state.batches).length,
+          receipts: state.receipts.length,
+        };
     return sendJson(
       res,
       200,
       {
         ok: true,
         service: "comment-protocol-community-indexer",
+        storage: db ? "sqlite-wal" : "memory",
         solanaRpc: redactRpcUrl(getSolanaRpcUrl()),
-        arweaveGateway: ARWEAVE_GATEWAY,
+        arweaveGateway: redactRpcUrl(getArweaveGatewayUrl()),
         watchAddresses: WATCH_ADDRESSES,
         committerAddresses: COMMITTER_ADDRESSES,
         lastSyncAt: state.lastSyncAt,
-        counts: {
-          comments: Object.keys(state.comments).length,
-          votes: Object.keys(state.votes).length,
-          batches: Object.keys(state.batches).length,
-          receipts: state.receipts.length,
-        },
+        counts,
       },
       {},
       isHead,
@@ -1419,20 +2274,39 @@ export function handleRequest(state, req, res) {
     );
   }
 
-  const proofMatch = pathname.match(/^\/api\/v1\/comment\/([a-zA-Z0-9_-]{1,128})\/proof$/);
-  if (proofMatch) {
-    const id = proofMatch[1];
-    if (!Object.hasOwn(state.comments, id)) {
-      return sendJson(res, 404, { error: "Comment not found" }, {}, isHead);
-    }
-    const c = state.comments[id];
+  const commentMatch = pathname.match(/^\/api\/v1\/comment\/([a-zA-Z0-9_-]{1,128})$/);
+  if (commentMatch) {
+    const id = commentMatch[1];
+    const c = db
+      ? db.getComment(id)
+      : Object.hasOwn(state.comments, id)
+        ? state.comments[id]
+        : null;
     if (!c || c.deleted || c.hidden) {
       return sendJson(res, 404, { error: "Comment not found" }, {}, isHead);
     }
-    const batch =
-      c.merkleRoot && Object.hasOwn(state.batches, c.merkleRoot)
-        ? state.batches[c.merkleRoot]
+    const { object: _omitObject, ...publicFields } = c;
+    return sendJson(res, 200, publicFields, {}, isHead);
+  }
+
+  const proofMatch = pathname.match(/^\/api\/v1\/comment\/([a-zA-Z0-9_-]{1,128})\/proof$/);
+  if (proofMatch) {
+    const id = proofMatch[1];
+    const c = db
+      ? db.getComment(id)
+      : Object.hasOwn(state.comments, id)
+        ? state.comments[id]
         : null;
+    if (!c || c.deleted || c.hidden) {
+      return sendJson(res, 404, { error: "Comment not found" }, {}, isHead);
+    }
+    const batch = c.merkleRoot
+      ? db
+        ? db.getBatch(c.merkleRoot)
+        : Object.hasOwn(state.batches, c.merkleRoot)
+          ? state.batches[c.merkleRoot]
+          : null
+      : null;
     const verifiedOnChain = Boolean(c.verifiedOnChain && c.commitTxSignature);
     const arweaveTxId = c.arweaveTxId ?? batch?.arweaveTxId ?? null;
     return sendJson(
@@ -1458,12 +2332,12 @@ export function handleRequest(state, req, res) {
         solanaRecord: c.commitTxSignature ? SOLANA_MEMO_PROGRAM_ID : null,
         manifestCid: c.manifestCid ?? batch?.manifestCid ?? null,
         arweaveTxId,
-        arweaveUrl: arweaveTxId ? `${ARWEAVE_GATEWAY}/${arweaveTxId}` : null,
+        arweaveUrl: arweaveTxId ? `${redactRpcUrl(getArweaveGatewayUrl())}/${arweaveTxId}` : null,
         commitmentStatus: c.commitmentStatus,
         signature: c.signature,
         nonce: c.nonce,
         client: c.client,
-        object: c.object ?? null,
+        object: c.object ?? reconstructCanonicalComment(c),
       },
       {},
       isHead,
@@ -1480,9 +2354,11 @@ export function handleRequest(state, req, res) {
     } catch {
       return sendJson(res, 400, { error: "Invalid URL encoding" }, {}, isHead);
     }
-    const matching = state.receipts.filter(
-      (r) => r.topicType === topicType && r.topicKey === topicKey,
-    );
+    const matching = db
+      ? db.getTalliesByTopic(topicType, topicKey)
+      : state.receipts.filter(
+          (r) => r.topicType === topicType && r.topicKey === topicKey,
+        );
     return sendJson(res, 200, { topicType, topicKey, receipts: matching }, {}, isHead);
   }
 
@@ -2221,34 +3097,75 @@ async function runSelfTest() {
     "Malformed Host header must not crash URL parsing",
   );
 
-  // 15. Verify RPC URL & error redaction on /health and /api/v1/stats
+  // 15. Verify RPC URL, ARWEAVE_GATEWAY, QuickNode/Alchemy path & wss:// + cause error redaction
   const prevRpc = process.env.SOLANA_RPC_URL;
+  const prevArweave = process.env.ARWEAVE_GATEWAY_URL;
   try {
     process.env.SOLANA_RPC_URL =
       "https://user:pass@mainnet.helius-rpc.com/v1?api-key=secret-helius-token#frag";
+    process.env.ARWEAVE_GATEWAY_URL =
+      "https://aruser:arpass@ar-gateway.example.com/v2/arweave-secret-token?api-key=ar-key#h";
     assert(
-      redactRpcUrl(process.env.SOLANA_RPC_URL) === "https://mainnet.helius-rpc.com/v1",
-      "redactRpcUrl must strip credentials, query params, and hash",
+      redactRpcUrl(process.env.SOLANA_RPC_URL) === "https://mainnet.helius-rpc.com",
+      "redactRpcUrl must return strictly parsed.origin (stripping credentials, pathname, query, and hash)",
     );
     assert(
-      redactRpcUrl("https://mainnet.helius-rpc.com/?api-key=secret") ===
-        "https://mainnet.helius-rpc.com",
-      "redactRpcUrl must strip root trailing slash and query params",
+      redactRpcUrl(
+        "https://bold-frost.solana-mainnet.quiknode.pro/0123456789abcdef0123456789abcdef01234567/",
+      ) === "https://bold-frost.solana-mainnet.quiknode.pro",
+      "redactRpcUrl must strip QuickNode path tokens",
     );
+    assert(
+      redactRpcUrl("https://solana-mainnet.g.alchemy.com/v2/alchemy-secret-key-999") ===
+        "https://solana-mainnet.g.alchemy.com",
+      "redactRpcUrl must strip Alchemy path tokens",
+    );
+    assert(
+      redactRpcUrl("wss://u:p@mainnet.helius-rpc.com/ws/token123?api-key=ws-secret") ===
+        "wss://mainnet.helius-rpc.com",
+      "redactRpcUrl must strip wss:// credentials, pathname, and query",
+    );
+
+    const nestedErr = new Error(
+      "RPC request failed at https://solana-mainnet.g.alchemy.com/v2/alch-secret-42",
+      {
+        cause: new Error(
+          "socket hang up wss://user:pass@bold-frost.quiknode.pro/qn-secret-99/?api-key=qkey#f",
+        ),
+      },
+    );
+    const redactedErr = redactRpcError(nestedErr);
+    assert(
+      !redactedErr.includes("alch-secret-42") &&
+        !redactedErr.includes("qn-secret-99") &&
+        !redactedErr.includes("qkey") &&
+        !redactedErr.includes("user:pass") &&
+        redactedErr.includes("https://solana-mainnet.g.alchemy.com/[REDACTED]") &&
+        redactedErr.includes("wss://bold-frost.quiknode.pro/[REDACTED]") &&
+        redactedErr.includes("cause:"),
+      `redactRpcError leaked secrets or missed wss:///cause: ${redactedErr}`,
+    );
+
     const healthRedacted = mockHttpCall("GET", "/health");
     assert(
       healthRedacted.statusCode === 200 &&
-        healthRedacted.json.solanaRpc === "https://mainnet.helius-rpc.com/v1" &&
+        healthRedacted.json.solanaRpc === "https://mainnet.helius-rpc.com" &&
+        healthRedacted.json.arweaveGateway === "https://ar-gateway.example.com" &&
         !healthRedacted.body.includes("secret-helius-token") &&
-        !healthRedacted.body.includes("user:pass"),
-      `GET /health leaked RPC secrets: ${healthRedacted.body}`,
+        !healthRedacted.body.includes("arweave-secret-token") &&
+        !healthRedacted.body.includes("ar-key") &&
+        !healthRedacted.body.includes("user:pass") &&
+        !healthRedacted.body.includes("aruser:arpass"),
+      `GET /health leaked RPC or Arweave secrets: ${healthRedacted.body}`,
     );
     const statsRedacted = mockHttpCall("GET", "/api/v1/stats");
     assert(
       statsRedacted.statusCode === 200 &&
-        statsRedacted.json.solanaRpc === "https://mainnet.helius-rpc.com/v1" &&
-        !statsRedacted.body.includes("secret-helius-token"),
-      `GET /api/v1/stats leaked RPC secrets: ${statsRedacted.body}`,
+        statsRedacted.json.solanaRpc === "https://mainnet.helius-rpc.com" &&
+        statsRedacted.json.arweaveGateway === "https://ar-gateway.example.com" &&
+        !statsRedacted.body.includes("secret-helius-token") &&
+        !statsRedacted.body.includes("arweave-secret-token"),
+      `GET /api/v1/stats leaked RPC or Arweave secrets: ${statsRedacted.body}`,
     );
   } finally {
     if (prevRpc === undefined) {
@@ -2256,10 +3173,752 @@ async function runSelfTest() {
     } else {
       process.env.SOLANA_RPC_URL = prevRpc;
     }
+    if (prevArweave === undefined) {
+      delete process.env.ARWEAVE_GATEWAY_URL;
+    } else {
+      process.env.ARWEAVE_GATEWAY_URL = prevArweave;
+    }
+  }
+
+  // 16. Same-slot paginationToken resume + empty filtered page non-break (H-V4-01)
+  {
+    const syncState = createEmptyState();
+    const watchAddr = committer.pubkey;
+    syncState.lastSlots[watchAddr] = 777;
+
+    const sameSlotComment1 = signComment(author, {
+      target: { type: "url", id: targetId },
+      target_hash: targetHash,
+      body: "Same-slot page 1 comment",
+      created_at: "2026-12-21T16:00:00.000Z",
+      nonce: "same-slot-1",
+    });
+    const sameSlotId1 = computeContentAddressedCommentId(sameSlotComment1);
+    const sameSlotAr1 = "F".repeat(43);
+
+    const sameSlotComment2 = signComment(voter1, {
+      target: { type: "url", id: targetId },
+      target_hash: targetHash,
+      body: "Same-slot page 3 comment after empty page 2",
+      created_at: "2026-12-21T16:00:01.000Z",
+      nonce: "same-slot-2",
+    });
+    const sameSlotId2 = computeContentAddressedCommentId(sameSlotComment2);
+    const sameSlotAr2 = "G".repeat(43);
+
+    const makeFcTx = (sig, slot, signerPub, id, ar) => ({
+      slot,
+      meta: { err: null },
+      transaction: {
+        signatures: [sig],
+        message: {
+          accountKeys: [{ pubkey: signerPub, signer: true, writable: true }],
+          instructions: [
+            {
+              programId: SOLANA_MEMO_PROGRAM_ID,
+              parsed: JSON.stringify({ p: "comment-protocol", v: 1, t: "fc", app: "extension", id, ar }),
+            },
+          ],
+        },
+      },
+    });
+
+    const tx1 = makeFcTx("SameSlotSig1", 777, author.pubkey, sameSlotId1, sameSlotAr1);
+    const tx2 = makeFcTx("SameSlotSig2", 777, voter1.pubkey, sameSlotId2, sameSlotAr2);
+
+    const receivedTokens = [];
+    const pagedRpcFn = async (method, params) => {
+      assert(method === "getTransactionsForAddress", `Unexpected method ${method}`);
+      const tok = params[1]?.paginationToken ?? null;
+      receivedTokens.push(tok);
+      if (tok === null) {
+        return { data: [tx1], paginationToken: "tok_empty_page_2" };
+      }
+      if (tok === "tok_empty_page_2") {
+        // Empty filtered page with non-null paginationToken MUST keep paginating!
+        return { data: [], paginationToken: "tok_page_3" };
+      }
+      if (tok === "tok_page_3") {
+        return { data: [tx2], paginationToken: null };
+      }
+      throw new Error(`Unexpected paginationToken: ${tok}`);
+    };
+    const pagedFetcher = async ({ arweaveTxId }) => {
+      if (arweaveTxId === sameSlotAr1) return { status: "ok", data: sameSlotComment1, daSource: "arweave" };
+      if (arweaveTxId === sameSlotAr2) return { status: "ok", data: sameSlotComment2, daSource: "arweave" };
+      return { status: "permanent", reason: "HTTP 404" };
+    };
+
+    // Cycle 1 hits maxPages=2 -> processes page 1 (tx1) and empty page 2, persisting tok_page_3
+    const c1 = await syncAddress(syncState, watchAddr, {
+      rpcFn: pagedRpcFn,
+      fetcher: pagedFetcher,
+      maxPages: 2,
+    });
+    assert(
+      c1.mode === "helius_gta" &&
+        c1.dirty &&
+        Object.hasOwn(syncState.comments, sameSlotId1) &&
+        !Object.hasOwn(syncState.comments, sameSlotId2) &&
+        syncState.paginationTokens[watchAddr]?.paginationToken === "tok_page_3",
+      `Same-slot paginationToken persistence failed: ${JSON.stringify(syncState.paginationTokens)}`,
+    );
+
+    // Cycle 2 resumes from tok_page_3 -> ingests tx2 and clears paginationTokens[watchAddr]
+    const c2 = await syncAddress(syncState, watchAddr, {
+      rpcFn: pagedRpcFn,
+      fetcher: pagedFetcher,
+      maxPages: 2,
+    });
+    assert(
+      c2.mode === "helius_gta" &&
+        c2.dirty &&
+        Object.hasOwn(syncState.comments, sameSlotId2) &&
+        !Object.hasOwn(syncState.paginationTokens, watchAddr) &&
+        receivedTokens[2] === "tok_page_3",
+      `Same-slot paginationToken resume failed: tokens=${JSON.stringify(receivedTokens)}`,
+    );
+  }
+
+  // 17. Permanent 404 fc_missing_da non-stall + dead-lettering after bounded transient retries (H-V4-01)
+  {
+    const daState = createEmptyState();
+    const watchAddr = committer.pubkey;
+    const bogusFcId = sha256Hex("bogus-404-fc");
+    const bogusAr = "H".repeat(43);
+    const validAfterComment = signComment(author, {
+      target: { type: "url", id: targetId },
+      target_hash: targetHash,
+      body: "Valid comment immediately following bogus 404 fc",
+      created_at: "2026-12-21T16:10:00.000Z",
+      nonce: "after-404-1",
+    });
+    const validAfterId = computeContentAddressedCommentId(validAfterComment);
+    const validAfterAr = "I".repeat(43);
+
+    const permMemo = JSON.stringify({
+      p: "comment-protocol",
+      v: 1,
+      t: "fc",
+      app: "extension",
+      id: bogusFcId,
+      ar: bogusAr,
+    });
+    const permRes = await processProtocolMemo(
+      daState,
+      permMemo,
+      "Direct404Tx",
+      async () => ({ status: "permanent", httpStatus: 404, reason: "HTTP 404" }),
+    );
+    assert(
+      permRes.kind === "fc_missing_da" && permRes.transient === false,
+      `Permanent 404 fc_missing_da must return transient:false, got ${JSON.stringify(permRes)}`,
+    );
+
+    const txBogus = {
+      slot: 800,
+      meta: { err: null },
+      transaction: {
+        signatures: ["Bogus404Sig"],
+        message: {
+          accountKeys: [{ pubkey: attacker.pubkey, signer: true, writable: true }],
+          instructions: [{ programId: SOLANA_MEMO_PROGRAM_ID, parsed: permMemo }],
+        },
+      },
+    };
+    const txValid = {
+      slot: 801,
+      meta: { err: null },
+      transaction: {
+        signatures: ["ValidAfter404Sig"],
+        message: {
+          accountKeys: [{ pubkey: author.pubkey, signer: true, writable: true }],
+          instructions: [
+            {
+              programId: SOLANA_MEMO_PROGRAM_ID,
+              parsed: JSON.stringify({
+                p: "comment-protocol",
+                v: 1,
+                t: "fc",
+                app: "extension",
+                id: validAfterId,
+                ar: validAfterAr,
+              }),
+            },
+          ],
+        },
+      },
+    };
+
+    await syncAddress(daState, watchAddr, {
+      rpcFn: async () => ({ data: [txBogus, txValid], paginationToken: null }),
+      fetcher: async ({ arweaveTxId }) => {
+        if (arweaveTxId === validAfterAr) {
+          return { status: "ok", data: validAfterComment, daSource: "arweave" };
+        }
+        return { status: "permanent", httpStatus: 404, reason: "HTTP 404" };
+      },
+    });
+    assert(
+      Object.hasOwn(daState.seenTxs, "Bogus404Sig") &&
+        Object.hasOwn(daState.comments, validAfterId) &&
+        daState.cursors[watchAddr] === "ValidAfter404Sig" &&
+        daState.lastSlots[watchAddr] === 801,
+      "Permanent 404 fc memo must not stall sync or block subsequent txs",
+    );
+
+    // Dead-lettering after MAX_TX_RETRIES consecutive transient failures
+    const txFlaky = {
+      slot: 802,
+      meta: { err: null },
+      transaction: {
+        signatures: ["Flaky503Sig"],
+        message: {
+          accountKeys: [{ pubkey: attacker.pubkey, signer: true, writable: true }],
+          instructions: [
+            {
+              programId: SOLANA_MEMO_PROGRAM_ID,
+              parsed: JSON.stringify({
+                p: "comment-protocol",
+                v: 1,
+                t: "fc",
+                app: "extension",
+                id: sha256Hex("flaky-503"),
+                ar: "J".repeat(43),
+              }),
+            },
+          ],
+        },
+      },
+    };
+    const transientFetcher = async () => ({ status: "transient", httpStatus: 503, reason: "HTTP 503" });
+    const flakyRpc = async () => ({ data: [txFlaky], paginationToken: null });
+    for (let attempt = 1; attempt < MAX_TX_RETRIES; attempt++) {
+      await syncAddress(daState, watchAddr, { rpcFn: flakyRpc, fetcher: transientFetcher });
+      assert(
+        daState.retryCounts["Flaky503Sig"] === attempt &&
+          !Object.hasOwn(daState.seenTxs, "Flaky503Sig") &&
+          daState.lastSlots[watchAddr] === 801,
+        `Attempt ${attempt} should keep retrying without advancing slot`,
+      );
+    }
+    await syncAddress(daState, watchAddr, { rpcFn: flakyRpc, fetcher: transientFetcher });
+    assert(
+      Object.hasOwn(daState.seenTxs, "Flaky503Sig") &&
+        !Object.hasOwn(daState.retryCounts, "Flaky503Sig") &&
+        daState.lastSlots[watchAddr] === 802,
+      "Tx must dead-letter after MAX_TX_RETRIES transient failures so sync unblocks",
+    );
+  }
+
+  // 18. Transient Helius GTA non-skip, standard_rpc reachedUntil gap protection, legacy slot seed, pruning & orphan vote cap
+  {
+    const watchAddr = committer.pubkey;
+
+    // 18a. Transient Helius 429 or generic "unsupported" error MUST rethrow (never fall back to standard_rpc)
+    const transientState = createEmptyState();
+    transientState.lastSlots[watchAddr] = 900;
+    let calledGetSigs = false;
+    let transientThrew = false;
+    try {
+      await syncAddress(transientState, watchAddr, {
+        rpcFn: async (method) => {
+          if (method === "getTransactionsForAddress") {
+            throw new Error("Solana RPC HTTP 429 (https://mainnet.helius-rpc.com)");
+          }
+          if (method === "getSignaturesForAddress") {
+            calledGetSigs = true;
+          }
+          return [];
+        },
+      });
+    } catch {
+      transientThrew = true;
+    }
+    assert(
+      transientThrew && !calledGetSigs && transientState.lastSlots[watchAddr] === 900,
+      "Transient Helius GTA error must rethrow without falling back to standard_rpc or advancing lastSlot",
+    );
+    assert(
+      !isUnsupportedRpcMethodError(new Error("Solana RPC error: unsupported parameter encoding")) &&
+        isUnsupportedRpcMethodError(Object.assign(new Error("Method not found"), { rpcCode: -32601 })) &&
+        isUnsupportedRpcMethodError(new Error("Unknown method: getTransactionsForAddress")),
+      "isUnsupportedRpcMethodError must not match generic 'unsupported' errors",
+    );
+
+    // 18b. Legacy state with cursor and no lastSlot seeds lastSlots[addr] via getSignatureStatuses
+    const legacyState = createEmptyState();
+    legacyState.cursors[watchAddr] = "LegacyCursorSig";
+    const legacyMethods = [];
+    const legacyRes = await syncAddress(legacyState, watchAddr, {
+      rpcFn: async (method, params) => {
+        legacyMethods.push(method);
+        if (method === "getSignatureStatuses") {
+          assert(params[0]?.[0] === "LegacyCursorSig", "getSignatureStatuses must query cursor");
+          return { value: [{ slot: 950 }] };
+        }
+        if (method === "getTransactionsForAddress") {
+          assert(params[1]?.filters?.slot?.gte === 950, "GTA must start at seeded slot 950");
+          return { data: [], paginationToken: null };
+        }
+        throw new Error(`Unexpected legacy method: ${method}`);
+      },
+    });
+    assert(
+      legacyRes.mode === "helius_gta" &&
+        legacyState.lastSlots[watchAddr] === 950 &&
+        legacyMethods.join(",") === "getSignatureStatuses,getTransactionsForAddress",
+      `Legacy slot seeding failed: ${JSON.stringify(legacyMethods)}`,
+    );
+
+    // 18c. standard_rpc with cursor must NOT advance cursor/lastSlot when maxPages stops before until
+    const gapState = createEmptyState();
+    gapState.cursors[watchAddr] = "OldCursor";
+    gapState.lastSlots[watchAddr] = 1000;
+    const fullPage = Array.from({ length: SIG_PAGE_LIMIT }, (_, idx) => ({
+      signature: `GapSig_${idx}`,
+      slot: 1200 - idx,
+      err: { Custom: 1 },
+    }));
+    await syncAddress(gapState, watchAddr, {
+      allowHeliusGta: false,
+      maxPages: 1,
+      rpcFn: async (method) => {
+        if (method === "getSignaturesForAddress") return fullPage;
+        throw new Error(`Unexpected method: ${method}`);
+      },
+    });
+    assert(
+      gapState.cursors[watchAddr] === "OldCursor" && gapState.lastSlots[watchAddr] === 1000,
+      "standard_rpc must not advance cursor/lastSlot past unscanned gap when !reachedUntil",
+    );
+
+    // 18d. pruneSeenTxs removes entries older than minTrackedSlot - 64 and enforces hard cap
+    const pruneState = createEmptyState();
+    pruneState.lastSlots[watchAddr] = 500;
+    pruneState.seenTxs.oldSig = { slot: 400, ts: 1 };
+    pruneState.seenTxs.keepSig1 = { slot: 436, ts: 2 };
+    pruneState.seenTxs.keepSig2 = { slot: 499, ts: 3 };
+    pruneState.seenTxs.keepSig3 = { slot: 500, ts: 4 };
+    pruneSeenTxs(pruneState, 2);
+    assert(
+      !Object.hasOwn(pruneState.seenTxs, "oldSig") &&
+        !Object.hasOwn(pruneState.seenTxs, "keepSig1") &&
+        Object.hasOwn(pruneState.seenTxs, "keepSig2") &&
+        Object.hasOwn(pruneState.seenTxs, "keepSig3"),
+      `pruneSeenTxs failed: ${JSON.stringify(pruneState.seenTxs)}`,
+    );
+
+    // 18e. Orphan vote cap blocks unbounded votes targeting unknown comment_ids
+    const orphanState = createEmptyState();
+    for (let i = 0; i < 2; i++) {
+      const ov = signVote(voter1, {
+        comment_id: sha256Hex(`unknown-comment-${i}`),
+        comment_cid_hash: sha256Hex(`unknown-cid-${i}`),
+        value: 1,
+        created_at: "2026-12-21T17:00:00.000Z",
+        nonce: `orphan-${i}`,
+      });
+      assert(
+        ingestVerifiedVote(orphanState, ov, { maxOrphanVotes: 2 }).ok,
+        `Orphan vote ${i} within cap should succeed`,
+      );
+    }
+    const overCapVote = signVote(voter1, {
+      comment_id: sha256Hex("unknown-comment-overcap"),
+      comment_cid_hash: sha256Hex("unknown-cid-overcap"),
+      value: 1,
+      created_at: "2026-12-21T17:00:01.000Z",
+      nonce: "orphan-overcap",
+    });
+    const overCapRes = ingestVerifiedVote(orphanState, overCapVote, { maxOrphanVotes: 2 });
+    assert(
+      !overCapRes.ok && overCapRes.reason === "orphan_vote_cap_reached",
+      `Orphan vote beyond cap must be rejected: ${JSON.stringify(overCapRes)}`,
+    );
+  }
+
+  // 19. Non-duplication of raw `object` payloads, SQLite WAL persistence, dirty-flag skipping & legacy JSON migration
+  {
+    // 19a. In-memory comment records must NOT duplicate raw `object` blobs while `/proof` stays lossless
+    assert(
+      !Object.hasOwn(state.comments[commentId1], "object"),
+      "In-memory comment record must not retain duplicate raw `object` payload",
+    );
+    assert(
+      verifyCanonicalComment(proof1.json.object) &&
+        computeContentAddressedCommentId(proof1.json.object) === commentId1,
+      "Reconstructed `/proof` object must verify cryptographically and match content-addressed commentId",
+    );
+    const singleCommentResp = mockHttpCall("GET", `/api/v1/comment/${commentId1}`);
+    assert(
+      singleCommentResp.statusCode === 200 &&
+        singleCommentResp.json.id === commentId1 &&
+        !Object.hasOwn(singleCommentResp.json, "object"),
+      `GET /api/v1/comment/:id parity failed: ${JSON.stringify(singleCommentResp.json)}`,
+    );
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cp-indexer-sqlite-test-"));
+    try {
+      const dbPath = path.join(tmpDir, "indexer.sqlite");
+      const sqliteState = loadState(dbPath, path.join(tmpDir, "nonexistent.json"));
+      const db = getStateDb(sqliteState);
+      assert(db instanceof IndexerDb, "loadState must attach IndexerDb");
+
+      // Verify WAL PRAGMAs
+      const jm = String(db.getPragma("journal_mode")?.journal_mode || "").toLowerCase();
+      const cacheSize = Number(db.getPragma("cache_size")?.cache_size);
+      assert(jm === "wal", `Expected SQLite journal_mode=wal, got ${jm}`);
+      assert(cacheSize === -16000, `Expected SQLite cache_size=-16000, got ${cacheSize}`);
+
+      // Verify SQLite schema has NO duplicate raw `object` column on comments
+      const commentCols = db.db
+        .prepare("PRAGMA table_info(comments)")
+        .all()
+        .map((c) => c.name);
+      assert(
+        !commentCols.includes("object") && !commentCols.includes("raw_object"),
+        `comments table must not store raw object blobs: ${commentCols.join(",")}`,
+      );
+
+      // Ingest full batch + fc + actions + tally into SQLite-backed state
+      const sqlBatchRes = await processProtocolMemo(
+        sqliteState,
+        batchMemo,
+        "SqlBatchTxSig",
+        mockFetch,
+        { signers: [committer.pubkey], committerAddresses: [committer.pubkey] },
+      );
+      assert(sqlBatchRes.ok && sqlBatchRes.ingested === 2, "SQLite batch ingest failed");
+
+      const sqlFcRes = await processProtocolMemo(
+        sqliteState,
+        validFcMemo,
+        "SqlFcTxSig",
+        mockFetch,
+        { signers: [voter1.pubkey], committerAddresses: [committer.pubkey] },
+      );
+      assert(sqlFcRes.ok, "SQLite fc ingest failed");
+
+      const sqlFvRes = await processProtocolMemo(
+        sqliteState,
+        fvMemo1,
+        "SqlFvTxSig",
+        mockFetch,
+        { signers: [voter1.pubkey], committerAddresses: [committer.pubkey] },
+      );
+      assert(sqlFvRes.ok, "SQLite fv ingest failed");
+
+      const sqlActionsRes = await processProtocolMemo(
+        sqliteState,
+        actionsMemo,
+        "SqlActionsTxSig",
+        mockFetch,
+        { signers: [committer.pubkey], committerAddresses: [committer.pubkey] },
+      );
+      assert(sqlActionsRes.ok && sqlActionsRes.applied === 4, "SQLite actions ingest failed");
+
+      const sqlTallyRes = await processProtocolMemo(
+        sqliteState,
+        tallyMemo,
+        "SqlTallyTxSig",
+        mockFetch,
+        { signers: [committer.pubkey], committerAddresses: [committer.pubkey] },
+      );
+      assert(sqlTallyRes.ok, "SQLite tally ingest failed");
+
+      // Confirm V8 heap stays empty for entity collections in SQLite mode
+      assert(
+        Object.keys(sqliteState.comments).length === 0 &&
+          Object.keys(sqliteState.votes).length === 0 &&
+          Object.keys(sqliteState.batches).length === 0 &&
+          sqliteState.receipts.length === 0,
+        "SQLite mode must not mirror entities into in-memory maps",
+      );
+
+      // Verify dirty-flag skipping on idle syncOnce ticks!
+      const watchAddr = committer.pubkey;
+      const syncComment = signComment(voter2, {
+        target: { type: "url", id: targetId },
+        target_hash: targetHash,
+        body: "SQLite WAL syncOnce test comment",
+        created_at: "2026-12-21T18:00:00.000Z",
+        nonce: "sqlite-sync-1",
+      });
+      const syncCommentId = computeContentAddressedCommentId(syncComment);
+      const syncAr = "K".repeat(43);
+      const syncTx = {
+        slot: 12345,
+        meta: { err: null },
+        transaction: {
+          signatures: ["SqlSyncTx1"],
+          message: {
+            accountKeys: [{ pubkey: voter2.pubkey, signer: true, writable: true }],
+            instructions: [
+              {
+                programId: SOLANA_MEMO_PROGRAM_ID,
+                parsed: JSON.stringify({
+                  p: "comment-protocol",
+                  v: 1,
+                  t: "fc",
+                  app: "extension",
+                  id: syncCommentId,
+                  ar: syncAr,
+                }),
+              },
+            ],
+          },
+        },
+      };
+      const syncFetcher = async ({ arweaveTxId }) =>
+        arweaveTxId === syncAr
+          ? { status: "ok", data: syncComment, daSource: "arweave" }
+          : { status: "permanent", reason: "HTTP 404" };
+
+      // Active tick: ingests syncTx -> MUST save
+      const activeTick = await syncOnce(sqliteState, {
+        watchAddresses: [watchAddr],
+        rpcFn: async () => ({ data: [syncTx], paginationToken: null }),
+        fetcher: syncFetcher,
+      });
+      assert(
+        activeTick.synced && activeTick.dirty && activeTick.saved,
+        `Active syncOnce tick must save: ${JSON.stringify(activeTick)}`,
+      );
+
+      // Idle tick (no new txs, same cursor/slot): MUST perform ZERO SQLite writes!
+      const writesBeforeIdle = db.writeOps;
+      let idleSaveCalls = 0;
+      const idleTick = await syncOnce(sqliteState, {
+        watchAddresses: [watchAddr],
+        rpcFn: async () => ({ data: [syncTx], paginationToken: null }),
+        fetcher: syncFetcher,
+        saveFn: async (...args) => {
+          idleSaveCalls += 1;
+          return saveState(...args);
+        },
+      });
+      assert(
+        idleTick.synced &&
+          !idleTick.dirty &&
+          !idleTick.saved &&
+          idleSaveCalls === 0 &&
+          db.writeOps === writesBeforeIdle,
+        `Idle syncOnce tick must skip writes: tick=${JSON.stringify(idleTick)}, writes=${db.writeOps - writesBeforeIdle}`,
+      );
+
+      // Empty idle tick: also ZERO writes
+      const emptyIdleTick = await syncOnce(sqliteState, {
+        watchAddresses: [watchAddr],
+        rpcFn: async () => ({ data: [], paginationToken: null }),
+        fetcher: syncFetcher,
+        saveFn: async (...args) => {
+          idleSaveCalls += 1;
+          return saveState(...args);
+        },
+      });
+      assert(
+        emptyIdleTick.synced &&
+          !emptyIdleTick.dirty &&
+          !emptyIdleTick.saved &&
+          idleSaveCalls === 0 &&
+          db.writeOps === writesBeforeIdle,
+        `Empty idle syncOnce tick must skip writes: writes=${db.writeOps - writesBeforeIdle}`,
+      );
+
+      // Cursor/slot-only advance (non-protocol tx): dirty=false, saved=true
+      const noopSlotTx = {
+        slot: 12346,
+        meta: { err: null },
+        transaction: {
+          signatures: ["SqlNoopSlotTx2"],
+          message: {
+            accountKeys: [{ pubkey: voter2.pubkey, signer: true, writable: true }],
+            instructions: [],
+          },
+        },
+      };
+      const slotAdvanceTick = await syncOnce(sqliteState, {
+        watchAddresses: [watchAddr],
+        rpcFn: async () => ({ data: [noopSlotTx], paginationToken: null }),
+        fetcher: syncFetcher,
+      });
+      assert(
+        slotAdvanceTick.synced &&
+          !slotAdvanceTick.dirty &&
+          slotAdvanceTick.saved &&
+          sqliteState.lastSlots[watchAddr] === 12346,
+        `Cursor/slot advance must persist metadata: ${JSON.stringify(slotAdvanceTick)}`,
+      );
+
+      // Close and reopen SQLite DB to verify durable WAL persistence + HTTP on-demand queries
+      db.close();
+      const reopened = loadState(dbPath, path.join(tmpDir, "nonexistent.json"));
+      const reopenedDb = getStateDb(reopened);
+      try {
+        assert(
+          reopened.cursors[watchAddr] === "SqlNoopSlotTx2" &&
+            reopened.lastSlots[watchAddr] === 12346,
+          "Reopened SQLite state must restore cursors and lastSlots",
+        );
+
+        const callSqlHttp = (method, reqUrl) => {
+          let statusCode = 0;
+          let body = "";
+          const res = {
+            writeHead(code) {
+              statusCode = code;
+            },
+            end(chunk) {
+              if (chunk) body += String(chunk);
+            },
+          };
+          handleRequest(reopened, { method, url: reqUrl }, res);
+          return { statusCode, json: body ? JSON.parse(body) : null };
+        };
+
+        const sqlStats = callSqlHttp("GET", "/api/v1/stats");
+        assert(
+          sqlStats.statusCode === 200 &&
+            sqlStats.json.storage === "sqlite-wal" &&
+            sqlStats.json.counts.comments === 4 &&
+            sqlStats.json.counts.votes === 2 &&
+            sqlStats.json.counts.batches === 1 &&
+            sqlStats.json.counts.receipts === 1,
+          `Unexpected SQLite /api/v1/stats: ${JSON.stringify(sqlStats.json)}`,
+        );
+
+        const sqlThread = callSqlHttp("GET", `/api/v1/thread/${targetHash}?appId=extension`);
+        assert(
+          sqlThread.statusCode === 200 &&
+            sqlThread.json.comments.length === 3 &&
+            sqlThread.json.comments[0].id === commentId1 &&
+            sqlThread.json.comments[0].score === 3 &&
+            sqlThread.json.comments[1].id === fcCommentId &&
+            sqlThread.json.comments[2].id === syncCommentId,
+          `Unexpected SQLite thread query: ${JSON.stringify(sqlThread.json)}`,
+        );
+
+        const sqlComment = callSqlHttp("GET", `/api/v1/comment/${commentId1}`);
+        assert(
+          sqlComment.statusCode === 200 && sqlComment.json.score === 3,
+          `Unexpected SQLite /api/v1/comment/:id: ${JSON.stringify(sqlComment.json)}`,
+        );
+        assert(
+          callSqlHttp("GET", `/api/v1/comment/${commentId2}`).statusCode === 404,
+          "Deleted comment must return 404 from SQLite",
+        );
+
+        const sqlProof = callSqlHttp("GET", `/api/v1/comment/${commentId1}/proof`);
+        assert(
+          sqlProof.statusCode === 200 &&
+            sqlProof.json.verifiedOnChain === true &&
+            sqlProof.json.batchId === "1" &&
+            sqlProof.json.manifestCid === manifestCid &&
+            verifyCanonicalComment(sqlProof.json.object) &&
+            computeContentAddressedCommentId(sqlProof.json.object) === commentId1,
+          `SQLite /proof verification failed: ${JSON.stringify(sqlProof.json)}`,
+        );
+
+        const sqlReceipts = callSqlHttp("GET", "/api/v1/pools/domain/example.com/receipts");
+        assert(
+          sqlReceipts.statusCode === 200 && sqlReceipts.json.receipts.length === 1,
+          `SQLite receipts query failed: ${JSON.stringify(sqlReceipts.json)}`,
+        );
+
+        // SQLite pruneSeenTxs & orphan vote cap verification
+        reopenedDb.upsertSeenTx("OldSqlSig", 100, 1);
+        reopenedDb.upsertSeenTx("KeepSqlSig", 12340, 2);
+        const prunedCount = pruneSeenTxs(reopened, 50);
+        assert(
+          prunedCount >= 1 &&
+            !reopenedDb.hasSeenTx("OldSqlSig") &&
+            reopenedDb.hasSeenTx("KeepSqlSig"),
+          `SQLite pruneSeenTxs failed: pruned=${prunedCount}`,
+        );
+
+        const sqlOrphanVote = signVote(voter1, {
+          comment_id: sha256Hex("sqlite-orphan-comment"),
+          comment_cid_hash: sha256Hex("sqlite-orphan-cid"),
+          value: 1,
+          created_at: "2026-12-21T19:00:00.000Z",
+          nonce: "sqlite-orphan-1",
+        });
+        assert(
+          ingestVerifiedVote(reopened, sqlOrphanVote, { maxOrphanVotes: 1 }).ok,
+          "First SQLite orphan vote within cap should succeed",
+        );
+        const sqlOverCapVote = signVote(voter2, {
+          comment_id: sha256Hex("sqlite-orphan-comment-2"),
+          comment_cid_hash: sha256Hex("sqlite-orphan-cid-2"),
+          value: 1,
+          created_at: "2026-12-21T19:00:01.000Z",
+          nonce: "sqlite-orphan-2",
+        });
+        const sqlOverCapRes = ingestVerifiedVote(reopened, sqlOverCapVote, { maxOrphanVotes: 1 });
+        assert(
+          !sqlOverCapRes.ok && sqlOverCapRes.reason === "orphan_vote_cap_reached",
+          `SQLite orphan vote cap must reject overflow: ${JSON.stringify(sqlOverCapRes)}`,
+        );
+      } finally {
+        reopenedDb.close();
+      }
+
+      // 19b. Legacy indexer-state.json one-time migration (with legacy duplicated `object` stripped!)
+      const legacyJsonPath = path.join(tmpDir, "legacy-indexer-state.json");
+      const migratedDbPath = path.join(tmpDir, "migrated.sqlite");
+      const legacyPayload = {
+        ...state,
+        cursors: { [watchAddr]: "LegacyJsonCursorSig" },
+        lastSlots: { [watchAddr]: 55555 },
+        comments: {
+          ...state.comments,
+          [commentId1]: {
+            ...state.comments[commentId1],
+            object: signedComment1, // simulate pre-migration duplicated raw object blob
+          },
+        },
+      };
+      fs.writeFileSync(legacyJsonPath, JSON.stringify(legacyPayload), "utf8");
+
+      const migratedState = loadState(migratedDbPath, legacyJsonPath);
+      const migratedDb = getStateDb(migratedState);
+      try {
+        assert(
+          !fs.existsSync(legacyJsonPath) && fs.existsSync(`${legacyJsonPath}.migrated`),
+          "Legacy indexer-state.json must be archived to .migrated after SQLite import",
+        );
+        assert(
+          migratedState.cursors[watchAddr] === "LegacyJsonCursorSig" &&
+            migratedState.lastSlots[watchAddr] === 55555,
+          "Migrated cursors/lastSlots mismatch",
+        );
+        const migratedCounts = migratedDb.getCounts();
+        assert(
+          migratedCounts.comments === 3 &&
+            migratedCounts.votes === 2 &&
+            migratedCounts.batches === 1 &&
+            migratedCounts.receipts === 1,
+          `Migrated counts mismatch: ${JSON.stringify(migratedCounts)}`,
+        );
+        const migratedComment = migratedDb.getComment(commentId1);
+        assert(
+          migratedComment &&
+            !Object.hasOwn(migratedComment, "object") &&
+            computeContentAddressedCommentId(reconstructCanonicalComment(migratedComment)) ===
+              commentId1,
+          "Migrated comment must strip raw `object` blob while keeping lossless reconstruction",
+        );
+      } finally {
+        migratedDb.close();
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   }
 
   console.log(
-    `[indexer self-test] PASS — verified base58 edge cases, batch + actions (vote/delete/mod) + fc + fv + tally + v0 ALT/CPI + spoofing/prototype/HTTP/RPC-redaction hardening, score=${thread[0].score}`,
+    `[indexer self-test] PASS — verified base58 edge cases, batch + actions (vote/delete/mod) + fc + fv + tally + v0 ALT/CPI + spoofing/prototype/HTTP/RPC-redaction/paginationToken/permanent-404/dead-letter/transient-GTA/gap-guard/pruning + SQLite WAL/dirty-write-skip/non-duplicated-object/legacy-JSON-migration hardening, score=${thread[0].score}`,
   );
 }
 
@@ -2288,6 +3947,11 @@ function registerShutdownHandlers(server, state) {
         saveStateSync(state);
       } catch (err) {
         console.warn("[indexer] Failed to save state on shutdown:", err.message);
+      }
+      try {
+        getStateDb(state)?.close();
+      } catch (err) {
+        console.warn("[indexer] Failed to close SQLite DB cleanly:", err.message);
       }
       process.exit(0);
     });

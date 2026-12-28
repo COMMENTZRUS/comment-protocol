@@ -1,9 +1,10 @@
-import { NextRequest, NextResponse } from "next/server";
+import { after, NextRequest, NextResponse } from "next/server";
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { getAuthedDbUser } from "@/lib/auth-user";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 import { v1CorsHeaders, v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
+import { redactRpcError } from "@/lib/protocol/rpc";
 import {
   deriveSolanaPoolAddresses,
   ETH_PRIZE_CHAIN_ID,
@@ -14,6 +15,8 @@ import {
   getSolanaPrizeTreasuryAddress,
   isValidPayoutChain,
   isValidTopicType,
+  MIN_DONATION_MICRO_USDC,
+  MIN_SOLANA_VAULT_FORWARD_MICRO_USDC,
   normalizeTopicKey,
   PRIZE_POOL_FEE_BPS,
   SOLANA_USDC_MINT,
@@ -36,6 +39,20 @@ import {
 } from "@/lib/protocol/category";
 
 export const dynamic = "force-dynamic";
+
+function scheduleAfter(task: () => Promise<unknown>): void {
+  try {
+    after(async () => {
+      try {
+        await task();
+      } catch (err) {
+        console.error("[api/pools/donate] background task failed:", redactRpcError(err));
+      }
+    });
+  } catch {
+    void task().catch(() => {});
+  }
+}
 
 export async function OPTIONS(req: NextRequest) {
   return v1CorsPreflight(req);
@@ -185,15 +202,50 @@ export async function POST(req: NextRequest) {
           usdcMint: SOLANA_USDC_MINT,
         });
         if (!pdaRes.ok) {
-          return withV1Cors(NextResponse.json({ error: reserveRes.error }, { status: 400 }), origin);
+          return withV1Cors(
+            NextResponse.json({ error: redactRpcError(reserveRes.error) }, { status: 400 }),
+            origin
+          );
         }
-        donorAddress = pdaRes.donorAddress;
-        poolMicroUsdc = pdaRes.amountMicroUsdc;
-        protocolFeeMicroUsdc = feeRes.ok ? feeRes.amountMicroUsdc : BigInt(0);
-        feeSettledOnChain = feeRes.ok && feeRes.amountMicroUsdc > BigInt(0);
+        // M-V4-22: Enforce the 3.5% protocol fee on direct PDA board deposits too
+        if (solRevenue !== treasuryReserve) {
+          if (!feeRes.ok || feeRes.amountMicroUsdc <= BigInt(0)) {
+            return withV1Cors(
+              NextResponse.json(
+                { error: "Direct board pool deposits must include the 3.5% protocol fee transfer." },
+                { status: 400 }
+              ),
+              origin
+            );
+          }
+          const total = pdaRes.amountMicroUsdc + feeRes.amountMicroUsdc;
+          const expected = splitPrizePoolContribution(total);
+          if (feeRes.amountMicroUsdc + BigInt(1) < expected.protocolFeeMicroUsdc) {
+            return withV1Cors(
+              NextResponse.json(
+                { error: "Solana protocol fee leg is below the 3.5% protocol fee." },
+                { status: 400 }
+              ),
+              origin
+            );
+          }
+          donorAddress = pdaRes.donorAddress;
+          poolMicroUsdc = pdaRes.amountMicroUsdc;
+          protocolFeeMicroUsdc = feeRes.amountMicroUsdc;
+          feeSettledOnChain = true;
+        } else {
+          const split = splitPrizePoolContribution(pdaRes.amountMicroUsdc);
+          donorAddress = pdaRes.donorAddress;
+          poolMicroUsdc = split.poolMicroUsdc;
+          protocolFeeMicroUsdc = split.protocolFeeMicroUsdc;
+          feeSettledOnChain = false;
+        }
         verifiedAgainstSharedTreasury = pdaOwner === treasuryReserve;
       } else {
-        return withV1Cors(NextResponse.json({ error: reserveRes.error }, { status: 400 }), origin);
+        return withV1Cors(
+          NextResponse.json({ error: redactRpcError(reserveRes.error) }, { status: 400 }),
+          origin
+        );
       }
     } else {
       const expectedOwner = effectiveSplitterPda
@@ -208,7 +260,10 @@ export async function POST(req: NextRequest) {
         usdcMint: SOLANA_USDC_MINT,
       });
       if (!verified.ok) {
-        return withV1Cors(NextResponse.json({ error: verified.error }, { status: 400 }), origin);
+        return withV1Cors(
+          NextResponse.json({ error: redactRpcError(verified.error) }, { status: 400 }),
+          origin
+        );
       }
       donorAddress = verified.donorAddress;
       poolMicroUsdc = verified.amountMicroUsdc;
@@ -240,7 +295,10 @@ export async function POST(req: NextRequest) {
       chainId: ETH_PRIZE_CHAIN_ID,
     });
     if (!verified.ok) {
-      return withV1Cors(NextResponse.json({ error: verified.error }, { status: 400 }), origin);
+      return withV1Cors(
+        NextResponse.json({ error: redactRpcError(verified.error) }, { status: 400 }),
+        origin
+      );
     }
     donorAddress = verified.donorAddress;
     if (isBoardPool) {
@@ -250,6 +308,18 @@ export async function POST(req: NextRequest) {
     } else {
       poolMicroUsdc = verified.amountMicroUsdc;
     }
+  }
+
+  // M-V4-22: Enforce minimum donation ($0.01 USDC) to prevent dust spam
+  const grossDonationMicroUsdc = poolMicroUsdc + protocolFeeMicroUsdc;
+  if (grossDonationMicroUsdc < MIN_DONATION_MICRO_USDC || poolMicroUsdc <= BigInt(0)) {
+    return withV1Cors(
+      NextResponse.json(
+        { error: "Minimum prize pool donation is $0.01 USDC." },
+        { status: 400 }
+      ),
+      origin
+    );
   }
 
   // C-9: Shared-treasury deposits MUST be authenticated and proven to originate from a wallet
@@ -280,6 +350,9 @@ export async function POST(req: NextRequest) {
   }
 
   try {
+    const revenueWalletAddress =
+      rawChain === "solana" ? getSolanaFeeAddress() : getEthFeeAddress();
+    // M-V4-22: Record ProtocolRevenueEvent atomically inside the same DB transaction
     const { donation, pool: updatedPool } = await recordVerifiedDonation({
       topicType: rawType,
       topicKey,
@@ -289,42 +362,33 @@ export async function POST(req: NextRequest) {
       donorAddress,
       amountMicroUsdc: poolMicroUsdc,
       userId: user?.id ?? null,
+      revenueEvent:
+        protocolFeeMicroUsdc > BigInt(0)
+          ? {
+              source: "prize_pool_fee",
+              revenueWalletAddress,
+              feeBps: PRIZE_POOL_FEE_BPS,
+              feeAmountMicroUsdc: protocolFeeMicroUsdc,
+              settledOnChain: feeSettledOnChain,
+              settlementTxHash: feeSettledOnChain ? txHash : null,
+            }
+          : null,
     });
 
-    if (protocolFeeMicroUsdc > BigInt(0)) {
-      const revenueWalletAddress =
-        rawChain === "solana" ? getSolanaFeeAddress() : getEthFeeAddress();
-      await prisma.protocolRevenueEvent
-        .create({
-          data: {
-            source: "prize_pool_fee",
-            chain: rawChain,
-            topicType: rawType,
-            topicKey,
-            txHash,
-            payerAddress: donorAddress,
-            userId: user?.id ?? null,
-            revenueWalletAddress,
-            grossAmountMicroUsdc: poolMicroUsdc + protocolFeeMicroUsdc,
-            feeBps: PRIZE_POOL_FEE_BPS,
-            feeAmountMicroUsdc: protocolFeeMicroUsdc,
-            poolSeedMicroUsdc: poolMicroUsdc,
-            settledOnChain: feeSettledOnChain,
-            settlementTxHash: feeSettledOnChain ? txHash : null,
-          },
+    // M-V4-22 & M-V4-37: Gate server-paid Solana vault forwarding behind >= $1.00 USDC
+    // and execute asynchronously inside Next.js `after()` so response latency never blocks on Solana RPC.
+    if (
+      needsVaultForward &&
+      rawChain === "solana" &&
+      poolMicroUsdc >= MIN_SOLANA_VAULT_FORWARD_MICRO_USDC
+    ) {
+      scheduleAfter(() =>
+        forwardSolanaPoolContributionToVault({
+          topicType: rawType,
+          topicKey,
+          amountMicroUsdc: poolMicroUsdc,
         })
-        .catch((revErr) => {
-          console.error("[api/pools/donate] revenue event write failed:", revErr);
-        });
-    }
-
-    // Best-effort forward 96.5% Solana board pool intake into this board's on-chain Multi-Splitter PDA vault
-    if (needsVaultForward && rawChain === "solana" && poolMicroUsdc > BigInt(0)) {
-      await forwardSolanaPoolContributionToVault({
-        topicType: rawType,
-        topicKey,
-        amountMicroUsdc: poolMicroUsdc,
-      });
+      );
     }
 
     const totalBalance =
@@ -362,7 +426,7 @@ export async function POST(req: NextRequest) {
         origin
       );
     }
-    console.error("[api/pools/donate] error:", err);
+    console.error("[api/pools/donate] error:", redactRpcError(err));
     return withV1Cors(
       NextResponse.json({ error: "Failed to record verified donation." }, { status: 500 }),
       origin

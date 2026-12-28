@@ -473,8 +473,13 @@ export function FaqAccordionClient() {
                   checker:
                 </p>
                 <div className="faq-code-strip">
-                  $ npx tsx scripts/community-indexer.ts
+                  $ cd indexer &amp;&amp; npm start
                 </div>
+                <p>
+                  Or independently audit any daily Solana tally receipt from the
+                  command line with{" "}
+                  <code>node scripts/verify-from-solana.mjs</code>.
+                </p>
               </div>
             </div>
 

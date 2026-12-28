@@ -1,21 +1,121 @@
+import { createHash } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
-import { getAuthedDbUser } from "@/lib/auth-user";
+import {
+  extensionBearerRejectedResponse,
+  getAuthedDbUser,
+  getAuthedPrivyUser,
+  isExtensionBearerRejected,
+} from "@/lib/auth-user";
 import { prisma } from "@/lib/prisma";
 import {
   buildExtensionSessionPopMessage,
   EXT_SESSION_POP_WINDOW_MS,
-  isExtensionSessionBearer,
   signExtensionSessionToken,
+  WEB_DELEGATED_SESSION_DEFAULT_TTL_SECONDS,
 } from "@/lib/extension-session";
 import { isValidSolanaPubkey, verifyEd25519Strict } from "@/lib/protocol/signature";
 import { syncMissingUserWalletsFromPrivy } from "@/lib/protocol/service";
 import { v1CorsHeaders, v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
+import { getRedis } from "@/lib/redis";
 
 export const dynamic = "force-dynamic";
 
+const POP_NONCE_TTL_SECONDS = 10 * 60; // 10 minutes (covers ±5 min PoP window)
+const POP_NONCE_TTL_MS = POP_NONCE_TTL_SECONDS * 1000;
+const POP_NONCE_MEMORY_MAX = 5_000;
+
+const popNonceMemoryCache = new Map<string, number>();
+
 export async function OPTIONS(req: NextRequest) {
   return v1CorsPreflight(req);
+}
+
+async function claimPopNonce(extPubkey: string, nonce: string): Promise<boolean> {
+  const digest = createHash("sha256")
+    .update(`session:${extPubkey}:${nonce}`, "utf8")
+    .digest("hex");
+  const redisKey = `ext-session:pop-nonce:${digest}`;
+
+  const redis = getRedis();
+  if (redis) {
+    try {
+      const res = await redis.set(redisKey, "1", "EX", POP_NONCE_TTL_SECONDS, "NX");
+      return res === "OK";
+    } catch {
+      /* fallback to bounded in-memory deduplication */
+    }
+  }
+
+  const now = Date.now();
+  const existingExp = popNonceMemoryCache.get(digest);
+  if (existingExp !== undefined && existingExp > now) {
+    return false;
+  }
+
+  if (popNonceMemoryCache.size >= POP_NONCE_MEMORY_MAX) {
+    for (const [k, exp] of popNonceMemoryCache) {
+      if (exp <= now) {
+        popNonceMemoryCache.delete(k);
+      }
+    }
+    while (popNonceMemoryCache.size >= POP_NONCE_MEMORY_MAX) {
+      const oldestKey = popNonceMemoryCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      popNonceMemoryCache.delete(oldestKey);
+    }
+  }
+
+  popNonceMemoryCache.set(digest, now + POP_NONCE_TTL_MS);
+  return true;
+}
+
+export async function DELETE(req: NextRequest) {
+  const origin = req.headers.get("origin");
+  try {
+    const rl = await checkRateLimit(`ext-session-revoke:${getClientIp(req)}`, 20, 60);
+    if (!rl.allowed) {
+      return rateLimitResponse(rl.retryAfterSeconds, v1CorsHeaders(origin));
+    }
+
+    // Allow revocation via either a Privy JWT (web logout) or the active `ext_v1.` token
+    // (extension logout) so all delegated sessions for the account are invalidated immediately.
+    const user = await getAuthedDbUser(req.headers.get("authorization"));
+    if (!user) {
+      return withV1Cors(
+        NextResponse.json({ error: "Unauthorized" }, { status: 401 }),
+        origin,
+      );
+    }
+
+    const updated = await prisma.user.update({
+      where: { id: user.id },
+      data: { extSessionVersion: { increment: 1 } },
+      select: { extSessionVersion: true },
+    });
+
+    await prisma.extensionAuthCode
+      .deleteMany({ where: { userId: user.id, usedAt: null } })
+      .catch(() => undefined);
+
+    return withV1Cors(
+      NextResponse.json({
+        ok: true,
+        revoked: true,
+        extSessionVersion: updated.extSessionVersion,
+      }),
+      origin,
+    );
+  } catch (err) {
+    console.error("[api/v1/extension/session] revoke error:", err);
+    return withV1Cors(
+      NextResponse.json(
+        { error: "Could not revoke extension sessions." },
+        { status: 500 },
+      ),
+      origin,
+    );
+  }
 }
 
 type PopFields = {
@@ -78,17 +178,11 @@ export async function POST(req: NextRequest) {
   }
 
   const authHeader = req.headers.get("authorization");
-  if (isExtensionSessionBearer(authHeader)) {
-    return withV1Cors(
-      NextResponse.json(
-        { error: "Must authenticate with Privy to mint an extension session." },
-        { status: 401 }
-      ),
-      origin
-    );
+  if (isExtensionBearerRejected(authHeader)) {
+    return extensionBearerRejectedResponse(v1CorsHeaders(origin));
   }
 
-  const user = await getAuthedDbUser(authHeader);
+  const user = await getAuthedPrivyUser(authHeader);
   if (!user) {
     return withV1Cors(
       NextResponse.json({ error: "Unauthorized" }, { status: 401 }),
@@ -124,8 +218,8 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  // C-7: Strictly reject any extPubkey already owned by another user or used by another
-  // user's (or unowned force-included) prior comment so an attacker can never bind a victim's key.
+  // C-7 / M-V4-11: Strictly reject any extPubkey already owned by another user or used by
+  // another user's (or unowned) comments, votes, staked claims, or community notes.
   try {
     const existingWalletOwner = await prisma.user.findUnique({
       where: { walletAddress: extPubkey },
@@ -141,19 +235,66 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const conflictingComment = await prisma.protocolComment.findFirst({
-      where: {
-        authorWallet: extPubkey,
-        ...(user.walletAddress === extPubkey
-          ? { userId: { not: null }, NOT: { userId: user.id } }
-          : { OR: [{ userId: null }, { userId: { not: user.id } }] }),
-      },
-      select: { id: true },
-    });
+    const nullableOwnerConflict =
+      user.walletAddress === extPubkey
+        ? { userId: { not: null }, NOT: { userId: user.id } }
+        : { OR: [{ userId: null }, { userId: { not: user.id } }] };
+
+    const [
+      conflictingComment,
+      conflictingVote,
+      conflictingStake,
+      conflictingNote,
+    ] = await Promise.all([
+      prisma.protocolComment.findFirst({
+        where: { authorWallet: extPubkey, ...nullableOwnerConflict },
+        select: { id: true },
+      }),
+      prisma.protocolCommentVote.findFirst({
+        where: { voterWallet: extPubkey, userId: { not: user.id } },
+        select: { id: true },
+      }),
+      prisma.protocolStakedClaim.findFirst({
+        where: { stakerWallet: extPubkey, ...nullableOwnerConflict },
+        select: { id: true },
+      }),
+      prisma.protocolCommunityNote.findFirst({
+        where: { authorWallet: extPubkey, ...nullableOwnerConflict },
+        select: { id: true },
+      }),
+    ]);
+
     if (conflictingComment) {
       return withV1Cors(
         NextResponse.json(
           { error: "This public key is already associated with another author's comments." },
+          { status: 409 }
+        ),
+        origin
+      );
+    }
+    if (conflictingVote) {
+      return withV1Cors(
+        NextResponse.json(
+          { error: "This public key is already associated with another user's votes." },
+          { status: 409 }
+        ),
+        origin
+      );
+    }
+    if (conflictingStake) {
+      return withV1Cors(
+        NextResponse.json(
+          { error: "This public key is already associated with another user's staked claims." },
+          { status: 409 }
+        ),
+        origin
+      );
+    }
+    if (conflictingNote) {
+      return withV1Cors(
+        NextResponse.json(
+          { error: "This public key is already associated with another user's community notes." },
           { status: 409 }
         ),
         origin
@@ -170,14 +311,22 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  // C-7: Verify Ed25519 proof-of-possession signature over a fresh timestamped challenge bound
-  // to this user + extPubkey whenever supplied, and require it unconditionally when
-  // REQUIRE_EXT_SESSION_POP=true (keeps @commentzrus/protocol-sdk@2.0.4 compatible until v2.0.5).
+  // C-7 / M-V4-11: Verify Ed25519 proof-of-possession signature over a fresh timestamped challenge
+  // bound to this user + extPubkey whenever supplied, deduplicate (extPubkey, popNonce) for 10 min,
+  // and require PoP unconditionally when REQUIRE_EXT_SESSION_POP=true.
   const requirePop = process.env.REQUIRE_EXT_SESSION_POP === "true";
   const pop = extractPopFields(bodyObj);
   if (requirePop || pop.provided) {
     const { signature, timestamp, nonce, subject } = pop.fields;
-    if (!signature || !timestamp || !nonce || nonce.length < 8 || nonce.length > 128) {
+    if (
+      !signature ||
+      !timestamp ||
+      /[\r\n\0]/.test(timestamp) ||
+      !nonce ||
+      nonce.length < 8 ||
+      nonce.length > 128 ||
+      /[\r\n\0]/.test(nonce)
+    ) {
       return withV1Cors(
         NextResponse.json(
           { error: "Proof-of-possession requires popSignature, popTimestamp, and popNonce." },
@@ -228,6 +377,16 @@ export async function POST(req: NextRequest) {
         origin
       );
     }
+    const nonceClaimed = await claimPopNonce(extPubkey, nonce);
+    if (!nonceClaimed) {
+      return withV1Cors(
+        NextResponse.json(
+          { error: "Proof-of-possession nonce has already been used." },
+          { status: 409 }
+        ),
+        origin
+      );
+    }
   }
 
   try {
@@ -246,10 +405,15 @@ export async function POST(req: NextRequest) {
       syncedEth = synced.ethWalletAddress;
     }
 
+    const isWebSession = bodyObj.sessionKind === "web";
     const { token, expiresAt } = signExtensionSessionToken({
       userId: user.id,
       privyDid: user.privyDid,
       extPubkey,
+      ver: user.extSessionVersion ?? 0,
+      scope: "protocol",
+      sessionKind: isWebSession ? "web" : "extension",
+      ...(isWebSession ? { ttlSeconds: WEB_DELEGATED_SESSION_DEFAULT_TTL_SECONDS } : {}),
     });
     return withV1Cors(
       NextResponse.json({
