@@ -18,6 +18,8 @@ model User {
   email      String?
   emailVerifiedAt DateTime?
   emailNotifications Boolean @default(true)
+  /// Opt-out preference (default true) for anonymous zero-PII FTDP Data Union streaming from the browser extension.
+  ftdpConsentGranted Boolean @default(true)
   /// Monotonic counter bumped on logout/revoke to immediately invalidate ext_v1 session tokens.
   extSessionVersion Int      @default(0)
   karma      Int           @default(0)

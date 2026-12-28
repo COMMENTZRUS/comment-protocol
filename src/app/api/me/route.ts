@@ -33,6 +33,7 @@ type MeUserRecord = {
   email: string | null;
   emailVerifiedAt: Date | null;
   emailNotifications: boolean;
+  ftdpConsentGranted?: boolean;
   karma: number;
   createdAt: Date;
   walletAddress: string | null;
@@ -112,6 +113,7 @@ async function buildMePayload(user: MeUserRecord, opts?: { bypassCache?: boolean
     email: user.email ?? null,
     emailVerified: Boolean(user.email && user.emailVerifiedAt),
     emailNotifications: user.emailNotifications,
+    ftdpConsentGranted: user.ftdpConsentGranted ?? true,
     karma: user.karma,
     createdAt: user.createdAt.toISOString(),
     commentCount: totalComments,
@@ -181,6 +183,7 @@ export async function PATCH(req: NextRequest) {
     email?: string | null;
     emailVerifiedAt?: Date | null;
     emailNotifications?: boolean;
+    ftdpConsentGranted?: boolean;
   } = {};
 
   if (raw.username !== undefined) {
@@ -273,6 +276,19 @@ export async function PATCH(req: NextRequest) {
       );
     }
     data.emailNotifications = raw.emailNotifications;
+  }
+
+  if (raw.ftdpConsentGranted !== undefined) {
+    if (typeof raw.ftdpConsentGranted !== "boolean") {
+      return withV1Cors(
+        NextResponse.json(
+          { error: "Expected ftdpConsentGranted to be a boolean" },
+          { status: 400 }
+        ),
+        origin
+      );
+    }
+    data.ftdpConsentGranted = raw.ftdpConsentGranted;
   }
 
   if (Object.keys(data).length === 0) {

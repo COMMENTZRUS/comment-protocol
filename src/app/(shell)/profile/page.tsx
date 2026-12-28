@@ -32,6 +32,7 @@ type MeResponse = {
   about: string;
   email: string | null;
   emailNotifications: boolean;
+  ftdpConsentGranted?: boolean;
   karma: number;
   createdAt: string;
   commentCount: number;
@@ -91,6 +92,9 @@ export default function ProfilePage() {
   const [emailNotifications, setEmailNotifications] = useState(true);
   const [notifSavedMsg, setNotifSavedMsg] = useState<string | null>(null);
 
+  const [ftdpConsentGranted, setFtdpConsentGranted] = useState(true);
+  const [ftdpSavedMsg, setFtdpSavedMsg] = useState<string | null>(null);
+
   const loadProfile = useCallback(async () => {
     if (!ready || !privyClientConfigured || !authenticated) {
       setMe(null);
@@ -121,6 +125,7 @@ export default function ProfilePage() {
       setUsernameInput(data.username || "");
       setEmailInput(data.email || "");
       setEmailNotifications(Boolean(data.emailNotifications));
+      setFtdpConsentGranted(data.ftdpConsentGranted !== false);
     } catch {
       setError("Could not load profile.");
     } finally {
@@ -225,6 +230,19 @@ export default function ProfilePage() {
       setTimeout(() => setNotifSavedMsg(null), 2000);
     } catch {
       setEmailNotifications(!next);
+    }
+  }
+
+  async function handleToggleFtdpConsent(next: boolean) {
+    setFtdpConsentGranted(next);
+    setFtdpSavedMsg(null);
+    try {
+      await patchMe({ ftdpConsentGranted: next });
+      setFtdpSavedMsg(next ? "Enabled" : "Disabled");
+      setTimeout(() => setFtdpSavedMsg(null), 2500);
+    } catch {
+      setFtdpConsentGranted(!next);
+      setFtdpSavedMsg("Error saving");
     }
   }
 
@@ -617,6 +635,42 @@ export default function ProfilePage() {
                   <span className="text-emerald-700">({notifSavedMsg})</span>
                 ) : null}
               </label>
+            </div>
+
+            {/* Browser Extension FTDP Data Union Streaming */}
+            <div className="space-y-1.5 border-t border-zinc-200 pt-3">
+              <p className="text-xs font-bold text-zinc-700">
+                Extension Privacy &amp; FTDP Data Union Sharing
+              </p>
+              <label className="inline-flex cursor-pointer items-start gap-2 pt-0.5 text-xs text-zinc-800">
+                <input
+                  type="checkbox"
+                  className="mt-0.5"
+                  checked={ftdpConsentGranted}
+                  onChange={(e) =>
+                    void handleToggleFtdpConsent(e.target.checked)
+                  }
+                />
+                <span>
+                  Contribute anonymous zero-PII coarse topic signals from the
+                  Comment Protocol browser extension to FTDP Data Unions (96.5%
+                  open-web publishers / 3.5% foundation)
+                  {ftdpSavedMsg ? (
+                    <span className="ml-1.5 text-emerald-700">
+                      ({ftdpSavedMsg})
+                    </span>
+                  ) : null}
+                </span>
+              </label>
+              <p className="text-[11px] leading-relaxed text-zinc-500">
+                Enabled by default. Protected by a fail-closed local firewall
+                (blocks banking, medical, email, auth, crypto, gov, cloud docs,
+                adult, localhost, and incognito tabs), zero keystroke or form
+                field access, Edge Local Differential Privacy (k-RR, &epsilon; =
+                3.0), and 6-hour rotating anonymous node IDs. Raw URLs, titles,
+                and PII are never stored or transmitted. Unchecking immediately
+                pauses streaming and clears any queued extension batches.
+              </p>
             </div>
           </section>
         </div>
