@@ -22,11 +22,11 @@ export function buildContentSecurityPolicy(
 
   const directives = [
     "default-src 'self'",
-    "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://challenges.cloudflare.com https://auth.privy.io https://*.privy.io https://js.hcaptcha.com https://hcaptcha.com https://*.hcaptcha.com https://maps.googleapis.com https://maps.gstatic.com https://js.stripe.com https://va.vercel-scripts.com https://vitals.vercel-insights.com",
+    "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://fairtradedata.org https://challenges.cloudflare.com https://auth.privy.io https://*.privy.io https://js.hcaptcha.com https://hcaptcha.com https://*.hcaptcha.com https://maps.googleapis.com https://maps.gstatic.com https://js.stripe.com https://va.vercel-scripts.com https://vitals.vercel-insights.com",
     "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
     "img-src 'self' data: blob: https:",
     "font-src 'self' data: https://fonts.gstatic.com https://fonts.reown.com https://auth.privy.io https://*.privy.io",
-    "connect-src 'self' https: wss:",
+    "connect-src 'self' https://ftdp-node-production.up.railway.app https: wss:",
     `frame-src ${FRAME_SOURCES}`,
     "worker-src 'self' blob:",
     `child-src blob: ${FRAME_SOURCES}`,
