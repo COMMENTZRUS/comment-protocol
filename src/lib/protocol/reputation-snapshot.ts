@@ -399,6 +399,15 @@ export function resolveTopNewsFeedConfig(): {
           skippedVars: skippedShortVars,
         }),
       );
+    } else if (process.env.NODE_ENV === "production") {
+      console.error(
+        "[reputation-snapshot] ALERT: TopNews snapshot feed is unconfigured in production (set TOPNEWS_SNAPSHOT_FEED_SECRET or L2_RANKING_SYNC_SECRET >= 24 chars); continuing with Comment Protocol data only",
+        JSON.stringify({
+          alert: "topnews_snapshot_feed_unconfigured",
+          reason: "missing_secret",
+          minLength: MIN_SNAPSHOT_FEED_SECRET_LENGTH,
+        }),
+      );
     }
     return null;
   }
@@ -408,7 +417,18 @@ export function resolveTopNewsFeedConfig(): {
     .replace(/\/+$/, "");
   try {
     const parsed = new URL(baseRaw);
-    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      if (process.env.NODE_ENV === "production") {
+        console.error(
+          "[reputation-snapshot] ALERT: Invalid TOPNEWS_API_URL protocol in production; TopNews feed skipped",
+          JSON.stringify({
+            alert: "topnews_snapshot_feed_misconfigured",
+            reason: "invalid_url_protocol",
+          }),
+        );
+      }
+      return null;
+    }
     const basePath = parsed.pathname.replace(/\/+$/, "");
     return {
       url: `${parsed.origin}${basePath}/pools/reputation-snapshot-feed`,
@@ -416,6 +436,15 @@ export function resolveTopNewsFeedConfig(): {
       secretSource: selected.secretSource,
     };
   } catch {
+    if (process.env.NODE_ENV === "production") {
+      console.error(
+        "[reputation-snapshot] ALERT: Invalid TOPNEWS_API_URL in production; TopNews feed skipped",
+        JSON.stringify({
+          alert: "topnews_snapshot_feed_misconfigured",
+          reason: "invalid_url",
+        }),
+      );
+    }
     return null;
   }
 }
@@ -445,6 +474,7 @@ async function fetchTopNewsSnapshotFeed(): Promise<Map<string, NormalizedTopNews
       signal: controller.signal,
     });
     if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
       console.error(
         "[reputation-snapshot] ALERT: TopNews snapshot feed returned non-2xx; continuing fail-open with Comment Protocol data only",
         JSON.stringify({
@@ -629,6 +659,10 @@ const REPUTATION_SNAPSHOT_ACCOUNT_DISC = crypto
   .digest()
   .subarray(0, 8);
 
+function isReputationPdaSyncEnabled(): boolean {
+  return (process.env.REPUTATION_PDA_SYNC_ENABLED || "").trim().toLowerCase() === "true";
+}
+
 /**
  * Inspects any existing on-chain `ReputationSnapshot` PDA for `epochYyyymmdd` BEFORE
  * pinning IPFS/Arweave or anchoring SPL Memo so root conflicts fail fast with 409 (C-V4-09, M-V4-24).
@@ -638,7 +672,7 @@ async function precheckOnChainSnapshotPdaConflict(params: {
   reputationRootHex: string;
   force?: boolean;
 }): Promise<{ existingPda: string | null }> {
-  if (process.env.REPUTATION_PDA_SYNC_ENABLED !== "true") {
+  if (!isReputationPdaSyncEnabled()) {
     return { existingPda: null };
   }
   const programId = getCommentProtocolProgramId();
@@ -695,8 +729,8 @@ async function maybeRecordOnChainCommentProtocolSnapshotPda(params: {
   manifestCidHashHex: string;
   leafCount: number;
   force?: boolean;
-}): Promise<string | null> {
-  if (process.env.REPUTATION_PDA_SYNC_ENABLED !== "true") {
+}): Promise<{ pda: string; txSig: string | null } | null> {
+  if (!isReputationPdaSyncEnabled()) {
     return null;
   }
   const programId = getCommentProtocolProgramId();
@@ -743,7 +777,7 @@ async function maybeRecordOnChainCommentProtocolSnapshotPda(params: {
           `Immutable on-chain ReputationSnapshot PDA (${snapshotPda.toBase58()}) already exists for epoch ${params.epochYyyymmdd}; refusing force overwrite`,
         );
       }
-      return snapshotPda.toBase58();
+      return { pda: snapshotPda.toBase58(), txSig: null };
     }
 
     const ix = buildRecordReputationSnapshotInstruction({
@@ -757,8 +791,9 @@ async function maybeRecordOnChainCommentProtocolSnapshotPda(params: {
       leafCount: params.leafCount,
     });
 
+    let pdaTxSig: string | null = null;
     if (privyWallet) {
-      await signAndSendSolanaTxViaPrivy(new Transaction().add(ix), connection, {
+      pdaTxSig = await signAndSendSolanaTxViaPrivy(new Transaction().add(ix), connection, {
         computeUnitLimit: 120_000,
       });
     } else {
@@ -788,9 +823,10 @@ async function maybeRecordOnChainCommentProtocolSnapshotPda(params: {
           `record_reputation_snapshot failed on-chain (${sig}): ${JSON.stringify(conf.value.err)}`,
         );
       }
+      pdaTxSig = sig;
     }
 
-    return snapshotPda.toBase58();
+    return { pda: snapshotPda.toBase58(), txSig: pdaTxSig };
   } catch (err) {
     if (err instanceof SnapshotRootConflictError) {
       throw err;
@@ -1578,6 +1614,20 @@ async function verifyPersistedEntryCount(
   }
 }
 
+async function touchPersistingSnapshotHeartbeat(snapshotId: string): Promise<void> {
+  if (!snapshotId) return;
+  try {
+    if (typeof prisma.reputationSnapshot?.updateMany === "function") {
+      await prisma.reputationSnapshot.updateMany({
+        where: { id: snapshotId, status: "persisting" },
+        data: { updatedAt: new Date() },
+      });
+    }
+  } catch {
+    // Best-effort heartbeat; never abort chunk persistence on transient timestamp touch failure
+  }
+}
+
 async function persistSnapshotEntryChunkWithRetry(
   chunk: Array<{
     snapshotId: string;
@@ -1613,6 +1663,9 @@ async function persistSnapshotEntryChunkWithRetry(
           skipDuplicates: true,
         });
       });
+      if (chunk.length > 0) {
+        await touchPersistingSnapshotHeartbeat(chunk[0].snapshotId);
+      }
       return;
     } catch (err) {
       lastErr = err;
@@ -1733,13 +1786,19 @@ export async function createAndAnchorReputationSnapshot(
       }
 
       if (existingBeforeBuild.manifestCidHash) {
-        retryOnChainPda = await maybeRecordOnChainCommentProtocolSnapshotPda({
+        const pdaRes = await maybeRecordOnChainCommentProtocolSnapshotPda({
           epochYyyymmdd: existingBeforeBuild.epochYyyymmdd,
           reputationRootHex: existingBeforeBuild.reputationRoot,
           manifestCidHashHex: existingBeforeBuild.manifestCidHash,
           leafCount: existingBeforeBuild.leafCount,
           force: false,
         });
+        if (pdaRes) {
+          retryOnChainPda = pdaRes.pda;
+          if (!retrySolanaTxSig && pdaRes.txSig) {
+            retrySolanaTxSig = pdaRes.txSig;
+          }
+        }
       }
 
       if (retrySolanaTxSig || retryOnChainPda) {
@@ -1767,6 +1826,8 @@ export async function createAndAnchorReputationSnapshot(
       existingBeforeBuild.status === "persisting" &&
       (existingBeforeBuild.manifestCid || existingBeforeBuild.arweaveTxId)
     ) {
+      // M-12: Refresh `updatedAt` immediately on resume so concurrent workers see active progress.
+      await touchPersistingSnapshotHeartbeat(existingBeforeBuild.id);
       const rawManifest = await fetchRawPinnedManifestJson({
         manifestCid: existingBeforeBuild.manifestCid,
         arweaveTxId: existingBeforeBuild.arweaveTxId,
@@ -1850,13 +1911,19 @@ export async function createAndAnchorReputationSnapshot(
             );
           }
           if (existingBeforeBuild.manifestCidHash) {
-            resumedOnChainPda = await maybeRecordOnChainCommentProtocolSnapshotPda({
+            const pdaRes = await maybeRecordOnChainCommentProtocolSnapshotPda({
               epochYyyymmdd: existingBeforeBuild.epochYyyymmdd,
               reputationRootHex: existingBeforeBuild.reputationRoot,
               manifestCidHashHex: existingBeforeBuild.manifestCidHash,
               leafCount: existingBeforeBuild.leafCount,
               force: false,
             });
+            if (pdaRes) {
+              resumedOnChainPda = pdaRes.pda;
+              if (!resumedSolanaTxSig && pdaRes.txSig) {
+                resumedSolanaTxSig = pdaRes.txSig;
+              }
+            }
           }
         }
 
@@ -2265,6 +2332,7 @@ export async function createAndAnchorReputationSnapshot(
         leafIndex: e.leafIndex,
         walletAddress: e.walletAddress,
         ethWalletAddress: e.ethWalletAddress,
+        userId: e.userId,
         username: e.username,
         karma: e.karma.toString(),
         protocolReputationScore: e.protocolReputationScore,
@@ -2348,7 +2416,7 @@ export async function createAndAnchorReputationSnapshot(
       }
 
       // Optional on-chain `comment-protocol` PDA write when REPUTATION_PDA_SYNC_ENABLED === "true"
-      onChainSnapshotPda = manifestCidHash
+      const pdaRes = manifestCidHash
         ? await maybeRecordOnChainCommentProtocolSnapshotPda({
             epochYyyymmdd,
             reputationRootHex: reputationRoot,
@@ -2357,6 +2425,10 @@ export async function createAndAnchorReputationSnapshot(
             force,
           })
         : null;
+      onChainSnapshotPda = pdaRes?.pda ?? null;
+      if (!solanaTxSig && pdaRes?.txSig) {
+        solanaTxSig = pdaRes.txSig;
+      }
     };
 
     // C-3: When `prisma.reputationSnapshot.update` is available (normal production DB),
@@ -2381,7 +2453,7 @@ export async function createAndAnchorReputationSnapshot(
       const persisted = await prisma.$transaction(async (tx) => {
         if (typeof tx.$executeRaw === "function") {
           const lockKey = `reputation-snapshot:${epochDate}`;
-          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`;
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`;
         }
 
         const existingInTx = await tx.reputationSnapshot.findUnique({
@@ -2398,6 +2470,12 @@ export async function createAndAnchorReputationSnapshot(
             throw new SnapshotInProgressError(epochDate);
           }
           if (existingInTx.reputationRoot.toLowerCase() === reputationRoot.toLowerCase()) {
+            if (typeof tx.reputationSnapshot?.updateMany === "function") {
+              await tx.reputationSnapshot.updateMany({
+                where: { id: existingInTx.id, status: "persisting" },
+                data: { updatedAt: new Date() },
+              });
+            }
             return { snapshot: existingInTx, alreadyExisted: false, needsEntries: true };
           }
           if (existingInTx.solanaTxSig || existingInTx.onChainSnapshotPda) {

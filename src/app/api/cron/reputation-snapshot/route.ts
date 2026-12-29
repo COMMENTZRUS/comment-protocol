@@ -80,10 +80,30 @@ export async function GET(req: Request) {
 
   try {
     const snapshot = await createAndAnchorReputationSnapshot(epochDate, { force });
+    const anchored = snapshot.status === "anchored";
+    const warning = anchored
+      ? null
+      : `Reputation snapshot for ${epochDate} finished with status "${snapshot.status}" (not anchored on-chain)`;
+    if (!anchored && process.env.NODE_ENV === "production") {
+      console.error(
+        "[cron/reputation-snapshot] ALERT: reputation snapshot completed without on-chain anchor",
+        JSON.stringify({
+          alert: "reputation_snapshot_not_anchored",
+          epochDate,
+          snapshotId: snapshot.id,
+          status: snapshot.status,
+          leafCount: snapshot.leafCount,
+          solanaTxSig: snapshot.solanaTxSig,
+          onChainSnapshotPda: snapshot.onChainSnapshotPda,
+        }),
+      );
+    }
     return NextResponse.json({
       ok: true,
       epochDate,
       force,
+      anchored,
+      ...(warning ? { warning } : {}),
       durationMs: Date.now() - startedAt,
       snapshot,
     });

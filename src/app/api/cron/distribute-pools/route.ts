@@ -32,7 +32,9 @@ const INVOCATION_HARD_STOP_MS = 285_000;
 const POST_SETTLEMENT_MIN_WINDOW_MS = 45_000;
 const MAX_TOPNEWS_POST_CRON_TIMEOUT_MS = 60_000;
 const MAX_SELF_CHAIN_HOPS = 25;
-const SELF_CHAIN_DISPATCH_TIMEOUT_MS = 25_000;
+// M-14: Match the downstream hop's full 285s hard-stop budget so healthy chained hops
+// (which buffer Next.js JSON responses until completion) are never aborted prematurely at 25s.
+const SELF_CHAIN_DISPATCH_TIMEOUT_MS = INVOCATION_HARD_STOP_MS;
 const DEFAULT_CRON_ALLOWED_HOSTS = new Set([
   "commentprotocol.com",
   "www.commentprotocol.com",
@@ -503,6 +505,7 @@ export async function GET(req: Request) {
             redirect: "error",
             signal: AbortSignal.timeout(SELF_CHAIN_DISPATCH_TIMEOUT_MS),
           });
+          await res.body?.cancel().catch(() => {});
           if (!res.ok) {
             console.error(
               "[cron/distribute-pools] ALERT: self-chain hop returned non-2xx",

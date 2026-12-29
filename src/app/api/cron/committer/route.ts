@@ -23,3 +23,5 @@ export async function GET(req: Request) {
   const result = await processPendingCommitsWithDetails(1000);
   return NextResponse.json(result);
 }
+
+export const POST = GET;

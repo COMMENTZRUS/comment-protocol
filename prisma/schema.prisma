@@ -932,6 +932,7 @@ model ReputationSnapshot {
   onChainSnapshotPda       String?
   status                   String                    @default("anchored")
   createdAt                DateTime                  @default(now())
+  updatedAt                DateTime                  @default(now()) @updatedAt
   entries                  ReputationSnapshotEntry[]
   distributions            PrizePoolDistribution[]
 
