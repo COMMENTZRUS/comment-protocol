@@ -379,7 +379,6 @@ describe("Helius RPC Upgrades & Fallbacks", () => {
         expect(reqBody.method).toBe("getPriorityFeeEstimate");
         expect(reqBody.params[0].options).toEqual({
           priorityLevel: "Medium",
-          recommended: true,
         });
         return makeJsonResponse({
           jsonrpc: "2.0",

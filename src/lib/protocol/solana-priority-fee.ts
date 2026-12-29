@@ -129,7 +129,6 @@ export async function getPriorityFeeEstimate(params: {
             accountKeys,
             options: {
               priorityLevel: params.priorityLevel ?? "Medium",
-              recommended: true,
             },
           },
         ],

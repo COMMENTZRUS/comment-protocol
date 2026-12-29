@@ -96,9 +96,9 @@ export async function anchorSolanaMemo(
 
   if (privyWallet) {
     const tx = new Transaction().add(memoIx);
-    // H-V4-06: Tune CU limit to 30k for SPL Memo anchors instead of overpaying 250k CU.
+    // SPL Memo v2 consumes ~400 CU/byte (~104k–109k CU for 250–270B JSON memos; up to ~200k CU near 500B).
     sig = await signAndSendSolanaTxViaPrivy(tx, connection, {
-      computeUnitLimit: 30_000,
+      computeUnitLimit: 200_000,
     });
   } else {
     const tx = new Transaction({
@@ -108,7 +108,7 @@ export async function anchorSolanaMemo(
     await prependPriorityFeeInstructions(tx, {
       rpcUrl: connection.rpcEndpoint,
       feePayer: fallbackKeypair!.publicKey,
-      computeUnitLimit: 30_000,
+      computeUnitLimit: 200_000,
     });
     const { blockhash, lastValidBlockHeight } =
       await connection.getLatestBlockhash("confirmed");
@@ -130,7 +130,12 @@ export async function anchorSolanaMemo(
     }
   }
 
-  const slot = await connection.getSlot("confirmed");
+  let slot = 0;
+  try {
+    slot = await connection.getSlot("confirmed");
+  } catch {
+    slot = 0;
+  }
   return { sig, slot };
 }
 

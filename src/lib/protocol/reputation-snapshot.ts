@@ -1638,7 +1638,20 @@ export async function createAndAnchorReputationSnapshot(
   const existingBeforeBuild = await prisma.reputationSnapshot.findUnique({
     where: { epochDate },
   });
-  if (!force && existingBeforeBuild && existingBeforeBuild.status !== "persisting") {
+  const needsAnchorRetry = Boolean(
+    !force &&
+      existingBeforeBuild &&
+      existingBeforeBuild.status === "indexed" &&
+      !existingBeforeBuild.solanaTxSig &&
+      !existingBeforeBuild.onChainSnapshotPda &&
+      typeof prisma.reputationSnapshot?.update === "function",
+  );
+  if (
+    !force &&
+    existingBeforeBuild &&
+    existingBeforeBuild.status !== "persisting" &&
+    !needsAnchorRetry
+  ) {
     return serializeSnapshotSummary(existingBeforeBuild, { alreadyExisted: true });
   }
 
@@ -1685,6 +1698,64 @@ export async function createAndAnchorReputationSnapshot(
 
     const canTrackPersistingStatus =
       typeof prisma.reputationSnapshot?.update === "function";
+
+    // Anchor-only retry for previously `"indexed"` snapshots whose Solana Memo / PDA anchor
+    // did not land on the initial run (never rebuilds or mutates the committed Merkle root).
+    if (needsAnchorRetry && existingBeforeBuild) {
+      let retrySolanaTxSig = existingBeforeBuild.solanaTxSig;
+      let retrySolanaSlot = existingBeforeBuild.solanaSlot;
+      let retryOnChainPda = existingBeforeBuild.onChainSnapshotPda;
+
+      await precheckOnChainSnapshotPdaConflict({
+        epochYyyymmdd: existingBeforeBuild.epochYyyymmdd,
+        reputationRootHex: existingBeforeBuild.reputationRoot,
+        force: false,
+      });
+
+      const memoPayload = buildCompactReputationMemoPayload({
+        epochDate: existingBeforeBuild.epochDate,
+        reputationRoot: existingBeforeBuild.reputationRoot,
+        leafCount: existingBeforeBuild.leafCount,
+        manifestCid: existingBeforeBuild.manifestCid,
+        arweaveTxId: existingBeforeBuild.arweaveTxId,
+      });
+      try {
+        const anchored = await anchorSolanaMemo(memoPayload);
+        if (anchored) {
+          retrySolanaTxSig = anchored.sig;
+          retrySolanaSlot = BigInt(anchored.slot);
+        }
+      } catch (err) {
+        console.error(
+          "[reputation-snapshot] Solana SPL Memo v2 anchor retry failed:",
+          redactRpcError(err),
+        );
+      }
+
+      if (existingBeforeBuild.manifestCidHash) {
+        retryOnChainPda = await maybeRecordOnChainCommentProtocolSnapshotPda({
+          epochYyyymmdd: existingBeforeBuild.epochYyyymmdd,
+          reputationRootHex: existingBeforeBuild.reputationRoot,
+          manifestCidHashHex: existingBeforeBuild.manifestCidHash,
+          leafCount: existingBeforeBuild.leafCount,
+          force: false,
+        });
+      }
+
+      if (retrySolanaTxSig || retryOnChainPda) {
+        const promoted = await prisma.reputationSnapshot.update({
+          where: { id: existingBeforeBuild.id },
+          data: {
+            status: "anchored",
+            solanaTxSig: retrySolanaTxSig,
+            solanaSlot: retrySolanaSlot,
+            onChainSnapshotPda: retryOnChainPda,
+          },
+        });
+        return serializeSnapshotSummary(promoted, { alreadyExisted: true });
+      }
+      return serializeSnapshotSummary(existingBeforeBuild, { alreadyExisted: true });
+    }
 
     // C-3: When resuming an interrupted `"persisting"` snapshot that already has a pinned
     // manifest (`manifestCid` or `arweaveTxId`), fetch & cryptographically verify the pinned
@@ -2490,16 +2561,34 @@ export async function ensureReputationSnapshotForEpoch(
   const existing = await prisma.reputationSnapshot.findUnique({
     where: { epochDate },
   });
-  if (existing && existing.status !== "persisting") {
+  if (
+    existing &&
+    existing.status !== "persisting" &&
+    (existing.status === "anchored" ||
+      Boolean(existing.solanaTxSig) ||
+      Boolean(existing.onChainSnapshotPda))
+  ) {
     return serializeSnapshotSummary(existing, { alreadyExisted: true });
   }
   return createAndAnchorReputationSnapshot(epochDate);
 }
 
 /**
- * Returns the most recent anchored `ReputationSnapshot` summary, or `null` if none exists yet.
+ * Returns the requested epoch's `ReputationSnapshot` summary (when `epochDate` is provided)
+ * or the most recent non-persisting `ReputationSnapshot` summary, or `null` if none exists.
  */
-export async function getLatestReputationSnapshot(): Promise<ReputationSnapshotSummary | null> {
+export async function getLatestReputationSnapshot(
+  epochDate?: string,
+): Promise<ReputationSnapshotSummary | null> {
+  const cleanEpoch = epochDate?.trim();
+  if (cleanEpoch) {
+    epochDateToYyyymmdd(cleanEpoch);
+    const row = await prisma.reputationSnapshot.findUnique({
+      where: { epochDate: cleanEpoch },
+    });
+    if (!row || row.status === "persisting") return null;
+    return serializeSnapshotSummary(row);
+  }
   const row = await prisma.reputationSnapshot.findFirst({
     where: { status: { not: "persisting" } },
     orderBy: [{ epochYyyymmdd: "desc" }, { createdAt: "desc" }],
