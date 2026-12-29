@@ -28,8 +28,8 @@ export interface FtdpInitConfig {
     pageViews: boolean;
     clicks: boolean;
     scrollDepth: boolean;
-    forms: false;
-    cookies: false;
+    forms: boolean;
+    cookies: boolean;
   };
   compliance: {
     plan: string;
@@ -46,12 +46,9 @@ export function validateFtdpDeploymentId(raw: string | undefined | null): string
 
 export function validateFtdpContributorWallet(
   raw: string | undefined | null,
-  fallbackRaw?: string | undefined | null,
 ): string {
   const first = raw?.trim() ?? "";
   if (SOLANA_BASE58_RE.test(first)) return first;
-  const second = fallbackRaw?.trim() ?? "";
-  if (SOLANA_BASE58_RE.test(second)) return second;
   return DEFAULT_FTDP_CONTRIBUTOR_WALLET;
 }
 
@@ -61,14 +58,14 @@ export function validateFtdpSnippetSri(raw: string | undefined | null): string |
 }
 
 /**
- * Builds the strictly validated FTDP web compliance configuration (H-14 & M-10).
+ * Builds the strictly validated FTDP v1.7.0 Free Compliance Suite configuration.
  * - Never interpolates env vars into inline `<Script>` HTML strings.
- * - Forces `forms: false` and `cookies: false` to protect auth/wallet/profile routes.
+ * - Matches Comment Protocol's FTDP Site Owner Dashboard snippet (`forms: true`, `cookies: true`,
+ *   pinned `deploymentId` and `contributorSolanaWallet`).
  */
 export function buildValidatedFtdpInitConfig(env?: {
   deploymentId?: string;
   contributorWallet?: string;
-  fallbackFeeAddress?: string;
 }): FtdpInitConfig {
   return {
     endpoint: FTDP_ENDPOINT,
@@ -80,14 +77,13 @@ export function buildValidatedFtdpInitConfig(env?: {
     payoutRail: "solana-usdc",
     contributorSolanaWallet: validateFtdpContributorWallet(
       env?.contributorWallet ?? process.env.NEXT_PUBLIC_FTDP_CONTRIBUTOR_WALLET,
-      env?.fallbackFeeAddress ?? process.env.NEXT_PUBLIC_SOLANA_FEE_ADDRESS,
     ),
     autoCapture: {
       pageViews: true,
       clicks: true,
       scrollDepth: true,
-      forms: false,
-      cookies: false,
+      forms: true,
+      cookies: true,
     },
     compliance: {
       plan: "free-community",
@@ -190,10 +186,8 @@ export function FtdpComplianceScript() {
     }
   }, [consentReady, consentGranted, tryInitFtdp]);
 
-  if (!consentReady || !consentGranted) {
-    return null;
-  }
-
+  // Always render the `<Script>` tag in SSR HTML for `(shell)` pages so FTDP Site Owner
+  // verification detects it cleanly; `tryInitFtdp()` still gates `FTDP.init()` on consent.
   return (
     <Script
       id="ftdp-compliance-snippet"

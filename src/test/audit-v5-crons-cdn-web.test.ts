@@ -1219,15 +1219,24 @@ describe("Audit v5 — Track 2 (Crons, CDN, CORS, Web FTDP, Privacy, Profile)", 
     );
     expect(shellLayout).toContain("FtdpComplianceScript");
 
-    // Validation rejects injection/malformed env vars and enforces forms: false, cookies: false
+    // Validation rejects injection/malformed env vars and matches Comment Protocol's FTDP v1.7.0 compliance suite config
     const cfg = buildValidatedFtdpInitConfig({
       deploymentId: "</script><script>alert(1)</script>",
       contributorWallet: "not-a-wallet!!",
     });
-    expect(cfg.deploymentId).toMatch(/^0x[0-9a-f]{64}$/i);
-    expect(cfg.contributorSolanaWallet).toMatch(/^[1-9A-HJ-NP-Za-km-z]{32,44}$/);
-    expect(cfg.autoCapture.forms).toBe(false);
-    expect(cfg.autoCapture.cookies).toBe(false);
+    expect(cfg.deploymentId).toBe(
+      "0x5c384abf198ff4c94867dfafe0c12ba37b37a5adf67490994eb50a725d58d1a5",
+    );
+    expect(cfg.contributorSolanaWallet).toBe(
+      "dga7yi2pqYoMghGa21GrikdGiHNXZirx9gKSHfGRFmr",
+    );
+    expect(cfg.autoCapture).toEqual({
+      pageViews: true,
+      clicks: true,
+      scrollDepth: true,
+      forms: true,
+      cookies: true,
+    });
     expect(validateFtdpSnippetSri("sha384-abc123+/=")).toBe("sha384-abc123+/=");
     expect(validateFtdpSnippetSri("javascript:alert(1)")).toBeUndefined();
 
