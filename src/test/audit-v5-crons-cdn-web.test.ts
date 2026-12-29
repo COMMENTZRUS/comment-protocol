@@ -1236,6 +1236,7 @@ describe("Audit v5 — Track 2 (Crons, CDN, CORS, Web FTDP, Privacy, Profile)", 
       scrollDepth: true,
       forms: true,
       cookies: true,
+      ecommerce: true,
     });
     expect(validateFtdpSnippetSri("sha384-abc123+/=")).toBe("sha384-abc123+/=");
     expect(validateFtdpSnippetSri("javascript:alert(1)")).toBeUndefined();

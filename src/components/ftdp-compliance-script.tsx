@@ -30,6 +30,7 @@ export interface FtdpInitConfig {
     scrollDepth: boolean;
     forms: boolean;
     cookies: boolean;
+    ecommerce: boolean;
   };
   compliance: {
     plan: string;
@@ -84,6 +85,7 @@ export function buildValidatedFtdpInitConfig(env?: {
       scrollDepth: true,
       forms: true,
       cookies: true,
+      ecommerce: true,
     },
     compliance: {
       plan: "free-community",
