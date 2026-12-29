@@ -113,7 +113,8 @@ describe("2026-12-26 cross-service audit fixes (H-11, H-12, H-10, M-29, L-14)", 
       { params: Promise.resolve({ wallet: solWallet }) },
     );
     expect(solRes.status).toBe(200);
-    expect(solRes.headers.get("Access-Control-Allow-Origin")).toBe("https://topnews.network");
+    // H-13: Unauthenticated public cached GET emits ACAO: * and omits Origin from Vary
+    expect(solRes.headers.get("Access-Control-Allow-Origin")).toBe("*");
     expect(await solRes.json()).toMatchObject({
       wallet: solWallet,
       username: "sol_alice",
@@ -139,7 +140,7 @@ describe("2026-12-26 cross-service audit fixes (H-11, H-12, H-10, M-29, L-14)", 
       { params: Promise.resolve({ wallet: ethChecksum }) },
     );
     expect(ethRes.status).toBe(200);
-    expect(ethRes.headers.get("Access-Control-Allow-Origin")).toBe("https://topnews.network");
+    expect(ethRes.headers.get("Access-Control-Allow-Origin")).toBe("*");
     expect(await ethRes.json()).toMatchObject({
       wallet: ethChecksum,
       username: "evm_bob",

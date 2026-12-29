@@ -89,7 +89,36 @@ type RetryTrackerRecord = {
   attempts: number;
 };
 
+const MAX_IN_MEMORY_RETRY_TRACKERS = 2_000;
 const inMemoryRetryTrackers = new Map<string, RetryTrackerRecord>();
+
+function setInMemoryRetryTracker(txSig: string, record: RetryTrackerRecord, nowMs: number): void {
+  if (inMemoryRetryTrackers.size >= MAX_IN_MEMORY_RETRY_TRACKERS) {
+    const staleCutoff = nowMs - FORCE_INCLUDE_DEAD_LETTER_MS * 2;
+    for (const [k, v] of inMemoryRetryTrackers) {
+      if (v.firstFailedAt <= staleCutoff) {
+        inMemoryRetryTrackers.delete(k);
+      }
+    }
+    while (inMemoryRetryTrackers.size >= MAX_IN_MEMORY_RETRY_TRACKERS) {
+      const oldest = inMemoryRetryTrackers.keys().next().value;
+      if (oldest === undefined) break;
+      inMemoryRetryTrackers.delete(oldest);
+    }
+  }
+  inMemoryRetryTrackers.delete(txSig);
+  inMemoryRetryTrackers.set(txSig, record);
+}
+
+/** Test-only helper for bounded retry tracker verification (L-1). */
+export function _recordForceIncludeRetryForTests(txSig: string, nowMs = Date.now()): number {
+  setInMemoryRetryTracker(txSig, { firstFailedAt: nowMs, attempts: 1 }, nowMs);
+  return inMemoryRetryTrackers.size;
+}
+
+export function _clearForceIncludeRetryTrackersForTests(): void {
+  inMemoryRetryTrackers.clear();
+}
 
 /** Strictly validates a Solana transaction signature (Base58 decoding to exact 64 bytes, L-V4-04). */
 export function isValidSolanaSignature(sig: string): boolean {
@@ -174,7 +203,7 @@ async function recordForceIncludeDaFailure(txSig: string): Promise<{
     /* keep in-memory fallback */
   }
 
-  inMemoryRetryTrackers.set(txSig, { firstFailedAt, attempts });
+  setInMemoryRetryTracker(txSig, { firstFailedAt, attempts }, nowMs);
   const elapsedMs = Math.max(0, nowMs - firstFailedAt);
   return {
     attempts,
@@ -475,24 +504,13 @@ export async function prepareForceIncludePayload(params: {
       throw new DuplicateCommentError("Duplicate comment signature or nonce");
     }
 
-    // Dry-run 566-byte Solana Memo limit BEFORE uploading to Arweave
+    // Dry-run 566-byte Solana Memo limit BEFORE uploading to Arweave/IPFS
     buildForceCommentMemo({
       appId,
       commentId,
       arweaveTxId: "A".repeat(43),
-      cid: `cpv1_${"0".repeat(64)}`,
     });
 
-    // Compute local deterministic CID synchronously with zero Pinata HTTP call and
-    // zero `ProtocolIpfsBlob` dual-write; durable DA is anchored on Arweave (and
-    // batch-pinned to Pinata once ingested by `committer.ts`).
-    let localPin: { cid: string; cidHash: string };
-    try {
-      localPin = ipfs.computeLocalCommentCid(comment);
-    } catch {
-      const localCid = `cpv1_${sha256Hex(canonicalJson(comment))}`;
-      localPin = { cid: localCid, cidHash: sha256Hex(localCid) };
-    }
     const arUploaded = await uploadJsonToArweave(
       "comment-protocol-force-comment.v1",
       comment as unknown as Record<string, unknown>,
@@ -502,8 +520,37 @@ export async function prepareForceIncludePayload(params: {
         { name: "Target-Hash", value: comment.target_hash },
       ],
     );
-    cid = localPin.cid;
     arweaveTxId = arUploaded?.arweaveTxId ?? null;
+
+    if (arweaveTxId) {
+      // C-2: Arweave DA is present — omit local `cpv1_` CID from Solana memo so
+      // third-party indexers never encounter non-public local CIDs.
+      cid = null;
+    } else {
+      // C-2: Arweave unavailable — fall back to external public IPFS pinning (never `localOnly: true`).
+      // Refuse to emit a zero-DA Solana memo that would burn user SOL and permanently drop the comment.
+      let pinnedCid: string | null = null;
+      try {
+        const pinned = await ipfs.pinCommentObject(comment);
+        const isPublicGatewayCid =
+          typeof ipfs.isValidGatewayCid === "function"
+            ? ipfs.isValidGatewayCid(pinned.cid)
+            : /^(Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{58,})$/.test(pinned.cid) &&
+              !ipfs.isSyntheticCid(pinned.cid);
+        if (isPublicGatewayCid) {
+          pinnedCid = pinned.cid;
+        }
+      } catch {
+        pinnedCid = null;
+      }
+      if (!pinnedCid) {
+        throw new Error(
+          "Force-include requires public Arweave or IPFS data availability; both Arweave upload and external IPFS pinning are unavailable",
+        );
+      }
+      cid = pinnedCid;
+    }
+
     memoText = buildForceCommentMemo({
       appId,
       commentId,
@@ -832,6 +879,7 @@ export async function ingestForceIncludeTxSignature(
       if (parsed.t === "fc") {
         let rawObj: unknown = null;
         let sawTransientDaError = false;
+        let verifiedPublicCid: string | null = null;
         if (parsed.ar) {
           const arRes = await fetchJsonFromArweaveDetailed<unknown>(
             parsed.ar,
@@ -847,6 +895,14 @@ export async function ingestForceIncludeTxSignature(
           const ipfsRes = await ipfs.fetchCommentObjectByCidDetailed(parsed.cid);
           if (ipfsRes.status === "ok") {
             rawObj = ipfsRes.data;
+            const isPublicCid =
+              typeof ipfs.isValidGatewayCid === "function"
+                ? ipfs.isValidGatewayCid(parsed.cid)
+                : /^(Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{58,})$/.test(parsed.cid) &&
+                  !ipfs.isSyntheticCid(parsed.cid);
+            if (isPublicCid) {
+              verifiedPublicCid = parsed.cid;
+            }
           } else if (ipfsRes.status === "transient_error") {
             sawTransientDaError = true;
           }
@@ -917,6 +973,7 @@ export async function ingestForceIncludeTxSignature(
           source: "solana_force_include",
           forceIncludeTxSig: trimmedSig,
           arweaveTxId: parsed.ar ?? null,
+          ...(verifiedPublicCid ? { overrideCid: verifiedPublicCid } : {}),
         });
         ingestedComments.push(res.id);
       } else if (parsed.t === "fv") {

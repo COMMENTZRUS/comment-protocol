@@ -9,6 +9,7 @@ import { getUtcEpochDate } from "@/lib/prize-pools/config";
 import { epochDateToYyyymmdd } from "@/lib/protocol/reputation-leaf";
 import {
   createAndAnchorReputationSnapshot,
+  SnapshotInProgressError,
   SnapshotRootConflictError,
 } from "@/lib/protocol/reputation-snapshot";
 import { redactRpcError } from "@/lib/protocol/rpc";
@@ -90,6 +91,15 @@ export async function GET(req: Request) {
     const message = redactRpcError(err) || "Failed to anchor reputation snapshot";
     if (err instanceof SnapshotRootConflictError) {
       return NextResponse.json({ ok: false, error: message }, { status: 409 });
+    }
+    if (err instanceof SnapshotInProgressError) {
+      return NextResponse.json(
+        { ok: false, error: message },
+        {
+          status: 503,
+          headers: { "Retry-After": String(err.retryAfterSeconds) },
+        },
+      );
     }
     console.error("[cron/reputation-snapshot] failed:", message);
     return NextResponse.json({ ok: false, error: message }, { status: 500 });

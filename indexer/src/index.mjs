@@ -700,10 +700,34 @@ export function compareActionOrder(a, b) {
   return 0;
 }
 
+export function getDirtyCommentIdsCount(state) {
+  const dirtySet = state && typeof state === "object" ? STATE_DIRTY_COMMENT_IDS.get(state) : null;
+  return dirtySet ? dirtySet.size : 0;
+}
+
+export function flushDirtyCommentScores(state) {
+  const db = getStateDb(state);
+  const dirtySet = state && typeof state === "object" ? STATE_DIRTY_COMMENT_IDS.get(state) : null;
+  if (!db || !dirtySet || dirtySet.size === 0) return 0;
+  const ids = new Set(dirtySet);
+  recomputeCommentScores(state, ids);
+  return ids.size;
+}
+
 export function recomputeCommentScores(state, commentIds = null) {
   const db = getStateDb(state);
+  const dirtySet = state && typeof state === "object" ? STATE_DIRTY_COMMENT_IDS.get(state) : null;
   if (db) {
     db.recomputeCommentScores(commentIds);
+    if (dirtySet) {
+      if (commentIds && commentIds.size > 0) {
+        for (const id of commentIds) {
+          dirtySet.delete(id);
+        }
+      } else {
+        dirtySet.clear();
+      }
+    }
     return;
   }
   for (const id of Object.keys(state.comments)) {
@@ -726,6 +750,13 @@ export function recomputeCommentScores(state, commentIds = null) {
     } else if (v.value === -1) {
       c.downvotes += 1;
       c.score -= 1;
+    }
+  }
+  if (dirtySet) {
+    if (commentIds && commentIds.size > 0) {
+      for (const id of commentIds) dirtySet.delete(id);
+    } else {
+      dirtySet.clear();
     }
   }
 }
@@ -841,13 +872,13 @@ export function ingestVerifiedComment(state, comment, meta = {}) {
     id,
     appId,
     targetHash: comment.target_hash,
-    targetType: comment.target?.type || "url",
-    targetId: comment.target?.id || "",
+    targetType: comment.target?.type !== undefined ? comment.target.type : "url",
+    targetId: comment.target?.id !== undefined ? comment.target.id : "",
     authorWallet: comment.author,
     authorUsername: null,
-    parentId: comment.parent ?? null,
+    parentId: comment.parent !== undefined ? comment.parent : null,
     body: comment.body,
-    bodyFormat: comment.body_format || "plain_text",
+    bodyFormat: comment.body_format !== undefined ? comment.body_format : "plain_text",
     cid,
     cidHash,
     signature: comment.signature,
@@ -880,43 +911,40 @@ export function ingestVerifiedComment(state, comment, meta = {}) {
     moderationAction: existing?.moderationAction ?? null,
     authorHumanityTier: 0,
     authorReputation: 0,
-    commentKind: comment.comment_kind || "human",
-    agentDid: comment.agent_did || null,
+    commentKind: comment.comment_kind !== undefined ? comment.comment_kind : "human",
+    agentDid: comment.agent_did !== undefined ? comment.agent_did : null,
     hasActiveStake: false,
     categoryTag: null,
   };
 
   const canonicalExtras = existing?._canonicalExtras ?? extractCanonicalExtras(comment);
   if (canonicalExtras) {
-    Object.defineProperty(record, "_canonicalExtras", {
-      value: canonicalExtras,
-      enumerable: false,
-      configurable: true,
-      writable: true,
-    });
+    record._canonicalExtras = canonicalExtras;
   }
 
   applyStoredActionsToComment(state, record);
   if (db) {
-    db.upsertComment(record);
-    if (meta.source === "solana_force_include" && (meta.forceIncludeTxSig || commitTxSignature)) {
-      const txSig = meta.forceIncludeTxSig || commitTxSignature;
-      db.recordForceInclude({
-        txSignature: txSig,
-        kind: "fc",
-        entityId: id,
-        appId,
-        arweaveTxId: record.arweaveTxId,
-        ipfsCid: cid || null,
-      });
-      db.recordAnchor({
-        txSignature: txSig,
-        kind: "fc",
-        appId,
-        arweaveTxId: record.arweaveTxId,
-        ipfsCid: cid || null,
-      });
-    }
+    db.transaction(() => {
+      db.upsertComment(record);
+      if (meta.source === "solana_force_include" && (meta.forceIncludeTxSig || commitTxSignature)) {
+        const txSig = meta.forceIncludeTxSig || commitTxSignature;
+        db.recordForceInclude({
+          txSignature: txSig,
+          kind: "fc",
+          entityId: id,
+          appId,
+          arweaveTxId: record.arweaveTxId,
+          ipfsCid: cid || null,
+        });
+        db.recordAnchor({
+          txSignature: txSig,
+          kind: "fc",
+          appId,
+          arweaveTxId: record.arweaveTxId,
+          ipfsCid: cid || null,
+        });
+      }
+    });
     trackDirtyCommentId(state, id);
   } else {
     state.comments[id] = record;
@@ -989,18 +1017,20 @@ export function ingestVerifiedVote(state, vote, meta = {}) {
     arweaveTxId: meta.arweaveTxId || null,
   };
   if (db) {
-    db.upsertVote(key, voteRecord);
-    if (meta.source === "solana_force_include" && meta.commitTxSignature) {
-      db.recordForceInclude({
-        txSignature: meta.commitTxSignature,
-        kind: "fv",
-        entityId: key,
-      });
-      db.recordAnchor({
-        txSignature: meta.commitTxSignature,
-        kind: "fv",
-      });
-    }
+    db.transaction(() => {
+      db.upsertVote(key, voteRecord);
+      if (meta.source === "solana_force_include" && meta.commitTxSignature) {
+        db.recordForceInclude({
+          txSignature: meta.commitTxSignature,
+          kind: "fv",
+          entityId: key,
+        });
+        db.recordAnchor({
+          txSignature: meta.commitTxSignature,
+          kind: "fv",
+        });
+      }
+    });
     trackDirtyCommentId(state, vote.comment_id);
   } else {
     state.votes[key] = voteRecord;
@@ -1030,32 +1060,38 @@ export function ingestVerifiedDelete(state, del, meta = {}) {
     if (!comment.cidHash || del.comment_cid_hash !== comment.cidHash) {
       return { ok: false, reason: "cid_hash_mismatch" };
     }
-    if (db) {
-      db.markCommentDeleted(del.comment_id, del.created_at, del.signature);
-    } else {
-      comment.deleted = true;
-      comment.hidden = true;
-      comment.deletedAt = del.created_at;
-      comment.deleteSignature = del.signature;
-    }
   }
 
+  // L-9: Check action ordering BEFORE mutating comment deletion metadata or flipping persist dirty.
   const prev = db
     ? db.getDelete(del.comment_id)
     : Object.hasOwn(state.deletes, del.comment_id)
       ? state.deletes[del.comment_id]
       : null;
-  if (!prev || compareActionOrder(del, prev) > 0) {
-    const delRecord = {
-      ...del,
-      source: meta.source || "solana_action_batch",
-      commitTxSignature: meta.commitTxSignature || null,
-      arweaveTxId: meta.arweaveTxId || null,
-    };
-    if (db) {
+  if (prev && compareActionOrder(del, prev) <= 0) {
+    return { ok: false, reason: "stale_delete" };
+  }
+
+  const delRecord = {
+    ...del,
+    source: meta.source || "solana_action_batch",
+    commitTxSignature: meta.commitTxSignature || null,
+    arweaveTxId: meta.arweaveTxId || null,
+  };
+  if (db) {
+    db.transaction(() => {
       db.upsertDelete(del.comment_id, delRecord);
-    } else {
-      state.deletes[del.comment_id] = delRecord;
+      if (comment) {
+        db.markCommentDeleted(del.comment_id, del.created_at, del.signature);
+      }
+    });
+  } else {
+    state.deletes[del.comment_id] = delRecord;
+    if (comment) {
+      comment.deleted = true;
+      comment.hidden = true;
+      comment.deletedAt = del.created_at;
+      comment.deleteSignature = del.signature;
     }
   }
   markStatePersistDirty(state);
@@ -1082,30 +1118,37 @@ export function ingestVerifiedModeration(state, mod, meta = {}) {
     commitTxSignature: meta.commitTxSignature || null,
     arweaveTxId: meta.arweaveTxId || null,
   };
-  if (db) {
-    db.upsertModeration(mod.comment_id, modRecord);
-  } else {
-    state.moderations[mod.comment_id] = modRecord;
-  }
-
   const comment = db
     ? db.getComment(mod.comment_id)
     : Object.hasOwn(state.comments, mod.comment_id)
       ? state.comments[mod.comment_id]
       : null;
-  if (comment) {
-    let nextHidden = Boolean(comment.hidden);
-    let nextWarned = Boolean(comment.warned);
+
+  const computeModFlags = (c) => {
+    let nextHidden = Boolean(c.hidden);
+    let nextWarned = Boolean(c.warned);
     if (mod.action === "hide") {
       nextHidden = true;
-    } else if (mod.action === "unhide" && !comment.deleted) {
+    } else if (mod.action === "unhide" && !c.deleted) {
       nextHidden = false;
     } else if (mod.action === "warn") {
       nextWarned = true;
     }
-    if (db) {
-      db.updateCommentModeration(mod.comment_id, nextHidden, nextWarned, mod.action);
-    } else {
+    return { nextHidden, nextWarned };
+  };
+
+  if (db) {
+    db.transaction(() => {
+      db.upsertModeration(mod.comment_id, modRecord);
+      if (comment) {
+        const { nextHidden, nextWarned } = computeModFlags(comment);
+        db.updateCommentModeration(mod.comment_id, nextHidden, nextWarned, mod.action);
+      }
+    });
+  } else {
+    state.moderations[mod.comment_id] = modRecord;
+    if (comment) {
+      const { nextHidden, nextWarned } = computeModFlags(comment);
       comment.hidden = nextHidden;
       comment.warned = nextWarned;
       comment.moderationAction = mod.action;
@@ -1636,7 +1679,7 @@ export function buildThreadTree(state, targetHash, appId) {
 
   const byId = new Map();
   for (const c of matching) {
-    const { object: _omitObject, ...publicFields } = c;
+    const { object: _omitObject, _canonicalExtras: _omitExtras, ...publicFields } = c;
     byId.set(c.id, { ...publicFields, replies: [] });
   }
   const roots = [];
@@ -1651,8 +1694,10 @@ export function buildThreadTree(state, targetHash, appId) {
 }
 
 let syncing = false;
+let activeSyncPromise = null;
 let shuttingDown = false;
 let syncTimer = null;
+const WAL_TRUNCATE_WRITE_THRESHOLD = 500;
 const HELIUS_TX_PAGE_LIMIT = 100;
 const HELIUS_GTA_UNSUPPORTED_TTL_MS = 15 * 60 * 1000;
 const heliusGtaUnsupportedCache = new Map(); // rpcUrl -> expiresAtMs
@@ -1780,8 +1825,10 @@ function markTxSeen(state, sig, slot) {
   const db = getStateDb(state);
   const normalizedSlot = typeof slot === "number" && Number.isFinite(slot) ? slot : null;
   if (db) {
-    db.upsertSeenTx(sig, normalizedSlot, Date.now());
-    db.deleteRetryCount(sig);
+    db.transaction(() => {
+      db.upsertSeenTx(sig, normalizedSlot, Date.now());
+      db.deleteRetryCount(sig);
+    });
   } else {
     state.seenTxs[sig] = {
       slot: normalizedSlot,
@@ -2128,6 +2175,13 @@ export async function syncAddress(state, addr, opts = {}) {
     if (txStateChanged || nextLastSlot !== prevLastSlot) {
       pruneSeenTxs(state);
     }
+    // H-23: Always flush any queued dirty comment score recomputations even when
+    // syncAddress throws mid-batch after committing earlier votes/comments.
+    try {
+      flushDirtyCommentScores(state);
+    } catch (err) {
+      console.warn("[indexer] Failed to flush dirty comment scores in syncAddress:", redactRpcError(err));
+    }
   }
 
   return { dirty, mode: usedHeliusGta ? "helius_gta" : "standard_rpc" };
@@ -2136,46 +2190,64 @@ export async function syncAddress(state, addr, opts = {}) {
 export async function syncOnce(state, opts = {}) {
   if (syncing || shuttingDown) return { synced: false, dirty: false, saved: false };
   syncing = true;
-  let dirty = false;
-  let saved = false;
-  const watchAddresses = opts.watchAddresses ?? WATCH_ADDRESSES;
-  const saveFn = opts.saveFn ?? saveState;
-  try {
-    const beforePersistDirty = Boolean(STATE_PERSIST_DIRTY.get(state));
-    for (const addr of watchAddresses) {
-      if (shuttingDown) break;
-      try {
-        const res = await syncAddress(state, addr, opts);
-        if (res.dirty) dirty = true;
-      } catch (err) {
-        console.warn(`[indexer] sync warning for ${addr}:`, redactRpcError(err));
-      }
-    }
+  const runPromise = (async () => {
+    let dirty = false;
+    let saved = false;
+    const watchAddresses = opts.watchAddresses ?? WATCH_ADDRESSES;
+    const saveFn = opts.saveFn ?? saveState;
     const db = getStateDb(state);
-    if (dirty) {
-      const dirtyIds = STATE_DIRTY_COMMENT_IDS.get(state);
-      if (db && dirtyIds && dirtyIds.size > 0) {
-        recomputeCommentScores(state, dirtyIds);
-        dirtyIds.clear();
-      } else {
-        recomputeCommentScores(state);
+    const writesAtStart = db ? db.writeOps : 0;
+    const checkpointThreshold =
+      typeof opts.checkpointWriteThreshold === "number" && opts.checkpointWriteThreshold > 0
+        ? opts.checkpointWriteThreshold
+        : WAL_TRUNCATE_WRITE_THRESHOLD;
+    try {
+      const beforePersistDirty = Boolean(STATE_PERSIST_DIRTY.get(state));
+      for (const addr of watchAddresses) {
+        if (shuttingDown) break;
+        try {
+          const res = await syncAddress(state, addr, opts);
+          if (res.dirty) dirty = true;
+        } catch (err) {
+          console.warn(`[indexer] sync warning for ${addr}:`, redactRpcError(err));
+        }
       }
+      const dirtyIds = STATE_DIRTY_COMMENT_IDS.get(state);
+      const hasPendingDirtyIds = Boolean(db && dirtyIds && dirtyIds.size > 0);
+      if (dirty || hasPendingDirtyIds) {
+        if (db && dirtyIds && dirtyIds.size > 0) {
+          recomputeCommentScores(state, new Set(dirtyIds));
+        } else if (dirty) {
+          recomputeCommentScores(state);
+        }
+      }
+      const shouldPersist =
+        dirty || hasPendingDirtyIds || beforePersistDirty || Boolean(STATE_PERSIST_DIRTY.get(state));
+      // Refresh in-memory liveness timestamp for /health, but NEVER rewrite disk/SQLite on idle ticks
+      state.lastSyncAt = new Date().toISOString();
+      if (shouldPersist) {
+        await saveFn(state, { force: true });
+        STATE_PERSIST_DIRTY.set(state, false);
+        saved = true;
+      }
+      if (db && db.writeOps - writesAtStart >= checkpointThreshold) {
+        db.checkpoint("TRUNCATE");
+      }
+      return { synced: true, dirty, saved };
+    } catch (err) {
+      console.warn("[indexer] sync cycle error:", redactRpcError(err));
+      return { synced: false, dirty, saved };
+    } finally {
+      syncing = false;
     }
-    const shouldPersist =
-      dirty || beforePersistDirty || Boolean(STATE_PERSIST_DIRTY.get(state));
-    // Refresh in-memory liveness timestamp for /health, but NEVER rewrite disk/SQLite on idle ticks
-    state.lastSyncAt = new Date().toISOString();
-    if (shouldPersist) {
-      await saveFn(state, { force: true });
-      STATE_PERSIST_DIRTY.set(state, false);
-      saved = true;
-    }
-    return { synced: true, dirty, saved };
-  } catch (err) {
-    console.warn("[indexer] sync cycle error:", redactRpcError(err));
-    return { synced: false, dirty, saved };
+  })();
+  activeSyncPromise = runPromise;
+  try {
+    return await runPromise;
   } finally {
-    syncing = false;
+    if (activeSyncPromise === runPromise) {
+      activeSyncPromise = null;
+    }
   }
 }
 
@@ -2285,7 +2357,7 @@ export function handleRequest(state, req, res) {
     if (!c || c.deleted || c.hidden) {
       return sendJson(res, 404, { error: "Comment not found" }, {}, isHead);
     }
-    const { object: _omitObject, ...publicFields } = c;
+    const { object: _omitObject, _canonicalExtras: _omitExtras, ...publicFields } = c;
     return sendJson(res, 200, publicFields, {}, isHead);
   }
 
@@ -3917,8 +3989,354 @@ async function runSelfTest() {
     }
   }
 
+  // 20. Audit v5 SQLite WAL hardening (H-22, H-23, M-20, M-21, M-22, M-23, L-9)
+  {
+    const tmpDir2 = fs.mkdtempSync(path.join(os.tmpdir(), "cp-indexer-v5-test-"));
+    try {
+      const dbPath2 = path.join(tmpDir2, "v5.sqlite");
+      const v5State = loadState(dbPath2, path.join(tmpDir2, "missing.json"));
+      const v5Db = getStateDb(v5State);
+      try {
+        // M-21: Verify wal_autocheckpoint and journal_size_limit PRAGMAs
+        const autoCkpt = Number(v5Db.getPragma("wal_autocheckpoint")?.wal_autocheckpoint);
+        const jSizeLimit = Number(v5Db.getPragma("journal_size_limit")?.journal_size_limit);
+        assert(autoCkpt === 1000, `Expected wal_autocheckpoint=1000, got ${autoCkpt}`);
+        assert(
+          jSizeLimit === 67108864,
+          `Expected journal_size_limit=67108864, got ${jSizeLimit}`,
+        );
+
+        // L-9: getPragma rejects SQL injection / non-identifier names
+        let pragmaThrew = false;
+        try {
+          v5Db.getPragma("journal_mode; DROP TABLE comments;");
+        } catch {
+          pragmaThrew = true;
+        }
+        assert(pragmaThrew, "getPragma must reject unsafe pragma names");
+
+        // H-22: Failed BEGIN IMMEDIATE must NOT corrupt _txDepth
+        const origExec = v5Db.db.exec.bind(v5Db.db);
+        let injectedFail = false;
+        v5Db.db.exec = (sql) => {
+          if (!injectedFail && sql === "BEGIN IMMEDIATE") {
+            injectedFail = true;
+            throw new Error("SQLITE_BUSY: database is locked");
+          }
+          return origExec(sql);
+        };
+        let beginThrew = false;
+        try {
+          v5Db.transaction(() => {
+            v5Db.setMeta("should_not_exist", "1");
+          });
+        } catch {
+          beginThrew = true;
+        }
+        v5Db.db.exec = origExec;
+        assert(
+          beginThrew && v5Db._txDepth === 0 && v5Db.getMeta("should_not_exist") === null,
+          `H-22 failed: beginThrew=${beginThrew}, _txDepth=${v5Db._txDepth}`,
+        );
+        // Subsequent transaction must still run atomically (and roll back on throw)
+        let rollbackThrew = false;
+        try {
+          v5Db.transaction(() => {
+            v5Db.setMeta("rolled_back_key", "temp");
+            throw new Error("boom");
+          });
+        } catch {
+          rollbackThrew = true;
+        }
+        assert(
+          rollbackThrew && v5Db._txDepth === 0 && v5Db.getMeta("rolled_back_key") === null,
+          "Transaction rollback must still work after prior BEGIN IMMEDIATE error",
+        );
+
+        // M-20: Extra target keys + falsy-but-present fields survive SQLite & memory JSON round-trip
+        const extraUnsigned = {
+          protocol: "comment-protocol",
+          schema: "comment.v1",
+          author: author.pubkey,
+          target: { type: "url", id: targetId, title: "Target Extra Title", section: 42 },
+          target_hash: targetHash,
+          parent: null,
+          body: "Comment with extra target keys & falsy fields",
+          body_format: "",
+          comment_kind: "",
+          agent_did: "",
+          created_at: "2026-12-22T10:00:00.000Z",
+          nonce: "m20-extra-1",
+          client: "community-indexer-test",
+        };
+        const extraMsg = [
+          "COMMENT_PROTOCOL_COMMENT_V1",
+          extraUnsigned.schema,
+          extraUnsigned.author,
+          extraUnsigned.target_hash,
+          extraUnsigned.parent ?? "",
+          sha256Hex(extraUnsigned.body),
+          extraUnsigned.created_at,
+          extraUnsigned.nonce,
+          extraUnsigned.client,
+        ].join("\n");
+        const extraSigned = {
+          ...extraUnsigned,
+          signature: base58Encode(
+            ed25519Sign(null, Buffer.from(extraMsg, "utf8"), author.privateKey),
+          ),
+        };
+        const extraId = computeContentAddressedCommentId(extraSigned);
+        const extraCid = `Qm${"Z".repeat(44)}`;
+        const extraIngest = ingestVerifiedComment(v5State, extraSigned, {
+          appId: "extension",
+          commentId: extraId,
+          cid: extraCid,
+        });
+        assert(extraIngest.ok, `M-20 SQLite ingest failed: ${JSON.stringify(extraIngest)}`);
+        const fetchedExtra = v5Db.getComment(extraId);
+        const reconstructedExtra = reconstructCanonicalComment(fetchedExtra);
+        assert(
+          reconstructedExtra.target.title === "Target Extra Title" &&
+            reconstructedExtra.target.section === 42 &&
+            reconstructedExtra.body_format === "" &&
+            reconstructedExtra.comment_kind === "" &&
+            reconstructedExtra.agent_did === "" &&
+            computeContentAddressedCommentId(reconstructedExtra) === extraId,
+          `M-20 SQLite lossless reconstruction failed: ${JSON.stringify(reconstructedExtra)}`,
+        );
+
+        // Verify memory-fallback JSON serialization preserves `_canonicalExtras` while HTTP strips it
+        const memExtraState = createEmptyState();
+        assert(
+          ingestVerifiedComment(memExtraState, extraSigned, {
+            appId: "extension",
+            commentId: extraId,
+            cid: extraCid,
+          }).ok,
+          "M-20 memory ingest failed",
+        );
+        const memRoundTrip = JSON.parse(JSON.stringify(memExtraState));
+        const memReconstructed = reconstructCanonicalComment(memRoundTrip.comments[extraId]);
+        assert(
+          computeContentAddressedCommentId(memReconstructed) === extraId,
+          `M-20 memory JSON round-trip lost canonical extras: ${JSON.stringify(memReconstructed)}`,
+        );
+        const memThread = buildThreadTree(memRoundTrip, targetHash, "extension");
+        assert(
+          memThread.length === 1 && !Object.hasOwn(memThread[0], "_canonicalExtras"),
+          "buildThreadTree must strip _canonicalExtras from public response",
+        );
+
+        // M-23 (RAM leak): recomputeCommentScores clears STATE_DIRTY_COMMENT_IDS even outside syncOnce
+        recomputeCommentScores(v5State, new Set([extraId]));
+        assert(
+          getDirtyCommentIdsCount(v5State) === 0,
+          `M-23 failed: dirty IDs leaked (${getDirtyCommentIdsCount(v5State)})`,
+        );
+
+        // M-23 (O(1) orphan vote tracking): orphan vote increments counter; arriving comment clears it
+        const lateComment = signComment(author, {
+          target: { type: "url", id: targetId },
+          target_hash: targetHash,
+          body: "Late-arriving comment for orphan vote test",
+          created_at: "2026-12-22T10:05:00.000Z",
+          nonce: "m23-late-1",
+        });
+        const lateId = computeContentAddressedCommentId(lateComment);
+        const lateCid = `Qm${"L".repeat(44)}`;
+        const lateCidHash = sha256Hex(lateCid);
+        const orphanVoteBeforeComment = signVote(voter1, {
+          comment_id: lateId,
+          comment_cid_hash: lateCidHash,
+          value: 1,
+          created_at: "2026-12-22T10:06:00.000Z",
+          nonce: "m23-orphan-vote-1",
+        });
+        assert(
+          ingestVerifiedVote(v5State, orphanVoteBeforeComment, { maxOrphanVotes: 5 }).ok,
+          "Orphan vote before comment should succeed",
+        );
+        assert(
+          v5Db.countOrphanVotesCapped(5) === 1,
+          `Expected orphan_vote_count=1, got ${v5Db.countOrphanVotesCapped(5)}`,
+        );
+        assert(
+          ingestVerifiedComment(v5State, lateComment, {
+            appId: "extension",
+            commentId: lateId,
+            cid: lateCid,
+          }).ok,
+          "Late comment ingest failed",
+        );
+        assert(
+          v5Db.countOrphanVotesCapped(5) === 0,
+          `Expected orphan_vote_count=0 after comment arrival, got ${v5Db.countOrphanVotesCapped(5)}`,
+        );
+
+        // H-23: Mid-batch syncAddress error + gracefulShutdownFlush never lose dirty scores
+        const h23Vote = signVote(voter2, {
+          comment_id: lateId,
+          comment_cid_hash: lateCidHash,
+          value: 1,
+          created_at: "2026-12-22T10:07:00.000Z",
+          nonce: "h23-vote-1",
+        });
+        const h23Tx1 = {
+          slot: 20001,
+          meta: { err: null },
+          transaction: {
+            signatures: ["H23Tx1"],
+            message: {
+              accountKeys: [{ pubkey: voter2.pubkey, signer: true, writable: true }],
+              instructions: [
+                {
+                  programId: SOLANA_MEMO_PROGRAM_ID,
+                  parsed: JSON.stringify({
+                    p: "comment-protocol",
+                    v: 1,
+                    t: "fv",
+                    w: h23Vote.voter,
+                    cid: h23Vote.comment_id,
+                    cch: h23Vote.comment_cid_hash,
+                    val: h23Vote.value,
+                    ts: h23Vote.created_at,
+                    n: h23Vote.nonce,
+                    c: h23Vote.client,
+                    s: h23Vote.signature,
+                  }),
+                },
+              ],
+            },
+          },
+        };
+        const h23Tx2 = {
+          slot: 20002,
+          meta: { err: null },
+          transaction: {
+            signatures: ["H23Tx2"],
+            message: {
+              accountKeys: [{ pubkey: voter2.pubkey, signer: true, writable: true }],
+              instructions: [
+                {
+                  programId: SOLANA_MEMO_PROGRAM_ID,
+                  parsed: JSON.stringify({
+                    p: "comment-protocol",
+                    v: 1,
+                    t: "fc",
+                    id: sha256Hex("throw-mid-batch"),
+                    ar: "M".repeat(43),
+                  }),
+                },
+              ],
+            },
+          },
+        };
+        let midBatchThrew = false;
+        try {
+          await syncAddress(v5State, committer.pubkey, {
+            rpcFn: async () => ({ data: [h23Tx1, h23Tx2], paginationToken: null }),
+            fetcher: async () => {
+              throw new Error("Simulated mid-batch crash");
+            },
+          });
+        } catch {
+          midBatchThrew = true;
+        }
+        assert(
+          midBatchThrew &&
+            v5Db.getComment(lateId)?.score === 3 &&
+            getDirtyCommentIdsCount(v5State) === 0,
+          `H-23 mid-batch flush failed: midBatchThrew=${midBatchThrew}, score=${v5Db.getComment(lateId)?.score}, dirty=${getDirtyCommentIdsCount(v5State)}`,
+        );
+
+        // Verify gracefulShutdownFlush drains queued dirty comment scores before close
+        const h23Vote2 = signVote(voter2, {
+          comment_id: lateId,
+          comment_cid_hash: lateCidHash,
+          value: -1,
+          created_at: "2026-12-22T10:08:00.000Z",
+          nonce: "h23-vote-2",
+        });
+        assert(ingestVerifiedVote(v5State, h23Vote2).ok, "H-23 second vote ingest failed");
+        assert(getDirtyCommentIdsCount(v5State) === 1, "Expected 1 queued dirty comment ID before shutdown");
+        await gracefulShutdownFlush(v5State, { closeDb: false });
+        assert(
+          getDirtyCommentIdsCount(v5State) === 0 && v5Db.getComment(lateId)?.score === 1,
+          `H-23 shutdown flush failed: dirty=${getDirtyCommentIdsCount(v5State)}, score=${v5Db.getComment(lateId)?.score}`,
+        );
+
+        // L-9: Stale delete must NOT overwrite newer delete metadata or flip persist dirty
+        const newerDel = signDelete(author, {
+          comment_id: lateId,
+          comment_cid_hash: lateCidHash,
+          created_at: "2026-12-22T11:00:00.000Z",
+          nonce: "del-newer",
+        });
+        const olderDel = signDelete(author, {
+          comment_id: lateId,
+          comment_cid_hash: lateCidHash,
+          created_at: "2026-12-22T10:50:00.000Z",
+          nonce: "del-older",
+        });
+        assert(ingestVerifiedDelete(v5State, newerDel).ok, "Newer delete must succeed");
+        const staleDelRes = ingestVerifiedDelete(v5State, olderDel);
+        const deletedComment = v5Db.getComment(lateId);
+        assert(
+          !staleDelRes.ok &&
+            staleDelRes.reason === "stale_delete" &&
+            deletedComment?.deletedAt === newerDel.created_at &&
+            deletedComment?.deleteSignature === newerDel.signature,
+          `L-9 stale delete guard failed: res=${JSON.stringify(staleDelRes)}, deletedAt=${deletedComment?.deletedAt}`,
+        );
+      } finally {
+        v5Db.close();
+      }
+
+      // M-22: Corrupt/malformed entries in legacy JSON must be skipped without crashing startup
+      const badLegacyPath = path.join(tmpDir2, "corrupt-legacy.json");
+      const badLegacyDbPath = path.join(tmpDir2, "corrupt-migrated.sqlite");
+      fs.writeFileSync(
+        badLegacyPath,
+        JSON.stringify({
+          version: 1,
+          comments: {
+            badMissingSig: {
+              id: "bad-1",
+              targetHash,
+              authorWallet: author.pubkey,
+              body: "Missing signature & nonce",
+              createdAt: "2026-12-22T00:00:00.000Z",
+            },
+            [commentId1]: state.comments[commentId1],
+          },
+          votes: {
+            badVote: { comment_id: commentId1, value: 1 }, // missing signature/nonce/voter
+          },
+          receipts: [
+            { txSignature: "BadReceiptNoPoolHash", epochDate: "2026-12-22" }, // missing poolHash
+          ],
+        }),
+        "utf8",
+      );
+      const recoveredState = loadState(badLegacyDbPath, badLegacyPath);
+      const recoveredDb = getStateDb(recoveredState);
+      try {
+        const counts = recoveredDb.getCounts();
+        assert(
+          counts.comments === 1 && counts.votes === 0 && counts.receipts === 0,
+          `M-22 migration should skip malformed rows & keep valid comment: ${JSON.stringify(counts)}`,
+        );
+      } finally {
+        recoveredDb.close();
+      }
+    } finally {
+      fs.rmSync(tmpDir2, { recursive: true, force: true });
+    }
+  }
+
   console.log(
-    `[indexer self-test] PASS — verified base58 edge cases, batch + actions (vote/delete/mod) + fc + fv + tally + v0 ALT/CPI + spoofing/prototype/HTTP/RPC-redaction/paginationToken/permanent-404/dead-letter/transient-GTA/gap-guard/pruning + SQLite WAL/dirty-write-skip/non-duplicated-object/legacy-JSON-migration hardening, score=${thread[0].score}`,
+    `[indexer self-test] PASS — verified base58 edge cases, batch + actions (vote/delete/mod) + fc + fv + tally + v0 ALT/CPI + spoofing/prototype/HTTP/RPC-redaction/paginationToken/permanent-404/dead-letter/transient-GTA/gap-guard/pruning + SQLite WAL/dirty-write-skip/non-duplicated-object/legacy-JSON-migration + Audit v5 (H-22/H-23/M-20/M-21/M-22/M-23/L-9) hardening, score=${thread[0].score}`,
   );
 }
 
@@ -3931,8 +4349,42 @@ async function runSyncLoop(state) {
   }
 }
 
+export async function gracefulShutdownFlush(state, { timeoutMs = 3_000, closeDb = true } = {}) {
+  if (activeSyncPromise) {
+    let timer = null;
+    try {
+      await Promise.race([
+        activeSyncPromise.catch(() => {}),
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+  try {
+    flushDirtyCommentScores(state);
+  } catch (err) {
+    console.warn("[indexer] Failed to flush dirty comment scores on shutdown:", redactRpcError(err));
+  }
+  try {
+    saveStateSync(state);
+  } catch (err) {
+    console.warn("[indexer] Failed to save state on shutdown:", redactRpcError(err));
+  }
+  if (closeDb) {
+    try {
+      getStateDb(state)?.close();
+    } catch (err) {
+      console.warn("[indexer] Failed to close SQLite DB cleanly:", redactRpcError(err));
+    }
+  }
+}
+
 function registerShutdownHandlers(server, state) {
-  const shutdown = (signal) => {
+  const shutdown = async (signal) => {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`[indexer] Received ${signal}, shutting down gracefully...`);
@@ -3942,22 +4394,25 @@ function registerShutdownHandlers(server, state) {
     }
     const forceTimer = setTimeout(() => process.exit(0), 5_000);
     forceTimer.unref?.();
-    server.close(() => {
-      try {
-        saveStateSync(state);
-      } catch (err) {
-        console.warn("[indexer] Failed to save state on shutdown:", err.message);
-      }
-      try {
-        getStateDb(state)?.close();
-      } catch (err) {
-        console.warn("[indexer] Failed to close SQLite DB cleanly:", err.message);
-      }
-      process.exit(0);
+    await new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      const serverTimer = setTimeout(done, 1_500);
+      serverTimer.unref?.();
+      server.close(() => {
+        clearTimeout(serverTimer);
+        done();
+      });
     });
+    await gracefulShutdownFlush(state, { timeoutMs: 3_000, closeDb: true });
+    process.exit(0);
   };
-  process.on("SIGTERM", () => shutdown("SIGTERM"));
-  process.on("SIGINT", () => shutdown("SIGINT"));
+  process.on("SIGTERM", () => void shutdown("SIGTERM"));
+  process.on("SIGINT", () => void shutdown("SIGINT"));
 }
 
 const isMainModule =

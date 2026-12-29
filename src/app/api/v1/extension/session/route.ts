@@ -27,6 +27,13 @@ const POP_NONCE_MEMORY_MAX = 5_000;
 
 const popNonceMemoryCache = new Map<string, number>();
 
+class PopNonceStoreUnavailableError extends Error {
+  constructor(message = "Proof-of-possession replay store temporarily unavailable") {
+    super(message);
+    this.name = "PopNonceStoreUnavailableError";
+  }
+}
+
 export async function OPTIONS(req: NextRequest) {
   return v1CorsPreflight(req);
 }
@@ -36,6 +43,9 @@ async function claimPopNonce(extPubkey: string, nonce: string): Promise<boolean>
     .update(`session:${extPubkey}:${nonce}`, "utf8")
     .digest("hex");
   const redisKey = `ext-session:pop-nonce:${digest}`;
+  const mustFailClosed =
+    process.env.NODE_ENV === "production" &&
+    process.env.REQUIRE_EXT_SESSION_POP === "true";
 
   const redis = getRedis();
   if (redis) {
@@ -43,8 +53,15 @@ async function claimPopNonce(extPubkey: string, nonce: string): Promise<boolean>
       const res = await redis.set(redisKey, "1", "EX", POP_NONCE_TTL_SECONDS, "NX");
       return res === "OK";
     } catch {
-      /* fallback to bounded in-memory deduplication */
+      if (mustFailClosed) {
+        // H-5: Fail closed in production when REQUIRE_EXT_SESSION_POP=true so Redis blips
+        // cannot open cross-isolate PoP replay windows.
+        throw new PopNonceStoreUnavailableError();
+      }
+      /* fallback to bounded in-memory deduplication outside strict prod mode */
     }
+  } else if (mustFailClosed) {
+    throw new PopNonceStoreUnavailableError();
   }
 
   const now = Date.now();
@@ -66,6 +83,8 @@ async function claimPopNonce(extPubkey: string, nonce: string): Promise<boolean>
     }
   }
 
+  // L-1: Delete before set for proper LRU refresh.
+  popNonceMemoryCache.delete(digest);
   popNonceMemoryCache.set(digest, now + POP_NONCE_TTL_MS);
   return true;
 }
@@ -73,7 +92,9 @@ async function claimPopNonce(extPubkey: string, nonce: string): Promise<boolean>
 export async function DELETE(req: NextRequest) {
   const origin = req.headers.get("origin");
   try {
-    const rl = await checkRateLimit(`ext-session-revoke:${getClientIp(req)}`, 20, 60);
+    const rl = await checkRateLimit(`ext-session-revoke:${getClientIp(req)}`, 20, 60, {
+      failClosed: true,
+    });
     if (!rl.allowed) {
       return rateLimitResponse(rl.retryAfterSeconds, v1CorsHeaders(origin));
     }
@@ -172,7 +193,9 @@ function parsePopTimestampMs(raw: string): number {
 
 export async function POST(req: NextRequest) {
   const origin = req.headers.get("origin");
-  const rl = await checkRateLimit(`ext-session:${getClientIp(req)}`, 20, 60);
+  const rl = await checkRateLimit(`ext-session:${getClientIp(req)}`, 20, 60, {
+    failClosed: true,
+  });
   if (!rl.allowed) {
     return rateLimitResponse(rl.retryAfterSeconds, v1CorsHeaders(origin));
   }
@@ -377,7 +400,21 @@ export async function POST(req: NextRequest) {
         origin
       );
     }
-    const nonceClaimed = await claimPopNonce(extPubkey, nonce);
+    let nonceClaimed: boolean;
+    try {
+      nonceClaimed = await claimPopNonce(extPubkey, nonce);
+    } catch (err) {
+      if (err instanceof PopNonceStoreUnavailableError) {
+        return withV1Cors(
+          NextResponse.json(
+            { error: "Proof-of-possession replay store temporarily unavailable." },
+            { status: 503 },
+          ),
+          origin,
+        );
+      }
+      throw err;
+    }
     if (!nonceClaimed) {
       return withV1Cors(
         NextResponse.json(

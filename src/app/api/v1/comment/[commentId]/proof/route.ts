@@ -2,7 +2,10 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { applyEdgeCacheHeaders } from "@/lib/api-helpers";
 import { arweaveTxUrl } from "@/lib/protocol/arweave";
-import { isContentAddressedCommentId } from "@/lib/protocol/canonical-comment";
+import {
+  computeContentAddressedCommentId,
+  isContentAddressedCommentId,
+} from "@/lib/protocol/canonical-comment";
 import * as ipfs from "@/lib/protocol/ipfs";
 import { verifyCommentSignature } from "@/lib/protocol/signature";
 import { v1CorsHeaders, v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
@@ -43,12 +46,27 @@ export async function GET(
     isLocalCid = /^cpv1_[a-f0-9]{64}$/.test(row.cid);
   }
 
+  const matchesRowIdentity = (candidate: Parameters<typeof verifyCommentSignature>[0]): boolean => {
+    if (!verifyCommentSignature(candidate)) return false;
+    const computedId = computeContentAddressedCommentId(candidate);
+    if (isContentAddressedCommentId(row.id) && computedId !== row.id) {
+      return false;
+    }
+    if (isLocalCid && row.cid !== `cpv1_${computedId}`) {
+      return false;
+    }
+    return true;
+  };
+
   let object = isLocalCid ? null : await ipfs.fetchCommentObjectByCid(row.cid);
+  if (object && !matchesRowIdentity(object)) {
+    object = null;
+  }
   if (!object) {
     try {
       if (typeof ipfs.reconstructCanonicalComment === "function") {
         const reconstructed = ipfs.reconstructCanonicalComment(row);
-        if (verifyCommentSignature(reconstructed)) {
+        if (matchesRowIdentity(reconstructed)) {
           object = reconstructed;
         }
       }

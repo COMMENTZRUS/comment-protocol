@@ -81,7 +81,9 @@ async function checkExtPubkeyCollision(
 export async function POST(req: NextRequest) {
   const origin = req.headers.get("origin");
   try {
-    const rl = await checkRateLimit(`ext-session-code:${getClientIp(req)}`, 20, 60);
+    const rl = await checkRateLimit(`ext-session-code:${getClientIp(req)}`, 20, 60, {
+      failClosed: true,
+    });
     if (!rl.allowed) {
       return rateLimitResponse(rl.retryAfterSeconds, firstPartyCorsHeaders(origin));
     }

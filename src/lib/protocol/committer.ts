@@ -24,6 +24,11 @@ import {
   type CanonicalActionV1,
 } from "@/lib/protocol/canonical-action";
 import {
+  computeContentAddressedCommentId,
+  isContentAddressedCommentId,
+} from "@/lib/protocol/canonical-comment";
+import type { CanonicalCommentV1 } from "@/lib/protocol/constants";
+import {
   batchIdFromCommentIds,
   buildMerkleTree,
   leafHashForComment,
@@ -138,6 +143,14 @@ function assertNonSyntheticInProd(cid: string, label: string): void {
   }
 }
 
+/**
+ * Hard serialized JSON byte budget for each comment batch manifest (<= 1.5 MiB)
+ * so every pinned manifest stays well below the 2 MiB Community Indexer & Verifier cap (H-1).
+ */
+export const MAX_BATCH_MANIFEST_BYTES = 1_500_000;
+const MANIFEST_ENVELOPE_OVERHEAD_BYTES = 1_024;
+const LEAF_METADATA_OVERHEAD_BYTES = 768;
+
 type PendingComment = {
   id: string;
   appId: string;
@@ -156,9 +169,33 @@ type PendingComment = {
   commentKind: string;
   agentDid: string | null;
   signedCreatedAt: string | null;
+  canonicalExtrasJson?: string | null;
   arweaveTxId: string | null;
   createdAt: Date;
 };
+
+function matchesContentAddressedRowId(
+  row: Pick<PendingComment, "id" | "cid">,
+  candidate: Record<string, unknown>,
+): boolean {
+  if (!isContentAddressedCommentId(row.id)) {
+    return true;
+  }
+  try {
+    const computedId = computeContentAddressedCommentId(
+      candidate as unknown as CanonicalCommentV1,
+    );
+    if (computedId !== row.id) {
+      return false;
+    }
+    if (/^cpv1_[a-f0-9]{64}$/.test(row.cid) && row.cid !== `cpv1_${computedId}`) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function hydrateCanonicalComment(
   row: PendingComment,
@@ -167,38 +204,106 @@ function hydrateCanonicalComment(
   if (
     blobObj &&
     blobObj.protocol === "comment-protocol" &&
-    blobObj.schema === "comment.v1"
+    blobObj.schema === "comment.v1" &&
+    matchesContentAddressedRowId(row, blobObj)
   ) {
     return blobObj;
   }
+
+  let reconstructed: Record<string, unknown> | null = null;
   try {
     if (typeof ipfs.reconstructCanonicalComment === "function") {
-      return ipfs.reconstructCanonicalComment(row) as unknown as Record<string, unknown>;
+      reconstructed = ipfs.reconstructCanonicalComment(row) as unknown as Record<string, unknown>;
     }
   } catch {
     /* partial test mock of @/lib/protocol/ipfs */
   }
-  return {
-    protocol: "comment-protocol",
-    schema: "comment.v1",
-    author: row.authorWallet,
-    target: {
-      type: row.targetType,
-      id: row.targetId,
-    },
-    target_hash: row.targetHash,
-    parent: row.parentId,
-    body: row.body,
-    body_format: row.bodyFormat,
-    created_at: row.signedCreatedAt ?? row.createdAt.toISOString(),
-    nonce: row.nonce,
-    client: row.client,
-    signature: row.signature,
-    ...(row.commentKind && row.commentKind !== "human"
-      ? { comment_kind: row.commentKind }
-      : {}),
-    ...(row.agentDid ? { agent_did: row.agentDid } : {}),
-  };
+  if (!reconstructed) {
+    reconstructed = {
+      protocol: "comment-protocol",
+      schema: "comment.v1",
+      author: row.authorWallet,
+      target: {
+        type: row.targetType,
+        id: row.targetId,
+      },
+      target_hash: row.targetHash,
+      parent: row.parentId,
+      body: row.body,
+      body_format: row.bodyFormat,
+      created_at: row.signedCreatedAt ?? row.createdAt.toISOString(),
+      nonce: row.nonce,
+      client: row.client,
+      signature: row.signature,
+      ...(row.commentKind && row.commentKind !== "human"
+        ? { comment_kind: row.commentKind }
+        : {}),
+      ...(row.agentDid ? { agent_did: row.agentDid } : {}),
+    };
+  }
+
+  if (!matchesContentAddressedRowId(row, reconstructed)) {
+    throw new Error(
+      `Content-addressed comment ID mismatch during batch hydration for ${row.id}`,
+    );
+  }
+  return reconstructed;
+}
+
+function estimatePendingCommentLeafBytes(row: PendingComment): number {
+  try {
+    const commentObj =
+      typeof ipfs.reconstructCanonicalComment === "function"
+        ? ipfs.reconstructCanonicalComment(row)
+        : null;
+    if (commentObj) {
+      return Buffer.byteLength(JSON.stringify(commentObj), "utf8") + LEAF_METADATA_OVERHEAD_BYTES;
+    }
+  } catch {
+    /* fallback to conservative column byte estimate */
+  }
+  return (
+    Buffer.byteLength(row.body, "utf8") +
+    Buffer.byteLength(row.targetId, "utf8") +
+    Buffer.byteLength(row.canonicalExtrasJson ?? "", "utf8") +
+    LEAF_METADATA_OVERHEAD_BYTES +
+    512
+  );
+}
+
+/**
+ * Splits a single app's pending comments into sub-batches constrained by BOTH
+ * leaf count and serialized JSON byte budget (`<= MAX_BATCH_MANIFEST_BYTES`, 1.5 MiB)
+ * so every batch manifest fits safely under the 2 MiB Indexer & Verifier cap (H-1).
+ */
+export function chunkCommentsByManifestByteBudget<T extends PendingComment>(
+  rows: T[],
+  maxBytes = MAX_BATCH_MANIFEST_BYTES,
+  maxLeaves = 1000,
+): T[][] {
+  if (rows.length === 0) return [];
+  const chunks: T[][] = [];
+  let current: T[] = [];
+  let currentBytes = MANIFEST_ENVELOPE_OVERHEAD_BYTES;
+
+  for (const row of rows) {
+    const leafBytes = estimatePendingCommentLeafBytes(row);
+    if (
+      current.length > 0 &&
+      (current.length >= maxLeaves || currentBytes + leafBytes > maxBytes)
+    ) {
+      chunks.push(current);
+      current = [];
+      currentBytes = MANIFEST_ENVELOPE_OVERHEAD_BYTES;
+    }
+    current.push(row);
+    currentBytes += leafBytes;
+  }
+
+  if (current.length > 0) {
+    chunks.push(current);
+  }
+  return chunks;
 }
 
 export type CommitBatchResult = {
@@ -521,11 +626,11 @@ export async function processPendingActionBatches(limit = 2000): Promise<{
       where: {
         deleteCommitmentStatus: "committing",
         OR: [
-          { committingAt: { lt: staleBefore } },
-          { committingAt: null, authorDeletedAt: { lt: staleBefore } },
+          { deleteCommittingAt: { lt: staleBefore } },
+          { deleteCommittingAt: null, authorDeletedAt: { lt: staleBefore } },
         ],
       },
-      data: { deleteCommitmentStatus: "pending", committingAt: null },
+      data: { deleteCommitmentStatus: "pending", deleteCommittingAt: null },
     }),
     prisma.protocolModerationAction.updateMany({
       where: {
@@ -597,7 +702,7 @@ export async function processPendingActionBatches(limit = 2000): Promise<{
   if (pendingDeletes.length > 0) {
     const ids = pendingDeletes.map((d) => d.id);
     const rows = await prisma.$queryRaw<Array<{ id: string }>>(
-      Prisma.sql`UPDATE "ProtocolComment" SET "deleteCommitmentStatus" = 'committing', "committingAt" = NOW() WHERE "id" IN (${Prisma.join(ids)}) AND "deleteCommitmentStatus" = 'pending' RETURNING "id"`,
+      Prisma.sql`UPDATE "ProtocolComment" SET "deleteCommitmentStatus" = 'committing', "deleteCommittingAt" = NOW() WHERE "id" IN (${Prisma.join(ids)}) AND "deleteCommitmentStatus" = 'pending' RETURNING "id"`,
     );
     for (const r of rows) claimedDeleteIds.add(r.id);
   }
@@ -647,7 +752,7 @@ export async function processPendingActionBatches(limit = 2000): Promise<{
     } catch {
       await prisma.protocolComment.updateMany({
         where: { id: d.id, deleteCommitmentStatus: "committing" },
-        data: { deleteCommitmentStatus: "invalid", committingAt: null },
+        data: { deleteCommitmentStatus: "invalid", deleteCommittingAt: null },
       });
     }
   }
@@ -705,7 +810,7 @@ export async function processPendingActionBatches(limit = 2000): Promise<{
         if (deleteIds.length > 0) {
           await prisma.protocolComment.updateMany({
             where: { id: { in: deleteIds }, deleteCommitmentStatus: "committing" },
-            data: { deleteCommitmentStatus: "pending", committingAt: null },
+            data: { deleteCommitmentStatus: "pending", deleteCommittingAt: null },
           });
         }
         if (modIds.length > 0) {
@@ -731,7 +836,7 @@ export async function processPendingActionBatches(limit = 2000): Promise<{
       if (deleteIds.length > 0) {
         await prisma.protocolComment.updateMany({
           where: { id: { in: deleteIds }, deleteCommitmentStatus: "committing" },
-          data: { deleteCommitmentStatus: "indexed", committingAt: null },
+          data: { deleteCommitmentStatus: "indexed", deleteCommittingAt: null },
         });
       }
       if (modIds.length > 0) {
@@ -875,7 +980,7 @@ export async function processPendingActionBatches(limit = 2000): Promise<{
               },
               data: {
                 deleteCommitmentStatus: "committed",
-                committingAt: null,
+                deleteCommittingAt: null,
                 deleteActionBatchId: batchRow.id,
               },
             });
@@ -928,7 +1033,7 @@ export async function processPendingActionBatches(limit = 2000): Promise<{
       if (deleteIds.length > 0) {
         await prisma.protocolComment.updateMany({
           where: { id: { in: deleteIds }, deleteCommitmentStatus: "committing" },
-          data: { deleteCommitmentStatus: "pending", committingAt: null },
+          data: { deleteCommitmentStatus: "pending", deleteCommittingAt: null },
         });
       }
       if (modIds.length > 0) {
@@ -1166,6 +1271,7 @@ export async function processPendingCommitsWithDetails(limit = 1000): Promise<{
       commentKind: true,
       agentDid: true,
       signedCreatedAt: true,
+      canonicalExtrasJson: true,
       arweaveTxId: true,
       createdAt: true,
     },
@@ -1183,11 +1289,14 @@ export async function processPendingCommitsWithDetails(limit = 1000): Promise<{
     }
 
     for (const group of byApp.values()) {
-      const res = await commitAppBatch(group);
-      if (res) {
-        batches.push(res);
-        if (res.status !== "failed") {
-          processed += res.leafCount;
+      const subBatches = chunkCommentsByManifestByteBudget(group, MAX_BATCH_MANIFEST_BYTES);
+      for (const subBatch of subBatches) {
+        const res = await commitAppBatch(subBatch);
+        if (res) {
+          batches.push(res);
+          if (res.status !== "failed") {
+            processed += res.leafCount;
+          }
         }
       }
     }

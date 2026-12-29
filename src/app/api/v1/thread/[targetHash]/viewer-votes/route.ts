@@ -54,6 +54,12 @@ export async function GET(
   }
 
   const appId = req.nextUrl.searchParams.get("appId")?.trim() || undefined;
+  if (appId && appId.length > 64) {
+    return withPrivateNoStore(
+      NextResponse.json({ error: "Invalid appId" }, { status: 400 }),
+      origin,
+    );
+  }
   const authHeader = req.headers.get("authorization")?.trim() || null;
 
   if (!authHeader) {
@@ -88,6 +94,7 @@ export async function GET(
         ...(appId ? { appId } : {}),
       },
     },
+    orderBy: { createdAt: "desc" },
     select: {
       commentId: true,
       value: true,

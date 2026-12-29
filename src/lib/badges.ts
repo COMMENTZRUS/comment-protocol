@@ -807,10 +807,19 @@ export function toEarnedEmojiBadges(badges: UserBadgeItem[]): EarnedEmojiBadge[]
 
 const USER_BADGES_CACHE_TTL_MS = 30_000;
 const USER_BADGES_CACHE_TTL_SEC = 30;
+const USER_BADGES_L1_HYDRATION_TTL_MS = Math.min(
+  60_000,
+  Math.floor(USER_BADGES_CACHE_TTL_MS / 4),
+);
 const USER_BADGES_CACHE_MAX = 500;
 const AUTHOR_SUMMARY_CACHE_TTL_MS = 60_000;
 const AUTHOR_SUMMARY_CACHE_TTL_SEC = 60;
+const AUTHOR_SUMMARY_L1_HYDRATION_TTL_MS = Math.min(
+  60_000,
+  Math.floor(AUTHOR_SUMMARY_CACHE_TTL_MS / 4),
+);
 const AUTHOR_SUMMARY_CACHE_MAX = 2_000;
+const REDIS_BATCH_CHUNK_SIZE = 100;
 
 type CacheBox<T> = { value: T; expiresAt: number };
 
@@ -987,7 +996,7 @@ export async function computeUserBadges(
         userBadgesCache,
         cacheKey,
         redisCached,
-        USER_BADGES_CACHE_TTL_MS,
+        USER_BADGES_L1_HYDRATION_TTL_MS,
         USER_BADGES_CACHE_MAX,
       );
       return redisCached;
@@ -1485,7 +1494,12 @@ export async function computeAuthorBadgeSummariesBatch(
         const redisKeys = memMissing.map((u) =>
           batchBadgeCacheKey(u.id, includePrivy),
         );
-        const values = await redis.mget(...redisKeys);
+        const values: Array<string | null> = [];
+        for (let start = 0; start < redisKeys.length; start += REDIS_BATCH_CHUNK_SIZE) {
+          const chunk = redisKeys.slice(start, start + REDIS_BATCH_CHUNK_SIZE);
+          const chunkValues = await redis.mget(...chunk);
+          values.push(...chunkValues);
+        }
         const stillMissing: typeof users = [];
         for (let i = 0; i < memMissing.length; i++) {
           const u = memMissing[i];
@@ -1497,7 +1511,7 @@ export async function computeAuthorBadgeSummariesBatch(
                 authorSummaryCache,
                 redisKeys[i],
                 parsed,
-                AUTHOR_SUMMARY_CACHE_TTL_MS,
+                AUTHOR_SUMMARY_L1_HYDRATION_TTL_MS,
                 AUTHOR_SUMMARY_CACHE_MAX,
               );
               bindSummaryKeys(u, parsed);
@@ -1895,11 +1909,14 @@ export async function computeAuthorBadgeSummariesBatch(
     const redis = getRedis();
     if (redis) {
       try {
-        const pipe = redis.pipeline();
-        for (const item of redisToWrite) {
-          pipe.set(item.key, item.payload, "EX", AUTHOR_SUMMARY_CACHE_TTL_SEC);
+        for (let start = 0; start < redisToWrite.length; start += REDIS_BATCH_CHUNK_SIZE) {
+          const chunk = redisToWrite.slice(start, start + REDIS_BATCH_CHUNK_SIZE);
+          const pipe = redis.pipeline();
+          for (const item of chunk) {
+            pipe.set(item.key, item.payload, "EX", AUTHOR_SUMMARY_CACHE_TTL_SEC);
+          }
+          await pipe.exec();
         }
-        await pipe.exec();
       } catch {
         /* optional cache */
       }

@@ -4,6 +4,25 @@ generator client {
 
 // Neon PgBouncer: production uses `-pooler` in `DATABASE_URL` for runtime queries,
 // while `directUrl` points to the direct non-pooler Neon endpoint for `prisma migrate deploy`.
+//
+// NOTE — Unmanaged PostgreSQL Partial Indexes & CHECK Constraints (maintained in SQL migrations):
+// Prisma's declarative schema does not natively express partial indexes or CHECK constraints.
+// The following live production objects are intentionally managed via raw SQL migrations
+// (do NOT drop them if `prisma migrate dev` / `prisma db push` reports drift):
+//   - `PrizePool_positive_balance_idx`:
+//       partial index on `"PrizePool" ("id") WHERE ("solanaBalanceMicroUsdc" > 0 OR "ethBalanceMicroUsdc" > 0)`
+//   - `ProtocolComment_topnews_headline_root_unique_idx`:
+//       partial unique index on TopNews headline root comments (`appId = 'topnews'`, non-hidden/non-deleted)
+//   - `ProtocolStakedClaim_active_unique`:
+//       partial unique index on active staked claims (`WHERE "status" = 'active'`)
+//   - CHECK constraints on non-negative USDC balances/amounts, `User.tipDestination`, and
+//     `User_ethWalletAddress_lowercase_check` (`"ethWalletAddress" = LOWER("ethWalletAddress")`).
+//
+// NOTE — Online Index Operations on Large Tables:
+// Future index additions or drops on high-traffic tables (`ProtocolComment`, `Comment`,
+// `ProtocolCommentVote`, `ReputationSnapshotEntry`, `User`) should be run as non-transactional
+// `CREATE INDEX CONCURRENTLY` / `DROP INDEX CONCURRENTLY` statements to avoid blocking
+// `SHARE` / `ACCESS EXCLUSIVE` locks during deployments.
 datasource db {
   provider  = "postgresql"
   url       = env("DATABASE_URL")
@@ -342,12 +361,16 @@ model ProtocolComment {
   /// `"api"` | `"solana_force_include"`
   source             String                @default("api")
   forceIncludeTxSig  String?
-  signedCreatedAt    String?
+  signedCreatedAt        String?
+  /// Lossless JSON-encoded non-standard canonical fields / omission flags (null for standard comments).
+  canonicalExtrasJson    String?              @db.Text
   hidden                 Boolean              @default(false)
   authorDeletedAt        DateTime?
   deletePayloadJson      String?              @db.Text
   deleteSignature        String?
   deleteCommitmentStatus String?
+  /// Dedicated lock timestamp for author-delete action batching (isolated from comment `committingAt`).
+  deleteCommittingAt     DateTime?
   deleteActionBatchId    String?
   deleteActionBatch      ProtocolActionBatch? @relation("ProtocolCommentDeleteBatch", fields: [deleteActionBatchId], references: [id], onDelete: SetNull)
   createdAt              DateTime             @default(now())

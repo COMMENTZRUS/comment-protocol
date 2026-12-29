@@ -426,6 +426,7 @@ describe("v3 audit fixes — comment-protocol core, witness, journal, and indexe
       target: { type: "url", id: "https://topnews.network/about" },
       created_at: "2026-12-25T08:05:00.000Z",
     });
+    const goodId = sdkComputeContentAddressedCommentId(goodComment.signed);
     const goodCid = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
     const goodCidHash = sha256Hex(goodCid);
 
@@ -436,13 +437,14 @@ describe("v3 audit fixes — comment-protocol core, witness, journal, and indexe
       body: "deleted via other session",
       created_at: "2026-12-25T09:00:00.000Z",
     });
+    const crossDelId = sdkComputeContentAddressedCommentId(crossDelComment.signed);
     const crossCid = "bafybeicrosssessioncid000000000000000000000000000000000000000";
     const crossCidHash = sha256Hex(crossCid);
     const crossDelUnsigned = {
       protocol: "comment-protocol" as const,
       schema: "delete.v1" as const,
       author: encodeBase58(otherSessionKp.publicKey),
-      comment_id: "cmt_cross_del",
+      comment_id: crossDelId,
       comment_cid_hash: crossCidHash,
       created_at: "2026-12-25T10:00:00.000Z",
       nonce: "del-cross-1",
@@ -462,13 +464,14 @@ describe("v3 audit fixes — comment-protocol core, witness, journal, and indexe
       body: "deleted via same key",
       created_at: "2026-12-25T09:30:00.000Z",
     });
+    const sameDelId = sdkComputeContentAddressedCommentId(sameDelComment.signed);
     const sameCid = "bafybeisamesessioncid0000000000000000000000000000000000000000";
     const sameCidHash = sha256Hex(sameCid);
     const sameDelUnsigned = {
       protocol: "comment-protocol" as const,
       schema: "delete.v1" as const,
       author: goodComment.author,
-      comment_id: "cmt_same_del",
+      comment_id: sameDelId,
       comment_cid_hash: sameCidHash,
       created_at: "2026-12-25T10:05:00.000Z",
       nonce: "del-same-1",
@@ -487,6 +490,7 @@ describe("v3 audit fixes — comment-protocol core, witness, journal, and indexe
       target: { type: "url", id: "https://topnews.network/crypto/item/999" },
       created_at: "2026-12-25T11:00:00.000Z",
     });
+    const boardId = sdkComputeContentAddressedCommentId(boardComment.signed);
     const boardCid = "bafybeiboardcid0000000000000000000000000000000000000000000000";
 
     // Comment whose cached IPFS blob tampers protocol/schema MUST be skipped
@@ -496,11 +500,12 @@ describe("v3 audit fixes — comment-protocol core, witness, journal, and indexe
       body: "tampered blob",
       created_at: "2026-12-25T12:00:00.000Z",
     });
+    const tamperedId = sdkComputeContentAddressedCommentId(tamperedBlobComment.signed);
     const tamperedCid = "bafybeitamperedblob00000000000000000000000000000000000000000";
 
     prismaMocks.protocolComment.findMany.mockResolvedValueOnce([
       {
-        id: "cmt_good",
+        id: goodId,
         cid: goodCid,
         cidHash: goodCidHash,
         authorWallet: goodComment.author,
@@ -522,7 +527,7 @@ describe("v3 audit fixes — comment-protocol core, witness, journal, and indexe
         votes: [],
       },
       {
-        id: "cmt_cross_del",
+        id: crossDelId,
         cid: crossCid,
         cidHash: crossCidHash,
         authorWallet: crossDelComment.author,
@@ -544,7 +549,7 @@ describe("v3 audit fixes — comment-protocol core, witness, journal, and indexe
         votes: [],
       },
       {
-        id: "cmt_same_del",
+        id: sameDelId,
         cid: sameCid,
         cidHash: sameCidHash,
         authorWallet: sameDelComment.author,
@@ -566,7 +571,7 @@ describe("v3 audit fixes — comment-protocol core, witness, journal, and indexe
         votes: [],
       },
       {
-        id: "cmt_board",
+        id: boardId,
         cid: boardCid,
         cidHash: sha256Hex(boardCid),
         authorWallet: boardComment.author,
@@ -588,7 +593,7 @@ describe("v3 audit fixes — comment-protocol core, witness, journal, and indexe
         votes: [],
       },
       {
-        id: "cmt_tampered_blob",
+        id: tamperedId,
         cid: tamperedCid,
         cidHash: sha256Hex(tamperedCid),
         authorWallet: tamperedBlobComment.author,
@@ -638,12 +643,12 @@ describe("v3 audit fixes — comment-protocol core, witness, journal, and indexe
 
     expect(witness).not.toBeNull();
     const commentIds = witness!.comments.map((c) => c.comment_id);
-    expect(commentIds).toContain("cmt_good");
-    expect(commentIds).toContain("cmt_same_del");
-    expect(commentIds).not.toContain("cmt_cross_del"); // H-V3-7
-    expect(commentIds).not.toContain("cmt_board"); // M-V3-3
-    expect(commentIds).not.toContain("cmt_tampered_blob"); // M-V3-3 blob revalidation
-    expect(witness!.deletes.map((d) => d.comment_id)).toEqual(["cmt_same_del"]);
+    expect(commentIds).toContain(goodId);
+    expect(commentIds).toContain(sameDelId);
+    expect(commentIds).not.toContain(crossDelId); // H-V3-7
+    expect(commentIds).not.toContain(boardId); // M-V3-3
+    expect(commentIds).not.toContain(tamperedId); // M-V3-3 blob revalidation
+    expect(witness!.deletes.map((d) => d.comment_id)).toEqual([sameDelId]);
   });
 
   it("M-V3-1, L-V3-4 & L-V3-19: rejects port :0, strict TopNews segments/query/port, and honors legacy redirects", () => {

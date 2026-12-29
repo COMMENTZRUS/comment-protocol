@@ -31,15 +31,13 @@ export async function GET(req: NextRequest) {
   const intelligence = await getTargetIntelligence(appId, hash);
 
   return applyEdgeCacheHeaders(
-    withV1Cors(
-      NextResponse.json({
-        url,
-        humanVerifiedComments: intelligence.verifiedHumanCount,
-        ...intelligence,
-      }),
-      origin,
-    ),
+    NextResponse.json({
+      url,
+      humanVerifiedComments: intelligence.verifiedHumanCount,
+      ...intelligence,
+    }),
     req,
     "public, s-maxage=30, stale-while-revalidate=120",
+    { branchesOnAuth: false },
   );
 }

@@ -89,6 +89,35 @@ const EPOCH_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const DAILY_CUTOFF_UTC_HOUR = 8;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+export function isValidGregorianDate(dateStr) {
+  if (typeof dateStr !== "string" || !EPOCH_DATE_RE.test(dateStr)) {
+    return false;
+  }
+  const [yStr, mStr, dStr] = dateStr.split("-");
+  const y = Number(yStr);
+  const m = Number(mStr);
+  const d = Number(dStr);
+  if (!Number.isInteger(y) || !Number.isInteger(m) || !Number.isInteger(d)) {
+    return false;
+  }
+  if (m < 1 || m > 12 || d < 1 || d > 31) {
+    return false;
+  }
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return (
+    dt.getUTCFullYear() === y &&
+    dt.getUTCMonth() === m - 1 &&
+    dt.getUTCDate() === d
+  );
+}
+
+export function isCursorStalled(cursorPoolId, nextCursor, processedCount) {
+  if (!nextCursor) return true;
+  if (cursorPoolId && nextCursor <= cursorPoolId) return true;
+  if (processedCount === 0 && nextCursor === cursorPoolId) return true;
+  return false;
+}
+
 function getDefaultUtcEpochDate(nowMs = Date.now()) {
   const shiftedMs = nowMs - DAILY_CUTOFF_UTC_HOUR * 60 * 60 * 1000;
   const startOfDayMs = Math.floor(shiftedMs / DAY_MS) * DAY_MS;
@@ -103,7 +132,7 @@ function parseIntInRange(raw, flagName, min, max) {
   return n;
 }
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const opts = {
     help: false,
     epochDate: null,
@@ -155,8 +184,10 @@ function parseArgs(argv) {
     switch (key) {
       case "--epoch-date": {
         const val = readVal().trim();
-        if (!EPOCH_DATE_RE.test(val)) {
-          throw new Error(`Invalid --epoch-date "${val}" (expected YYYY-MM-DD)`);
+        if (!isValidGregorianDate(val)) {
+          throw new Error(
+            `Invalid --epoch-date "${val}" (expected valid Gregorian YYYY-MM-DD date)`,
+          );
         }
         opts.epochDate = val;
         break;
@@ -238,7 +269,12 @@ function redactErrorMessage(err) {
     .replace(/(Bearer\s+)[A-Za-z0-9._~+/-]+=*/gi, "$1[REDACTED]");
 }
 
-function resolveHttpBaseUrl(explicitUrl) {
+function isLocalhostHost(hostname) {
+  const host = hostname.toLowerCase();
+  return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
+}
+
+export function resolveHttpBaseUrl(explicitUrl) {
   const raw = (
     explicitUrl ||
     process.env.CRON_BASE_URL ||
@@ -248,15 +284,23 @@ function resolveHttpBaseUrl(explicitUrl) {
   ).trim();
   if (!raw) return null;
   const parsed = new URL(raw);
-  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-    throw new Error(`Unsupported URL protocol: ${parsed.protocol}`);
+  if (parsed.protocol === "http:") {
+    if (!isLocalhostHost(parsed.hostname)) {
+      throw new NonRetryableError(
+        `Refusing cleartext http:// URL for non-localhost host "${parsed.hostname}"; use https://`,
+        2,
+      );
+    }
+  } else if (parsed.protocol !== "https:") {
+    throw new NonRetryableError(`Unsupported URL protocol: ${parsed.protocol}`, 2);
   }
   return parsed.origin + parsed.pathname.replace(/\/+$/, "");
 }
 
-function resolveCronSecret() {
+export function resolveCronSecret() {
   const candidates = [
     process.env.CRON_SECRET,
+    process.env.COMMITTER_CRON_SECRET,
     process.env.VERCEL_CRON_SECRET,
   ];
   for (const c of candidates) {
@@ -443,17 +487,18 @@ async function runDirect(opts, epochDate) {
 
       hasMore = Boolean(batch.hasMore);
       if (hasMore) {
-        if (batch.processedCount === 0 && batch.nextCursorPoolId === cursorPoolId) {
+        const nextCursor = batch.nextCursorPoolId ?? null;
+        if (isCursorStalled(cursorPoolId, nextCursor, batch.processedCount)) {
           consecutiveStalls += 1;
           if (consecutiveStalls > opts.maxRetries) {
             throw new Error(
-              `Cursor stalled without progress at cursor=${cursorPoolId ?? "null"} after ${consecutiveStalls} attempts`,
+              `Cursor stalled without progress at cursor=${cursorPoolId ?? "null"} (nextCursor=${nextCursor ?? "null"}) after ${consecutiveStalls} attempts`,
             );
           }
           await sleep(computeBackoffMs(consecutiveStalls, opts.baseDelayMs, opts.maxDelayMs));
         } else {
           consecutiveStalls = 0;
-          cursorPoolId = batch.nextCursorPoolId;
+          cursorPoolId = nextCursor;
           if (opts.batchDelayMs > 0) {
             await sleep(opts.batchDelayMs);
           }
@@ -528,7 +573,7 @@ async function runHttp(opts, epochDate) {
   const secret = resolveCronSecret();
   if (!secret) {
     throw new NonRetryableError(
-      "HTTP mode requires CRON_SECRET (or VERCEL_CRON_SECRET) environment variable.",
+      "HTTP mode requires CRON_SECRET, COMMITTER_CRON_SECRET, or VERCEL_CRON_SECRET environment variable.",
       2,
     );
   }
@@ -639,11 +684,11 @@ async function runHttp(opts, epochDate) {
     hasMore = Boolean(payload.hasMore);
     const nextCursor = payload.nextCursorPoolId ?? null;
     if (hasMore) {
-      if (processedCount === 0 && nextCursor === cursorPoolId) {
+      if (isCursorStalled(cursorPoolId, nextCursor, processedCount)) {
         consecutiveStalls += 1;
         if (consecutiveStalls > opts.maxRetries) {
           throw new Error(
-            `Cursor stalled without progress at cursor=${cursorPoolId ?? "null"} after ${consecutiveStalls} attempts`,
+            `Cursor stalled without progress at cursor=${cursorPoolId ?? "null"} (nextCursor=${nextCursor ?? "null"}) after ${consecutiveStalls} attempts`,
           );
         }
         await sleep(computeBackoffMs(consecutiveStalls, opts.baseDelayMs, opts.maxDelayMs));
@@ -725,13 +770,19 @@ async function main() {
   }
 }
 
-process.on("SIGINT", () => {
-  console.error("[worker-distribute-pools] Received SIGINT, exiting.");
-  process.exit(130);
-});
-process.on("SIGTERM", () => {
-  console.error("[worker-distribute-pools] Received SIGTERM, exiting.");
-  process.exit(143);
-});
+const isMainModule =
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
-main();
+if (isMainModule) {
+  process.on("SIGINT", () => {
+    console.error("[worker-distribute-pools] Received SIGINT, exiting.");
+    process.exit(130);
+  });
+  process.on("SIGTERM", () => {
+    console.error("[worker-distribute-pools] Received SIGTERM, exiting.");
+    process.exit(143);
+  });
+
+  main();
+}

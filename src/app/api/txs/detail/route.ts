@@ -64,9 +64,10 @@ async function getCachedTxDetail(
       | { found: true; detail: FetchedTxDetail }
       | { found: false };
     if (parsed && parsed.found === false) {
+      const l1HydrationTtlMs = Math.min(60_000, Math.floor((NOT_FOUND_TTL_SEC * 1000) / 4));
       setMemCache(cacheKey, {
         found: false,
-        expiresAt: now + NOT_FOUND_TTL_SEC * 1000,
+        expiresAt: now + l1HydrationTtlMs,
       });
       return { hit: true, detail: null };
     }
@@ -74,10 +75,11 @@ async function getCachedTxDetail(
       const ttlSec = isConfirmedTx(parsed.detail)
         ? CONFIRMED_TTL_SEC
         : PENDING_TTL_SEC;
+      const l1HydrationTtlMs = Math.min(60_000, Math.floor((ttlSec * 1000) / 4));
       setMemCache(cacheKey, {
         found: true,
         detail: parsed.detail,
-        expiresAt: now + ttlSec * 1000,
+        expiresAt: now + l1HydrationTtlMs,
       });
       return { hit: true, detail: parsed.detail };
     }

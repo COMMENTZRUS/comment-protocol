@@ -23,6 +23,7 @@ export default async function EmbedThreadPage({
   let domain: Awaited<ReturnType<typeof findDomainAndPoolByApex>>["domain"] = null;
   let prizePool: Awaited<ReturnType<typeof findDomainAndPoolByApex>>["prizePool"] = null;
   let dbUnavailable = false;
+  let dbError: unknown = null;
   try {
     const found = await findDomainAndPoolByApex(apex);
     domain = found.domain;
@@ -30,10 +31,15 @@ export default async function EmbedThreadPage({
   } catch (e) {
     console.error("[EmbedThreadPage] Failed to load domain/pool:", e);
     dbUnavailable = true;
+    dbError = e;
   }
 
   if (dbUnavailable) {
-    return <EmbedDomainShell status="db_unavailable" apex={apex} />;
+    // M-16: Throw on transient DB failure so Vercel ISR serves stale-while-revalidate
+    // content instead of caching a 200 error shell for 30s.
+    throw dbError instanceof Error
+      ? dbError
+      : new Error("Database temporarily unavailable for embed thread");
   }
 
   if (!domain) {

@@ -11,7 +11,7 @@ export interface UnifiedRedisPipeline {
   ): UnifiedRedisPipeline;
   del(...keys: string[]): UnifiedRedisPipeline;
   incr(key: string): UnifiedRedisPipeline;
-  expire(key: string, seconds: number): UnifiedRedisPipeline;
+  expire(key: string, seconds: number, mode?: "NX" | "XX" | "GT" | "LT"): UnifiedRedisPipeline;
   exec(): Promise<Array<[Error | null, unknown]> | null>;
 }
 
@@ -34,13 +34,14 @@ export interface UnifiedRedisClient {
   ): Promise<unknown>;
   ping(): Promise<string>;
   pipeline(): UnifiedRedisPipeline;
+  multi?(): UnifiedRedisPipeline;
 }
 
 const UPSTASH_TIMEOUT_MS = 1_500;
 
 const INCR_WITH_EXPIRE_LUA = `
 local count = redis.call('INCR', KEYS[1])
-if count == 1 then
+if count == 1 or redis.call('TTL', KEYS[1]) == -1 then
   redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))
 end
 return count
@@ -49,6 +50,7 @@ return count
 type CachedRedisSingleton = {
   configKey: string;
   client: UnifiedRedisClient | null;
+  disconnect?: () => void;
 };
 
 const globalForRedis = globalThis as unknown as {
@@ -65,7 +67,31 @@ function getUpstashRestConfig(): { url: string; token: string } | null {
   if (!url.startsWith("https://") && !url.startsWith("http://")) {
     return null;
   }
+  try {
+    const parsed = new URL(url);
+    if (!parsed.hostname) return null;
+  } catch {
+    return null;
+  }
   return { url, token };
+}
+
+/**
+ * Returns true when Upstash/Redis env vars are explicitly configured but malformed/invalid
+ * (e.g. `UPSTASH_REDIS_REST_URL` set without `https://` in production or missing token),
+ * so fail-closed callers never silently fall back to per-isolate memory (M-2).
+ */
+export function isRedisEnvConfiguredButInvalid(): boolean {
+  const rawUpstashUrl = process.env.UPSTASH_REDIS_REST_URL?.trim() ?? "";
+  const rawUpstashToken = process.env.UPSTASH_REDIS_REST_TOKEN?.trim() ?? "";
+  if (rawUpstashUrl || rawUpstashToken) {
+    return getUpstashRestConfig() === null;
+  }
+  const rawRedisUrl = process.env.REDIS_URL?.trim() ?? "";
+  if (rawRedisUrl) {
+    return getRedis() === null;
+  }
+  return false;
 }
 
 function createUpstashRestClient(config: {
@@ -94,11 +120,12 @@ function createUpstashRestClient(config: {
     return body.result;
   };
 
-  const execPipeline = async (
+  const execBatch = async (
+    endpoint: "/pipeline" | "/multi-exec",
     commands: Array<Array<string | number>>,
   ): Promise<Array<[Error | null, unknown]>> => {
     if (commands.length === 0) return [];
-    const res = await fetch(`${config.url}/pipeline`, {
+    const res = await fetch(`${config.url}${endpoint}`, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${config.token}`,
@@ -110,16 +137,47 @@ function createUpstashRestClient(config: {
       signal: AbortSignal.timeout(UPSTASH_TIMEOUT_MS),
     });
     if (!res.ok) {
-      throw new Error(`Upstash REST pipeline HTTP ${res.status}`);
+      throw new Error(`Upstash REST ${endpoint} HTTP ${res.status}`);
     }
     const body = (await res.json()) as Array<{ result?: unknown; error?: string }>;
     if (!Array.isArray(body)) {
-      throw new Error("Unexpected Upstash REST pipeline response");
+      throw new Error(`Unexpected Upstash REST ${endpoint} response`);
     }
     return body.map((entry) => [
       entry?.error ? new Error(entry.error) : null,
       entry?.result ?? null,
     ]);
+  };
+
+  const makeUpstashBatch = (endpoint: "/pipeline" | "/multi-exec"): UnifiedRedisPipeline => {
+    const commands: Array<Array<string | number>> = [];
+    const pipe: UnifiedRedisPipeline = {
+      get(key: string) {
+        commands.push(["GET", key]);
+        return pipe;
+      },
+      set(key: string, value: string, ...args: Array<string | number>) {
+        commands.push(["SET", key, value, ...args]);
+        return pipe;
+      },
+      del(...keys: string[]) {
+        if (keys.length > 0) commands.push(["DEL", ...keys]);
+        return pipe;
+      },
+      incr(key: string) {
+        commands.push(["INCR", key]);
+        return pipe;
+      },
+      expire(key: string, seconds: number, mode?: "NX" | "XX" | "GT" | "LT") {
+        const ttl = Math.max(1, Math.trunc(seconds));
+        commands.push(mode ? ["EXPIRE", key, ttl, mode] : ["EXPIRE", key, ttl]);
+        return pipe;
+      },
+      async exec() {
+        return execBatch(endpoint, commands);
+      },
+    };
+    return pipe;
   };
 
   return {
@@ -181,49 +239,72 @@ function createUpstashRestClient(config: {
     },
 
     pipeline(): UnifiedRedisPipeline {
-      const commands: Array<Array<string | number>> = [];
-      const pipe: UnifiedRedisPipeline = {
-        get(key: string) {
-          commands.push(["GET", key]);
-          return pipe;
-        },
-        set(key: string, value: string, ...args: Array<string | number>) {
-          commands.push(["SET", key, value, ...args]);
-          return pipe;
-        },
-        del(...keys: string[]) {
-          if (keys.length > 0) commands.push(["DEL", ...keys]);
-          return pipe;
-        },
-        incr(key: string) {
-          commands.push(["INCR", key]);
-          return pipe;
-        },
-        expire(key: string, seconds: number) {
-          commands.push(["EXPIRE", key, Math.max(1, Math.trunc(seconds))]);
-          return pipe;
-        },
-        async exec() {
-          return execPipeline(commands);
-        },
-      };
-      return pipe;
+      return makeUpstashBatch("/pipeline");
+    },
+
+    multi(): UnifiedRedisPipeline {
+      return makeUpstashBatch("/multi-exec");
     },
   };
 }
 
-function createIoRedisClient(url: string): UnifiedRedisClient | null {
+function wrapIoRedisPipeline(rawPipe: ReturnType<Redis["pipeline"]>): UnifiedRedisPipeline {
+  const pipe: UnifiedRedisPipeline = {
+    get(key: string) {
+      rawPipe.get(key);
+      return pipe;
+    },
+    set(key: string, value: string, ...args: Array<string | number>) {
+      const setFn = rawPipe.set as unknown as (
+        ...params: Array<string | number>
+      ) => unknown;
+      setFn.call(rawPipe, key, value, ...args);
+      return pipe;
+    },
+    del(...keys: string[]) {
+      if (keys.length > 0) rawPipe.del(...keys);
+      return pipe;
+    },
+    incr(key: string) {
+      rawPipe.incr(key);
+      return pipe;
+    },
+    expire(key: string, seconds: number, mode?: "NX" | "XX" | "GT" | "LT") {
+      const ttl = Math.max(1, Math.trunc(seconds));
+      if (mode) {
+        const expireFn = rawPipe.expire as unknown as (
+          k: string,
+          s: number,
+          m: string,
+        ) => unknown;
+        expireFn.call(rawPipe, key, ttl, mode);
+      } else {
+        rawPipe.expire(key, ttl);
+      }
+      return pipe;
+    },
+    exec() {
+      return rawPipe.exec();
+    },
+  };
+  return pipe;
+}
+
+function createIoRedisClient(url: string): { client: UnifiedRedisClient; disconnect: () => void } | null {
   try {
+    // H-3: Never combine `lazyConnect: true` + `enableOfflineQueue: false` (which rejects every
+    // cold-start command immediately before handshake completes). Connect eagerly with a bounded
+    // `commandTimeout: 1_000` so healthy cold starts succeed and dead Redis fails fast.
     const client = new Redis(url, {
       connectTimeout: 1_500,
       commandTimeout: 1_000,
       maxRetriesPerRequest: 1,
-      enableOfflineQueue: false,
-      lazyConnect: true,
+      enableOfflineQueue: true,
+      lazyConnect: false,
     });
     client.on("error", (err) => console.warn("[redis]", err.message));
 
-    return {
+    const unified: UnifiedRedisClient = {
       backend: "ioredis",
 
       get(key: string): Promise<string | null> {
@@ -272,36 +353,22 @@ function createIoRedisClient(url: string): UnifiedRedisClient | null {
       },
 
       pipeline(): UnifiedRedisPipeline {
-        const rawPipe = client.pipeline();
-        const pipe: UnifiedRedisPipeline = {
-          get(key: string) {
-            rawPipe.get(key);
-            return pipe;
-          },
-          set(key: string, value: string, ...args: Array<string | number>) {
-            const setFn = rawPipe.set as unknown as (
-              ...params: Array<string | number>
-            ) => unknown;
-            setFn.call(rawPipe, key, value, ...args);
-            return pipe;
-          },
-          del(...keys: string[]) {
-            if (keys.length > 0) rawPipe.del(...keys);
-            return pipe;
-          },
-          incr(key: string) {
-            rawPipe.incr(key);
-            return pipe;
-          },
-          expire(key: string, seconds: number) {
-            rawPipe.expire(key, Math.max(1, Math.trunc(seconds)));
-            return pipe;
-          },
-          exec() {
-            return rawPipe.exec();
-          },
-        };
-        return pipe;
+        return wrapIoRedisPipeline(client.pipeline());
+      },
+
+      multi(): UnifiedRedisPipeline {
+        return wrapIoRedisPipeline(client.multi() as unknown as ReturnType<Redis["pipeline"]>);
+      },
+    };
+
+    return {
+      client: unified,
+      disconnect: () => {
+        try {
+          client.disconnect();
+        } catch {
+          /* ignore disconnect errors */
+        }
       },
     };
   } catch {
@@ -327,17 +394,25 @@ export function getRedis(): UnifiedRedisClient | null {
     return globalForRedis.__unifiedRedis.client;
   }
 
-  const client = upstash
-    ? createUpstashRestClient(upstash)
-    : redisUrl
-      ? createIoRedisClient(redisUrl)
-      : null;
+  // L-1: Cleanly disconnect any prior `ioredis` TCP client on config switch to prevent socket leaks.
+  globalForRedis.__unifiedRedis?.disconnect?.();
 
-  globalForRedis.__unifiedRedis = { configKey, client };
+  let client: UnifiedRedisClient | null = null;
+  let disconnect: (() => void) | undefined;
+  if (upstash) {
+    client = createUpstashRestClient(upstash);
+  } else if (redisUrl) {
+    const created = createIoRedisClient(redisUrl);
+    client = created?.client ?? null;
+    disconnect = created?.disconnect;
+  }
+
+  globalForRedis.__unifiedRedis = { configKey, client, disconnect };
   return client;
 }
 
 export function resetRedisClientForTests(): void {
+  globalForRedis.__unifiedRedis?.disconnect?.();
   globalForRedis.__unifiedRedis = undefined;
 }
 
@@ -408,12 +483,25 @@ export async function redisIncrWithExpire(
     const num = Number(result);
     return Number.isFinite(num) ? num : null;
   } catch {
+    // L-1: Atomic MULTI/EXEC fallback (`INCR` + `EXPIRE ... NX`) so keys never leak without a TTL.
     try {
-      const count = await redis.incr(key);
-      if (count === 1) {
-        await redis.expire(key, ttl);
+      if (typeof redis.multi === "function") {
+        const res = await redis.multi().incr(key).expire(key, ttl, "NX").exec();
+        if (Array.isArray(res) && res.length >= 2) {
+          const [incrErr, incrVal] = res[0];
+          const [expErr] = res[1];
+          if (!incrErr) {
+            const count = Number(incrVal);
+            if (Number.isFinite(count)) {
+              if (expErr && count === 1) {
+                await redis.expire(key, ttl).catch(() => {});
+              }
+              return count;
+            }
+          }
+        }
       }
-      return count;
+      return null;
     } catch {
       return null;
     }

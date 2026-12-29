@@ -68,6 +68,8 @@ async function claimPopNonce(extPubkey: string, nonce: string): Promise<boolean>
     }
   }
 
+  // L-1: Delete before set for proper LRU refresh.
+  popNonceMemoryCache.delete(digest);
   popNonceMemoryCache.set(digest, now + POP_NONCE_TTL_MS);
   return true;
 }
@@ -122,7 +124,9 @@ async function checkExtPubkeyCollision(
 export async function POST(req: NextRequest) {
   const origin = req.headers.get("origin");
   try {
-    const rl = await checkRateLimit(`ext-session-exchange:${getClientIp(req)}`, 20, 60);
+    const rl = await checkRateLimit(`ext-session-exchange:${getClientIp(req)}`, 20, 60, {
+      failClosed: true,
+    });
     if (!rl.allowed) {
       return rateLimitResponse(rl.retryAfterSeconds, v1CorsHeaders(origin));
     }

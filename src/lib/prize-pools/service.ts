@@ -977,7 +977,73 @@ export type DistributePoolOptions = {
   /** Per-pool ZK prove timeout budget (defaults to 45s inside multi-pool cron, C-V4-11). */
   zkProveTimeoutMs?: number;
   zkMaxAttempts?: number;
+  /** Absolute wall-clock deadline (ms since epoch) for H-12 budget enforcement. */
+  deadlineMs?: number;
+  /** Max time to wait when SPLITTER_SNAPSHOT_MODE=true sees a "persisting" snapshot (M-9). */
+  snapshotWaitTimeoutMs?: number;
+  snapshotPollIntervalMs?: number;
 };
+
+export const MIN_POOL_LOOP_REMAINING_MS = 25_000;
+export const MIN_ZK_PROVE_WINDOW_MS = 5_000;
+export const DEFAULT_SNAPSHOT_PERSISTING_WAIT_MS = 15_000;
+const DEFAULT_SNAPSHOT_PERSISTING_POLL_MS = 1_000;
+
+type EpochSnapshotHeader = {
+  id: string;
+  epochYyyymmdd: number;
+  reputationRoot: string;
+  manifestCidHash: string | null;
+  leafCount: number;
+  status: string;
+};
+
+async function waitForPersistingSnapshot(
+  epochDate: string,
+  initial: EpochSnapshotHeader | null,
+  opts?: { maxWaitMs?: number; pollIntervalMs?: number },
+): Promise<{ snapshot: EpochSnapshotHeader | null; stillPersisting: boolean }> {
+  if (!initial || initial.status !== "persisting") {
+    return { snapshot: initial, stillPersisting: false };
+  }
+  if (process.env.SPLITTER_SNAPSHOT_MODE !== "true") {
+    return { snapshot: null, stillPersisting: false };
+  }
+
+  const maxWaitMs = Math.max(
+    0,
+    opts?.maxWaitMs ?? DEFAULT_SNAPSHOT_PERSISTING_WAIT_MS,
+  );
+  const pollIntervalMs = Math.max(
+    10,
+    opts?.pollIntervalMs ?? DEFAULT_SNAPSHOT_PERSISTING_POLL_MS,
+  );
+  const waitUntil = Date.now() + maxWaitMs;
+  let current: EpochSnapshotHeader | null = initial;
+
+  while (current?.status === "persisting" && Date.now() < waitUntil) {
+    const sleepMs = Math.min(pollIntervalMs, Math.max(10, waitUntil - Date.now()));
+    await new Promise((resolve) => setTimeout(resolve, sleepMs));
+    current = await prisma.reputationSnapshot
+      .findUnique({
+        where: { epochDate },
+        select: {
+          id: true,
+          epochYyyymmdd: true,
+          reputationRoot: true,
+          manifestCidHash: true,
+          leafCount: true,
+          status: true,
+        },
+      })
+      .catch(() => current);
+  }
+
+  if (current && current.status !== "persisting") {
+    return { snapshot: current, stillPersisting: false };
+  }
+  return { snapshot: null, stillPersisting: true };
+}
 
 /**
  * Runs the 1%/day (dailyDistributionBps / 10_000) distribution for a single prize pool.
@@ -1056,11 +1122,37 @@ export async function distributePoolForEpoch(
           })
           .catch(() => null),
   ]);
-  const epochSnapshot =
+  let epochSnapshot =
     rawEpochSnapshot &&
     ("status" in rawEpochSnapshot ? rawEpochSnapshot.status !== "persisting" : true)
       ? rawEpochSnapshot
       : null;
+
+  // M-9: When SPLITTER_SNAPSHOT_MODE=true and snapshot is still "persisting", poll briefly
+  // rather than silently falling back to legacy sync without PoH cross-check.
+  if (
+    !epochSnapshot &&
+    rawEpochSnapshot &&
+    "status" in rawEpochSnapshot &&
+    rawEpochSnapshot.status === "persisting" &&
+    process.env.SPLITTER_SNAPSHOT_MODE === "true" &&
+    !(options?.prefetched && "epochSnapshot" in options.prefetched)
+  ) {
+    const waited = await waitForPersistingSnapshot(
+      epochDate,
+      rawEpochSnapshot as EpochSnapshotHeader,
+      {
+        maxWaitMs: options?.snapshotWaitTimeoutMs,
+        pollIntervalMs: options?.snapshotPollIntervalMs,
+      },
+    );
+    if (waited.stillPersisting) {
+      throw new Error(
+        `ReputationSnapshot for ${epochDate} is still persisting; deferring SPLITTER_SNAPSHOT_MODE distribution`,
+      );
+    }
+    epochSnapshot = waited.snapshot;
+  }
 
   // Cross-verify candidate wallets against the anchored epoch ReputationSnapshot (when present)
   // so cross-site PoH eligibility and Merkle proofs are bound directly to the daily distribution.
@@ -1572,23 +1664,49 @@ export async function distributePoolForEpoch(
           until: dayWindow.until,
         });
         if (witness) {
-          // C-V4-11: Cap per-pool ZK prove wait inside cron (default 45s, 1 attempt) so one pool
-          // can never starve remaining pools or exceed Vercel maxDuration.
-          const zkTimeoutMs = options?.zkProveTimeoutMs ?? 45_000;
-          const zkMaxAttempts = options?.zkMaxAttempts ?? 1;
-          const proveFn = proveDailyTallyViaRailway as (
-            w: typeof witness,
-            opts?: { timeoutMs?: number; maxAttempts?: number }
-          ) => Promise<Awaited<ReturnType<typeof proveDailyTallyViaRailway>>>;
-          let zkTimer: ReturnType<typeof setTimeout> | null = null;
-          const proven = await Promise.race([
-            proveFn(witness, { timeoutMs: zkTimeoutMs, maxAttempts: zkMaxAttempts }),
-            new Promise<null>((resolve) => {
-              zkTimer = setTimeout(() => resolve(null), zkTimeoutMs + 1_000);
-            }),
-          ]).finally(() => {
-            if (zkTimer) clearTimeout(zkTimer);
-          });
+          // C-V4-11 & H-12: Compute zkTimeoutMs dynamically right before proving using the
+          // absolute wall-clock deadline (skipping ZK if < 5s remain), and guard `proveFn`
+          // with `.catch(() => null)` so post-timeout rejections never become unhandledRejections.
+          let zkTimeoutMs = options?.zkProveTimeoutMs ?? 45_000;
+          if (typeof options?.deadlineMs === "number") {
+            const remainingForZkMs = options.deadlineMs - Date.now() - 10_000;
+            zkTimeoutMs =
+              remainingForZkMs < MIN_ZK_PROVE_WINDOW_MS
+                ? 0
+                : Math.min(45_000, remainingForZkMs);
+          }
+
+          let proven: Awaited<ReturnType<typeof proveDailyTallyViaRailway>> | null =
+            null;
+          if (zkTimeoutMs >= MIN_ZK_PROVE_WINDOW_MS) {
+            const zkMaxAttempts = options?.zkMaxAttempts ?? 1;
+            const proveFn = proveDailyTallyViaRailway as (
+              w: typeof witness,
+              opts?: { timeoutMs?: number; maxAttempts?: number },
+            ) => Promise<Awaited<ReturnType<typeof proveDailyTallyViaRailway>>>;
+            let zkTimer: ReturnType<typeof setTimeout> | null = null;
+            proven = await Promise.race([
+              proveFn(witness, {
+                timeoutMs: zkTimeoutMs,
+                maxAttempts: zkMaxAttempts,
+              }).catch((zkErr) => {
+                console.error(
+                  "[prize-pools] Railway RISC Zero proof error:",
+                  redactRpcError(zkErr),
+                );
+                return null;
+              }),
+              new Promise<null>((resolve) => {
+                zkTimer = setTimeout(() => resolve(null), zkTimeoutMs + 1_000);
+              }),
+            ]).finally(() => {
+              if (zkTimer) clearTimeout(zkTimer);
+            });
+          } else {
+            console.warn(
+              `[prize-pools] skipping RISC Zero proof for ${pool.topicType}:${pool.topicKey} (${epochDate}): insufficient deadline budget`,
+            );
+          }
 
           if (proven) {
             const expectedWallets = combinedAllocations.map((a) => a.walletAddress ?? null);
@@ -1683,6 +1801,9 @@ export interface DistributeAllEligiblePoolsOptions {
   batchSize?: number;
   timeBudgetMs?: number;
   epochDate?: string;
+  /** Max time to wait when SPLITTER_SNAPSHOT_MODE=true sees a "persisting" snapshot (M-9). */
+  snapshotWaitTimeoutMs?: number;
+  snapshotPollIntervalMs?: number;
 }
 
 export interface DistributeAllEligiblePoolsResult {
@@ -1692,11 +1813,13 @@ export interface DistributeAllEligiblePoolsResult {
   distributedCount: number;
   skippedCount: number;
   errorCount: number;
+  erroredPoolIds?: string[];
   totalDistributedMicroUsdc: string;
   remainingCount: number;
   hasMore: boolean;
   nextCursorPoolId: string | null;
   timedOutBudget: boolean;
+  snapshotPersistingDeferred?: boolean;
   elapsedMs: number;
 }
 
@@ -1815,10 +1938,54 @@ export async function distributeAllEligiblePools(
     }),
   ]);
 
-  const epochSnapshot =
+  const deadlineMs = startedAt + timeBudgetMs;
+
+  // M-9: If SPLITTER_SNAPSHOT_MODE=true and snapshot is "persisting", poll briefly
+  // (up to 15s, bounded by deadline) or defer the batch instead of silently falling back.
+  let epochSnapshot: EpochSnapshotHeader | null =
     rawEpochSnapshot && rawEpochSnapshot.status !== "persisting"
       ? rawEpochSnapshot
       : null;
+
+  if (
+    !epochSnapshot &&
+    rawEpochSnapshot?.status === "persisting" &&
+    process.env.SPLITTER_SNAPSHOT_MODE === "true"
+  ) {
+    const waitCapMs = Math.min(
+      opts.snapshotWaitTimeoutMs ?? DEFAULT_SNAPSHOT_PERSISTING_WAIT_MS,
+      Math.max(0, deadlineMs - Date.now() - MIN_POOL_LOOP_REMAINING_MS),
+    );
+    const waited = await waitForPersistingSnapshot(epochDate, rawEpochSnapshot, {
+      maxWaitMs: waitCapMs,
+      pollIntervalMs: opts.snapshotPollIntervalMs,
+    });
+    if (waited.stillPersisting) {
+      console.warn(
+        `[prize-pools] deferring distributeAllEligiblePools batch for ${epochDate}: ReputationSnapshot is still "persisting" while SPLITTER_SNAPSHOT_MODE=true`,
+      );
+      const deferredRemaining =
+        typeof totalPendingFromCursor === "number"
+          ? totalPendingFromCursor
+          : batchPools.length + (hasMoreBeyondBatch ? 1 : 0);
+      return {
+        epochDate,
+        results: [],
+        processedCount: 0,
+        distributedCount: 0,
+        skippedCount: 0,
+        errorCount: 0,
+        totalDistributedMicroUsdc: "0",
+        remainingCount: deferredRemaining,
+        hasMore: true,
+        nextCursorPoolId: cursorPoolId,
+        timedOutBudget: false,
+        snapshotPersistingDeferred: true,
+        elapsedMs: Date.now() - startedAt,
+      };
+    }
+    epochSnapshot = waited.snapshot;
+  }
 
   const prefetched: EpochPrefetchedData = {
     epochSnapshot,
@@ -1827,34 +1994,34 @@ export async function distributeAllEligiblePools(
   };
 
   const results: PoolDistributionResult[] = [];
+  const transientErroredPools: Array<{
+    pool: (typeof batchPools)[number];
+    resultIndex: number;
+  }> = [];
   let processedCount = 0;
   let lastProcessedPoolId: string | null = null;
   let timedOutBudget = false;
 
   for (const p of batchPools) {
-    const elapsedBeforePool = Date.now() - startedAt;
-    if (elapsedBeforePool >= timeBudgetMs) {
+    // H-12: Enforce absolute wall-clock deadline with >= 25s headroom before starting a pool.
+    const remainingBeforePoolMs = deadlineMs - Date.now();
+    if (remainingBeforePoolMs < MIN_POOL_LOOP_REMAINING_MS) {
       timedOutBudget = true;
       break;
     }
-
-    const remainingBudgetMs = timeBudgetMs - elapsedBeforePool;
-    const zkProveTimeoutMs = Math.max(
-      5_000,
-      Math.min(45_000, remainingBudgetMs - 10_000),
-    );
 
     try {
       results.push(
         await distributePoolForEpoch(p.id, epochDate, {
           prefetched,
-          zkProveTimeoutMs,
+          deadlineMs,
           zkMaxAttempts: 1,
         }),
       );
     } catch (err) {
       const safeErr = redactRpcError(err);
       // L-V4-11: Label unexpected errors explicitly as `"error"` instead of `"skipped_empty"`
+      const resultIndex = results.length;
       results.push({
         poolId: p.id,
         topicType: p.topicType,
@@ -1865,6 +2032,7 @@ export async function distributeAllEligiblePools(
         recipientCount: 0,
         error: safeErr,
       });
+      transientErroredPools.push({ pool: p, resultIndex });
       console.error("[prize-pools] distribute error for pool", p.id, safeErr);
     }
 
@@ -1872,9 +2040,34 @@ export async function distributeAllEligiblePools(
     lastProcessedPoolId = p.id;
   }
 
+  // M-8: Perform a bounded single retry for transient pre-commit errored pools before
+  // advancing the cursor past them (up to 3 pools when deadline permits).
+  const maxRetriesInBatch = Math.min(3, transientErroredPools.length);
+  for (let i = 0; i < maxRetriesInBatch; i++) {
+    if (deadlineMs - Date.now() < MIN_POOL_LOOP_REMAINING_MS) {
+      break;
+    }
+    const { pool: failedPool, resultIndex } = transientErroredPools[i];
+    try {
+      const retryResult = await distributePoolForEpoch(failedPool.id, epochDate, {
+        prefetched,
+        deadlineMs,
+        zkMaxAttempts: 1,
+      });
+      results[resultIndex] = retryResult;
+    } catch (retryErr) {
+      const safeRetryErr = redactRpcError(retryErr);
+      results[resultIndex] = {
+        ...results[resultIndex],
+        error: safeRetryErr,
+      };
+    }
+  }
+
   let distributedCount = 0;
   let skippedCount = 0;
   let errorCount = 0;
+  const erroredPoolIds: string[] = [];
   let totalDistributedMicroUsdc = BigInt(0);
   for (const r of results) {
     if (r.status === "distributed") {
@@ -1882,9 +2075,22 @@ export async function distributeAllEligiblePools(
       totalDistributedMicroUsdc += BigInt(r.distributedMicroUsdc);
     } else if (r.status === "error") {
       errorCount += 1;
+      erroredPoolIds.push(r.poolId);
     } else {
       skippedCount += 1;
     }
+  }
+
+  if (erroredPoolIds.length > 0) {
+    console.error(
+      "[prize-pools] ALERT: pool distribution failed after bounded retry",
+      JSON.stringify({
+        alert: "prize_pool_distribution_errored",
+        epochDate,
+        errorCount,
+        erroredPoolIds,
+      }),
+    );
   }
 
   const unattemptedInBatch = batchPools.length - processedCount;
@@ -1902,6 +2108,7 @@ export async function distributeAllEligiblePools(
     distributedCount,
     skippedCount,
     errorCount,
+    ...(erroredPoolIds.length > 0 ? { erroredPoolIds } : {}),
     totalDistributedMicroUsdc: totalDistributedMicroUsdc.toString(),
     remainingCount,
     hasMore,

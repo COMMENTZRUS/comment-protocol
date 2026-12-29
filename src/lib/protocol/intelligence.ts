@@ -1,18 +1,41 @@
+import { createHash } from "node:crypto";
 import { prisma } from "@/lib/prisma";
 import { getRedis } from "@/lib/redis";
 import { tryLlmTargetSummary } from "./intelligence-llm";
 
 export const MIN_DISTINCT_AUTHORS_FOR_LLM = 5;
 export const LLM_COOLDOWN_SECONDS = 30 * 60; // 1800s per-target cooldown independent of latestCommentId
+const LLM_TRANSIENT_COOLDOWN_SECONDS = 30; // short 30s backoff when OpenAI transiently fails (M-2)
 const LLM_CACHE_TTL_SECONDS = 30 * 60;
 const LLM_STALE_CACHE_TTL_SECONDS = 24 * 60 * 60;
 const LLM_CACHE_TTL_MS = LLM_CACHE_TTL_SECONDS * 1000;
 const LLM_STALE_CACHE_TTL_MS = LLM_STALE_CACHE_TTL_SECONDS * 1000;
+const LLM_L1_HYDRATION_TTL_MS = Math.min(60_000, Math.floor(LLM_CACHE_TTL_MS / 4));
 const LLM_COOLDOWN_MS = LLM_COOLDOWN_SECONDS * 1000;
+const LLM_TRANSIENT_COOLDOWN_MS = LLM_TRANSIENT_COOLDOWN_SECONDS * 1000;
 const LLM_MEMORY_CACHE_MAX = 500;
 
 const llmMemoryCache = new Map<string, { value: string; expiresAt: number }>();
 const llmCooldownMemory = new Map<string, number>();
+
+export function buildIntelligenceCacheKeys(
+  appId: string,
+  targetHash: string,
+  latestCommentId: string,
+): { cacheKey: string; latestKey: string; cooldownKey: string } {
+  // M-2: Hash `appId` and use distinct prefixes (`item:` vs `latest:`) to eliminate colon/reserved-name collisions.
+  const appHash = createHash("sha256").update(appId, "utf8").digest("hex").slice(0, 16);
+  return {
+    cacheKey: `intelligence:llm:item:${appHash}:${targetHash}:${latestCommentId}`,
+    latestKey: `intelligence:llm:latest:${appHash}:${targetHash}`,
+    cooldownKey: `intel:cd:${appHash}:${targetHash}`,
+  };
+}
+
+export function _clearIntelligenceCachesForTests(): void {
+  llmMemoryCache.clear();
+  llmCooldownMemory.clear();
+}
 
 function getMemoryCachedSummary(key: string): string | null {
   const entry = llmMemoryCache.get(key);
@@ -38,6 +61,8 @@ function setMemoryCachedSummary(key: string, value: string, ttlMs = LLM_CACHE_TT
       llmMemoryCache.delete(oldestKey);
     }
   }
+  // L-1: Delete before set to refresh LRU insertion order.
+  llmMemoryCache.delete(key);
   llmMemoryCache.set(key, { value, expiresAt: now + ttlMs });
 }
 
@@ -51,7 +76,7 @@ function isMemoryCooldownActive(key: string): boolean {
   return true;
 }
 
-function setMemoryCooldown(key: string): void {
+function setMemoryCooldown(key: string, ttlMs = LLM_COOLDOWN_MS): void {
   const now = Date.now();
   if (llmCooldownMemory.size >= LLM_MEMORY_CACHE_MAX) {
     for (const [k, exp] of llmCooldownMemory) {
@@ -65,7 +90,9 @@ function setMemoryCooldown(key: string): void {
       llmCooldownMemory.delete(oldestKey);
     }
   }
-  llmCooldownMemory.set(key, now + LLM_COOLDOWN_MS);
+  // L-1: Delete before set to refresh LRU insertion order.
+  llmCooldownMemory.delete(key);
+  llmCooldownMemory.set(key, now + ttlMs);
 }
 
 async function getStaleTargetSummary(latestKey: string): Promise<string | null> {
@@ -74,7 +101,7 @@ async function getStaleTargetSummary(latestKey: string): Promise<string | null> 
     try {
       const stale = await redis.get(latestKey);
       if (stale) {
-        setMemoryCachedSummary(latestKey, stale, LLM_STALE_CACHE_TTL_MS);
+        setMemoryCachedSummary(latestKey, stale, LLM_L1_HYDRATION_TTL_MS);
         return stale;
       }
     } catch {
@@ -106,15 +133,20 @@ async function getCachedLlmSummary(
     return null;
   }
 
-  const cacheKey = `intelligence:llm:${appId}:${targetHash}:${latestCommentId}`;
-  const latestKey = `intelligence:llm:latest:${appId}:${targetHash}`;
-  const cooldownKey = `intel:cd:${appId}:${targetHash}`;
+  const { cacheKey, latestKey, cooldownKey } = buildIntelligenceCacheKeys(
+    appId,
+    targetHash,
+    latestCommentId,
+  );
   const redis = getRedis();
 
   if (redis) {
     try {
       const cached = await redis.get(cacheKey);
-      if (cached) return cached;
+      if (cached) {
+        setMemoryCachedSummary(cacheKey, cached, LLM_L1_HYDRATION_TTL_MS);
+        return cached;
+      }
     } catch {
       /* fallback to in-memory cache */
     }
@@ -132,7 +164,7 @@ async function getCachedLlmSummary(
     try {
       const acquired = await redis.set(cooldownKey, "1", "EX", LLM_COOLDOWN_SECONDS, "NX");
       if (acquired !== "OK") {
-        setMemoryCooldown(cooldownKey);
+        setMemoryCooldown(cooldownKey, LLM_L1_HYDRATION_TTL_MS);
         return getStaleTargetSummary(latestKey);
       }
     } catch {
@@ -143,6 +175,15 @@ async function getCachedLlmSummary(
 
   const summary = await tryLlmTargetSummary(input);
   if (!summary) {
+    // M-2: Do not leave a 30-minute cooldown wedged on transient OpenAI errors; shorten to 30s backoff.
+    setMemoryCooldown(cooldownKey, LLM_TRANSIENT_COOLDOWN_MS);
+    if (redis) {
+      try {
+        await redis.set(cooldownKey, "1", "EX", LLM_TRANSIENT_COOLDOWN_SECONDS);
+      } catch {
+        /* ignore */
+      }
+    }
     return getStaleTargetSummary(latestKey);
   }
 

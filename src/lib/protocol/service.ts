@@ -21,6 +21,7 @@ import { MAX_BODY_LENGTH, MAX_COMMENT_JSON_BYTES } from "./constants";
 import {
   attachSignature,
   canonicalJson,
+  cidHashFromCid,
   computeContentAddressedCommentId,
   isContentAddressedCommentId,
   UNSAFE_SINGLE_LINE_RE,
@@ -434,6 +435,34 @@ function computeLocalCidSafe(signed: CanonicalCommentV1): { cid: string; cidHash
   return { cid, cidHash: sha256Hex(cid) };
 }
 
+function serializeCanonicalExtrasSafe(signed: CanonicalCommentV1): string | null {
+  try {
+    if (typeof ipfs.serializeCanonicalExtras === "function") {
+      return ipfs.serializeCanonicalExtras(signed);
+    }
+  } catch {
+    /* partial test mock of ./ipfs */
+  }
+  return null;
+}
+
+const PUBLIC_IPFS_GATEWAY_CID_RE = /^(Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{58,})$/;
+
+function isVerifiedPublicCidSafe(cid: string): boolean {
+  try {
+    if (typeof ipfs.isValidGatewayCid === "function") {
+      return ipfs.isValidGatewayCid(cid);
+    }
+  } catch {
+    /* partial test mock of ./ipfs */
+  }
+  if (!PUBLIC_IPFS_GATEWAY_CID_RE.test(cid)) return false;
+  if (cid.startsWith("bafy") && cid.length >= 60 && /^bafy[a-f0-9]+$/.test(cid)) {
+    return false;
+  }
+  return true;
+}
+
 async function resolveSignedCreatedAtByCid(rows: CommentRow[]): Promise<Map<string, string>> {
   const out = new Map<string, string>();
   const cids = Array.from(
@@ -680,6 +709,8 @@ export async function ingestSignedComment(
     source?: "api" | "solana_force_include";
     forceIncludeTxSig?: string | null;
     arweaveTxId?: string | null;
+    /** Verified public IPFS CID preserved from a `solana_force_include` memo for Community Indexer `cidHash` parity. */
+    overrideCid?: string | null;
   },
 
 ): Promise<{ id: string; cid: string; targetHash: string }> {
@@ -931,14 +962,23 @@ export async function ingestSignedComment(
     if (!parent) throw new PermanentValidationError("Parent comment not found");
   }
 
-  // Compute deterministic local comment CID (`cpv1_<sha256>`) in <1ms with zero Pinata
-  // HTTP calls and zero `ProtocolIpfsBlob` dual-writes; full signed comments are pinned
-  // once per 10-min batch bundle asynchronously in `committer.ts`.
-  const { cid, cidHash } = computeLocalCidSafe(signed);
+  // Preserve verified public IPFS CID on `solana_force_include` so `cidHash` matches
+  // the Community Indexer (vote/delete `comment_cid_hash` parity); otherwise compute a
+  // deterministic local comment CID (`cpv1_<sha256>`) in <1ms with zero Pinata HTTP calls.
+  const trimmedOverrideCid =
+    opts.source === "solana_force_include" && typeof opts.overrideCid === "string"
+      ? opts.overrideCid.trim()
+      : "";
+  const { cid, cidHash } =
+    trimmedOverrideCid && isVerifiedPublicCidSafe(trimmedOverrideCid)
+      ? { cid: trimmedOverrideCid, cidHash: cidHashFromCid(trimmedOverrideCid) }
+      : computeLocalCidSafe(signed);
 
   if (!ipfs.verifyCidHash(cid, cidHash)) {
     throw new PermanentValidationError("CID hash mismatch");
   }
+
+  const canonicalExtrasJson = serializeCanonicalExtrasSafe(signed);
 
   const categoryTag =
     signed.target.type === "url" ? categoryTagFromTargetId(signed.target.id) : null;
@@ -973,6 +1013,7 @@ export async function ingestSignedComment(
         source: opts.source ?? "api",
         forceIncludeTxSig: opts.forceIncludeTxSig ?? null,
         signedCreatedAt: signed.created_at,
+        ...(canonicalExtrasJson ? { canonicalExtrasJson } : {}),
       },
       select: { id: true },
     });

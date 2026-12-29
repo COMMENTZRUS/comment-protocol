@@ -14,43 +14,77 @@ import {
   targetUrlMatchesHost,
 } from "@/lib/hostname";
 import { normalizeUrlTarget, targetHash } from "@/lib/protocol/target";
+import { withPublicCachedCors, withV1Cors } from "@/lib/protocol/cors";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 
 /**
- * Applies CDN edge caching headers to public GET responses (C-V4-12).
- * Whenever an `Authorization` header is present, forces `Cache-Control: private, no-store`
- * so authenticated responses are never shared at the edge, and ALWAYS merges `Origin`
- * and `Authorization` into `Vary` without clobbering existing `Vary` values.
- *
- * Call AFTER `withV1Cors` / `withFirstPartyCors` so `Vary: Origin` is preserved.
+ * Applies CDN edge caching & CORS headers to public GET responses (C-V4-12, H-13).
+ * - Whenever an `Authorization` header is present, forces `Cache-Control: private, no-store`,
+ *   applies allowlisted reflected `Origin` CORS (`withV1Cors`), and sets `Vary: Origin, Authorization`.
+ * - For unauthenticated public GET responses (`!hasAuth`), emits `Access-Control-Allow-Origin: *`
+ *   and OMITS `Origin` from `Vary` so multi-origin & Firefox extension traffic shares one CDN cache
+ *   entry without cache-busting amplification. Keeps `Vary: Authorization` ONLY when `branchesOnAuth`
+ *   is true (routes whose response payload varies when an `Authorization` header is provided).
  */
 export function applyEdgeCacheHeaders<T extends Response>(
   res: T,
   req: Request,
-  publicCacheControl: string
+  publicCacheControl: string,
+  opts?: { branchesOnAuth?: boolean }
 ): T {
   const hasAuth = Boolean(req.headers.get("authorization")?.trim());
-  res.headers.set(
-    "Cache-Control",
-    hasAuth ? "private, no-store" : publicCacheControl
-  );
+  const branchesOnAuth = opts?.branchesOnAuth ?? true;
+
+  if (hasAuth) {
+    withV1Cors(res, req.headers.get("origin"));
+    res.headers.set("Cache-Control", "private, no-store");
+    const existingVary = res.headers.get("vary") ?? "";
+    const varyParts = new Set(
+      existingVary
+        .split(",")
+        .map((v) => v.trim())
+        .filter(Boolean)
+    );
+    const lowerSet = new Set(Array.from(varyParts, (v) => v.toLowerCase()));
+    if (!lowerSet.has("origin")) {
+      varyParts.add("Origin");
+      lowerSet.add("origin");
+    }
+    if (!lowerSet.has("authorization")) {
+      varyParts.add("Authorization");
+      lowerSet.add("authorization");
+    }
+    res.headers.set("Vary", Array.from(varyParts).join(", "));
+    return res;
+  }
+
+  withPublicCachedCors(res);
+  res.headers.set("Cache-Control", publicCacheControl);
   const existingVary = res.headers.get("vary") ?? "";
   const varyParts = new Set(
     existingVary
       .split(",")
       .map((v) => v.trim())
-      .filter(Boolean)
+      .filter((v) => v.length > 0 && v.toLowerCase() !== "origin")
   );
   const lowerSet = new Set(Array.from(varyParts, (v) => v.toLowerCase()));
-  if (!lowerSet.has("origin")) {
-    varyParts.add("Origin");
-    lowerSet.add("origin");
+  if (branchesOnAuth) {
+    if (!lowerSet.has("authorization")) {
+      varyParts.add("Authorization");
+      lowerSet.add("authorization");
+    }
+  } else {
+    for (const part of Array.from(varyParts)) {
+      if (part.toLowerCase() === "authorization") {
+        varyParts.delete(part);
+      }
+    }
   }
-  if (!lowerSet.has("authorization")) {
-    varyParts.add("Authorization");
-    lowerSet.add("authorization");
+  if (varyParts.size > 0) {
+    res.headers.set("Vary", Array.from(varyParts).join(", "));
+  } else {
+    res.headers.delete("Vary");
   }
-  res.headers.set("Vary", Array.from(varyParts).join(", "));
   return res;
 }
 

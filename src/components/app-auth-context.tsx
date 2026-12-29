@@ -450,5 +450,13 @@ export function AppAuthProvider({ children }: { children: ReactNode }) {
 
 export function useAppAuth(): AppAuthContextValue {
   const v = useContext(AppAuthContext);
-  return v ?? stubAuth;
+  if (v === null) {
+    if (process.env.NODE_ENV !== "production") {
+      console.warn(
+        "[useAppAuth] Called outside <AppAuthProvider>; falling back to stubAuth.",
+      );
+    }
+    return stubAuth;
+  }
+  return v;
 }

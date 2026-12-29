@@ -312,10 +312,19 @@ describe("P0/P1 Scaling Remediation Verification Suite", () => {
 
     mockPrisma.reputationSnapshot.findUnique.mockResolvedValue(null);
     mockPrisma.user.findMany.mockImplementation(
-      async (args: { take?: number; cursor?: { id: string }; skip?: number }) => {
+      async (args: {
+        take?: number;
+        where?: { id?: { gt?: string } };
+        cursor?: { id: string };
+        skip?: number;
+      }) => {
         const take = args.take ?? SNAPSHOT_USER_PAGE_SIZE;
         let start = 0;
-        if (args.cursor?.id) {
+        if (args.where?.id?.gt) {
+          const gt = args.where.id.gt;
+          const foundIdx = allUsers.findIndex((u) => u.id > gt);
+          start = foundIdx >= 0 ? foundIdx : allUsers.length;
+        } else if (args.cursor?.id) {
           const foundIdx = allUsers.findIndex((u) => u.id === args.cursor!.id);
           start = foundIdx >= 0 ? foundIdx + (args.skip ?? 0) : allUsers.length;
         }

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isIP } from "node:net";
 import { NextRequest, NextResponse } from "next/server";
-import { getRedis } from "@/lib/redis";
+import { getRedis, isRedisEnvConfiguredButInvalid } from "@/lib/redis";
 
 const MAX_MEMORY_ENTRIES = 5_000;
 const MAX_KEY_LENGTH = 128;
@@ -230,7 +230,12 @@ export async function checkRateLimit(
       };
     }
     if (!distributedConfigured) {
-      if (process.env.RATE_LIMIT_REQUIRE_DISTRIBUTED === "true") {
+      // M-2: Fail closed in production when Upstash/Redis env vars are explicitly set but invalid,
+      // or when RATE_LIMIT_REQUIRE_DISTRIBUTED=true.
+      if (
+        isRedisEnvConfiguredButInvalid() ||
+        process.env.RATE_LIMIT_REQUIRE_DISTRIBUTED === "true"
+      ) {
         return {
           allowed: false,
           remaining: 0,

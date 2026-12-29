@@ -25,7 +25,11 @@ import {
   type CanonicalDeleteV1,
   type CanonicalVoteV1,
 } from "@/lib/protocol/canonical-action";
-import { UNSAFE_SINGLE_LINE_RE } from "@/lib/protocol/canonical-comment";
+import {
+  computeContentAddressedCommentId,
+  isContentAddressedCommentId,
+  UNSAFE_SINGLE_LINE_RE,
+} from "@/lib/protocol/canonical-comment";
 import {
   categoryTagFromTargetId,
   isTopNewsHost,
@@ -854,22 +858,30 @@ export async function buildPoolTallyWitness(params: {
       signature: c.signature,
     };
 
+    // H-2: The RISC Zero guest hardcodes `body_format: "plain_text"` and the 11 base signed fields
+    // when computing `comment_id === sha256(canonical_comment_json(c))`. Verify exact content-addressed
+    // ID equality against that exact guest object BEFORE admitting the comment so markdown/extra-field
+    // comments never abort proving with `CommentIdMismatch`.
+    const guest11FieldPlainTextObj = {
+      protocol: "comment-protocol" as const,
+      schema: "comment.v1" as const,
+      author: witnessComment.author,
+      target: witnessComment.target as { type: "url"; id: string },
+      target_hash: witnessComment.target_hash,
+      parent: witnessComment.parent,
+      body: witnessComment.body,
+      body_format: "plain_text" as const,
+      created_at: witnessComment.created_at,
+      nonce: witnessComment.nonce,
+      client: witnessComment.client,
+      signature: witnessComment.signature,
+    };
+
     if (
+      !isContentAddressedCommentId(c.id) ||
+      computeContentAddressedCommentId(guest11FieldPlainTextObj) !== c.id ||
       !isCanonicalBase58Ed25519Signature(witnessComment.signature) ||
-      !verifyCommentSignature({
-        protocol: "comment-protocol",
-        schema: "comment.v1",
-        author: witnessComment.author,
-        target: witnessComment.target as { type: "url"; id: string },
-        target_hash: witnessComment.target_hash,
-        parent: witnessComment.parent,
-        body: witnessComment.body,
-        body_format: (c.bodyFormat as "plain_text" | "markdown" | "limited_markdown") || "plain_text",
-        created_at: witnessComment.created_at,
-        nonce: witnessComment.nonce,
-        client: witnessComment.client,
-        signature: witnessComment.signature,
-      })
+      !verifyCommentSignature(guest11FieldPlainTextObj)
     ) {
       continue;
     }

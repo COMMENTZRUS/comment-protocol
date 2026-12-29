@@ -1,7 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
+import { applyEdgeCacheHeaders } from "@/lib/api-helpers";
 import { v1CorsHeaders, v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
 import { epochDateToYyyymmdd } from "@/lib/protocol/reputation-leaf";
-import { getWalletReputationProof } from "@/lib/protocol/reputation-snapshot";
+import {
+  getWalletReputationProof,
+  SnapshotProofBusyError,
+} from "@/lib/protocol/reputation-snapshot";
 import { isValidSolanaPubkey } from "@/lib/protocol/signature";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
 
@@ -51,7 +55,27 @@ export async function GET(
     }
   }
 
-  const proof = await getWalletReputationProof(wallet, epochDate);
+  let proof;
+  try {
+    proof = await getWalletReputationProof(wallet, epochDate);
+  } catch (err) {
+    if (err instanceof SnapshotProofBusyError) {
+      return withV1Cors(
+        NextResponse.json(
+          { error: err.message },
+          {
+            status: 503,
+            headers: {
+              "Retry-After": String(err.retryAfterSeconds),
+              "Cache-Control": "no-store",
+            },
+          },
+        ),
+        origin,
+      );
+    }
+    throw err;
+  }
   if (!proof) {
     return withV1Cors(
       NextResponse.json(
@@ -62,15 +86,14 @@ export async function GET(
     );
   }
 
-  return withV1Cors(
-    NextResponse.json(proof, {
-      headers: {
-        // C-V4-12: Historical epoch proofs are immutable; latest proof caches safely at the edge
-        "Cache-Control": epochDate
-          ? "public, max-age=300, s-maxage=3600, stale-while-revalidate=86400"
-          : "public, max-age=60, s-maxage=300, stale-while-revalidate=3600",
-      },
-    }),
-    origin,
+  // C-V4-12 & H-13: Historical epoch proofs are immutable; latest proof caches safely at the edge.
+  // Public unauthenticated responses use ACAO: * and omit Vary: Origin/Authorization.
+  return applyEdgeCacheHeaders(
+    NextResponse.json(proof),
+    req,
+    epochDate
+      ? "public, max-age=300, s-maxage=3600, stale-while-revalidate=86400"
+      : "public, max-age=60, s-maxage=300, stale-while-revalidate=3600",
+    { branchesOnAuth: false },
   );
 }

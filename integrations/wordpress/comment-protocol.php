@@ -11,7 +11,7 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-define('CP_EMBED_BASE', 'https://commentprotocol.com');
+define('CP_EMBED_BASE', 'https://www.commentprotocol.com');
 define('CP_DEFAULT_APP_ID', 'commentprotocol');
 define('CP_DEFAULT_THEME', 'light');
 
@@ -22,16 +22,61 @@ function cp_sanitize_base_url($raw) {
         !$parsed ||
         empty($parsed['scheme']) ||
         strtolower($parsed['scheme']) !== 'https' ||
-        empty($parsed['host'])
+        empty($parsed['host']) ||
+        isset($parsed['user']) ||
+        isset($parsed['pass']) ||
+        isset($parsed['port']) ||
+        isset($parsed['query']) ||
+        isset($parsed['fragment'])
     ) {
         return CP_EMBED_BASE;
     }
-    $clean = esc_url_raw($url, ['https']);
-    return $clean ? rtrim($clean, '/') : CP_EMBED_BASE;
+    $path = isset($parsed['path']) ? trim((string) $parsed['path'], '/') : '';
+    if ($path !== '') {
+        return CP_EMBED_BASE;
+    }
+    $host = strtolower((string) $parsed['host']);
+    $allowed_hosts = ['commentprotocol.com', 'www.commentprotocol.com'];
+    if (!in_array($host, $allowed_hosts, true)) {
+        return CP_EMBED_BASE;
+    }
+    // Canonicalize apex commentprotocol.com -> www.commentprotocol.com so postMessage origin matches.
+    return CP_EMBED_BASE;
+}
+
+function cp_sanitize_app_id($raw) {
+    $clean = trim(sanitize_text_field((string) $raw));
+    return $clean !== '' ? $clean : CP_DEFAULT_APP_ID;
 }
 
 function cp_sanitize_theme($raw) {
     return strtolower(trim((string) $raw)) === 'dark' ? 'dark' : 'light';
+}
+
+function cp_is_non_body_context() {
+    if (function_exists('is_feed') && is_feed()) {
+        return true;
+    }
+    if (function_exists('doing_action') && doing_action('wp_head')) {
+        return true;
+    }
+    return false;
+}
+
+function cp_should_latch_dedupe() {
+    if (cp_is_non_body_context()) {
+        return false;
+    }
+    if (function_exists('did_action')) {
+        if (did_action('wp_body_open') > 0 || did_action('loop_start') > 0) {
+            return true;
+        }
+        // If wp_head already ran without wp_body_open/loop_start, avoid latching prematurely.
+        if (did_action('wp_head') > 0) {
+            return false;
+        }
+    }
+    return true;
 }
 
 function cp_get_base_url() {
@@ -53,7 +98,11 @@ function cp_target_url_for_post($post_id = null) {
 function cp_render_embed($atts = []) {
     static $rendered_keys = [];
 
-    $default_app_id = get_option('comment_protocol_app_id', CP_DEFAULT_APP_ID);
+    if (cp_is_non_body_context()) {
+        return '';
+    }
+
+    $default_app_id = cp_sanitize_app_id(get_option('comment_protocol_app_id', CP_DEFAULT_APP_ID));
     $default_theme = cp_sanitize_theme(get_option('comment_protocol_theme', CP_DEFAULT_THEME));
     $atts = shortcode_atts([
         'target' => '',
@@ -66,8 +115,8 @@ function cp_render_embed($atts = []) {
         return '<!-- Comment Protocol: no target URL -->';
     }
 
-    $target_esc = esc_url($target, ['http', 'https']);
     $target_raw = esc_url_raw($target, ['http', 'https']);
+    $target_esc = esc_url($target_raw, ['http', 'https']);
     $target_parsed = wp_parse_url($target_raw);
     if (
         !$target_esc ||
@@ -80,27 +129,32 @@ function cp_render_embed($atts = []) {
         return '<!-- Comment Protocol: invalid target URL -->';
     }
 
-    $app_id = sanitize_text_field($atts['app_id']);
+    $app_id = cp_sanitize_app_id($atts['app_id']);
     $theme = cp_sanitize_theme($atts['theme']);
     $base = cp_get_base_url();
     $script_url = cp_embed_script_url();
 
     // Guard against duplicate renders for the same target/app on a single page request
     // (e.g., page builders running the_content twice or combining shortcode + auto-embed).
-    $dedupe_key = strtolower($target_raw) . '|' . $app_id;
-    if (isset($rendered_keys[$dedupe_key])) {
+    $normalized_target = rtrim(strtolower($target_raw), '/');
+    $dedupe_key = $normalized_target . '|' . $app_id;
+    $should_latch = cp_should_latch_dedupe();
+    if ($should_latch && isset($rendered_keys[$dedupe_key])) {
         return '';
     }
-    $rendered_keys[$dedupe_key] = true;
+    if ($should_latch) {
+        $rendered_keys[$dedupe_key] = true;
+    }
 
     // Emit a single declarative script tag inside the container (never enqueue a
     // second loader script in the footer, which would execute embed.js twice and
     // inject a duplicate iframe).
+    // NOTE: $target_esc is already attribute-escaped by esc_url(); do NOT wrap in esc_attr().
     return sprintf(
         '<div class="comment-protocol-embed" data-cp-target="%1$s" data-cp-app="%2$s" data-cp-base="%3$s" data-cp-theme="%4$s">' .
         '<script src="%5$s" data-target="%1$s" data-app-id="%2$s" data-base="%3$s" data-theme="%4$s" async></script>' .
         '</div>',
-        esc_attr($target_esc),
+        $target_esc,
         esc_attr($app_id),
         esc_attr($base),
         esc_attr($theme),
@@ -113,7 +167,12 @@ add_shortcode('comment_protocol', 'cp_render_embed');
 function cp_append_embed_to_content($content) {
     static $auto_embedded_posts = [];
 
-    if (!is_singular() || !in_the_loop() || !is_main_query()) {
+    if (
+        !is_singular() ||
+        !in_the_loop() ||
+        !is_main_query() ||
+        cp_is_non_body_context()
+    ) {
         return $content;
     }
     if (!get_option('comment_protocol_auto_embed', false)) {
@@ -124,7 +183,8 @@ function cp_append_embed_to_content($content) {
         return $content;
     }
     $post_id = (int) get_the_ID();
-    if ($post_id > 0) {
+    $should_latch = cp_should_latch_dedupe();
+    if ($post_id > 0 && $should_latch) {
         if (isset($auto_embedded_posts[$post_id])) {
             return $content;
         }
@@ -153,7 +213,7 @@ function cp_settings_render() {
     }
     if (isset($_POST['cp_save']) && check_admin_referer('cp_settings')) {
         update_option('comment_protocol_auto_embed', !empty($_POST['auto_embed']));
-        update_option('comment_protocol_app_id', sanitize_text_field(wp_unslash($_POST['app_id'] ?? CP_DEFAULT_APP_ID)));
+        update_option('comment_protocol_app_id', cp_sanitize_app_id(wp_unslash($_POST['app_id'] ?? CP_DEFAULT_APP_ID)));
         update_option('comment_protocol_theme', cp_sanitize_theme(wp_unslash($_POST['theme'] ?? CP_DEFAULT_THEME)));
         if (isset($_POST['cp_base_url'])) {
             update_option('cp_base_url', cp_sanitize_base_url(wp_unslash($_POST['cp_base_url'])));
@@ -161,7 +221,7 @@ function cp_settings_render() {
         echo '<div class="updated"><p>Settings saved.</p></div>';
     }
     $auto = get_option('comment_protocol_auto_embed', false);
-    $app_id = get_option('comment_protocol_app_id', CP_DEFAULT_APP_ID);
+    $app_id = cp_sanitize_app_id(get_option('comment_protocol_app_id', CP_DEFAULT_APP_ID));
     $theme = cp_sanitize_theme(get_option('comment_protocol_theme', CP_DEFAULT_THEME));
     $base_url = cp_get_base_url();
     ?>

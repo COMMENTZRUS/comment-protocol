@@ -93,13 +93,21 @@ describe("v3 audit fixes — CSP middleware & v1 API routes", () => {
     const prodMap = parseDirectives(prodCsp);
     const scriptSrc = prodMap.get("script-src") ?? "";
     expect(scriptSrc).not.toContain("https://panoramaprotocol.com");
-    expect(scriptSrc).toContain("https://fairtradedata.org");
+    expect(scriptSrc).toContain("https://fairtradedata.org/sdk/ftdp-snippet.js");
+    expect(scriptSrc.split(/\s+/)).not.toContain("https://fairtradedata.org");
     expect(scriptSrc).toContain("https://maps.gstatic.com");
     expect(scriptSrc).toContain("https://js.stripe.com");
     expect(scriptSrc).toContain("https://*.privy.io");
     expect(scriptSrc).not.toContain("https://player.vimeo.com");
     const connectSrc = prodMap.get("connect-src") ?? "";
-    expect(connectSrc).toContain("https://ftdp-node-production.up.railway.app");
+    const connectTokens = connectSrc.split(/\s+/);
+    expect(connectTokens).toContain("https://ftdp-node-production.up.railway.app");
+    expect(connectTokens).not.toContain("https:");
+    expect(connectTokens).not.toContain("wss:");
+    expect(connectTokens).toContain("https://*.privy.io");
+    expect(connectTokens).toContain("https://*.helius-rpc.com");
+    expect(connectTokens).toContain("https://arweave.net");
+    expect(connectTokens).toContain("https://gateway.pinata.cloud");
 
     const frameSrc = prodMap.get("frame-src") ?? "";
     expect(frameSrc).toContain("https://player.vimeo.com");

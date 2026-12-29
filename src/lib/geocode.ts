@@ -53,8 +53,9 @@ async function getCachedGeocode(cacheKey: string): Promise<GeocodeHit[] | null> 
     if (!raw) return null;
     const parsed = JSON.parse(raw) as GeocodeHit[];
     if (!Array.isArray(parsed)) return null;
-    const ttlMs = (parsed.length > 0 ? POSITIVE_TTL_SEC : NEGATIVE_TTL_SEC) * 1000;
-    setMemoryCache(cacheKey, parsed, ttlMs);
+    const redisTtlMs = (parsed.length > 0 ? POSITIVE_TTL_SEC : NEGATIVE_TTL_SEC) * 1000;
+    const l1HydrationTtlMs = Math.min(60_000, Math.floor(redisTtlMs / 4));
+    setMemoryCache(cacheKey, parsed, l1HydrationTtlMs);
     return parsed;
   } catch {
     return null;

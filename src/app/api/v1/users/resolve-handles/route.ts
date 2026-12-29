@@ -18,7 +18,9 @@ const MAX_PRIVY_FALLBACK_PER_TYPE = 10;
 const RESOLVE_HANDLES_RATE_LIMIT = 60;
 const HANDLE_CACHE_TTL_SEC = 5 * 60; // 5 minutes
 const HANDLE_CACHE_TTL_MS = HANDLE_CACHE_TTL_SEC * 1000;
+const HANDLE_L1_HYDRATION_TTL_MS = Math.min(60_000, Math.floor(HANDLE_CACHE_TTL_MS / 4));
 const HANDLE_CACHE_MAX_ENTRIES = 5_000;
+const REDIS_BATCH_CHUNK_SIZE = 100;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 type CachedHandleEntry = {
@@ -46,7 +48,11 @@ function walletHandleCacheKey(wallet: string): string {
   return `resolve-handles:v1:wallet:${digest}`;
 }
 
-function setL1HandleCache(cacheKey: string, username: string | null): void {
+function setL1HandleCache(
+  cacheKey: string,
+  username: string | null,
+  ttlMs = HANDLE_CACHE_TTL_MS,
+): void {
   const now = Date.now();
   if (handleMemoryCache.size >= HANDLE_CACHE_MAX_ENTRIES) {
     for (const [k, v] of handleMemoryCache) {
@@ -61,7 +67,7 @@ function setL1HandleCache(cacheKey: string, username: string | null): void {
   handleMemoryCache.delete(cacheKey);
   handleMemoryCache.set(cacheKey, {
     username,
-    expiresAt: now + HANDLE_CACHE_TTL_MS,
+    expiresAt: now + ttlMs,
   });
 }
 
@@ -92,7 +98,12 @@ async function readHandlesFromCache(
   if (!redis) return hits;
 
   try {
-    const values = await redis.mget(...l1Misses);
+    const values: Array<string | null> = [];
+    for (let start = 0; start < l1Misses.length; start += REDIS_BATCH_CHUNK_SIZE) {
+      const chunk = l1Misses.slice(start, start + REDIS_BATCH_CHUNK_SIZE);
+      const chunkValues = await redis.mget(...chunk);
+      values.push(...chunkValues);
+    }
     for (let i = 0; i < l1Misses.length; i += 1) {
       const raw = values[i];
       if (!raw) continue;
@@ -107,7 +118,7 @@ async function readHandlesFromCache(
             typeof parsed.username === "string" && parsed.username.trim()
               ? parsed.username.trim()
               : null;
-          setL1HandleCache(l1Misses[i], username);
+          setL1HandleCache(l1Misses[i], username, HANDLE_L1_HYDRATION_TTL_MS);
           hits.set(l1Misses[i], username);
         }
       } catch {
@@ -131,16 +142,19 @@ async function writeHandlesToCache(
   const redis = getRedis();
   if (!redis) return;
   try {
-    const pipe = redis.pipeline();
-    for (const entry of entries) {
-      pipe.set(
-        entry.key,
-        JSON.stringify({ username: entry.username }),
-        "EX",
-        HANDLE_CACHE_TTL_SEC,
-      );
+    for (let start = 0; start < entries.length; start += REDIS_BATCH_CHUNK_SIZE) {
+      const chunk = entries.slice(start, start + REDIS_BATCH_CHUNK_SIZE);
+      const pipe = redis.pipeline();
+      for (const entry of chunk) {
+        pipe.set(
+          entry.key,
+          JSON.stringify({ username: entry.username }),
+          "EX",
+          HANDLE_CACHE_TTL_SEC,
+        );
+      }
+      await pipe.exec();
     }
-    await pipe.exec();
   } catch {
     /* optional distributed cache */
   }
@@ -281,19 +295,34 @@ export async function POST(req: NextRequest) {
     privyConfigured = true;
   }
 
-  // 1. H-V4-08: Consult Privy's verified email directory FIRST so unverified DB emails
-  //    can never hijack a victim's handle across L2 apps.
+  // 1. H-V4-08 / H-4: Consult Privy's verified email directory FIRST using tri-state lookup
+  //    so transient Privy outages never poison negative caches.
   const privyCandidateEmails = uncachedEmails.slice(0, MAX_PRIVY_FALLBACK_PER_TYPE);
-  const checkedPrivyEmails = new Set(privyCandidateEmails);
+  const definitiveNegativePrivyEmails = new Set<string>();
   if (privyCandidateEmails.length > 0) {
     const emailDids = await Promise.all(
-      privyCandidateEmails.map(async (email) => ({
-        email,
-        dids: await privy.findPrivyDidsByEmail(email),
-      })),
+      privyCandidateEmails.map(async (email) => {
+        if (typeof privy.findPrivyDidsByEmailDetailed === "function") {
+          const res = await privy.findPrivyDidsByEmailDetailed(email);
+          return { email, dids: res.dids, status: res.status };
+        }
+        try {
+          const dids = await privy.findPrivyDidsByEmail(email);
+          return {
+            email,
+            dids,
+            status: dids.length > 0 ? ("ok" as const) : ("not_found" as const),
+          };
+        } catch {
+          return { email, dids: [] as string[], status: "transient_error" as const };
+        }
+      }),
     );
     const didSet = new Set<string>();
     for (const r of emailDids) {
+      if (r.status === "not_found") {
+        definitiveNegativePrivyEmails.add(r.email);
+      }
       for (const did of r.dids) didSet.add(did);
     }
     if (didSet.size > 0) {
@@ -311,7 +340,7 @@ export async function POST(req: NextRequest) {
         },
       });
       const userByDid = new Map(privyUsers.map((u) => [u.privyDid, u]));
-      for (const { email, dids } of emailDids) {
+      for (const { email, dids, status } of emailDids) {
         if (!dids.length) continue;
         const matched = dids
           .map((d) => userByDid.get(d))
@@ -325,6 +354,9 @@ export async function POST(req: NextRequest) {
           ) {
             emailsToBackfill.push({ userId: matched.id, email });
           }
+        } else if (status === "ok") {
+          // Privy found DIDs definitively, and none have a username in Postgres.
+          definitiveNegativePrivyEmails.add(email);
         }
       }
     }
@@ -398,21 +430,38 @@ export async function POST(req: NextRequest) {
     }
   }
 
-  // 3. Fallback via Privy directory for unresolved wallets.
+  // 3. Fallback via Privy directory for unresolved wallets (tri-state to avoid negative cache poisoning, H-4).
   const unresolvedWallets = uncachedWallets
     .filter((w) => !byWallet[w])
     .slice(0, MAX_PRIVY_FALLBACK_PER_TYPE);
-  const checkedPrivyWallets = new Set(unresolvedWallets);
+  const definitiveNegativePrivyWallets = new Set<string>();
 
   if (unresolvedWallets.length > 0) {
     const walletDids = await Promise.all(
-      unresolvedWallets.map(async (wallet) => ({
-        wallet,
-        did: await privy.findPrivyDidByWallet(wallet),
-      })),
+      unresolvedWallets.map(async (wallet) => {
+        if (typeof privy.findPrivyDidByWalletDetailed === "function") {
+          const res = await privy.findPrivyDidByWalletDetailed(wallet);
+          return { wallet, did: res.did, status: res.status };
+        }
+        try {
+          const did = await privy.findPrivyDidByWallet(wallet);
+          return {
+            wallet,
+            did,
+            status: did ? ("ok" as const) : ("not_found" as const),
+          };
+        } catch {
+          return { wallet, did: null as string | null, status: "transient_error" as const };
+        }
+      }),
     );
     const didSet = new Set<string>();
-    for (const r of walletDids) if (r.did) didSet.add(r.did);
+    for (const r of walletDids) {
+      if (r.status === "not_found") {
+        definitiveNegativePrivyWallets.add(r.wallet);
+      }
+      if (r.did) didSet.add(r.did);
+    }
 
     if (didSet.size > 0) {
       const privyUsers = await prisma.user.findMany({
@@ -426,18 +475,20 @@ export async function POST(req: NextRequest) {
         },
       });
       const userByDid = new Map(privyUsers.map((u) => [u.privyDid, u]));
-      for (const { wallet, did } of walletDids) {
+      for (const { wallet, did, status } of walletDids) {
         if (!did) continue;
         const matched = userByDid.get(did);
         const uname = matched?.username?.trim();
         if (uname) {
           byWallet[wallet] = uname;
+        } else if (status === "ok") {
+          definitiveNegativePrivyWallets.add(wallet);
         }
       }
     }
   }
 
-  // 4. Populate unified Redis + L1 cache for both resolved handles and negative misses.
+  // 4. Populate unified Redis + L1 cache for resolved handles and ONLY definitive negative misses (H-4).
   const cacheWrites: Array<{ key: string; username: string | null }> = [];
   const queuedKeys = new Set<string>();
   const queueCacheWrite = (key: string, username: string | null) => {
@@ -448,13 +499,13 @@ export async function POST(req: NextRequest) {
 
   for (const email of uncachedEmails) {
     const resolved = byEmail[email] ?? null;
-    if (resolved !== null || checkedPrivyEmails.has(email) || !privyConfigured) {
+    if (resolved !== null || definitiveNegativePrivyEmails.has(email) || !privyConfigured) {
       queueCacheWrite(emailKeyByValue.get(email)!, resolved);
     }
   }
   for (const wallet of uncachedWallets) {
     const resolved = byWallet[wallet] ?? null;
-    if (resolved !== null || checkedPrivyWallets.has(wallet) || !privyConfigured) {
+    if (resolved !== null || definitiveNegativePrivyWallets.has(wallet) || !privyConfigured) {
       queueCacheWrite(walletKeyByValue.get(wallet)!, resolved);
     }
   }

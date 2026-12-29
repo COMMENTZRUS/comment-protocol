@@ -78,21 +78,19 @@ export async function GET(
     }
   }
 
-  const res = withV1Cors(
-    NextResponse.json({
-      appId,
-      targetHash,
-      sort,
-      filter,
-      lens: lens ?? null,
-      comments,
-      viewerVotedIds,
-    }),
-    origin,
-  );
+  const res = NextResponse.json({
+    appId,
+    targetHash,
+    sort,
+    filter,
+    lens: lens ?? null,
+    comments,
+    viewerVotedIds,
+  });
   return applyEdgeCacheHeaders(
     res,
     req,
     "public, s-maxage=30, stale-while-revalidate=300",
+    { branchesOnAuth: true },
   );
 }

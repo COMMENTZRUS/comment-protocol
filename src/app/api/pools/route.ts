@@ -180,8 +180,9 @@ export async function GET(req: NextRequest) {
     me,
   });
   return applyEdgeCacheHeaders(
-    withV1Cors(res, origin),
+    res,
     req,
     "public, s-maxage=30, stale-while-revalidate=120",
+    { branchesOnAuth: true },
   );
 }

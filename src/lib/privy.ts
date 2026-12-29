@@ -6,6 +6,10 @@ const EVM_ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
 const SOLANA_ADDRESS_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 const ACCOUNTS_SUMMARY_TTL_SEC = 2 * 60;
 const ACCOUNTS_SUMMARY_TTL_MS = ACCOUNTS_SUMMARY_TTL_SEC * 1000;
+const ACCOUNTS_SUMMARY_L1_HYDRATION_TTL_MS = Math.min(
+  60_000,
+  Math.floor(ACCOUNTS_SUMMARY_TTL_MS / 4),
+);
 const ACCOUNTS_SUMMARY_MAX_ENTRIES = 2_000;
 
 export type PrivyUserAccountsSummary = {
@@ -74,7 +78,8 @@ export function isPrivyApiConfigured(): boolean {
 
 function setCachedAccountsSummary(
   did: string,
-  summary: PrivyUserAccountsSummary
+  summary: PrivyUserAccountsSummary,
+  ttlMs = ACCOUNTS_SUMMARY_TTL_MS,
 ): void {
   const now = Date.now();
   if (accountsSummaryCache.size >= ACCOUNTS_SUMMARY_MAX_ENTRIES) {
@@ -92,7 +97,7 @@ function setCachedAccountsSummary(
   accountsSummaryCache.delete(did);
   accountsSummaryCache.set(did, {
     summary,
-    expiresAt: now + ACCOUNTS_SUMMARY_TTL_MS,
+    expiresAt: now + ttlMs,
   });
 }
 
@@ -137,7 +142,7 @@ async function getDistributedAccountsSummary(
     if (!raw) return null;
     const parsed = JSON.parse(raw) as unknown;
     if (!isValidAccountsSummary(parsed)) return null;
-    setCachedAccountsSummary(did, parsed);
+    setCachedAccountsSummary(did, parsed, ACCOUNTS_SUMMARY_L1_HYDRATION_TTL_MS);
     return parsed;
   } catch {
     return null;
@@ -361,15 +366,38 @@ function privyUserMatchesEmail(user: unknown, cleanEmail: string): boolean {
   return false;
 }
 
+export type PrivyEmailLookupResult =
+  | { status: "ok"; dids: string[] }
+  | { status: "not_found"; dids: [] }
+  | { status: "transient_error"; dids: [] };
+
+export type PrivyWalletLookupResult =
+  | { status: "ok"; did: string }
+  | { status: "not_found"; did: null }
+  | { status: "transient_error"; did: null };
+
+function isPrivyNotFoundError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const obj = err as { status?: unknown; statusCode?: unknown; code?: unknown; message?: unknown };
+  if (obj.status === 404 || obj.statusCode === 404) return true;
+  if (obj.code === "not_found" || obj.code === "user_not_found") return true;
+  if (typeof obj.message === "string" && /\b404\b|\bnot\s*found\b/i.test(obj.message)) {
+    return true;
+  }
+  return false;
+}
+
 /**
- * Resolve all Comment Protocol Privy DIDs matching an email address,
- * including both standalone email accounts and OAuth-linked emails (e.g. Google OAuth).
+ * Tri-state Privy email directory lookup (H-4): distinguishes definitive `not_found`
+ * from `transient_error` (429/5xx/network/unconfigured) so callers never poison negative caches.
  */
-export async function findPrivyDidsByEmail(email: string): Promise<string[]> {
+export async function findPrivyDidsByEmailDetailed(
+  email: string,
+): Promise<PrivyEmailLookupResult> {
   const clean = email.trim().toLowerCase();
-  if (!clean) return [];
+  if (!clean) return { status: "not_found", dids: [] };
   const privy = getPrivyClient();
-  if (!privy) return [];
+  if (!privy) return { status: "transient_error", dids: [] };
 
   const dids = new Set<string>();
   const [directRes, searchRes] = await Promise.allSettled([
@@ -377,11 +405,15 @@ export async function findPrivyDidsByEmail(email: string): Promise<string[]> {
     privy.users().search({ searchTerm: clean }),
   ]);
 
+  let sawTransientError = false;
+
   if (directRes.status === "fulfilled") {
     const id = directRes.value?.id;
     if (typeof id === "string" && id.trim()) {
       dids.add(id.trim());
     }
+  } else if (!isPrivyNotFoundError(directRes.reason)) {
+    sawTransientError = true;
   }
 
   if (searchRes.status === "fulfilled" && searchRes.value) {
@@ -399,9 +431,26 @@ export async function findPrivyDidsByEmail(email: string): Promise<string[]> {
         dids.add(id.trim());
       }
     }
+  } else if (searchRes.status === "rejected" && !isPrivyNotFoundError(searchRes.reason)) {
+    sawTransientError = true;
   }
 
-  return Array.from(dids);
+  if (dids.size > 0) {
+    return { status: "ok", dids: Array.from(dids) };
+  }
+  if (sawTransientError) {
+    return { status: "transient_error", dids: [] };
+  }
+  return { status: "not_found", dids: [] };
+}
+
+/**
+ * Resolve all Comment Protocol Privy DIDs matching an email address,
+ * including both standalone email accounts and OAuth-linked emails (e.g. Google OAuth).
+ */
+export async function findPrivyDidsByEmail(email: string): Promise<string[]> {
+  const res = await findPrivyDidsByEmailDetailed(email);
+  return res.dids;
 }
 
 /** Resolve a Comment Protocol Privy DID from an email address (server-to-server L2 handle sync). */
@@ -410,16 +459,31 @@ export async function findPrivyDidByEmail(email: string): Promise<string | null>
   return dids[0] ?? null;
 }
 
-/** Resolve a Comment Protocol Privy DID from a Solana or EVM wallet address. */
-export async function findPrivyDidByWallet(wallet: string): Promise<string | null> {
+/**
+ * Tri-state Privy wallet directory lookup (H-4): distinguishes definitive `not_found`
+ * from `transient_error` so callers never poison negative caches on Privy outages.
+ */
+export async function findPrivyDidByWalletDetailed(
+  wallet: string,
+): Promise<PrivyWalletLookupResult> {
   const clean = wallet.trim();
-  if (!clean) return null;
+  if (!clean) return { status: "not_found", did: null };
   const privy = getPrivyClient();
-  if (!privy) return null;
+  if (!privy) return { status: "transient_error", did: null };
   try {
     const user = await privy.users().getByWalletAddress({ address: clean });
-    return typeof user?.id === "string" && user.id.trim() ? user.id.trim() : null;
-  } catch {
-    return null;
+    const id = typeof user?.id === "string" && user.id.trim() ? user.id.trim() : null;
+    return id ? { status: "ok", did: id } : { status: "not_found", did: null };
+  } catch (err) {
+    if (isPrivyNotFoundError(err)) {
+      return { status: "not_found", did: null };
+    }
+    return { status: "transient_error", did: null };
   }
+}
+
+/** Resolve a Comment Protocol Privy DID from a Solana or EVM wallet address. */
+export async function findPrivyDidByWallet(wallet: string): Promise<string | null> {
+  const res = await findPrivyDidByWalletDetailed(wallet);
+  return res.did;
 }

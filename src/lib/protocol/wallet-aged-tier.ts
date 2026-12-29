@@ -11,6 +11,10 @@ export const MIN_WALLET_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 const FALLBACK_MAX_SIGNATURE_PAGES = 3;
 const WALLET_AGED_NEG_CACHE_TTL_SEC = 6 * 60 * 60; // 6 hours
 const WALLET_AGED_NEG_CACHE_TTL_MS = WALLET_AGED_NEG_CACHE_TTL_SEC * 1000;
+const WALLET_AGED_L1_HYDRATION_TTL_MS = Math.min(
+  60_000,
+  Math.floor(WALLET_AGED_NEG_CACHE_TTL_MS / 4),
+);
 const WALLET_AGED_NEG_CACHE_MAX_ENTRIES = 5_000;
 
 const walletAgedNegCache = new Map<string, number>();
@@ -48,7 +52,7 @@ async function isWalletNegativelyCached(wallet: string): Promise<boolean> {
   try {
     const hit = await redis.get(walletAgedNegRedisKey(wallet));
     if (hit !== null) {
-      setL1NegCache(wallet, now + WALLET_AGED_NEG_CACHE_TTL_MS);
+      setL1NegCache(wallet, now + WALLET_AGED_L1_HYDRATION_TTL_MS);
       return true;
     }
   } catch {
@@ -196,23 +200,41 @@ async function checkWalletAgeViaHelius(
   }
 }
 
-export async function isWalletAgedOnChain(
+export type WalletAgeLookupResult =
+  | { status: "ok"; aged: true }
+  | { status: "not_found"; aged: false }
+  | { status: "transient_error"; aged: false };
+
+/**
+ * Tri-state wallet age check (H-4): distinguishes aged (`ok`), definitively young/empty (`not_found`),
+ * and RPC/Helius/pagination-exhaustion failures (`transient_error`) so transient outages never
+ * poison the 6-hour negative cache.
+ */
+export async function checkWalletAgedOnChainDetailed(
   wallet: string,
   rpcUrl = defaultRpcUrl(),
-): Promise<boolean> {
+): Promise<WalletAgeLookupResult> {
+  let pubkey: PublicKey;
   try {
-    const pubkey = new PublicKey(wallet);
+    pubkey = new PublicKey(wallet);
+  } catch {
+    return { status: "not_found", aged: false };
+  }
+
+  try {
     const canonicalWallet = pubkey.toBase58();
 
     // 1. Helius fast path: single O(1) ascending lookup avoids false rejections for
     //    active veteran wallets with >1,000 txs in the last 30 days.
     const heliusResult = await checkWalletAgeViaHelius(rpcUrl, canonicalWallet);
     if (heliusResult.status === "ok") {
-      return heliusResult.aged;
+      return heliusResult.aged
+        ? { status: "ok", aged: true }
+        : { status: "not_found", aged: false };
     }
     if (heliusResult.status === "transient_error") {
-      // Fail closed on transient Helius 429/5xx/timeout instead of falling back (H-V4-03).
-      return false;
+      // Fail closed on transient Helius 429/5xx/timeout without poisoning negative cache (H-V4-03 / H-4).
+      return { status: "transient_error", aged: false };
     }
 
     // 2. Standard Solana RPC fallback (devnet / public RPCs) with bounded pagination.
@@ -228,7 +250,7 @@ export async function isWalletAgedOnChain(
         ...(before ? { before } : {}),
       });
       if (sigs.length === 0) {
-        return false;
+        return { status: "not_found", aged: false };
       }
 
       for (let i = sigs.length - 1; i >= 0; i -= 1) {
@@ -240,21 +262,30 @@ export async function isWalletAgedOnChain(
           entry.blockTime > 0 &&
           entry.blockTime <= cutoffSec
         ) {
-          return true;
+          return { status: "ok", aged: true };
         }
       }
 
       if (sigs.length < 1000) {
-        return false;
+        // Reached complete history of this wallet and no tx is >= 30 days old.
+        return { status: "not_found", aged: false };
       }
       before = sigs[sigs.length - 1].signature;
     }
 
-    // Exhausted fallback pages without observing a blockTime >= MIN_WALLET_AGE_MS old: fail closed.
-    return false;
+    // Exhausted fallback pages without reaching oldest tx: inconclusive (do NOT poison negative cache).
+    return { status: "transient_error", aged: false };
   } catch {
-    return false;
+    return { status: "transient_error", aged: false };
   }
+}
+
+export async function isWalletAgedOnChain(
+  wallet: string,
+  rpcUrl = defaultRpcUrl(),
+): Promise<boolean> {
+  const res = await checkWalletAgedOnChainDetailed(wallet, rpcUrl);
+  return res.status === "ok";
 }
 
 /** Tier 2: wallet aged on Solana or on-chain protocol profile exists. */
@@ -281,11 +312,16 @@ export async function maybeBumpWalletAgedTier(
     if (await isWalletNegativelyCached(cleanWallet)) {
       return;
     }
-    aged = await isWalletAgedOnChain(cleanWallet);
-    if (!aged) {
+    const lookup = await checkWalletAgedOnChainDetailed(cleanWallet);
+    if (lookup.status === "not_found") {
+      // H-4: Only cache definitive negatives; transient RPC/Helius errors bypass negative cache.
       await setWalletNegativeCache(cleanWallet);
       return;
     }
+    if (lookup.status !== "ok") {
+      return;
+    }
+    aged = true;
   }
 
   await clearWalletNegativeCache(cleanWallet);

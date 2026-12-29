@@ -86,8 +86,7 @@ export async function GET(req: NextRequest) {
         {
           status: 200,
           headers: {
-            "Cache-Control": "public, s-maxage=30, stale-while-revalidate=120",
-            Vary: "Accept-Encoding",
+            "Cache-Control": "private, no-store",
           },
         }
       );
@@ -105,8 +104,7 @@ export async function GET(req: NextRequest) {
       },
       {
         headers: {
-          "Cache-Control": "public, s-maxage=30, stale-while-revalidate=120",
-          Vary: "Accept-Encoding",
+          "Cache-Control": "private, no-store",
         },
       }
     );

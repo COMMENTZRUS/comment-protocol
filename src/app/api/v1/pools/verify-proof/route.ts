@@ -20,15 +20,69 @@ const MAX_VERIFY_BODY_BYTES = 2 * 1024 * 1024; // 2 MiB hard streaming cap (H-V4
 const MAX_SEAL_CHARS = 2_000_000;
 const MIN_SEAL_CHARS = 64;
 const VERIFY_CACHE_TTL_MS = 10 * 60_000;
+const VERIFY_L1_HYDRATION_TTL_MS = Math.min(60_000, Math.floor(VERIFY_CACHE_TTL_MS / 4));
 const VERIFY_CACHE_MAX_ENTRIES = 256;
 const HEX_EVEN_RE = /^(?:0x)?[0-9a-fA-F]+$/;
 const HEX_32_RE = /^(?:0x)?[0-9a-fA-F]{64}$/;
 const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 
+/**
+ * H-4: Explicit allowlist of deterministic negative verification verdicts safe to cache.
+ * Any unlisted failure (network errors like `fetch failed`/`ECONNRESET`/`ETIMEDOUT`,
+ * HTTP 429/5xx, timeouts, DNS/config blocks) is treated as transient and NOT cached.
+ */
+const DETERMINISTIC_NEGATIVE_REASONS = new Set([
+  "rejected",
+  "invalid_seal",
+  "invalid_receipt",
+  "invalid_journal",
+  "invalid_proof",
+  "verification_failed",
+  "risc0_image_id_invalid",
+  "risc0_image_id_mismatch",
+  "journal_mismatch",
+  "journal_hash_mismatch",
+  "claim_digest_mismatch",
+  "seal_decode_error",
+  "prover_verify_http_400",
+  "prover_verify_http_422",
+]);
+
+function isCacheableVerifyOutcome(result: Risc0VerifyResult): boolean {
+  if (result.verified) return true;
+  return (
+    typeof result.reason === "string" &&
+    DETERMINISTIC_NEGATIVE_REASONS.has(result.reason.trim().toLowerCase())
+  );
+}
+
 const memoryVerifyCache = new Map<
   string,
   { result: Risc0VerifyResult; expiresAt: number }
 >();
+
+function setMemoryVerifyCache(
+  cacheKey: string,
+  result: Risc0VerifyResult,
+  ttlMs = VERIFY_CACHE_TTL_MS,
+): void {
+  const now = Date.now();
+  if (memoryVerifyCache.size >= VERIFY_CACHE_MAX_ENTRIES) {
+    for (const [k, entry] of memoryVerifyCache) {
+      if (entry.expiresAt <= now) memoryVerifyCache.delete(k);
+    }
+    while (memoryVerifyCache.size >= VERIFY_CACHE_MAX_ENTRIES) {
+      const oldest = memoryVerifyCache.keys().next().value;
+      if (oldest === undefined) break;
+      memoryVerifyCache.delete(oldest);
+    }
+  }
+  memoryVerifyCache.delete(cacheKey);
+  memoryVerifyCache.set(cacheKey, {
+    result,
+    expiresAt: now + ttlMs,
+  });
+}
 
 function isValidSealFormat(seal: string): boolean {
   if (seal.length < MIN_SEAL_CHARS || seal.length > MAX_SEAL_CHARS) {
@@ -57,10 +111,8 @@ async function getCachedVerifyResult(cacheKey: string): Promise<Risc0VerifyResul
       const raw = await redis.get(`risc0:verify:${cacheKey}`);
       if (raw) {
         const parsed = JSON.parse(raw) as Risc0VerifyResult;
-        memoryVerifyCache.set(cacheKey, {
-          result: parsed,
-          expiresAt: now + VERIFY_CACHE_TTL_MS,
-        });
+        // H-5 / M-2: Enforce VERIFY_CACHE_MAX_ENTRIES on Redis-hit hydration and cap L1 TTL.
+        setMemoryVerifyCache(cacheKey, parsed, VERIFY_L1_HYDRATION_TTL_MS);
         return parsed;
       }
     } catch {
@@ -74,21 +126,7 @@ async function setCachedVerifyResult(
   cacheKey: string,
   result: Risc0VerifyResult,
 ): Promise<void> {
-  const now = Date.now();
-  if (memoryVerifyCache.size >= VERIFY_CACHE_MAX_ENTRIES) {
-    for (const [k, entry] of memoryVerifyCache) {
-      if (entry.expiresAt <= now) memoryVerifyCache.delete(k);
-    }
-    while (memoryVerifyCache.size >= VERIFY_CACHE_MAX_ENTRIES) {
-      const oldest = memoryVerifyCache.keys().next().value;
-      if (oldest === undefined) break;
-      memoryVerifyCache.delete(oldest);
-    }
-  }
-  memoryVerifyCache.set(cacheKey, {
-    result,
-    expiresAt: now + VERIFY_CACHE_TTL_MS,
-  });
+  setMemoryVerifyCache(cacheKey, result, VERIFY_CACHE_TTL_MS);
 
   const redis = getRedis();
   if (redis) {
@@ -229,14 +267,9 @@ export async function POST(req: NextRequest) {
     reason: rawResult.reason ? redactRpcError(rawResult.reason) : rawResult.reason,
   };
 
-  // Cache deterministic verified / rejected outcomes (avoid caching transient upstream 5xx/timeouts)
-  const isTransient =
-    !result.verified &&
-    typeof result.reason === "string" &&
-    (result.reason.startsWith("prover_verify_http_5") ||
-      result.reason.includes("timeout") ||
-      result.reason.includes("prover_verify_failed"));
-  if (!isTransient) {
+  // H-4: Allowlist strictly deterministic crypto outcomes (verified=true or known invalid-proof verdicts)
+  // so transient network/429/5xx errors never poison the 10-minute cache.
+  if (isCacheableVerifyOutcome(result)) {
     await setCachedVerifyResult(cacheKey, result);
   }
 

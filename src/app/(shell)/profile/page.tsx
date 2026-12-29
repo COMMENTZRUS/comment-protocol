@@ -19,6 +19,10 @@ import type {
   UserBadgesResponse,
 } from "@/components/commenter-badges-inline";
 import { formatMicroUsdc } from "@/lib/format";
+import {
+  FTDP_CONSENT_CHANGED_EVENT,
+  FTDP_CONSENT_STORAGE_KEY,
+} from "@/components/ftdp-compliance-script";
 
 type LegacyBadge = {
   key: string;
@@ -90,10 +94,27 @@ export default function ProfilePage() {
   const [emailSaving, setEmailSaving] = useState(false);
 
   const [emailNotifications, setEmailNotifications] = useState(true);
+  const [notifSaving, setNotifSaving] = useState(false);
   const [notifSavedMsg, setNotifSavedMsg] = useState<string | null>(null);
 
   const [ftdpConsentGranted, setFtdpConsentGranted] = useState(true);
+  const [ftdpSaving, setFtdpSaving] = useState(false);
   const [ftdpSavedMsg, setFtdpSavedMsg] = useState<string | null>(null);
+
+  const syncLocalFtdpConsent = useCallback((granted: boolean) => {
+    try {
+      window.localStorage.setItem(FTDP_CONSENT_STORAGE_KEY, String(granted));
+    } catch {
+      // Ignore storage quota/privacy-mode errors
+    }
+    try {
+      window.dispatchEvent(
+        new CustomEvent(FTDP_CONSENT_CHANGED_EVENT, { detail: { granted } }),
+      );
+    } catch {
+      // Ignore non-browser environments
+    }
+  }, []);
 
   const loadProfile = useCallback(async () => {
     if (!ready || !privyClientConfigured || !authenticated) {
@@ -125,13 +146,15 @@ export default function ProfilePage() {
       setUsernameInput(data.username || "");
       setEmailInput(data.email || "");
       setEmailNotifications(Boolean(data.emailNotifications));
-      setFtdpConsentGranted(data.ftdpConsentGranted !== false);
+      const loadedFtdpConsent = data.ftdpConsentGranted !== false;
+      setFtdpConsentGranted(loadedFtdpConsent);
+      syncLocalFtdpConsent(loadedFtdpConsent);
     } catch {
       setError("Could not load profile.");
     } finally {
       setLoading(false);
     }
-  }, [ready, privyClientConfigured, authenticated, getAccessToken]);
+  }, [ready, privyClientConfigured, authenticated, getAccessToken, syncLocalFtdpConsent]);
 
   useEffect(() => {
     void loadProfile();
@@ -222,27 +245,50 @@ export default function ProfilePage() {
   }
 
   async function handleToggleEmailNotifications(next: boolean) {
+    if (notifSaving) return;
+    setNotifSaving(true);
     setEmailNotifications(next);
     setNotifSavedMsg(null);
     try {
-      await patchMe({ emailNotifications: next });
+      const updated = await patchMe({ emailNotifications: next });
+      if (!updated) {
+        setEmailNotifications(!next);
+        setNotifSavedMsg("Sign in required");
+        return;
+      }
+      setEmailNotifications(Boolean(updated.emailNotifications));
       setNotifSavedMsg("Saved");
       setTimeout(() => setNotifSavedMsg(null), 2000);
     } catch {
       setEmailNotifications(!next);
+      setNotifSavedMsg("Error saving");
+    } finally {
+      setNotifSaving(false);
     }
   }
 
   async function handleToggleFtdpConsent(next: boolean) {
+    if (ftdpSaving) return;
+    setFtdpSaving(true);
     setFtdpConsentGranted(next);
     setFtdpSavedMsg(null);
     try {
-      await patchMe({ ftdpConsentGranted: next });
-      setFtdpSavedMsg(next ? "Enabled" : "Disabled");
+      const updated = await patchMe({ ftdpConsentGranted: next });
+      if (!updated) {
+        setFtdpConsentGranted(!next);
+        setFtdpSavedMsg("Sign in required");
+        return;
+      }
+      const persisted = updated.ftdpConsentGranted !== false;
+      setFtdpConsentGranted(persisted);
+      syncLocalFtdpConsent(persisted);
+      setFtdpSavedMsg(persisted ? "Enabled" : "Disabled");
       setTimeout(() => setFtdpSavedMsg(null), 2500);
     } catch {
       setFtdpConsentGranted(!next);
       setFtdpSavedMsg("Error saving");
+    } finally {
+      setFtdpSaving(false);
     }
   }
 
@@ -626,6 +672,7 @@ export default function ProfilePage() {
                 <input
                   type="checkbox"
                   checked={emailNotifications}
+                  disabled={notifSaving}
                   onChange={(e) =>
                     void handleToggleEmailNotifications(e.target.checked)
                   }
@@ -647,6 +694,7 @@ export default function ProfilePage() {
                   type="checkbox"
                   className="mt-0.5"
                   checked={ftdpConsentGranted}
+                  disabled={ftdpSaving}
                   onChange={(e) =>
                     void handleToggleFtdpConsent(e.target.checked)
                   }
@@ -669,7 +717,10 @@ export default function ProfilePage() {
                 field access, Edge Local Differential Privacy (k-RR, &epsilon; =
                 3.0), and 6-hour rotating anonymous node IDs. Raw URLs, titles,
                 and PII are never stored or transmitted. Unchecking immediately
-                pauses streaming and clears any queued extension batches.
+                disables web FTDP telemetry in this browser and pauses extension
+                streaming (clearing queued batches once synced to the extension,
+                typically within 15 minutes or immediately on next extension
+                sync).
               </p>
             </div>
           </section>

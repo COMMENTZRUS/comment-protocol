@@ -4,7 +4,7 @@ import { useEffect } from "react";
 
 const SAFE_EMBED_ID_RE = /^cp_[a-zA-Z0-9_-]{4,64}$/;
 
-function parseSafeParentOrigin(rawOrigin: string): string | null {
+export function parseSafeParentOrigin(rawOrigin: string): string | null {
   if (!rawOrigin || rawOrigin === "null") return null;
   try {
     const parsed = new URL(rawOrigin);
@@ -33,7 +33,7 @@ export function EmbedHeightReporter({ embedId }: { embedId?: string }) {
     let lastHeight = -1;
 
     const sendHeight = (force = false) => {
-      if (!activeEmbedId) return;
+      if (!activeEmbedId || !parentOrigin) return;
       const h = Math.max(
         260,
         Math.min(
@@ -54,7 +54,7 @@ export function EmbedHeightReporter({ embedId }: { embedId?: string }) {
           embedId: activeEmbedId,
           height: h,
         },
-        parentOrigin ?? "*",
+        parentOrigin,
       );
     };
 
@@ -69,11 +69,10 @@ export function EmbedHeightReporter({ embedId }: { embedId?: string }) {
       ) {
         return;
       }
-      activeEmbedId = data.embedId;
       const safeOrigin = parseSafeParentOrigin(event.origin);
-      if (safeOrigin) {
-        parentOrigin = safeOrigin;
-      }
+      if (!safeOrigin) return;
+      activeEmbedId = data.embedId;
+      parentOrigin = safeOrigin;
       lastHeight = -1;
       sendHeight(true);
     };
@@ -82,10 +81,6 @@ export function EmbedHeightReporter({ embedId }: { embedId?: string }) {
 
     // Notify host embed.js that the iframe listener is ready (handles load-order races).
     window.parent.postMessage({ type: "commentprotocol:ready" }, "*");
-
-    if (activeEmbedId) {
-      sendHeight(true);
-    }
 
     const ro =
       typeof ResizeObserver !== "undefined"

@@ -11,7 +11,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-const SCHEMA_VERSION = "2";
+const SCHEMA_VERSION = "3";
+const VALID_PRAGMA_NAME_RE = /^[a-zA-Z0-9_]+$/;
+const VALID_CHECKPOINT_MODES = new Set(["PASSIVE", "FULL", "RESTART", "TRUNCATE"]);
 const STANDARD_COMMENT_KEYS = new Set([
   "protocol",
   "schema",
@@ -40,25 +42,77 @@ export function extractCanonicalExtras(comment) {
   const extras = {};
   let hasAny = false;
 
-  if (!Object.hasOwn(comment, "parent")) {
+  if (comment.target && typeof comment.target === "object") {
+    if (!Object.hasOwn(comment.target, "type") || comment.target.type === undefined) {
+      extras.__omitTargetType = true;
+      hasAny = true;
+    } else if (!comment.target.type || typeof comment.target.type !== "string") {
+      extras.__rawTargetType = comment.target.type;
+      hasAny = true;
+    }
+    if (!Object.hasOwn(comment.target, "id") || comment.target.id === undefined) {
+      extras.__omitTargetId = true;
+      hasAny = true;
+    } else if (!comment.target.id || typeof comment.target.id !== "string") {
+      extras.__rawTargetId = comment.target.id;
+      hasAny = true;
+    }
+    for (const tk of Object.keys(comment.target)) {
+      if (
+        tk !== "type" &&
+        tk !== "id" &&
+        tk !== "__proto__" &&
+        tk !== "constructor" &&
+        tk !== "prototype" &&
+        comment.target[tk] !== undefined
+      ) {
+        if (!extras.__targetExtra) extras.__targetExtra = {};
+        extras.__targetExtra[tk] = comment.target[tk];
+        hasAny = true;
+      }
+    }
+  }
+
+  if (!Object.hasOwn(comment, "parent") || comment.parent === undefined) {
     extras.__omitParent = true;
     hasAny = true;
+  } else if (comment.parent !== null && !comment.parent) {
+    extras.__rawParent = comment.parent;
+    hasAny = true;
   }
-  if (!Object.hasOwn(comment, "body_format")) {
+
+  if (!Object.hasOwn(comment, "body_format") || comment.body_format === undefined) {
     extras.__omitBodyFormat = true;
     hasAny = true;
-  }
-  if (Object.hasOwn(comment, "comment_kind") && comment.comment_kind !== undefined) {
-    extras.__hasCommentKind = true;
+  } else if (!comment.body_format || typeof comment.body_format !== "string") {
+    extras.__rawBodyFormat = comment.body_format;
     hasAny = true;
   }
+
+  if (Object.hasOwn(comment, "comment_kind") && comment.comment_kind !== undefined) {
+    extras.__hasCommentKind = true;
+    if (!comment.comment_kind || typeof comment.comment_kind !== "string") {
+      extras.__rawCommentKind = comment.comment_kind;
+    }
+    hasAny = true;
+  }
+
   if (Object.hasOwn(comment, "agent_did") && comment.agent_did !== undefined) {
     extras.__hasAgentDid = true;
+    if (!comment.agent_did || typeof comment.agent_did !== "string") {
+      extras.__rawAgentDid = comment.agent_did;
+    }
     hasAny = true;
   }
 
   for (const key of Object.keys(comment)) {
-    if (!STANDARD_COMMENT_KEYS.has(key) && comment[key] !== undefined) {
+    if (
+      !STANDARD_COMMENT_KEYS.has(key) &&
+      key !== "__proto__" &&
+      key !== "constructor" &&
+      key !== "prototype" &&
+      comment[key] !== undefined
+    ) {
       if (!extras.__extra) extras.__extra = {};
       extras.__extra[key] = comment[key];
       hasAny = true;
@@ -74,14 +128,36 @@ export function extractCanonicalExtras(comment) {
 export function reconstructCanonicalComment(record) {
   if (!record || typeof record !== "object") return null;
   const extras = record._canonicalExtras ?? null;
+  const target = {};
+  if (!extras?.__omitTargetType) {
+    target.type =
+      extras && Object.hasOwn(extras, "__rawTargetType")
+        ? extras.__rawTargetType
+        : record.targetType !== undefined
+          ? record.targetType
+          : "url";
+  }
+  if (!extras?.__omitTargetId) {
+    target.id =
+      extras && Object.hasOwn(extras, "__rawTargetId")
+        ? extras.__rawTargetId
+        : record.targetId !== undefined
+          ? record.targetId
+          : "";
+  }
+  if (extras?.__targetExtra && typeof extras.__targetExtra === "object") {
+    for (const [tk, tv] of Object.entries(extras.__targetExtra)) {
+      if (tk !== "__proto__" && tk !== "constructor" && tk !== "prototype") {
+        target[tk] = tv;
+      }
+    }
+  }
+
   const obj = {
     protocol: "comment-protocol",
     schema: "comment.v1",
     author: record.authorWallet,
-    target: {
-      type: record.targetType || "url",
-      id: record.targetId || "",
-    },
+    target,
     target_hash: record.targetHash,
     body: record.body,
     created_at: record.signedCreatedAt || record.createdAt,
@@ -90,16 +166,38 @@ export function reconstructCanonicalComment(record) {
     signature: record.signature,
   };
   if (!extras?.__omitParent) {
-    obj.parent = record.parentId ?? null;
+    obj.parent =
+      extras && Object.hasOwn(extras, "__rawParent")
+        ? extras.__rawParent
+        : record.parentId !== undefined
+          ? record.parentId
+          : null;
   }
   if (!extras?.__omitBodyFormat) {
-    obj.body_format = record.bodyFormat || "plain_text";
+    obj.body_format =
+      extras && Object.hasOwn(extras, "__rawBodyFormat")
+        ? extras.__rawBodyFormat
+        : record.bodyFormat !== undefined
+          ? record.bodyFormat
+          : "plain_text";
   }
   if (extras?.__hasCommentKind) {
-    obj.comment_kind = record.commentKind || "human";
+    obj.comment_kind = Object.hasOwn(extras, "__rawCommentKind")
+      ? extras.__rawCommentKind
+      : record.commentKind !== undefined
+        ? record.commentKind
+        : "human";
   }
-  if (extras?.__hasAgentDid || record.agentDid) {
-    obj.agent_did = record.agentDid ?? null;
+  if (
+    extras?.__hasAgentDid ||
+    (record.agentDid !== null && record.agentDid !== undefined)
+  ) {
+    obj.agent_did =
+      extras && Object.hasOwn(extras, "__rawAgentDid")
+        ? extras.__rawAgentDid
+        : record.agentDid !== undefined
+          ? record.agentDid
+          : null;
   }
   if (extras?.__extra && typeof extras.__extra === "object") {
     for (const [k, v] of Object.entries(extras.__extra)) {
@@ -172,12 +270,7 @@ function rowToCommentRecord(row) {
     categoryTag: row.category_tag ?? null,
   };
   if (extras) {
-    Object.defineProperty(record, "_canonicalExtras", {
-      value: extras,
-      enumerable: false,
-      configurable: true,
-      writable: true,
-    });
+    record._canonicalExtras = extras;
   }
   return record;
 }
@@ -299,6 +392,8 @@ export class IndexerDb {
       PRAGMA temp_store = MEMORY;
       PRAGMA busy_timeout = 5000;
       PRAGMA foreign_keys = OFF;
+      PRAGMA wal_autocheckpoint = 1000;
+      PRAGMA journal_size_limit = 67108864;
     `);
   }
 
@@ -422,7 +517,8 @@ export class IndexerDb {
         signature TEXT NOT NULL,
         source TEXT NOT NULL DEFAULT 'solana_anchor',
         commit_tx_signature TEXT,
-        arweave_tx_id TEXT
+        arweave_tx_id TEXT,
+        is_orphan INTEGER NOT NULL DEFAULT 0
       );
       CREATE INDEX IF NOT EXISTS idx_votes_comment_id ON votes (comment_id);
       CREATE INDEX IF NOT EXISTS idx_votes_voter ON votes (voter);
@@ -512,10 +608,36 @@ export class IndexerDb {
       CREATE INDEX IF NOT EXISTS idx_notes_comment_id ON notes (comment_id);
     `);
 
+    // M-23: Upgrade existing schema v2 databases in-place with indexed `votes.is_orphan`
+    // and initialize O(1) `orphan_vote_count` meta counter.
+    const voteCols = this.db
+      .prepare("PRAGMA table_info(votes)")
+      .all()
+      .map((c) => c.name);
+    if (!voteCols.includes("is_orphan")) {
+      this.db.exec(`
+        ALTER TABLE votes ADD COLUMN is_orphan INTEGER NOT NULL DEFAULT 0;
+        UPDATE votes SET is_orphan = 1 WHERE NOT EXISTS (
+          SELECT 1 FROM comments c WHERE c.comment_id = votes.comment_id
+        );
+      `);
+    }
+    this.db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_votes_is_orphan_comment ON votes (comment_id) WHERE is_orphan = 1;",
+    );
+
     const existingVer = this.db
       .prepare("SELECT value FROM meta WHERE key = 'schema_version'")
       .get();
-    if (!existingVer) {
+    if (!existingVer || existingVer.value !== SCHEMA_VERSION) {
+      const existingOrphanCount = Number(
+        this.db.prepare("SELECT COUNT(*) AS cnt FROM votes WHERE is_orphan = 1").get()?.cnt || 0,
+      );
+      if (existingOrphanCount > 0 || existingVer) {
+        this.db
+          .prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('orphan_vote_count', ?)")
+          .run(String(existingOrphanCount));
+      }
       this.db
         .prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)")
         .run(SCHEMA_VERSION);
@@ -686,20 +808,18 @@ export class IndexerDb {
       `),
 
       getVote: this.db.prepare("SELECT * FROM votes WHERE vote_key = ?"),
+      getVoteOrphanFlag: this.db.prepare("SELECT is_orphan FROM votes WHERE vote_key = ?"),
       upsertVote: this.db.prepare(`
         INSERT OR REPLACE INTO votes (
           vote_key, voter, comment_id, comment_cid_hash, value,
-          created_at, nonce, client, signature, source, commit_tx_signature, arweave_tx_id
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          created_at, nonce, client, signature, source, commit_tx_signature, arweave_tx_id, is_orphan
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `),
-      countOrphanVotesCapped: this.db.prepare(`
-        SELECT COUNT(*) AS cnt FROM (
-          SELECT 1
-          FROM votes v
-          LEFT JOIN comments c ON v.comment_id = c.comment_id
-          WHERE c.comment_id IS NULL
-          LIMIT ?
-        )
+      clearOrphanVotesForComment: this.db.prepare(`
+        UPDATE votes SET is_orphan = 0 WHERE comment_id = ? AND is_orphan = 1
+      `),
+      countOrphanVotesExact: this.db.prepare(`
+        SELECT COUNT(*) AS cnt FROM votes WHERE is_orphan = 1
       `),
 
       getDelete: this.db.prepare("SELECT * FROM deletes WHERE comment_id = ?"),
@@ -750,25 +870,34 @@ export class IndexerDb {
     if (this._txDepth > 0) {
       return fn();
     }
-    this._txDepth += 1;
-    this.db.exec("BEGIN IMMEDIATE");
+    let began = false;
     try {
+      this.db.exec("BEGIN IMMEDIATE");
+      began = true;
+      this._txDepth += 1;
       const result = fn();
       this.db.exec("COMMIT");
       return result;
     } catch (err) {
-      try {
-        this.db.exec("ROLLBACK");
-      } catch {
-        // ignore rollback error
+      if (began) {
+        try {
+          this.db.exec("ROLLBACK");
+        } catch {
+          // ignore rollback error
+        }
       }
       throw err;
     } finally {
-      this._txDepth -= 1;
+      if (began) {
+        this._txDepth -= 1;
+      }
     }
   }
 
   getPragma(name) {
+    if (typeof name !== "string" || !VALID_PRAGMA_NAME_RE.test(name)) {
+      throw new Error(`Invalid PRAGMA name: ${String(name)}`);
+    }
     return this.db.prepare(`PRAGMA ${name}`).get();
   }
 
@@ -964,58 +1093,77 @@ export class IndexerDb {
     return rows.map(rowToCommentRecord);
   }
 
+  _getOrphanVoteCount() {
+    const raw = this.getMeta("orphan_vote_count");
+    if (raw === null) return 0;
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  }
+
+  _adjustOrphanVoteCount(delta) {
+    if (!delta) return;
+    const next = Math.max(0, this._getOrphanVoteCount() + delta);
+    this.setMeta("orphan_vote_count", String(next));
+  }
+
   upsertComment(record) {
     const extras = record._canonicalExtras ?? null;
-    this._stmts.upsertComment.run(
-      record.id,
-      record.appId || "extension",
-      record.targetHash,
-      record.targetType || "url",
-      record.targetId || "",
-      record.authorWallet,
-      record.authorUsername ?? null,
-      record.parentId ?? null,
-      record.body,
-      record.bodyFormat || "plain_text",
-      record.cid || "",
-      record.cidHash || "",
-      record.signature,
-      record.nonce,
-      record.client,
-      record.signedCreatedAt || record.createdAt,
-      record.createdAt,
-      record.contentAddressed ? 1 : 0,
-      record.commitmentStatus || "indexed",
-      record.verifiedOnChain ? 1 : 0,
-      record.onChainBatchId ?? null,
-      record.commitTxSignature ?? null,
-      record.manifestCid ?? null,
-      record.treeId ?? null,
-      record.leafIndex ?? null,
-      record.leafHash ?? null,
-      record.merkleRoot ?? null,
-      record.merkleProof ? JSON.stringify(record.merkleProof) : null,
-      record.arweaveTxId ?? null,
-      record.source || "solana_anchor",
-      record.forceIncludeTxSig ?? null,
-      Number(record.score ?? 1),
-      Number(record.upvotes ?? 0),
-      Number(record.downvotes ?? 0),
-      record.deleted ? 1 : 0,
-      record.hidden ? 1 : 0,
-      record.warned ? 1 : 0,
-      record.deletedAt ?? null,
-      record.deleteSignature ?? null,
-      record.moderationAction ?? null,
-      Number(record.authorHumanityTier ?? 0),
-      Number(record.authorReputation ?? 0),
-      record.commentKind || "human",
-      record.agentDid ?? null,
-      record.hasActiveStake ? 1 : 0,
-      record.categoryTag ?? null,
-      extras ? JSON.stringify(extras) : null,
-    );
-    this.writeOps += 1;
+    this.transaction(() => {
+      this._stmts.upsertComment.run(
+        record.id,
+        record.appId || "extension",
+        record.targetHash,
+        typeof record.targetType === "string" ? record.targetType : "url",
+        typeof record.targetId === "string" ? record.targetId : "",
+        record.authorWallet,
+        record.authorUsername ?? null,
+        record.parentId ?? null,
+        record.body,
+        typeof record.bodyFormat === "string" ? record.bodyFormat : "plain_text",
+        record.cid || "",
+        record.cidHash || "",
+        record.signature,
+        record.nonce,
+        record.client,
+        record.signedCreatedAt || record.createdAt,
+        record.createdAt,
+        record.contentAddressed ? 1 : 0,
+        record.commitmentStatus || "indexed",
+        record.verifiedOnChain ? 1 : 0,
+        record.onChainBatchId ?? null,
+        record.commitTxSignature ?? null,
+        record.manifestCid ?? null,
+        record.treeId ?? null,
+        record.leafIndex ?? null,
+        record.leafHash ?? null,
+        record.merkleRoot ?? null,
+        record.merkleProof ? JSON.stringify(record.merkleProof) : null,
+        record.arweaveTxId ?? null,
+        record.source || "solana_anchor",
+        record.forceIncludeTxSig ?? null,
+        Number(record.score ?? 1),
+        Number(record.upvotes ?? 0),
+        Number(record.downvotes ?? 0),
+        record.deleted ? 1 : 0,
+        record.hidden ? 1 : 0,
+        record.warned ? 1 : 0,
+        record.deletedAt ?? null,
+        record.deleteSignature ?? null,
+        record.moderationAction ?? null,
+        Number(record.authorHumanityTier ?? 0),
+        Number(record.authorReputation ?? 0),
+        typeof record.commentKind === "string" ? record.commentKind : "human",
+        record.agentDid ?? null,
+        record.hasActiveStake ? 1 : 0,
+        record.categoryTag ?? null,
+        extras ? JSON.stringify(extras) : null,
+      );
+      this.writeOps += 1;
+      const cleared = this._stmts.clearOrphanVotesForComment.run(record.id);
+      if (cleared.changes > 0) {
+        this._adjustOrphanVoteCount(-Number(cleared.changes));
+      }
+    });
   }
 
   markCommentDeleted(commentId, deletedAt, deleteSignature) {
@@ -1056,26 +1204,36 @@ export class IndexerDb {
   }
 
   upsertVote(voteKey, vote) {
-    this._stmts.upsertVote.run(
-      voteKey,
-      vote.voter,
-      vote.comment_id,
-      vote.comment_cid_hash,
-      Number(vote.value),
-      vote.created_at,
-      vote.nonce,
-      vote.client,
-      vote.signature,
-      vote.source || "solana_anchor",
-      vote.commitTxSignature ?? null,
-      vote.arweaveTxId ?? null,
-    );
-    this.writeOps += 1;
+    this.transaction(() => {
+      const existing = this._stmts.getVoteOrphanFlag.get(voteKey);
+      const prevIsOrphan = existing ? Number(existing.is_orphan) : 0;
+      const nextIsOrphan = this.hasComment(vote.comment_id) ? 0 : 1;
+      this._stmts.upsertVote.run(
+        voteKey,
+        vote.voter,
+        vote.comment_id,
+        vote.comment_cid_hash,
+        Number(vote.value),
+        vote.created_at,
+        vote.nonce,
+        vote.client,
+        vote.signature,
+        vote.source || "solana_anchor",
+        vote.commitTxSignature ?? null,
+        vote.arweaveTxId ?? null,
+        nextIsOrphan,
+      );
+      this.writeOps += 1;
+      const delta = nextIsOrphan - prevIsOrphan;
+      if (delta !== 0) {
+        this._adjustOrphanVoteCount(delta);
+      }
+    });
   }
 
   countOrphanVotesCapped(limit) {
     if (limit <= 0) return 0;
-    return Number(this._stmts.countOrphanVotesCapped.get(limit)?.cnt || 0);
+    return Math.min(limit, this._getOrphanVoteCount());
   }
 
   getDelete(commentId) {
@@ -1201,136 +1359,295 @@ export class IndexerDb {
       return { migrated: false, reason: "invalid_json" };
     }
 
-    const stats = { comments: 0, votes: 0, deletes: 0, moderations: 0, batches: 0, receipts: 0 };
+    const stats = {
+      comments: 0,
+      votes: 0,
+      deletes: 0,
+      moderations: 0,
+      batches: 0,
+      receipts: 0,
+      skipped: 0,
+    };
 
-    this.transaction(() => {
-      if (parsed.version !== undefined) {
-        this.setMeta("version", String(parsed.version));
-      }
-      this.saveSyncMetadata({
-        cursors: parsed.cursors && typeof parsed.cursors === "object" ? parsed.cursors : {},
-        lastSlots: parsed.lastSlots && typeof parsed.lastSlots === "object" ? parsed.lastSlots : {},
-        paginationTokens:
-          parsed.paginationTokens && typeof parsed.paginationTokens === "object"
-            ? parsed.paginationTokens
-            : {},
-        lastSyncAt: typeof parsed.lastSyncAt === "string" ? parsed.lastSyncAt : null,
+    const isNonEmptyStr = (v) => typeof v === "string" && v.length > 0;
+
+    try {
+      this.transaction(() => {
+        if (parsed.version !== undefined) {
+          this.setMeta("version", String(parsed.version));
+        }
+        this.saveSyncMetadata({
+          cursors: parsed.cursors && typeof parsed.cursors === "object" ? parsed.cursors : {},
+          lastSlots: parsed.lastSlots && typeof parsed.lastSlots === "object" ? parsed.lastSlots : {},
+          paginationTokens:
+            parsed.paginationTokens && typeof parsed.paginationTokens === "object"
+              ? parsed.paginationTokens
+              : {},
+          lastSyncAt: typeof parsed.lastSyncAt === "string" ? parsed.lastSyncAt : null,
+        });
+
+        if (parsed.seenTxs && typeof parsed.seenTxs === "object") {
+          for (const [sig, entry] of Object.entries(parsed.seenTxs)) {
+            if (!isNonEmptyStr(sig)) {
+              stats.skipped += 1;
+              continue;
+            }
+            try {
+              const slot =
+                entry && typeof entry === "object" && typeof entry.slot === "number"
+                  ? entry.slot
+                  : null;
+              const ts =
+                entry && typeof entry === "object" && typeof entry.ts === "number"
+                  ? entry.ts
+                  : typeof entry === "number"
+                    ? entry
+                    : Date.now();
+              this.upsertSeenTx(sig, slot, ts);
+            } catch (rowErr) {
+              stats.skipped += 1;
+              console.warn(`[indexer] Skipping malformed legacy seenTx ${sig}:`, rowErr.message);
+            }
+          }
+        }
+
+        if (parsed.retryCounts && typeof parsed.retryCounts === "object") {
+          for (const [sig, count] of Object.entries(parsed.retryCounts)) {
+            const n = Number(count);
+            if (!isNonEmptyStr(sig) || !Number.isFinite(n) || n <= 0) {
+              stats.skipped += 1;
+              continue;
+            }
+            try {
+              this.setRetryCount(sig, n);
+            } catch (rowErr) {
+              stats.skipped += 1;
+              console.warn(`[indexer] Skipping malformed legacy retryCount ${sig}:`, rowErr.message);
+            }
+          }
+        }
+
+        if (parsed.batches && typeof parsed.batches === "object") {
+          for (const [merkleRoot, batch] of Object.entries(parsed.batches)) {
+            const resolvedRoot =
+              batch && typeof batch === "object" && isNonEmptyStr(batch.merkleRoot)
+                ? batch.merkleRoot
+                : merkleRoot;
+            if (!batch || typeof batch !== "object" || !isNonEmptyStr(resolvedRoot)) {
+              stats.skipped += 1;
+              console.warn(`[indexer] Skipping malformed legacy batch ${merkleRoot}`);
+              continue;
+            }
+            try {
+              const rec = { ...batch, merkleRoot: resolvedRoot };
+              this.upsertBatch(rec);
+              if (isNonEmptyStr(rec.commitTxSignature)) {
+                this.recordAnchor({
+                  txSignature: rec.commitTxSignature,
+                  kind: "batch",
+                  appId: rec.appId,
+                  merkleRoot: rec.merkleRoot,
+                  arweaveTxId: rec.arweaveTxId,
+                  ipfsCid: rec.manifestCid,
+                });
+              }
+              stats.batches += 1;
+            } catch (rowErr) {
+              stats.skipped += 1;
+              console.warn(`[indexer] Skipping malformed legacy batch ${resolvedRoot}:`, rowErr.message);
+            }
+          }
+        }
+
+        if (parsed.comments && typeof parsed.comments === "object") {
+          for (const [id, rawRecord] of Object.entries(parsed.comments)) {
+            if (!rawRecord || typeof rawRecord !== "object") {
+              stats.skipped += 1;
+              continue;
+            }
+            const { object: legacyObj, ...compact } = rawRecord;
+            const resolvedId = isNonEmptyStr(compact.id) ? compact.id : id;
+            if (
+              !isNonEmptyStr(resolvedId) ||
+              !isNonEmptyStr(compact.targetHash) ||
+              !isNonEmptyStr(compact.authorWallet) ||
+              typeof compact.body !== "string" ||
+              !isNonEmptyStr(compact.signature) ||
+              !isNonEmptyStr(compact.nonce) ||
+              !isNonEmptyStr(compact.client) ||
+              !isNonEmptyStr(compact.createdAt)
+            ) {
+              stats.skipped += 1;
+              console.warn(
+                `[indexer] Skipping malformed legacy comment ${resolvedId || "(unknown)"}: missing required fields`,
+              );
+              continue;
+            }
+            try {
+              const extras = legacyObj
+                ? extractCanonicalExtras(legacyObj)
+                : compact._canonicalExtras && typeof compact._canonicalExtras === "object"
+                  ? compact._canonicalExtras
+                  : null;
+              const rec = { ...compact, id: resolvedId };
+              if (extras) {
+                rec._canonicalExtras = extras;
+              }
+              this.upsertComment(rec);
+              if (isNonEmptyStr(rec.forceIncludeTxSig)) {
+                this.recordForceInclude({
+                  txSignature: rec.forceIncludeTxSig,
+                  kind: "fc",
+                  entityId: rec.id,
+                  appId: rec.appId,
+                  arweaveTxId: rec.arweaveTxId,
+                  ipfsCid: rec.cid || null,
+                });
+              }
+              stats.comments += 1;
+            } catch (rowErr) {
+              stats.skipped += 1;
+              console.warn(`[indexer] Skipping malformed legacy comment ${resolvedId}:`, rowErr.message);
+            }
+          }
+        }
+
+        if (parsed.votes && typeof parsed.votes === "object") {
+          for (const [voteKey, vote] of Object.entries(parsed.votes)) {
+            if (
+              !isNonEmptyStr(voteKey) ||
+              !vote ||
+              typeof vote !== "object" ||
+              !isNonEmptyStr(vote.voter) ||
+              !isNonEmptyStr(vote.comment_id) ||
+              !isNonEmptyStr(vote.comment_cid_hash) ||
+              !Number.isFinite(Number(vote.value)) ||
+              !isNonEmptyStr(vote.created_at) ||
+              !isNonEmptyStr(vote.nonce) ||
+              !isNonEmptyStr(vote.client) ||
+              !isNonEmptyStr(vote.signature)
+            ) {
+              stats.skipped += 1;
+              console.warn(
+                `[indexer] Skipping malformed legacy vote ${voteKey || "(unknown)"}: missing required fields`,
+              );
+              continue;
+            }
+            try {
+              this.upsertVote(voteKey, vote);
+              stats.votes += 1;
+            } catch (rowErr) {
+              stats.skipped += 1;
+              console.warn(`[indexer] Skipping malformed legacy vote ${voteKey}:`, rowErr.message);
+            }
+          }
+        }
+
+        if (parsed.deletes && typeof parsed.deletes === "object") {
+          for (const [commentId, del] of Object.entries(parsed.deletes)) {
+            if (
+              !isNonEmptyStr(commentId) ||
+              !del ||
+              typeof del !== "object" ||
+              !isNonEmptyStr(del.author) ||
+              !isNonEmptyStr(del.comment_cid_hash) ||
+              !isNonEmptyStr(del.created_at) ||
+              !isNonEmptyStr(del.nonce) ||
+              !isNonEmptyStr(del.client) ||
+              !isNonEmptyStr(del.signature)
+            ) {
+              stats.skipped += 1;
+              console.warn(`[indexer] Skipping malformed legacy delete ${commentId || "(unknown)"}`);
+              continue;
+            }
+            try {
+              this.upsertDelete(commentId, del);
+              stats.deletes += 1;
+            } catch (rowErr) {
+              stats.skipped += 1;
+              console.warn(`[indexer] Skipping malformed legacy delete ${commentId}:`, rowErr.message);
+            }
+          }
+        }
+
+        if (parsed.moderations && typeof parsed.moderations === "object") {
+          for (const [commentId, mod] of Object.entries(parsed.moderations)) {
+            if (
+              !isNonEmptyStr(commentId) ||
+              !mod ||
+              typeof mod !== "object" ||
+              !isNonEmptyStr(mod.moderator) ||
+              !isNonEmptyStr(mod.action) ||
+              typeof mod.note_hash !== "string" ||
+              !isNonEmptyStr(mod.created_at) ||
+              !isNonEmptyStr(mod.nonce) ||
+              !isNonEmptyStr(mod.client) ||
+              !isNonEmptyStr(mod.signature)
+            ) {
+              stats.skipped += 1;
+              console.warn(`[indexer] Skipping malformed legacy moderation ${commentId || "(unknown)"}`);
+              continue;
+            }
+            try {
+              this.upsertModeration(commentId, mod);
+              stats.moderations += 1;
+            } catch (rowErr) {
+              stats.skipped += 1;
+              console.warn(`[indexer] Skipping malformed legacy moderation ${commentId}:`, rowErr.message);
+            }
+          }
+        }
+
+        if (Array.isArray(parsed.receipts)) {
+          for (const receipt of parsed.receipts) {
+            if (
+              !receipt ||
+              typeof receipt !== "object" ||
+              !isNonEmptyStr(receipt.txSignature) ||
+              !isNonEmptyStr(receipt.epochDate) ||
+              !isNonEmptyStr(receipt.poolHash) ||
+              !isNonEmptyStr(receipt.dailyVoteRoot) ||
+              !isNonEmptyStr(receipt.topicType) ||
+              !isNonEmptyStr(receipt.topicKey)
+            ) {
+              stats.skipped += 1;
+              console.warn(
+                `[indexer] Skipping malformed legacy receipt ${receipt?.txSignature || "(unknown)"}`,
+              );
+              continue;
+            }
+            try {
+              this.upsertTally(receipt);
+              this.recordAnchor({
+                txSignature: receipt.txSignature,
+                kind: "tally",
+                merkleRoot: receipt.dailyVoteRoot,
+                arweaveTxId: receipt.arweaveTxId,
+                ipfsCid: receipt.receiptCid,
+              });
+              stats.receipts += 1;
+            } catch (rowErr) {
+              stats.skipped += 1;
+              console.warn(
+                `[indexer] Skipping malformed legacy receipt ${receipt.txSignature}:`,
+                rowErr.message,
+              );
+            }
+          }
+        }
+
+        this.setMeta("migrated_from_json", new Date().toISOString());
       });
+    } catch (err) {
+      console.warn(
+        "[indexer] Legacy JSON -> SQLite migration failed; continuing with clean DB:",
+        err.message,
+      );
+      return { migrated: false, reason: "migration_error", error: err.message, stats };
+    }
 
-      if (parsed.seenTxs && typeof parsed.seenTxs === "object") {
-        for (const [sig, entry] of Object.entries(parsed.seenTxs)) {
-          const slot =
-            entry && typeof entry === "object" && typeof entry.slot === "number"
-              ? entry.slot
-              : null;
-          const ts =
-            entry && typeof entry === "object" && typeof entry.ts === "number"
-              ? entry.ts
-              : typeof entry === "number"
-                ? entry
-                : Date.now();
-          this.upsertSeenTx(sig, slot, ts);
-        }
-      }
-
-      if (parsed.retryCounts && typeof parsed.retryCounts === "object") {
-        for (const [sig, count] of Object.entries(parsed.retryCounts)) {
-          const n = Number(count);
-          if (Number.isFinite(n) && n > 0) {
-            this.setRetryCount(sig, n);
-          }
-        }
-      }
-
-      if (parsed.batches && typeof parsed.batches === "object") {
-        for (const [merkleRoot, batch] of Object.entries(parsed.batches)) {
-          if (!batch || typeof batch !== "object") continue;
-          const rec = { ...batch, merkleRoot: batch.merkleRoot || merkleRoot };
-          this.upsertBatch(rec);
-          if (rec.commitTxSignature) {
-            this.recordAnchor({
-              txSignature: rec.commitTxSignature,
-              kind: "batch",
-              appId: rec.appId,
-              merkleRoot: rec.merkleRoot,
-              arweaveTxId: rec.arweaveTxId,
-              ipfsCid: rec.manifestCid,
-            });
-          }
-          stats.batches += 1;
-        }
-      }
-
-      if (parsed.comments && typeof parsed.comments === "object") {
-        for (const [id, rawRecord] of Object.entries(parsed.comments)) {
-          if (!rawRecord || typeof rawRecord !== "object") continue;
-          const { object: legacyObj, ...compact } = rawRecord;
-          const extras = legacyObj ? extractCanonicalExtras(legacyObj) : null;
-          const rec = { ...compact, id: compact.id || id };
-          if (extras) {
-            Object.defineProperty(rec, "_canonicalExtras", {
-              value: extras,
-              enumerable: false,
-              configurable: true,
-              writable: true,
-            });
-          }
-          this.upsertComment(rec);
-          if (rec.forceIncludeTxSig) {
-            this.recordForceInclude({
-              txSignature: rec.forceIncludeTxSig,
-              kind: "fc",
-              entityId: rec.id,
-              appId: rec.appId,
-              arweaveTxId: rec.arweaveTxId,
-              ipfsCid: rec.cid || null,
-            });
-          }
-          stats.comments += 1;
-        }
-      }
-
-      if (parsed.votes && typeof parsed.votes === "object") {
-        for (const [voteKey, vote] of Object.entries(parsed.votes)) {
-          if (!vote || typeof vote !== "object" || typeof vote.comment_id !== "string") continue;
-          this.upsertVote(voteKey, vote);
-          stats.votes += 1;
-        }
-      }
-
-      if (parsed.deletes && typeof parsed.deletes === "object") {
-        for (const [commentId, del] of Object.entries(parsed.deletes)) {
-          if (!del || typeof del !== "object") continue;
-          this.upsertDelete(commentId, del);
-          stats.deletes += 1;
-        }
-      }
-
-      if (parsed.moderations && typeof parsed.moderations === "object") {
-        for (const [commentId, mod] of Object.entries(parsed.moderations)) {
-          if (!mod || typeof mod !== "object") continue;
-          this.upsertModeration(commentId, mod);
-          stats.moderations += 1;
-        }
-      }
-
-      if (Array.isArray(parsed.receipts)) {
-        for (const receipt of parsed.receipts) {
-          if (!receipt || typeof receipt !== "object" || !receipt.txSignature) continue;
-          this.upsertTally(receipt);
-          this.recordAnchor({
-            txSignature: receipt.txSignature,
-            kind: "tally",
-            merkleRoot: receipt.dailyVoteRoot,
-            arweaveTxId: receipt.arweaveTxId,
-            ipfsCid: receipt.receiptCid,
-          });
-          stats.receipts += 1;
-        }
-      }
-
-      this.setMeta("migrated_from_json", new Date().toISOString());
-    });
+    // M-21: Truncate WAL right after bulk legacy migration so `-wal` doesn't stay bloated.
+    this.checkpoint("TRUNCATE");
 
     // Safely archive legacy JSON file after atomic SQLite commit
     let backupPath = `${legacyJsonPath}.migrated`;
@@ -1350,10 +1667,11 @@ export class IndexerDb {
     return { migrated: true, backupPath, stats };
   }
 
-  checkpoint() {
+  checkpoint(mode = "PASSIVE") {
     if (this._closed) return;
+    const safeMode = VALID_CHECKPOINT_MODES.has(mode) ? mode : "PASSIVE";
     try {
-      this.db.exec("PRAGMA wal_checkpoint(PASSIVE);");
+      this.db.exec(`PRAGMA wal_checkpoint(${safeMode});`);
     } catch {
       // Ignore checkpoint errors if database is read-only or in-memory
     }
@@ -1361,7 +1679,7 @@ export class IndexerDb {
 
   close() {
     if (this._closed) return;
-    this.checkpoint();
+    this.checkpoint("TRUNCATE");
     this._closed = true;
     this.db.close();
   }

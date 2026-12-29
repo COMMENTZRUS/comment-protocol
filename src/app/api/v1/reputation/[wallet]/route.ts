@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { applyEdgeCacheHeaders } from "@/lib/api-helpers";
 import { v1CorsHeaders, v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
 import {
   getReputationPassport,
@@ -39,13 +40,10 @@ export async function GET(
   const payload = isL2Authed ? passport : sanitizePublicReputationPassport(passport);
 
   const res = NextResponse.json({ ...payload, latent: false });
-  res.headers.set(
-    "Cache-Control",
-    isL2Authed || Boolean(authHeader?.trim())
-      ? "private, no-store"
-      : "public, s-maxage=30, stale-while-revalidate=120",
+  return applyEdgeCacheHeaders(
+    res,
+    req,
+    "public, s-maxage=30, stale-while-revalidate=120",
+    { branchesOnAuth: true },
   );
-  withV1Cors(res, origin);
-  res.headers.set("Vary", "Origin, Authorization");
-  return res;
 }

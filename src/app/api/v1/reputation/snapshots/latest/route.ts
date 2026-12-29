@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { applyEdgeCacheHeaders } from "@/lib/api-helpers";
 import { v1CorsHeaders, v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
 import { getLatestReputationSnapshot } from "@/lib/protocol/reputation-snapshot";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
@@ -31,15 +32,10 @@ export async function GET(req: NextRequest) {
     );
   }
 
-  return withV1Cors(
-    NextResponse.json(
-      { ...snapshot, snapshot },
-      {
-        headers: {
-          "Cache-Control": "public, max-age=60, s-maxage=300, stale-while-revalidate=3600",
-        },
-      },
-    ),
-    origin,
+  return applyEdgeCacheHeaders(
+    NextResponse.json({ ...snapshot, snapshot }),
+    req,
+    "public, max-age=60, s-maxage=300, stale-while-revalidate=3600",
+    { branchesOnAuth: false },
   );
 }

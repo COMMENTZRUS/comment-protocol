@@ -9,7 +9,140 @@ import {
 } from "@/components/commenter-badges-inline";
 import { formatCompactRelative } from "@/lib/relative-time";
 
-type ProtocolCommentNode = {
+const PRIVATE_OR_INTRANET_TLDS = [
+  ".localhost",
+  ".local",
+  ".internal",
+  ".home",
+  ".corp",
+  ".intranet",
+  ".lan",
+  ".localdomain",
+  ".arpa",
+];
+
+function isPrivateIpv4(a: number, b: number, c: number, d: number): boolean {
+  if (
+    !Number.isInteger(a) ||
+    !Number.isInteger(b) ||
+    !Number.isInteger(c) ||
+    !Number.isInteger(d) ||
+    a < 0 ||
+    a > 255 ||
+    b < 0 ||
+    b > 255 ||
+    c < 0 ||
+    c > 255 ||
+    d < 0 ||
+    d > 255
+  ) {
+    return true;
+  }
+  if (a === 0) return true; // 0.0.0.0/8
+  if (a === 10) return true; // 10.0.0.0/8
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT)
+  if (a === 127) return true; // 127.0.0.0/8 (loopback)
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local / metadata)
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+  if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24
+  if (a === 192 && b === 0 && c === 2) return true; // 192.0.2.0/24
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15
+  if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24
+  if (a === 203 && b === 0 && c === 113) return true; // 203.0.113.0/24
+  if (a >= 224) return true; // multicast + reserved
+  return false;
+}
+
+export function isPrivateOrIntranetHost(rawHost: string): boolean {
+  const host = rawHost
+    .trim()
+    .toLowerCase()
+    .replace(/^\[/, "")
+    .replace(/\]$/, "")
+    .replace(/\.+$/, "");
+  if (!host) return true;
+  if (host === "localhost" || host === "ip6-localhost" || host === "ip6-loopback") {
+    return true;
+  }
+  for (const suffix of PRIVATE_OR_INTRANET_TLDS) {
+    if (host.endsWith(suffix)) return true;
+  }
+
+  // IPv4 literal check (WHATWG URL normalizes hex/octal/decimal IPv4 into dotted quad)
+  const ipv4Match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    return isPrivateIpv4(
+      Number(ipv4Match[1]),
+      Number(ipv4Match[2]),
+      Number(ipv4Match[3]),
+      Number(ipv4Match[4]),
+    );
+  }
+
+  // IPv6 literal check
+  if (host.includes(":")) {
+    const cleanV6 = host.split("%")[0] ?? host;
+    if (
+      cleanV6 === "::" ||
+      cleanV6 === "::1" ||
+      /^0+(?::0+){7}$/.test(cleanV6) ||
+      /^0+(?::0+){6}:0*1$/.test(cleanV6)
+    ) {
+      return true;
+    }
+    // IPv4-mapped IPv6 (e.g., ::ffff:127.0.0.1 or ::ffff:7f00:1)
+    const v4MappedDotted = cleanV6.match(
+      /^::ffff:(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/,
+    );
+    if (v4MappedDotted) {
+      return isPrivateIpv4(
+        Number(v4MappedDotted[1]),
+        Number(v4MappedDotted[2]),
+        Number(v4MappedDotted[3]),
+        Number(v4MappedDotted[4]),
+      );
+    }
+    const v4MappedHex = cleanV6.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+    if (v4MappedHex) {
+      const hi = parseInt(v4MappedHex[1], 16);
+      const lo = parseInt(v4MappedHex[2], 16);
+      return isPrivateIpv4((hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff);
+    }
+    // ULA (fc00::/7), link-local (fe80::/10), site-local (fec0::/10), multicast (ff00::/8)
+    const firstHextet = cleanV6.split(":")[0] || "";
+    if (/^(fc|fd|fe[89ab]|fec|fed|fee|fef|ff)[0-9a-f]{0,2}$/.test(firstHextet)) {
+      return true;
+    }
+    return false;
+  }
+
+  // Reject single-label intranet hostnames without a dot (e.g., `intranet`, `metadata`)
+  if (!host.includes(".")) return true;
+  return false;
+}
+
+/**
+ * Validates an http(s) page URL, strips embedded credentials (`user:pass@`),
+ * and rejects private/loopback/link-local/intranet hosts (M-15).
+ */
+export function parseSafePageUrl(raw?: string | null): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 2048) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    if (isPrivateOrIntranetHost(parsed.hostname)) return null;
+    parsed.username = "";
+    parsed.password = "";
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+export type ProtocolCommentNode = {
   id: string;
   authorWallet: string;
   authorUsername: string | null;
@@ -138,15 +271,18 @@ export function ProtocolEmbedClient({
     };
   }, [appId, targetHash, sort, filter]);
 
+  const safeTargetUrl = parseSafePageUrl(targetUrl);
   let threadLink = "https://www.commentprotocol.com";
-  try {
-    const u = new URL(targetUrl);
-    const host = u.hostname.toLowerCase().replace(/^www\./, "");
-    if (host) {
-      threadLink = `https://www.commentprotocol.com/thread/${encodeURIComponent(host)}?url=${encodeURIComponent(targetUrl)}`;
+  if (safeTargetUrl) {
+    try {
+      const u = new URL(safeTargetUrl);
+      const host = u.hostname.toLowerCase().replace(/^www\./, "");
+      if (host) {
+        threadLink = `https://www.commentprotocol.com/thread/${encodeURIComponent(host)}?url=${encodeURIComponent(safeTargetUrl)}`;
+      }
+    } catch {
+      // fallback
     }
-  } catch {
-    // fallback
   }
 
   return (
@@ -184,12 +320,12 @@ export function ProtocolEmbedClient({
           }}
         >
           <span style={{ fontWeight: 700, wordBreak: "break-all" }}>
-            Comment Protocol v1 · {targetUrl}
+            Comment Protocol v1 · {safeTargetUrl ?? "Invalid URL"}
           </span>
           <a
             href={threadLink}
             target="_blank"
-            rel="noreferrer"
+            rel="noopener noreferrer"
             style={{ color: "#fcd34d", fontWeight: 700, whiteSpace: "nowrap" }}
           >
             Join / Post ↗
@@ -272,7 +408,7 @@ export function ProtocolEmbedClient({
               <a
                 href={threadLink}
                 target="_blank"
-                rel="noreferrer"
+                rel="noopener noreferrer"
                 style={{ color: dark ? "#fcd34d" : "#000", fontWeight: 700 }}
               >
                 Be the first to comment ↗
@@ -298,7 +434,7 @@ export function ProtocolEmbedClient({
             <a
               href="https://www.commentprotocol.com"
               target="_blank"
-              rel="noreferrer"
+              rel="noopener noreferrer"
               style={{ color: dark ? "#a1a1aa" : "#828282" }}
             >
               Powered by Comment Protocol
@@ -306,7 +442,7 @@ export function ProtocolEmbedClient({
             <a
               href="https://www.commentprotocol.com/developers"
               target="_blank"
-              rel="noreferrer"
+              rel="noopener noreferrer"
               style={{ color: dark ? "#a1a1aa" : "#828282" }}
             >
               Embed on your site

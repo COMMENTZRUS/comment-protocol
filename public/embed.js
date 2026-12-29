@@ -27,7 +27,13 @@
     if (!raw) return null;
     try {
       var parsed = new URL(raw);
+      var pageHost = (
+        (window.location && window.location.hostname) ||
+        ""
+      ).toLowerCase();
+      var isPageLocal = pageHost === "localhost" || pageHost === "127.0.0.1";
       var isLocalHttp =
+        isPageLocal &&
         parsed.protocol === "http:" &&
         (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1");
       if (isLocalHttp) return parsed.origin;
@@ -35,10 +41,35 @@
         parsed.protocol === "https:" &&
         ALLOWED_ORIGINS.indexOf(parsed.origin) !== -1
       ) {
-        return parsed.origin;
+        return parsed.origin === "https://commentprotocol.com"
+          ? DEFAULT_ORIGIN
+          : parsed.origin;
       }
     } catch (_) {}
     return null;
+  }
+
+  function generateEmbedId() {
+    try {
+      if (
+        window.crypto &&
+        typeof window.crypto.getRandomValues === "function"
+      ) {
+        var bytes = new Uint8Array(8);
+        window.crypto.getRandomValues(bytes);
+        var hex = "";
+        for (var j = 0; j < bytes.length; j++) {
+          hex += (bytes[j] < 16 ? "0" : "") + bytes[j].toString(16);
+        }
+        return "cp_" + hex;
+      }
+    } catch (_) {}
+    var fallback = (
+      Math.random().toString(16).slice(2) +
+      Math.random().toString(16).slice(2) +
+      "0000000000000000"
+    ).slice(0, 16);
+    return "cp_" + fallback;
   }
 
   var baseOrigin =
@@ -69,7 +100,7 @@
   var mountSelector = isLegacyTargetUrl ? "" : rawTargetAttr;
   // Kept strictly in host memory and sent via postMessage (never in iframe query string)
   // so every embedded site shares the same ISR/CDN-cached /embed/* URL.
-  var embedId = "cp_" + Math.random().toString(36).slice(2, 10);
+  var embedId = generateEmbedId();
 
   var iframeSrc = "";
   if (mode === "protocol") {
@@ -133,7 +164,6 @@
   iframe.style.border = "0";
   iframe.style.display = "block";
   iframe.style.background = "transparent";
-  iframe.setAttribute("allow", "clipboard-write");
 
   function sendInit() {
     try {

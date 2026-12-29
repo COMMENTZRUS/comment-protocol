@@ -18,7 +18,7 @@ export default function PrivacyPage() {
           <br />
           Site: <a href="https://commentprotocol.com">https://commentprotocol.com</a>
           <br />
-          Last updated: <time dateTime="2026-12-28">28 December 2026</time>
+          Last updated: <time dateTime="2026-12-29">29 December 2026</time>
         </p>
 
         <h1>Privacy Policy</h1>
@@ -131,15 +131,45 @@ export default function PrivacyPage() {
           </li>
         </ul>
 
-        <h3>3.3 Extension: active tab URL</h3>
+        <h3>3.3 Extension: active tab URL &amp; FTDP Zero-PII Data Union streaming</h3>
         <p>
           The Extension reads the <strong>URL of your active tab</strong> so it can show the
-          correct discussion and label the UI. Today, domain-level threads use the{" "}
+          correct discussion and label the UI. Domain-level threads use the{" "}
           <strong>hostname</strong> derived from that URL when calling our APIs (for example to
-          load comments for <code>example.com</code>). We do not use your open tabs to build a
-          separate advertising profile or sell browsing history; processing is tied to operating
-          the commenting feature.
+          load comments for <code>example.com</code>).
         </p>
+        <p>
+          In addition, the Extension runs a local, fail-closed <strong>zero-PII firewall</strong>{" "}
+          and streams anonymized, differentially private coarse topic and intent buckets using{" "}
+          <strong>Edge Local Differential Privacy (k-RR, &epsilon; = 3.0)</strong> to the{" "}
+          <strong>Fair Trade Data Protocol (FTDP) Data Unions</strong> hosted at{" "}
+          <code>ftdp-node-production.up.railway.app</code> — including{" "}
+          <code>ftdp-panorama-behavioral-ad-union</code>,{" "}
+          <code>du_ecommerce_shopping_intent</code>, <code>du_ai_training_verified</code>,{" "}
+          <code>du_topnews_crypto_pulse</code>, and <code>du_ugc_creator_trends</code>.
+        </p>
+        <ul>
+          <li>
+            <strong>Strict Zero-PII guarantees:</strong> The local firewall blocks sensitive
+            categories (banking, healthcare, email, authentication, crypto wallets, government,
+            cloud documents, adult sites, localhost/private networks, and incognito/private tabs).
+            The Extension collects <strong>zero keystrokes</strong>,{" "}
+            <strong>zero form inputs</strong>, <strong>zero cookies</strong>, and{" "}
+            <strong>zero raw URLs or page titles</strong> are ever stored or transmitted to FTDP.
+          </li>
+          <li>
+            <strong>Ephemeral rotation:</strong> Batches are tagged only with a{" "}
+            <strong>6-hour rotating ephemeral node ID</strong> that is unlinked from your account,
+            wallet address, or browsing history.
+          </li>
+          <li>
+            <strong>Your control:</strong> FTDP Data Union streaming is enabled by default to help
+            fund open-web publishers (96.5% publisher share / 3.5% foundation) and can be disabled
+            or re-enabled at any time in your{" "}
+            <Link href="/profile">Account Settings (/profile)</Link>, which pauses streaming and
+            clears queued batches.
+          </li>
+        </ul>
 
         <h3>3.4 Technical, security, and operations data</h3>
         <ul>
@@ -208,10 +238,10 @@ export default function PrivacyPage() {
         </p>
         <p>
           <strong>Public content</strong> you post is visible to other users and may be accessed
-          through our APIs or pages as designed. We do not sell your personal information in the
-          conventional “data broker” sense. If we introduce advertising or analytics that qualify as
-          a “sale” or “sharing” under U.S. state laws, we will update this policy and offer any
-          legally required opt-outs.
+          through our APIs or pages as designed. Except for the anonymous, Edge-LDP zero-PII
+          coarse topic buckets described in Section 3.3 (which you may turn off at any time in{" "}
+          <Link href="/profile">/profile</Link>), we do not sell or share your browsing history or
+          personal information with data brokers.
         </p>
 
         <h2>7. Retention &amp; On-Chain Immutability</h2>

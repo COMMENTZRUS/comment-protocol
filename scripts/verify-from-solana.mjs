@@ -80,12 +80,20 @@ function canonicalJson(obj) {
   return JSON.stringify(sortKeysDeep(obj));
 }
 
+const LOCAL_COMMENT_CID_RE = /^cpv1_[a-f0-9]{64}$/;
+const CONTENT_ADDRESSED_COMMENT_ID_RE = /^[a-f0-9]{64}$/;
+
+function isLocalCommentCid(cid) {
+  return typeof cid === "string" && LOCAL_COMMENT_CID_RE.test(cid);
+}
+
 function isSyntheticCid(cid) {
   return (
-    typeof cid === "string" &&
-    cid.startsWith("bafy") &&
-    cid.length >= 60 &&
-    /^bafy[a-f0-9]+$/.test(cid)
+    isLocalCommentCid(cid) ||
+    (typeof cid === "string" &&
+      cid.startsWith("bafy") &&
+      cid.length >= 60 &&
+      /^bafy[a-f0-9]+$/.test(cid))
   );
 }
 
@@ -752,12 +760,38 @@ async function verifyCommentManifest(manifest, expectedRootHex, fetchJson, opts 
     if (computedCidHash !== leaf.cidHash) {
       throw new Error(`CID hash mismatch for comment ${leaf.commentId}`);
     }
-    const commentObj = await fetchJson(leaf.cid);
+    const hasInlineComment =
+      leaf.comment !== null &&
+      typeof leaf.comment === "object" &&
+      !Array.isArray(leaf.comment);
+    let commentObj;
+    if (hasInlineComment) {
+      // H-1: Verify inline `leaf.comment` directly (zero per-comment IPFS fetches for `cpv1_` leaves).
+      commentObj = leaf.comment;
+    } else {
+      if (isLocalCommentCid(leaf.cid)) {
+        throw new Error(
+          `Local comment CID ${leaf.cid} requires inline leaf.comment in manifest (${leaf.commentId})`,
+        );
+      }
+      commentObj = await fetchJson(leaf.cid);
+    }
     if (!verifyCommentSignature(commentObj)) {
-      throw new Error(`Invalid Ed25519 signature on IPFS comment ${leaf.commentId}`);
+      throw new Error(`Invalid Ed25519 signature on comment ${leaf.commentId}`);
     }
     if (commentObj.author !== leaf.author || commentObj.target_hash !== leaf.targetHash) {
       throw new Error(`Author or targetHash mismatch on ${leaf.commentId}`);
+    }
+    const computedCommentId = sha256Hex(canonicalJson(commentObj));
+    if (CONTENT_ADDRESSED_COMMENT_ID_RE.test(leaf.commentId) && computedCommentId !== leaf.commentId) {
+      throw new Error(
+        `Content-addressed commentId mismatch on ${leaf.commentId} (computed=${computedCommentId})`,
+      );
+    }
+    if (isLocalCommentCid(leaf.cid) && leaf.cid !== `cpv1_${computedCommentId}`) {
+      throw new Error(
+        `Local cpv1_ CID hash mismatch on ${leaf.commentId} (cid=${leaf.cid}, computed=cpv1_${computedCommentId})`,
+      );
     }
     verifiedComments.push({
       commentId: leaf.commentId,
@@ -1323,6 +1357,50 @@ async function runSelfTest() {
     oversizedRejected = true;
   }
   assert(oversizedRejected, "oversized IPFS response must be rejected");
+
+  // Inline `cpv1_` leaf manifest verification (zero per-comment IPFS fetch calls, H-1)
+  const inlineSigned = commentRecords[0].signed;
+  const inlineCommentId = sha256Hex(canonicalJson(inlineSigned));
+  const inlineCid = `cpv1_${inlineCommentId}`;
+  const inlineCidHash = sha256Hex(inlineCid);
+  const inlineLeafBuf = leafHashForComment({
+    id: inlineCommentId,
+    appId: "comment-protocol",
+    targetHash: inlineSigned.target_hash,
+    cidHash: inlineCidHash,
+    author: inlineSigned.author,
+  });
+  const inlineManifestRoot = buildMerkleRoot([inlineLeafBuf]).toString("hex");
+  const inlineManifest = {
+    version: 1,
+    schema: "comment-protocol-batch-manifest.v1",
+    appId: "comment-protocol",
+    merkleRoot: inlineManifestRoot,
+    leafCount: 1,
+    leaves: [
+      {
+        leafIndex: 0,
+        leafHash: inlineLeafBuf.toString("hex"),
+        commentId: inlineCommentId,
+        cid: inlineCid,
+        cidHash: inlineCidHash,
+        targetHash: inlineSigned.target_hash,
+        author: inlineSigned.author,
+        comment: inlineSigned,
+      },
+    ],
+  };
+  const inlineResult = await verifyCommentManifest(
+    inlineManifest,
+    inlineManifestRoot,
+    async (cid) => {
+      throw new Error(`Unexpected fetchJson call for inline cpv1_ leaf: ${cid}`);
+    },
+  );
+  assert(
+    inlineResult.verifiedCount === 1 && inlineResult.comments[0].commentId === inlineCommentId,
+    "inline cpv1_ leaf manifest must verify without calling fetchJson",
+  );
 
   // Tamper checks:
   // 1) Altered comment body

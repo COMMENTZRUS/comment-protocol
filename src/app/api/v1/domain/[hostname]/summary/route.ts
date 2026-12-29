@@ -88,53 +88,51 @@ export async function GET(
     ? `https://www.commentprotocol.com/thread/${encodeURIComponent(domain.hostname)}`
     : null;
 
-  const res = withV1Cors(
-    NextResponse.json({
-      hostname: canonicalHost,
-      apex,
-      exists: Boolean(domain),
-      threadUrl,
-      domainPoolUrl: threadUrl
-        ? `${threadUrl}?donate=1`
-        : `https://www.commentprotocol.com/pools?scope=domain&domain=${encodeURIComponent(canonicalHost)}&donate=1`,
-      pagePoolUrl: canonicalPageUrl
-        ? `https://www.commentprotocol.com/pools?scope=page&url=${encodeURIComponent(canonicalPageUrl)}&donate=1`
+  const res = NextResponse.json({
+    hostname: canonicalHost,
+    apex,
+    exists: Boolean(domain),
+    threadUrl,
+    domainPoolUrl: threadUrl
+      ? `${threadUrl}?donate=1`
+      : `https://www.commentprotocol.com/pools?scope=domain&domain=${encodeURIComponent(canonicalHost)}&donate=1`,
+    pagePoolUrl: canonicalPageUrl
+      ? `https://www.commentprotocol.com/pools?scope=page&url=${encodeURIComponent(canonicalPageUrl)}&donate=1`
+      : null,
+    domainCommentCount: domain
+      ? Math.max(domain.pool?.commentCount ?? 0, domainComments.length)
+      : 0,
+    pool:
+      pool && totalBalance > BigInt(0)
+        ? {
+            id: pool.id,
+            topicKey: pool.topicKey,
+            totalBalanceMicroUsdc: totalBalance.toString(),
+            dailyPayoutMicroUsdc: dailyPayout.toString(),
+            dailyDistributionBps: pool.dailyDistributionBps,
+            topN: pool.topN,
+            solanaSplitterPda: pool.solanaSplitterPda,
+          }
         : null,
-      domainCommentCount: domain
-        ? Math.max(domain.pool?.commentCount ?? 0, domainComments.length)
-        : 0,
-      pool:
-        pool && totalBalance > BigInt(0)
-          ? {
-              id: pool.id,
-              topicKey: pool.topicKey,
-              totalBalanceMicroUsdc: totalBalance.toString(),
-              dailyPayoutMicroUsdc: dailyPayout.toString(),
-              dailyDistributionBps: pool.dailyDistributionBps,
-              topN: pool.topN,
-              solanaSplitterPda: pool.solanaSplitterPda,
-            }
-          : null,
-      pagePool:
-        pagePoolRow && pageTotalBalance > BigInt(0)
-          ? {
-              id: pagePoolRow.id,
-              topicKey: pagePoolRow.topicKey,
-              label: pagePoolRow.label,
-              totalBalanceMicroUsdc: pageTotalBalance.toString(),
-              dailyPayoutMicroUsdc: pageDailyPayout.toString(),
-              dailyDistributionBps: pagePoolRow.dailyDistributionBps,
-              topN: pagePoolRow.topN,
-              solanaSplitterPda: pagePoolRow.solanaSplitterPda,
-            }
-          : null,
-      domainComments,
-    }),
-    origin
-  );
+    pagePool:
+      pagePoolRow && pageTotalBalance > BigInt(0)
+        ? {
+            id: pagePoolRow.id,
+            topicKey: pagePoolRow.topicKey,
+            label: pagePoolRow.label,
+            totalBalanceMicroUsdc: pageTotalBalance.toString(),
+            dailyPayoutMicroUsdc: pageDailyPayout.toString(),
+            dailyDistributionBps: pagePoolRow.dailyDistributionBps,
+            topN: pagePoolRow.topN,
+            solanaSplitterPda: pagePoolRow.solanaSplitterPda,
+          }
+        : null,
+    domainComments,
+  });
   return applyEdgeCacheHeaders(
     res,
     req,
-    "public, s-maxage=30, stale-while-revalidate=300"
+    "public, s-maxage=30, stale-while-revalidate=300",
+    { branchesOnAuth: false },
   );
 }

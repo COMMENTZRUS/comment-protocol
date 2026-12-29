@@ -172,7 +172,12 @@ export function computeCurrentStreakDays(
 
 const STREAK_CACHE_TTL_SEC = 5 * 60; // 5 minutes
 const STREAK_CACHE_TTL_MS = STREAK_CACHE_TTL_SEC * 1000;
+const STREAK_L1_HYDRATION_TTL_MS = Math.min(
+  60_000,
+  Math.floor(STREAK_CACHE_TTL_MS / 4),
+);
 const STREAK_CACHE_MAX_ENTRIES = 2_000;
+const REDIS_BATCH_CHUNK_SIZE = 100;
 
 type CachedStreakEntry = {
   summary: UserStreakSummary;
@@ -213,7 +218,11 @@ function getCachedStreak(userId: string): UserStreakSummary | null {
   return hit.summary;
 }
 
-function setCachedStreak(userId: string, summary: UserStreakSummary): void {
+function setCachedStreak(
+  userId: string,
+  summary: UserStreakSummary,
+  ttlMs = STREAK_CACHE_TTL_MS,
+): void {
   const now = Date.now();
   if (streakSummaryCache.size >= STREAK_CACHE_MAX_ENTRIES) {
     for (const [k, v] of streakSummaryCache) {
@@ -228,7 +237,7 @@ function setCachedStreak(userId: string, summary: UserStreakSummary): void {
   streakSummaryCache.delete(userId);
   streakSummaryCache.set(userId, {
     summary,
-    expiresAt: now + STREAK_CACHE_TTL_MS,
+    expiresAt: now + ttlMs,
   });
 }
 
@@ -239,16 +248,19 @@ async function writeStreaksToRedis(
   const redis = getRedis();
   if (!redis) return;
   try {
-    const pipe = redis.pipeline();
-    for (const entry of entries) {
-      pipe.set(
-        streakRedisKey(entry.userId),
-        JSON.stringify(entry.summary),
-        "EX",
-        STREAK_CACHE_TTL_SEC,
-      );
+    for (let start = 0; start < entries.length; start += REDIS_BATCH_CHUNK_SIZE) {
+      const chunk = entries.slice(start, start + REDIS_BATCH_CHUNK_SIZE);
+      const pipe = redis.pipeline();
+      for (const entry of chunk) {
+        pipe.set(
+          streakRedisKey(entry.userId),
+          JSON.stringify(entry.summary),
+          "EX",
+          STREAK_CACHE_TTL_SEC,
+        );
+      }
+      await pipe.exec();
     }
-    await pipe.exec();
   } catch {
     /* optional distributed cache */
   }
@@ -322,7 +334,12 @@ export async function computeUserStreaksBatch(
     if (redis) {
       try {
         const redisKeys = l1Missing.map((u) => streakRedisKey(u.id));
-        const values = await redis.mget(...redisKeys);
+        const values: Array<string | null> = [];
+        for (let start = 0; start < redisKeys.length; start += REDIS_BATCH_CHUNK_SIZE) {
+          const chunk = redisKeys.slice(start, start + REDIS_BATCH_CHUNK_SIZE);
+          const chunkValues = await redis.mget(...chunk);
+          values.push(...chunkValues);
+        }
         const stillMissing: StreakTargetUser[] = [];
         for (let i = 0; i < l1Missing.length; i += 1) {
           const u = l1Missing[i];
@@ -331,7 +348,7 @@ export async function computeUserStreaksBatch(
             try {
               const parsed = JSON.parse(raw) as unknown;
               if (isValidStreakSummary(parsed)) {
-                setCachedStreak(u.id, parsed);
+                setCachedStreak(u.id, parsed, STREAK_L1_HYDRATION_TTL_MS);
                 out.set(u.id, parsed);
                 continue;
               }

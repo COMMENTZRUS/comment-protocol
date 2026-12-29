@@ -7,39 +7,139 @@ import {
   CommenterBadgesInline,
   type CommentAuthorBadgeFields,
 } from "@/components/commenter-badges-inline";
-import { ProtocolEmbedClient } from "@/components/protocol-embed/ProtocolEmbedClient";
+import {
+  ProtocolEmbedClient,
+  parseSafePageUrl,
+  type ProtocolCommentNode,
+} from "@/components/protocol-embed/ProtocolEmbedClient";
 import type { CommentNode } from "@/lib/comments";
 import type { ThreadContext } from "@/lib/comment-navigation";
 import { threadReplyUrl } from "@/lib/comment-navigation";
+import { hostMatchesDomain } from "@/lib/hostname";
 import { formatShortRelative } from "@/lib/relative-time";
+
+export { parseSafePageUrl };
 
 const SITE_ORIGIN = "https://www.commentprotocol.com";
 const emptySubscribe = () => () => {};
 
-function isSafeHttpUrl(raw?: string | null): raw is string {
-  if (!raw) return false;
+/**
+ * Validates an optional `?url=` query param against `apex` so cross-domain URLs,
+ * credentialed URLs, and private/intranet hosts are rejected (M-15).
+ */
+export function resolveSafeDomainPageUrl(
+  raw: string | null | undefined,
+  apex: string,
+): string | null {
+  const safeUrl = parseSafePageUrl(raw);
+  if (!safeUrl || !apex) return null;
   try {
-    const u = new URL(raw);
-    return u.protocol === "http:" || u.protocol === "https:";
-  } catch {
-    return false;
-  }
-}
-
-function parseSafePageUrl(raw?: string | null): string | null {
-  if (!raw) return null;
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 2048) return null;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
-    return parsed.toString();
+    const parsed = new URL(safeUrl);
+    if (!hostMatchesDomain(parsed.hostname, apex)) return null;
+    return safeUrl;
   } catch {
     return null;
   }
 }
 
-function filterTreeByPageUrl(
+export function countCommentTreeNodes(nodes: CommentNode[]): number {
+  let total = 0;
+  for (const node of nodes) {
+    total += 1;
+    if (node.children.length > 0) {
+      total += countCommentTreeNodes(node.children);
+    }
+  }
+  return total;
+}
+
+export function protocolCommentNodeToCommentNode(
+  node: ProtocolCommentNode,
+  pageUrl: string,
+  parentId: string | null = null,
+): CommentNode {
+  const wallet = node.authorWallet || "";
+  const fallback =
+    wallet.length > 10
+      ? `${wallet.slice(0, 4)}…${wallet.slice(-4)}`
+      : wallet || "anon";
+  return {
+    id: node.id,
+    body: node.body,
+    createdAt: node.createdAt,
+    parentId,
+    authorLabel: node.authorUsername?.trim() || fallback,
+    authorUsername: node.authorUsername ?? null,
+    authorUserId: "",
+    score: node.score,
+    pageUrl,
+    source: "protocol",
+    humanityTier: node.authorHumanityTier ?? 0,
+    authorBadges: node.authorBadges as CommentNode["authorBadges"],
+    authorStreakDays: node.authorStreakDays,
+    authorHumanityVerified: node.authorHumanityVerified,
+    authorGitcoinVerified: node.authorGitcoinVerified,
+    authorOg69Verified: node.authorOg69Verified,
+    authorReputationUsdc: node.authorReputationUsdc,
+    commitmentStatus: node.commitmentStatus,
+    verifiedOnChain: node.verifiedOnChain,
+    onChainBatchId: node.onChainBatchId ?? null,
+    children: Array.isArray(node.replies)
+      ? node.replies.map((child) =>
+          protocolCommentNodeToCommentNode(child, pageUrl, node.id),
+        )
+      : [],
+  };
+}
+
+function collectNodeIds(nodes: CommentNode[], out: Set<string>): void {
+  for (const n of nodes) {
+    out.add(n.id);
+    if (n.children.length > 0) collectNodeIds(n.children, out);
+  }
+}
+
+function pruneAlreadyPresent(
+  nodes: CommentNode[],
+  seenIds: Set<string>,
+): CommentNode[] {
+  const out: CommentNode[] = [];
+  for (const node of nodes) {
+    if (seenIds.has(node.id)) {
+      // Promote unseen replies only if their parent wasn't already merged;
+      // existing nodes from the initial slice keep their own children.
+      continue;
+    }
+    seenIds.add(node.id);
+    out.push({
+      ...node,
+      children: pruneAlreadyPresent(node.children, seenIds),
+    });
+  }
+  return out;
+}
+
+/**
+ * Merges client-fetched `/api/v1/thread/[targetHash]` page comments with the
+ * SSR domain slice without duplicating IDs (M-16).
+ */
+export function mergePageThreadNodes(
+  initialNodes: CommentNode[],
+  remoteProtocolNodes: ProtocolCommentNode[],
+  pageUrl: string,
+): CommentNode[] {
+  if (remoteProtocolNodes.length === 0) return initialNodes;
+  const seenIds = new Set<string>();
+  collectNodeIds(initialNodes, seenIds);
+  const converted = remoteProtocolNodes.map((n) =>
+    protocolCommentNodeToCommentNode(n, pageUrl, null),
+  );
+  const additions = pruneAlreadyPresent(converted, seenIds);
+  if (additions.length === 0) return initialNodes;
+  return [...initialNodes, ...additions];
+}
+
+export function filterTreeByPageUrl(
   nodes: CommentNode[],
   normalizedTarget: string,
 ): CommentNode[] {
@@ -107,7 +207,7 @@ function EmbedReadonlyBranch({
   const rel = mounted ? formatShortRelative(node.createdAt) : "";
   const externalReplyHref = `${SITE_ORIGIN}${threadReplyUrl(context, node.id)}`;
   const parentHref = node.parentId != null ? `#c-${node.parentId}` : null;
-  const clickablePageUrl = isSafeHttpUrl(node.pageUrl) ? node.pageUrl : null;
+  const clickablePageUrl = parseSafePageUrl(node.pageUrl);
   const badgeNode = node as CommentNode & CommentAuthorBadgeFields;
 
   return (
@@ -310,15 +410,27 @@ export function EmbedDomainShell(props: EmbedDomainShellProps) {
   const [postMessageTheme, setPostMessageTheme] = useState<"light" | "dark" | null>(
     null,
   );
+  const [remotePageThread, setRemotePageThread] = useState<{
+    pageUrl: string;
+    comments: ProtocolCommentNode[];
+  } | null>(null);
 
-  const { queryDark, pageUrl } = useMemo(() => {
-    if (!locationSearch) return { queryDark: false, pageUrl: null as string | null };
+  const propsApex = props.status !== "invalid" ? props.apex : "";
+  const { queryDark, pageUrl, pageAppId } = useMemo(() => {
+    if (!locationSearch) {
+      return {
+        queryDark: false,
+        pageUrl: null as string | null,
+        pageAppId: "extension",
+      };
+    }
     const sp = new URLSearchParams(locationSearch);
     return {
       queryDark: sp.get("theme") === "dark",
-      pageUrl: parseSafePageUrl(sp.get("url")),
+      pageUrl: propsApex ? resolveSafeDomainPageUrl(sp.get("url"), propsApex) : null,
+      pageAppId: sp.get("appId")?.trim() || "extension",
     };
-  }, [locationSearch]);
+  }, [locationSearch, propsApex]);
 
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
@@ -334,14 +446,63 @@ export function EmbedDomainShell(props: EmbedDomainShellProps) {
     return () => window.removeEventListener("message", onMessage);
   }, []);
 
+  // M-16: When `?url=` is active, fetch `/api/v1/thread/[targetHash]` client-side using
+  // the canonical URL target hash so older page-specific comments outside the SSR domain
+  // slice load accurately while keeping `/embed/[hostname]` 100% ISR-cached.
+  useEffect(() => {
+    if (props.status !== "ready" || !pageUrl) return;
+    let cancelled = false;
+    const activeUrl = pageUrl;
+    void (async () => {
+      try {
+        const hash = await computeTargetHashAsync("url", activeUrl);
+        if (cancelled) return;
+        const params = new URLSearchParams({
+          appId: pageAppId,
+          sort: "reputation",
+          filter: "all",
+        });
+        const res = await fetch(`/api/v1/thread/${hash}?${params.toString()}`);
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as { comments?: ProtocolCommentNode[] };
+        if (!cancelled && Array.isArray(data.comments)) {
+          setRemotePageThread({ pageUrl: activeUrl, comments: data.comments });
+        }
+      } catch {
+        // Keep filtered SSR slice if client fetch fails transiently
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [props.status, pageUrl, pageAppId]);
+
   const dark = postMessageTheme !== null ? postMessageTheme === "dark" : queryDark;
 
   const readyNodes = props.status === "ready" ? props.nodes : null;
   const visibleNodes = useMemo(() => {
     if (!readyNodes) return [];
     if (!pageUrl) return readyNodes;
-    return filterTreeByPageUrl(readyNodes, normalizeUrlTarget(pageUrl));
-  }, [readyNodes, pageUrl]);
+    const filteredInitial = filterTreeByPageUrl(
+      readyNodes,
+      normalizeUrlTarget(pageUrl),
+    );
+    if (remotePageThread && remotePageThread.pageUrl === pageUrl) {
+      return mergePageThreadNodes(
+        filteredInitial,
+        remotePageThread.comments,
+        pageUrl,
+      );
+    }
+    return filteredInitial;
+  }, [readyNodes, pageUrl, remotePageThread]);
+
+  const displayedCommentCount =
+    props.status === "ready"
+      ? pageUrl
+        ? countCommentTreeNodes(visibleNodes)
+        : props.totalComments
+      : 0;
 
   if (props.status === "invalid") {
     return (
@@ -508,8 +669,8 @@ export function EmbedDomainShell(props: EmbedDomainShellProps) {
                 {props.hostname}
               </span>
               <span className="rounded bg-white/15 px-1.5 py-0.5 text-[10px] font-bold">
-                {props.totalComments}{" "}
-                {props.totalComments === 1 ? "comment" : "comments"}
+                {displayedCommentCount}{" "}
+                {displayedCommentCount === 1 ? "comment" : "comments"}
               </span>
             </div>
             <div className="flex flex-wrap items-center gap-2">

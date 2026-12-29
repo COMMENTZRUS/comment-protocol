@@ -38,15 +38,13 @@ export async function GET(
   const intelligence = await getTargetIntelligence(appId, targetHash);
 
   return applyEdgeCacheHeaders(
-    withV1Cors(
-      NextResponse.json({
-        ...intelligence,
-        humanVerifiedComments: intelligence.verifiedHumanCount,
-        reputationWeightedConsensus: null,
-      }),
-      origin,
-    ),
+    NextResponse.json({
+      ...intelligence,
+      humanVerifiedComments: intelligence.verifiedHumanCount,
+      reputationWeightedConsensus: null,
+    }),
     req,
     "public, s-maxage=30, stale-while-revalidate=120",
+    { branchesOnAuth: false },
   );
 }
