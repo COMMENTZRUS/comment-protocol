@@ -468,8 +468,18 @@ describe("P0/P1 Scaling Remediation Verification Suite", () => {
     });
     expect(publicRes.status).toBe(200);
     expect(publicRes.headers.get("cache-control")).toBe(
-      "public, s-maxage=30, stale-while-revalidate=300",
+      "public, s-maxage=10, stale-while-revalidate=15",
     );
+
+    const freshReq = new NextRequest(
+      `https://www.commentprotocol.com/api/v1/thread/${targetHash}?appId=comment-protocol&fresh=1`,
+      { method: "GET" },
+    );
+    const freshRes = await getThreadRoute(freshReq, {
+      params: Promise.resolve({ targetHash }),
+    });
+    expect(freshRes.status).toBe(200);
+    expect(freshRes.headers.get("cache-control")).toBe("private, no-store");
 
     mockApiAuth.getAuthedDbUser.mockResolvedValueOnce({
       id: "u_viewer",

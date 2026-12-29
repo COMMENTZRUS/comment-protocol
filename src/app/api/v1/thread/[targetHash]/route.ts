@@ -78,6 +78,10 @@ export async function GET(
     }
   }
 
+  const freshBypass =
+    req.nextUrl.searchParams.get("fresh") === "1" ||
+    req.nextUrl.searchParams.has("_t");
+
   const res = NextResponse.json({
     appId,
     targetHash,
@@ -87,10 +91,14 @@ export async function GET(
     comments,
     viewerVotedIds,
   });
+  if (freshBypass) {
+    res.headers.set("Cache-Control", "private, no-store");
+    return withV1Cors(res, origin);
+  }
   return applyEdgeCacheHeaders(
     res,
     req,
-    "public, s-maxage=30, stale-while-revalidate=300",
+    "public, s-maxage=10, stale-while-revalidate=15",
     { branchesOnAuth: true },
   );
 }
