@@ -5,7 +5,7 @@ import { getAuthedDbUser } from "@/lib/auth-user";
 import { parseJsonObject } from "@/lib/api-helpers";
 import { getUniqueMemberCountsByDomain } from "@/lib/domain-members";
 import { normalizeHostnameInput, stripWww } from "@/lib/hostname";
-import { getTopNewsBoardPoolsTotalMicroUsdc } from "@/lib/prize-pools/topnews-aggregate";
+import { getTopNewsAggregateMetrics } from "@/lib/prize-pools/topnews-aggregate";
 import { linkWalletToUser } from "@/lib/protocol/identity";
 import { redactRpcError } from "@/lib/protocol/rpc";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
@@ -160,21 +160,24 @@ export async function GET(req: NextRequest) {
     domains.push(...unmintedRows);
   }
 
-  const [memberCounts, topNewsBoardsMicroUsdc] = await Promise.all([
+  const [memberCounts, topNewsMetrics] = await Promise.all([
     getUniqueMemberCountsByDomain(domains),
-    getTopNewsBoardPoolsTotalMicroUsdc(),
+    getTopNewsAggregateMetrics(),
   ]);
-  const topNewsBoardsCents = Number(topNewsBoardsMicroUsdc / BigInt(10000));
+  const topNewsBoardsCents = Number(topNewsMetrics.totalMicroUsdc / BigInt(10000));
   return NextResponse.json(
     domains.map((d) => {
-      const extraCents =
-        stripWww(d.hostname) === "topnews.network" ? topNewsBoardsCents : 0;
+      const isTopNews = stripWww(d.hostname) === "topnews.network";
+      const extraCents = isTopNews ? topNewsBoardsCents : 0;
+      const baseMemberCount = memberCounts.get(d.id) ?? 0;
       return {
         id: d.id,
         hostname: d.hostname,
         pool: d.pool
           ? {
-              memberCount: memberCounts.get(d.id) ?? 0,
+              memberCount: isTopNews
+                ? Math.max(baseMemberCount, topNewsMetrics.memberCount)
+                : baseMemberCount,
               commentCount: d.pool.commentCount,
               dailyDistributionBps: d.pool.dailyDistributionBps,
               prizePoolCents: d.pool.prizePoolCents + extraCents,

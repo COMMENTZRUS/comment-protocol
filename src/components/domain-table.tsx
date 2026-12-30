@@ -4,7 +4,7 @@ import { prisma } from "@/lib/prisma";
 import { getUniqueMemberCountsByDomain } from "@/lib/domain-members";
 import { formatMicroUsdc, pctFromBps } from "@/lib/format";
 import { stripWww } from "@/lib/hostname";
-import { getTopNewsBoardPoolsTotalMicroUsdc } from "@/lib/prize-pools/topnews-aggregate";
+import { getTopNewsAggregateMetrics } from "@/lib/prize-pools/topnews-aggregate";
 
 const IS_DEV = process.env.NODE_ENV !== "production";
 
@@ -116,16 +116,17 @@ export async function DomainTable() {
     );
   }
 
-  const [memberCounts, topNewsBoardsMicroUsdc] = await Promise.all([
+  const [memberCounts, topNewsMetrics] = await Promise.all([
     getUniqueMemberCountsByDomain(domains).catch((e) => {
       console.error("[DomainTable] getUniqueMemberCountsByDomain error:", e);
       return new Map<string, number>();
     }),
-    getTopNewsBoardPoolsTotalMicroUsdc().catch((e) => {
-      console.error("[DomainTable] getTopNewsBoardPoolsTotalMicroUsdc error:", e);
-      return BigInt(0);
+    getTopNewsAggregateMetrics().catch((e) => {
+      console.error("[DomainTable] getTopNewsAggregateMetrics error:", e);
+      return { totalMicroUsdc: BigInt(0), memberCount: 0 };
     }),
   ]);
+  const topNewsBoardsMicroUsdc = topNewsMetrics.totalMicroUsdc;
 
   const prizeByHost = new Map(
     prizePools.map((pp) => [pp.topicKey.toLowerCase(), pp])
@@ -141,12 +142,15 @@ export async function DomainTable() {
       const fallbackMicro = BigInt(p?.prizePoolCents ?? 0) * BigInt(10000);
       const baseMicroUsdc =
         liveMicroUsdc > fallbackMicro ? liveMicroUsdc : fallbackMicro;
-      // Include all 27 TopNews board prize pools in topnews.network's Websites row total
-      const extraBoardMicro =
-        stripWww(d.hostname) === "topnews.network" ? topNewsBoardsMicroUsdc : BigInt(0);
+      // Include all 27 TopNews board prize pools and registered TopNews members in topnews.network's row
+      const isTopNews = stripWww(d.hostname) === "topnews.network";
+      const extraBoardMicro = isTopNews ? topNewsBoardsMicroUsdc : BigInt(0);
       const displayMicroUsdc = baseMicroUsdc + extraBoardMicro;
       const dailyBps = pp?.dailyDistributionBps ?? p?.dailyDistributionBps ?? 100;
-      const memberCount = memberCounts.get(d.id) ?? 0;
+      const baseMemberCount = memberCounts.get(d.id) ?? 0;
+      const memberCount = isTopNews
+        ? Math.max(baseMemberCount, topNewsMetrics.memberCount)
+        : baseMemberCount;
       return {
         domain: d,
         memberCount,

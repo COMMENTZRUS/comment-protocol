@@ -11,6 +11,7 @@ import { CommentForm } from "@/components/comment-form";
 import { prisma } from "@/lib/prisma";
 import { loadDomainThreadData } from "@/lib/api-helpers";
 import { countUniqueDomainMembers } from "@/lib/domain-members";
+import { getTopNewsAggregateMetrics } from "@/lib/prize-pools/topnews-aggregate";
 import { apexHostCandidates, decodeHostnameParam, stripWww } from "@/lib/hostname";
 import { normalizePageUrl } from "@/lib/page-url";
 
@@ -91,7 +92,18 @@ export default async function ThreadPage({
     console.error("[ThreadPage] Failed to load thread data:", e);
     threadDegraded = true;
   }
-  const uniqueMemberCount = countUniqueDomainMembers(rows, protocolComments);
+  const baseMemberCount = countUniqueDomainMembers(rows, protocolComments);
+  const topNewsMetrics =
+    stripWww(domain.hostname) === "topnews.network"
+      ? await getTopNewsAggregateMetrics().catch(() => ({
+          totalMicroUsdc: BigInt(0),
+          memberCount: 0,
+        }))
+      : null;
+  const uniqueMemberCount = Math.max(
+    baseMemberCount,
+    topNewsMetrics?.memberCount ?? 0,
+  );
 
   return (
     <AppShell wide>

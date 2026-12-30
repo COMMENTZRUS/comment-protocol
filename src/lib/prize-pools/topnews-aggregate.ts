@@ -4,8 +4,13 @@ const DEFAULT_TOPNEWS_API_URL = "https://topnews-api-production.up.railway.app";
 const LEGACY_CACHE_TTL_MS = 60_000;
 const LEGACY_FETCH_TIMEOUT_MS = 2_500;
 
-let legacyCache: { value: bigint; expiresAt: number } | null = null;
-let legacyInFlight: Promise<bigint> | null = null;
+type TopNewsRemoteStats = {
+  legacyMicroUsdc: bigint;
+  memberCount: number;
+};
+
+let legacyCache: { value: TopNewsRemoteStats; expiresAt: number } | null = null;
+let legacyInFlight: Promise<TopNewsRemoteStats> | null = null;
 
 function getTopNewsApiBase(): string {
   return (
@@ -15,11 +20,18 @@ function getTopNewsApiBase(): string {
   ).replace(/\/+$/, "");
 }
 
+function parsePositiveInt(val: unknown): number {
+  return typeof val === "number" && Number.isFinite(val) && val > 0
+    ? Math.floor(val)
+    : 0;
+}
+
 /**
- * Fetches the remaining pre-unification TopNews board prize pool TVL (micro-USDC) from
- * TopNews-API (`GET /pools`) with a 60s cache and 2.5s timeout so `/` never blocks.
+ * Fetches pre-unification TopNews board prize pool TVL (micro-USDC) and registered member count
+ * from TopNews-API (`GET /pools`, with `/wallets/leaderboard` fallback for member count if older
+ * API builds omit `memberCount`) with a 60s cache and 2.5s timeout so `/` never blocks.
  */
-async function fetchLegacyTopNewsPoolMicroUsdc(): Promise<bigint> {
+async function fetchLegacyTopNewsRemoteStats(): Promise<TopNewsRemoteStats> {
   const now = Date.now();
   if (legacyCache && legacyCache.expiresAt > now) {
     return legacyCache.value;
@@ -28,26 +40,61 @@ async function fetchLegacyTopNewsPoolMicroUsdc(): Promise<bigint> {
     return legacyInFlight;
   }
 
-  legacyInFlight = (async (): Promise<bigint> => {
+  legacyInFlight = (async (): Promise<TopNewsRemoteStats> => {
+    const fallback = legacyCache?.value ?? { legacyMicroUsdc: BigInt(0), memberCount: 0 };
     try {
-      const res = await fetch(`${getTopNewsApiBase()}/pools`, {
+      const base = getTopNewsApiBase();
+      const res = await fetch(`${base}/pools`, {
         headers: { Accept: "application/json" },
         signal: AbortSignal.timeout(LEGACY_FETCH_TIMEOUT_MS),
         cache: "no-store",
       });
       if (!res.ok) {
-        return legacyCache?.value ?? BigInt(0);
+        return fallback;
       }
       const data = (await res.json().catch(() => null)) as {
         totalBalanceMicroUsdc?: string;
+        memberCount?: unknown;
       } | null;
       const raw = data?.totalBalanceMicroUsdc;
-      const parsed =
+      const legacyMicroUsdc =
         typeof raw === "string" && /^\d+$/.test(raw) ? BigInt(raw) : BigInt(0);
-      legacyCache = { value: parsed, expiresAt: Date.now() + LEGACY_CACHE_TTL_MS };
-      return parsed;
+      let memberCount = parsePositiveInt(data?.memberCount);
+
+      if (memberCount === 0) {
+        try {
+          const lbRes = await fetch(`${base}/wallets/leaderboard`, {
+            headers: { Accept: "application/json" },
+            signal: AbortSignal.timeout(LEGACY_FETCH_TIMEOUT_MS),
+            cache: "no-store",
+          });
+          if (lbRes.ok) {
+            const lb = (await lbRes.json().catch(() => null)) as {
+              byReputation?: Array<{ username?: string }>;
+              byKarma?: Array<{ username?: string }>;
+              byTipsEarned?: Array<{ username?: string }>;
+            } | null;
+            const seen = new Set<string>();
+            for (const list of [lb?.byReputation, lb?.byKarma, lb?.byTipsEarned]) {
+              if (!Array.isArray(list)) continue;
+              for (const row of list) {
+                if (typeof row?.username === "string" && row.username.trim()) {
+                  seen.add(row.username.trim().toLowerCase());
+                }
+              }
+            }
+            memberCount = seen.size;
+          }
+        } catch {
+          // Best-effort fallback
+        }
+      }
+
+      const next: TopNewsRemoteStats = { legacyMicroUsdc, memberCount };
+      legacyCache = { value: next, expiresAt: Date.now() + LEGACY_CACHE_TTL_MS };
+      return next;
     } catch {
-      return legacyCache?.value ?? BigInt(0);
+      return fallback;
     } finally {
       legacyInFlight = null;
     }
@@ -57,12 +104,14 @@ async function fetchLegacyTopNewsPoolMicroUsdc(): Promise<bigint> {
 }
 
 /**
- * Returns the combined live USDC balance (micro-USDC) across all 27 TopNews board prize pools:
- * unified Comment Protocol L1 board pools (`topicType = "board"`, `topicKey` starting with `"topnews:"`)
- * plus any remaining legacy board pools draining on TopNews-API.
+ * Returns the combined live USDC balance (micro-USDC) across all 27 TopNews board prize pools
+ * plus the live registered TopNews member count.
  */
-export async function getTopNewsBoardPoolsTotalMicroUsdc(): Promise<bigint> {
-  const [l1Boards, legacyMicro] = await Promise.all([
+export async function getTopNewsAggregateMetrics(): Promise<{
+  totalMicroUsdc: bigint;
+  memberCount: number;
+}> {
+  const [l1Boards, remote] = await Promise.all([
     prisma.prizePool
       .findMany({
         where: {
@@ -75,7 +124,7 @@ export async function getTopNewsBoardPoolsTotalMicroUsdc(): Promise<bigint> {
         },
       })
       .catch(() => []),
-    fetchLegacyTopNewsPoolMicroUsdc(),
+    fetchLegacyTopNewsRemoteStats(),
   ]);
 
   let l1Total = BigInt(0);
@@ -83,5 +132,18 @@ export async function getTopNewsBoardPoolsTotalMicroUsdc(): Promise<bigint> {
     l1Total += b.solanaBalanceMicroUsdc + b.ethBalanceMicroUsdc;
   }
 
-  return l1Total + legacyMicro;
+  return {
+    totalMicroUsdc: l1Total + remote.legacyMicroUsdc,
+    memberCount: remote.memberCount,
+  };
+}
+
+/**
+ * Returns the combined live USDC balance (micro-USDC) across all 27 TopNews board prize pools:
+ * unified Comment Protocol L1 board pools (`topicType = "board"`, `topicKey` starting with `"topnews:"`)
+ * plus any remaining legacy board pools draining on TopNews-API.
+ */
+export async function getTopNewsBoardPoolsTotalMicroUsdc(): Promise<bigint> {
+  const metrics = await getTopNewsAggregateMetrics();
+  return metrics.totalMicroUsdc;
 }

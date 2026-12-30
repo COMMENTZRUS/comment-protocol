@@ -59,12 +59,17 @@ export async function getUniqueMemberCountsByDomain(
   }
 
   const targetApexList = Array.from(targetApexSet);
+  const queryApexSet = new Set<string>(targetApexList);
+  if (queryApexSet.has("topnews.network")) {
+    queryApexSet.add("toptop.network");
+  }
+  const queryApexList = Array.from(queryApexSet);
   const legacyDomainTargets = Array.from(
-    new Set(targetApexList.flatMap((apex) => [apex, `www.${apex}`]))
+    new Set(queryApexList.flatMap((apex) => [apex, `www.${apex}`]))
   );
   const legacyDomainHashes = Array.from(
     new Set(
-      targetApexList.flatMap((apex) => [
+      queryApexList.flatMap((apex) => [
         targetHash("domain", apex),
         sha256Hex(`domain:www.${apex}`),
       ])
@@ -78,7 +83,7 @@ export async function getUniqueMemberCountsByDomain(
   };
 
   const fetchProtocolMembers = async (): Promise<ProtoMemberRow[]> => {
-    if (targetApexList.length === 0) return [];
+    if (queryApexList.length === 0) return [];
     if (typeof prisma.$queryRaw === "function") {
       // C-V4-12: Scoped SQL GROUP BY filtered strictly to the requested normalized
       // hostnames via indexed `targetDomain` plus an indexed `targetHash` legacy
@@ -90,7 +95,7 @@ export async function getUniqueMemberCountsByDomain(
           "authorWallet"
         FROM "ProtocolComment"
         WHERE "hidden" = false
-          AND "targetDomain" IN (${Prisma.join(targetApexList)})
+          AND "targetDomain" IN (${Prisma.join(queryApexList)})
         GROUP BY 1, "userId", "authorWallet"
         UNION
         SELECT
@@ -110,7 +115,7 @@ export async function getUniqueMemberCountsByDomain(
       where: {
         hidden: false,
         OR: [
-          { targetDomain: { in: targetApexList } },
+          { targetDomain: { in: queryApexList } },
           {
             targetDomain: null,
             targetType: "domain",
@@ -161,7 +166,8 @@ export async function getUniqueMemberCountsByDomain(
 
   const membersByApex = new Map<string, Set<string>>();
   for (const row of protoAuthors) {
-    const apex = row.apex ? stripWww(row.apex) : null;
+    const rawApex = row.apex ? stripWww(row.apex) : null;
+    const apex = rawApex === "toptop.network" ? "topnews.network" : rawApex;
     if (!apex || !targetApexSet.has(apex)) continue;
     const key = authorMemberKey(row);
     if (!key) continue;
