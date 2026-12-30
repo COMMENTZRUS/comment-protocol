@@ -5,7 +5,7 @@
   "scripts": {
     "dev": "next dev --turbopack",
     "build": "next build",
-    "build:deploy": "prisma migrate deploy && next build",
+    "build:deploy": "(prisma migrate resolve --rolled-back 20261229200000_backfill_protocol_comment_target_domain || true) && prisma migrate deploy && next build",
     "start": "next start",
     "lint": "eslint",
     "test": "vitest run",
