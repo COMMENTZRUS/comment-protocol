@@ -5,6 +5,7 @@ import { getAuthedDbUser } from "@/lib/auth-user";
 import { v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
 import {
   PRIVATE_TOPNEWS_BOARDS,
+  PUBLIC_TOPNEWS_BOARD_SLUGS,
   resolveTopNewsBoardInfo,
 } from "@/lib/protocol/category";
 import {
@@ -104,13 +105,45 @@ export async function GET(req: NextRequest) {
       totalDonatedMicroUsdc: p.totalDonatedMicroUsdc.toString(),
       totalDistributedMicroUsdc: p.totalDistributedMicroUsdc.toString(),
       lastDistributedAt: p.lastDistributedAt?.toISOString() ?? null,
-      solanaSplitterPda: p.solanaSplitterPda,
-      solanaVaultAta: p.solanaSplitterPda ? derivedSol.reserveUsdcAta : null,
-      solanaSplitterVaultAta: p.solanaSplitterPda ? derivedSol.splitterUsdcAta : null,
+      solanaSplitterPda: p.solanaSplitterPda || derivedSol.splitterPda,
+      solanaVaultAta: derivedSol.reserveUsdcAta,
+      solanaSplitterVaultAta: derivedSol.splitterUsdcAta,
       donationCount: p._count.donations,
       distributionCount: p._count.distributions,
     };
   });
+
+  // Ensure all 26 public TopNews boards include their deterministic Solana splitter PDA & Vault ATA
+  // even before the first donation creates a persistent PrizePool row (no DB writes on public GET).
+  if (topicTypeParam === "board" && topicKeyPrefix === "topnews:") {
+    const existingKeys = new Set(serialized.map((p) => p.topicKey.toLowerCase()));
+    for (const slug of PUBLIC_TOPNEWS_BOARD_SLUGS) {
+      const topicKey = `topnews:${slug}`;
+      if (existingKeys.has(topicKey)) continue;
+      const derivedSol = deriveSolanaPoolAddresses("board", topicKey);
+      const info = resolveTopNewsBoardInfo(slug);
+      serialized.push({
+        id: `virtual:board:${topicKey}`,
+        topicType: "board",
+        topicKey,
+        label: info?.categoryTag ?? slug,
+        dailyDistributionBps: 100,
+        topN: 30,
+        solanaBalanceMicroUsdc: "0",
+        ethBalanceMicroUsdc: "0",
+        totalBalanceMicroUsdc: "0",
+        dailyPayoutMicroUsdc: "0",
+        totalDonatedMicroUsdc: "0",
+        totalDistributedMicroUsdc: "0",
+        lastDistributedAt: null,
+        solanaSplitterPda: derivedSol.splitterPda,
+        solanaVaultAta: derivedSol.reserveUsdcAta,
+        solanaSplitterVaultAta: derivedSol.splitterUsdcAta,
+        donationCount: 0,
+        distributionCount: 0,
+      });
+    }
+  }
 
   // Optional user rewards summary if Bearer token provided
   let me: {

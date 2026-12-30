@@ -128,6 +128,10 @@ export const TOPNEWS_ALLOWED_APEX_HOSTS = new Set<string>([
 
 export const PRIVATE_TOPNEWS_BOARDS = new Set<string>(["a-rich-mans-news"]);
 
+export const PUBLIC_TOPNEWS_BOARD_SLUGS: readonly string[] = Array.from(
+  CANONICAL_CATEGORY_BY_SLUG.keys(),
+).filter((slug) => !PRIVATE_TOPNEWS_BOARDS.has(slug));
+
 export const ALLOWED_CATEGORY_TAGS = new Set<string>(CANONICAL_CATEGORY_BY_SLUG.values());
 
 export function isTopNewsHost(hostname: string): boolean {
