@@ -1635,10 +1635,29 @@ export async function getRecentComments(input: {
       createdAt: true,
       score: true,
       targetId: true,
+      targetHash: true,
       categoryTag: true,
+      cid: true,
+      cidHash: true,
+      signature: true,
+      nonce: true,
+      client: true,
+      signedCreatedAt: true,
       commitmentStatus: true,
       onChainBatchId: true,
       commitTxSignature: true,
+      leafIndex: true,
+      leafHash: true,
+      merkleRoot: true,
+      merkleProof: true,
+      arweaveTxId: true,
+      source: true,
+      forceIncludeTxSig: true,
+      protocolBatch: {
+        select: {
+          arweaveTxId: true,
+        },
+      },
       user: {
         select: {
           humanityTier: true,
@@ -1695,6 +1714,10 @@ export async function getRecentComments(input: {
       badgeSummary?.humanityVerified || badgeSummary?.gitcoinVerified
         ? Math.max(baseTier, HUMANITY_TIER_VERIFIED_HUMAN)
         : baseTier;
+    const merkleProof = Array.isArray(row.merkleProof)
+      ? row.merkleProof.filter((x): x is string => typeof x === "string")
+      : null;
+    const arweaveTxId = row.arweaveTxId ?? row.protocolBatch?.arweaveTxId ?? null;
     return {
       _id: row.id,
       author,
@@ -1707,7 +1730,15 @@ export async function getRecentComments(input: {
       points: row.score,
       replies: repliesByParent.get(row.id) ?? [],
       item: extractItemId(row.targetId),
+      targetHash: row.targetHash,
       category: row.categoryTag ?? null,
+      cid: row.cid,
+      cidHash: row.cidHash,
+      signature: row.signature,
+      nonce: row.nonce,
+      client: row.client,
+      signedCreatedAt: row.signedCreatedAt ?? row.createdAt.toISOString(),
+      contentAddressed: isContentAddressedCommentId(row.id),
       commitmentStatus: row.commitmentStatus,
       verifiedOnChain: row.commitmentStatus === "committed",
       humanityTier,
@@ -1720,6 +1751,14 @@ export async function getRecentComments(input: {
       authorReputationUsdc: badgeSummary?.reputationUsdc ?? 0,
       onChainBatchId: row.onChainBatchId?.toString() ?? null,
       commitTxSignature: row.commitTxSignature ?? null,
+      leafIndex: row.leafIndex ?? null,
+      leafHash: row.leafHash ?? null,
+      merkleRoot: row.merkleRoot ?? null,
+      merkleProof,
+      arweaveTxId,
+      arweaveUrl: arweaveTxId ? `https://arweave.net/${arweaveTxId}` : null,
+      source: row.source ?? "api",
+      forceIncludeTxSig: row.forceIncludeTxSig ?? null,
     };
   });
 
