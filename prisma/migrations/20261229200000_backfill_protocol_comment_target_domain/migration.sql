@@ -60,7 +60,7 @@ WHERE "targetDomain" IS NULL
     ''
   ) ~ '^[a-z0-9][a-z0-9.-]*\.[a-z]{2,}$';
 
--- 3. Reconcile DomainPool.commentCount upward to include all visible web + protocol comments
+-- 3. Reconcile RewardPool.commentCount upward to include all visible web + protocol comments
 WITH web_counts AS (
   SELECT "domainId", COUNT(*)::int AS cnt
   FROM "Comment"
@@ -79,13 +79,13 @@ proto_counts AS (
     AND "targetDomain" IS NOT NULL
   GROUP BY 1
 )
-UPDATE "DomainPool" dp
+UPDATE "RewardPool" rp
 SET "commentCount" = GREATEST(
-  dp."commentCount",
+  rp."commentCount",
   COALESCE(wc.cnt, 0) + COALESCE(pc.cnt, 0)
 )
 FROM "Domain" d
 LEFT JOIN web_counts wc ON wc."domainId" = d."id"
 LEFT JOIN proto_counts pc ON pc.apex = REGEXP_REPLACE(LOWER(d."hostname"), '^www\.', '')
-WHERE dp."domainId" = d."id"
-  AND dp."commentCount" < COALESCE(wc.cnt, 0) + COALESCE(pc.cnt, 0);
+WHERE rp."domainId" = d."id"
+  AND rp."commentCount" < COALESCE(wc.cnt, 0) + COALESCE(pc.cnt, 0);
