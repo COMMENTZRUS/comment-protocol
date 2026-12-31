@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { applyEdgeCacheHeaders } from "@/lib/api-helpers";
 import { getAuthedDbUserWithMeta } from "@/lib/auth-user";
 import { v1CorsHeaders, v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
 import { parseSignedDelete } from "@/lib/protocol/canonical-action";
@@ -45,20 +46,16 @@ export async function GET(
     return withV1Cors(NextResponse.json({ error: "Not found" }, { status: 404 }), origin);
   }
 
-  const hasAuth = Boolean(req.headers.get("authorization"));
-  const res = withV1Cors(
-    NextResponse.json({
-      ...comment,
-      author: comment.authorUsername,
-    }),
-    origin,
+  const res = NextResponse.json({
+    ...comment,
+    author: comment.authorUsername,
+  });
+  return applyEdgeCacheHeaders(
+    res,
+    req,
+    "public, s-maxage=30, stale-while-revalidate=300",
+    { branchesOnAuth: false },
   );
-  res.headers.set(
-    "Cache-Control",
-    hasAuth ? "private, no-store" : "public, s-maxage=30, stale-while-revalidate=300",
-  );
-  res.headers.set("Vary", "Origin, Authorization");
-  return res;
 }
 
 /**

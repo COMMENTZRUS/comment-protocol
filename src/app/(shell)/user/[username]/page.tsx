@@ -12,7 +12,6 @@ import type {
 import { getUserPublicProfile } from "@/lib/user-comment-history";
 import { isValidUsername, normalizeUsername } from "@/lib/username";
 import { formatShortRelative } from "@/lib/relative-time";
-import { formatMicroUsdc } from "@/lib/format";
 
 export const revalidate = 30;
 
@@ -165,9 +164,14 @@ export default async function UserProfilePage({ params }: PageProps) {
                   🐦 @{twitterUsername}
                 </a>
               ) : null}
-              {BigInt(profile.reputationMicroUsdc || "0") > BigInt(0) ? (
+              {profile.reputationUsdc > 0 ? (
                 <span className="rounded-full border border-blue-700 bg-blue-50 px-2 py-0.5 font-mono text-xs font-bold text-blue-800">
-                  {formatMicroUsdc(profile.reputationMicroUsdc)} Rep
+                  $
+                  {profile.reputationUsdc.toLocaleString("en-US", {
+                    minimumFractionDigits: 2,
+                    maximumFractionDigits: 2,
+                  })}{" "}
+                  Rep
                 </span>
               ) : null}
             </div>
@@ -224,9 +228,20 @@ export default async function UserProfilePage({ params }: PageProps) {
                     {c.body}
                   </p>
                   <p className="mt-2 text-[11px] text-[#828282]">
-                    <Link href={c.threadUrl} className="underline hover:text-black">
-                      {c.threadTitle}
-                    </Link>
+                    {/^https?:\/\//i.test(c.threadUrl) ? (
+                      <a
+                        href={c.threadUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="underline hover:text-black"
+                      >
+                        {c.threadTitle}
+                      </a>
+                    ) : (
+                      <Link href={c.threadUrl} className="underline hover:text-black">
+                        {c.threadTitle}
+                      </Link>
+                    )}
                   </p>
                 </li>
               ))

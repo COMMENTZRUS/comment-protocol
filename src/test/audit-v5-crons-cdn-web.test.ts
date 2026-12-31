@@ -1230,20 +1230,23 @@ describe("Audit v5 — Track 2 (Crons, CDN, CORS, Web FTDP, Privacy, Profile)", 
     expect(cfg.contributorSolanaWallet).toBe(
       "dga7yi2pqYoMghGa21GrikdGiHNXZirx9gKSHfGRFmr",
     );
+    expect(cfg.cookieBridge).toBe(false);
     expect(cfg.autoCapture).toEqual({
       pageViews: true,
       clicks: true,
       scrollDepth: true,
-      forms: true,
-      cookies: true,
-      ecommerce: true,
+      forms: false,
+      cookies: false,
+      ecommerce: false,
     });
     expect(validateFtdpSnippetSri("sha384-abc123+/=")).toBe("sha384-abc123+/=");
     expect(validateFtdpSnippetSri("javascript:alert(1)")).toBeUndefined();
 
-    // M-11: CSP pins exact script URL and drops bare https: / wss: wildcards from connect-src
+    // M-11, H-19 & H-20: CSP drops third-party fairtradedata.org script-src & 'unsafe-eval' in prod,
+    // and drops bare https: / wss: wildcards from connect-src
     const csp = buildContentSecurityPolicy("/profile", true);
-    expect(csp).toContain("https://fairtradedata.org/sdk/ftdp-snippet.js");
+    expect(csp).not.toContain("https://fairtradedata.org/sdk/ftdp-snippet.js");
+    expect(csp).not.toContain("'unsafe-eval'");
     const connectDirective = csp
       .split(";")
       .map((s) => s.trim())

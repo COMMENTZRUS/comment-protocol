@@ -99,6 +99,7 @@ export async function GET(
       batchId: row.onChainBatchId?.toString() ?? null,
       batchDbId: row.protocolBatchId,
       treeId: row.protocolBatch?.treeIdHash ?? null,
+      treeSize: row.protocolBatch?.leafCount ?? null,
       leafIndex: row.leafIndex,
       leafHash: row.leafHash ?? null,
       merkleRoot: row.merkleRoot,
@@ -122,5 +123,6 @@ export async function GET(
     isImmutableProof
       ? "public, s-maxage=86400, immutable"
       : "public, s-maxage=15, stale-while-revalidate=60",
+    { branchesOnAuth: false },
   );
 }

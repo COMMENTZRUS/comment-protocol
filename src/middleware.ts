@@ -108,9 +108,28 @@ export function buildContentSecurityPolicy(
     return "default-src 'none'; sandbox";
   }
 
+  // H-19 & H-20: Drop 'unsafe-eval' in production (keep only for dev HMR/React Refresh)
+  // and drop third-party fairtradedata.org script-src now that FTDP is self-hosted under 'self' with SRI.
+  const scriptSrc = [
+    "'self'",
+    "'unsafe-inline'",
+    ...(!isProduction ? ["'unsafe-eval'"] : []),
+    "https://challenges.cloudflare.com",
+    "https://auth.privy.io",
+    "https://*.privy.io",
+    "https://js.hcaptcha.com",
+    "https://hcaptcha.com",
+    "https://*.hcaptcha.com",
+    "https://maps.googleapis.com",
+    "https://maps.gstatic.com",
+    "https://js.stripe.com",
+    "https://va.vercel-scripts.com",
+    "https://vitals.vercel-insights.com",
+  ].join(" ");
+
   const directives = [
     "default-src 'self'",
-    "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://fairtradedata.org/sdk/ftdp-snippet.js https://challenges.cloudflare.com https://auth.privy.io https://*.privy.io https://js.hcaptcha.com https://hcaptcha.com https://*.hcaptcha.com https://maps.googleapis.com https://maps.gstatic.com https://js.stripe.com https://va.vercel-scripts.com https://vitals.vercel-insights.com",
+    `script-src ${scriptSrc}`,
     "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
     "img-src 'self' data: blob: https:",
     "font-src 'self' data: https://fonts.gstatic.com https://fonts.reown.com https://auth.privy.io https://*.privy.io",

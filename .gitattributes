@@ -1,0 +1,2 @@
+# Ensure SRI-hashed static SDK bundles preserve exact LF bytes across platforms
+public/sdk/*.js text eol=lf

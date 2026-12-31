@@ -136,16 +136,17 @@ export async function POST(req: Request) {
   const errors: Array<{ topicType: string; topicKey: string; error: string }> = [];
 
   if (body.migrateExisting) {
-    const legacyPools = await prisma.prizePool.findMany({
+    // H-5: Include pools with `solanaSplitterPda != null` as well, because `ensurePrizePool`
+    // stamps the deterministic PDA before `initialize_pool` has run on-chain.
+    const candidatePools = await prisma.prizePool.findMany({
       where: {
-        solanaSplitterPda: null,
         solanaBalanceMicroUsdc: { gt: BigInt(0) },
       },
       select: { id: true, topicType: true, topicKey: true },
-      take: 50,
+      take: 100,
     });
 
-    for (const candidate of legacyPools) {
+    for (const candidate of candidatePools) {
       try {
         const outcome = await prisma.$transaction(
           async (tx) => {
@@ -168,16 +169,20 @@ export async function POST(req: Request) {
                 solanaBalanceMicroUsdc: true,
               },
             });
-            if (!pool || pool.solanaSplitterPda || pool.solanaBalanceMicroUsdc <= BigInt(0)) {
+            if (!pool || pool.solanaBalanceMicroUsdc <= BigInt(0)) {
               return { kind: "skipped" as const, reason: "already_migrated" };
             }
 
-            // L-V4-07: Inspect live on-chain reserve vault before transferring any USDC
+            // L-V4-07 & H-5: Inspect live on-chain PDA + reserve vault before deciding whether
+            // this pool is already initialized or needs initialization / deficit deposit.
             const onChain = await fetchOnChainPrizePoolState(
               pool.topicType,
               pool.topicKey,
               null
             );
+            if (pool.solanaSplitterPda && onChain?.exists) {
+              return { kind: "skipped" as const, reason: "already_migrated" };
+            }
             const onChainReserve = onChain?.reserveVaultBalance ?? BigInt(0);
             const deficit =
               pool.solanaBalanceMicroUsdc > onChainReserve

@@ -42,9 +42,46 @@ jobs:
         run: npm run build
       - name: Audit critical (blocking, production deps)
         run: npm audit --omit=dev --audit-level=critical
-      - name: Audit high (advisory for upstream Privy/Solana transitives)
-        continue-on-error: true
-        run: npm audit --omit=dev --audit-level=high
+      - name: Audit high (blocking with scoped upstream transitive allowlist)
+        # L-13: Fail on any unallowlisted high/critical production vulnerability; only explicitly
+        # allow the tracked upstream @privy-io/react-auth -> @reown/appkit -> zod@3.x advisory.
+        run: |
+          node -e '
+            const { spawnSync } = require("node:child_process");
+            const ALLOWLIST = new Set(["GHSA-mrhx-c7xc-m3w5"]);
+            const res = spawnSync("npm", ["audit", "--omit=dev", "--audit-level=high", "--json"], {
+              encoding: "utf8",
+              shell: process.platform === "win32",
+            });
+            if (res.status === 0) process.exit(0);
+            let report;
+            try {
+              report = JSON.parse(res.stdout || "{}");
+            } catch (err) {
+              console.error("Failed to parse npm audit JSON output:", res.stderr || res.stdout);
+              process.exit(res.status || 1);
+            }
+            const unallowlisted = [];
+            for (const [pkg, info] of Object.entries(report.vulnerabilities || {})) {
+              const sev = String(info?.severity || "").toLowerCase();
+              if (sev !== "high" && sev !== "critical") continue;
+              const via = Array.isArray(info?.via) ? info.via : [];
+              const advisories = via.filter((v) => v && typeof v === "object");
+              if (advisories.length === 0) continue;
+              for (const adv of advisories) {
+                const url = String(adv.url || "");
+                const ghsa = (url.match(/GHSA-[a-z0-9-]+/i) || [])[0] || String(adv.source || pkg);
+                if (!ALLOWLIST.has(ghsa)) {
+                  unallowlisted.push(`${pkg} (${sev}): ${ghsa} ${adv.title || ""}`);
+                }
+              }
+            }
+            if (unallowlisted.length > 0) {
+              console.error("Unallowlisted high/critical production vulnerabilities:\n" + unallowlisted.join("\n"));
+              process.exit(1);
+            }
+            console.log("Only explicitly allowlisted upstream transitive advisories remain (npm audit --omit=dev --audit-level=high).");
+          '
 
   prisma-migrate:
     runs-on: ubuntu-latest

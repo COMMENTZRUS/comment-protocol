@@ -10,19 +10,19 @@ import {
   getSolanaPrizeTreasuryAddress,
   SOLANA_USDC_MINT,
 } from "@/lib/prize-pools/config";
-import { v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
+import { firstPartyCorsPreflight, withFirstPartyCors } from "@/lib/protocol/cors";
 
 export const dynamic = "force-dynamic";
 
 export async function OPTIONS(req: NextRequest) {
-  return v1CorsPreflight(req);
+  return firstPartyCorsPreflight(req);
 }
 
 export async function GET(req: NextRequest) {
   const origin = req.headers.get("origin");
   const authed = await getAuthedDbUser(req.headers.get("authorization"));
   if (!authed) {
-    return withV1Cors(NextResponse.json({ error: "Unauthorized" }, { status: 401 }), origin);
+    return withFirstPartyCors(NextResponse.json({ error: "Unauthorized" }, { status: 401 }), origin);
   }
 
   const [user, groupedEarnings, ledger, withdrawals] = await Promise.all([
@@ -58,7 +58,7 @@ export async function GET(req: NextRequest) {
   ]);
 
   if (!user) {
-    return withV1Cors(NextResponse.json({ error: "User not found" }, { status: 404 }), origin);
+    return withFirstPartyCors(NextResponse.json({ error: "User not found" }, { status: 404 }), origin);
   }
 
   const poolIds = Array.from(new Set(groupedEarnings.map((g) => g.poolId)));
@@ -186,5 +186,5 @@ export async function GET(req: NextRequest) {
     })),
   });
   res.headers.set("Cache-Control", "private, no-store");
-  return withV1Cors(res, origin);
+  return withFirstPartyCors(res, origin);
 }

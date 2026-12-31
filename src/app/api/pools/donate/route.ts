@@ -3,7 +3,11 @@ import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { getAuthedDbUser } from "@/lib/auth-user";
 import { checkRateLimit, getClientIp, rateLimitResponse } from "@/lib/rate-limit";
-import { v1CorsHeaders, v1CorsPreflight, withV1Cors } from "@/lib/protocol/cors";
+import {
+  firstPartyCorsHeaders,
+  firstPartyCorsPreflight,
+  withFirstPartyCors,
+} from "@/lib/protocol/cors";
 import { redactRpcError } from "@/lib/protocol/rpc";
 import {
   deriveSolanaPoolAddresses,
@@ -30,9 +34,11 @@ import {
   DuplicateDepositTxError,
   forwardSolanaPoolContributionToVault,
   isDepositTxAlreadyUsed,
+  loadSolanaOperatorKeypair,
   recordVerifiedDonation,
   verifyUserOwnsDepositWallet,
 } from "@/lib/prize-pools/service";
+import { initializeSolanaMultiSplitterPool } from "@/lib/prize-pools/multisplitter-sync";
 import {
   PRIVATE_TOPNEWS_BOARDS,
   resolveTopNewsBoardInfo,
@@ -55,12 +61,12 @@ function scheduleAfter(task: () => Promise<unknown>): void {
 }
 
 export async function OPTIONS(req: NextRequest) {
-  return v1CorsPreflight(req);
+  return firstPartyCorsPreflight(req);
 }
 
 export async function POST(req: NextRequest) {
   const origin = req.headers.get("origin");
-  const corsHeaders = v1CorsHeaders(origin);
+  const corsHeaders = firstPartyCorsHeaders(origin);
 
   const rl = await checkRateLimit(`pool-donate:${getClientIp(req)}`, 20, 60);
   if (!rl.allowed) {
@@ -77,7 +83,7 @@ export async function POST(req: NextRequest) {
   try {
     body = (await req.json()) as typeof body;
   } catch {
-    return withV1Cors(NextResponse.json({ error: "Invalid JSON body." }, { status: 400 }), origin);
+    return withFirstPartyCors(NextResponse.json({ error: "Invalid JSON body." }, { status: 400 }), origin);
   }
 
   const rawType = (body.topicType ?? "").trim().toLowerCase();
@@ -86,24 +92,24 @@ export async function POST(req: NextRequest) {
   const rawTxHash = (body.txHash ?? "").trim();
 
   if (!isValidTopicType(rawType)) {
-    return withV1Cors(NextResponse.json({ error: "Invalid topicType." }, { status: 400 }), origin);
+    return withFirstPartyCors(NextResponse.json({ error: "Invalid topicType." }, { status: 400 }), origin);
   }
   if (!rawKey || rawKey.length > 256) {
-    return withV1Cors(NextResponse.json({ error: "Invalid topicKey." }, { status: 400 }), origin);
+    return withFirstPartyCors(NextResponse.json({ error: "Invalid topicKey." }, { status: 400 }), origin);
   }
   if (!isValidPayoutChain(rawChain)) {
-    return withV1Cors(
+    return withFirstPartyCors(
       NextResponse.json({ error: "chain must be 'solana' or 'ethereum'." }, { status: 400 }),
       origin
     );
   }
   const txHash = rawChain === "ethereum" ? rawTxHash.toLowerCase() : rawTxHash;
   if (!txHash || txHash.length > 140) {
-    return withV1Cors(NextResponse.json({ error: "Missing or invalid txHash." }, { status: 400 }), origin);
+    return withFirstPartyCors(NextResponse.json({ error: "Missing or invalid txHash." }, { status: 400 }), origin);
   }
 
   if (await isDepositTxAlreadyUsed(prisma, txHash)) {
-    return withV1Cors(
+    return withFirstPartyCors(
       NextResponse.json({ error: "This transaction has already been credited." }, { status: 409 }),
       origin
     );
@@ -116,14 +122,14 @@ export async function POST(req: NextRequest) {
   // arbitrary board pools (`topnews:attacker-board`) or target private boards.
   if (isBoardPool) {
     if (!topicKey.startsWith("topnews:")) {
-      return withV1Cors(
+      return withFirstPartyCors(
         NextResponse.json({ error: "Invalid board topicKey." }, { status: 400 }),
         origin
       );
     }
     const boardInfo = resolveTopNewsBoardInfo(topicKey.slice("topnews:".length));
     if (!boardInfo || PRIVATE_TOPNEWS_BOARDS.has(boardInfo.slug)) {
-      return withV1Cors(
+      return withFirstPartyCors(
         NextResponse.json({ error: "Unsupported or private board topicKey." }, { status: 400 }),
         origin
       );
@@ -143,6 +149,7 @@ export async function POST(req: NextRequest) {
   let protocolFeeMicroUsdc = BigInt(0);
   let feeSettledOnChain = false;
   let needsVaultForward = false;
+  let directPdaDeposit = false;
   let verifiedAgainstSharedTreasury = false;
 
   if (rawChain === "solana") {
@@ -176,7 +183,7 @@ export async function POST(req: NextRequest) {
           const total = reserveRes.amountMicroUsdc + feeRes.amountMicroUsdc;
           const expected = splitPrizePoolContribution(total);
           if (feeRes.amountMicroUsdc + BigInt(1) < expected.protocolFeeMicroUsdc) {
-            return withV1Cors(
+            return withFirstPartyCors(
               NextResponse.json(
                 { error: "Solana protocol fee leg is below the 3.5% protocol fee." },
                 { status: 400 }
@@ -202,7 +209,7 @@ export async function POST(req: NextRequest) {
           usdcMint: SOLANA_USDC_MINT,
         });
         if (!pdaRes.ok) {
-          return withV1Cors(
+          return withFirstPartyCors(
             NextResponse.json({ error: redactRpcError(reserveRes.error) }, { status: 400 }),
             origin
           );
@@ -210,7 +217,7 @@ export async function POST(req: NextRequest) {
         // M-V4-22: Enforce the 3.5% protocol fee on direct PDA board deposits too
         if (solRevenue !== treasuryReserve) {
           if (!feeRes.ok || feeRes.amountMicroUsdc <= BigInt(0)) {
-            return withV1Cors(
+            return withFirstPartyCors(
               NextResponse.json(
                 { error: "Direct board pool deposits must include the 3.5% protocol fee transfer." },
                 { status: 400 }
@@ -221,7 +228,7 @@ export async function POST(req: NextRequest) {
           const total = pdaRes.amountMicroUsdc + feeRes.amountMicroUsdc;
           const expected = splitPrizePoolContribution(total);
           if (feeRes.amountMicroUsdc + BigInt(1) < expected.protocolFeeMicroUsdc) {
-            return withV1Cors(
+            return withFirstPartyCors(
               NextResponse.json(
                 { error: "Solana protocol fee leg is below the 3.5% protocol fee." },
                 { status: 400 }
@@ -241,8 +248,9 @@ export async function POST(req: NextRequest) {
           feeSettledOnChain = false;
         }
         verifiedAgainstSharedTreasury = pdaOwner === treasuryReserve;
+        directPdaDeposit = !verifiedAgainstSharedTreasury;
       } else {
-        return withV1Cors(
+        return withFirstPartyCors(
           NextResponse.json({ error: redactRpcError(reserveRes.error) }, { status: 400 }),
           origin
         );
@@ -253,6 +261,7 @@ export async function POST(req: NextRequest) {
         : treasuryReserve;
       verifiedAgainstSharedTreasury =
         !effectiveSplitterPda || expectedOwner === treasuryReserve;
+      directPdaDeposit = Boolean(effectiveSplitterPda) && !verifiedAgainstSharedTreasury;
       const verified = await verifySolanaUsdcDeposit({
         txSignature: txHash,
         expectedRecipientOwner: expectedOwner,
@@ -260,7 +269,7 @@ export async function POST(req: NextRequest) {
         usdcMint: SOLANA_USDC_MINT,
       });
       if (!verified.ok) {
-        return withV1Cors(
+        return withFirstPartyCors(
           NextResponse.json({ error: redactRpcError(verified.error) }, { status: 400 }),
           origin
         );
@@ -275,7 +284,7 @@ export async function POST(req: NextRequest) {
         ? existingPool.ethVaultAddress || ethTreasury
         : ethTreasury;
     if (!expectedEthRecipient) {
-      return withV1Cors(
+      return withFirstPartyCors(
         NextResponse.json(
           {
             error:
@@ -295,7 +304,7 @@ export async function POST(req: NextRequest) {
       chainId: ETH_PRIZE_CHAIN_ID,
     });
     if (!verified.ok) {
-      return withV1Cors(
+      return withFirstPartyCors(
         NextResponse.json({ error: redactRpcError(verified.error) }, { status: 400 }),
         origin
       );
@@ -313,7 +322,7 @@ export async function POST(req: NextRequest) {
   // M-V4-22: Enforce minimum donation ($0.01 USDC) to prevent dust spam
   const grossDonationMicroUsdc = poolMicroUsdc + protocolFeeMicroUsdc;
   if (grossDonationMicroUsdc < MIN_DONATION_MICRO_USDC || poolMicroUsdc <= BigInt(0)) {
-    return withV1Cors(
+    return withFirstPartyCors(
       NextResponse.json(
         { error: "Minimum prize pool donation is $0.01 USDC." },
         { status: 400 }
@@ -326,7 +335,7 @@ export async function POST(req: NextRequest) {
   // owned by the caller so unauthenticated attackers cannot front-run/hijack another user's deposit.
   const user = await getAuthedDbUser(req.headers.get("authorization")).catch(() => null);
   if (verifiedAgainstSharedTreasury && !user) {
-    return withV1Cors(
+    return withFirstPartyCors(
       NextResponse.json(
         { error: "Authentication is required to verify a shared-treasury prize pool donation." },
         { status: 401 }
@@ -337,7 +346,7 @@ export async function POST(req: NextRequest) {
   if (user) {
     const ownsDonorWallet = await verifyUserOwnsDepositWallet(user, rawChain, donorAddress);
     if (!ownsDonorWallet) {
-      return withV1Cors(
+      return withFirstPartyCors(
         NextResponse.json(
           {
             error: "This transaction was sent from a wallet that is not linked to your account.",
@@ -375,8 +384,11 @@ export async function POST(req: NextRequest) {
           : null,
     });
 
-    // M-V4-22 & M-V4-37: Gate server-paid Solana vault forwarding behind >= $1.00 USDC
+    // M-V4-22, M-V4-37 & H-5: Gate server-paid Solana vault forwarding behind >= $1.00 USDC
     // and execute asynchronously inside Next.js `after()` so response latency never blocks on Solana RPC.
+    // When a direct-PDA deposit targets an uninitialized pool (or a < $1.00 shared-treasury deposit skips
+    // forwarding), still schedule idempotent `initializeSolanaMultiSplitterPool` in `after()` so the
+    // on-chain PDA exists before daily settlement.
     if (
       needsVaultForward &&
       rawChain === "solana" &&
@@ -389,12 +401,38 @@ export async function POST(req: NextRequest) {
           amountMicroUsdc: poolMicroUsdc,
         })
       );
+    } else if (
+      rawChain === "solana" &&
+      (directPdaDeposit ||
+        (needsVaultForward && poolMicroUsdc < MIN_SOLANA_VAULT_FORWARD_MICRO_USDC))
+    ) {
+      scheduleAfter(async () => {
+        const deployed = await initializeSolanaMultiSplitterPool({
+          topicType: rawType,
+          topicKey,
+          dailyBps: updatedPool.dailyDistributionBps,
+          operator: loadSolanaOperatorKeypair(),
+        });
+        if (
+          deployed &&
+          (updatedPool.solanaSplitterPda !== deployed.splitterPda ||
+            updatedPool.solanaReserveAddress !== deployed.reserveAuthorityPda)
+        ) {
+          await prisma.prizePool.update({
+            where: { id: updatedPool.id },
+            data: {
+              solanaSplitterPda: deployed.splitterPda,
+              solanaReserveAddress: deployed.reserveAuthorityPda,
+            },
+          });
+        }
+      });
     }
 
     const totalBalance =
       updatedPool.solanaBalanceMicroUsdc + updatedPool.ethBalanceMicroUsdc;
 
-    return withV1Cors(
+    return withFirstPartyCors(
       NextResponse.json({
         ok: true,
         donation: {
@@ -421,13 +459,13 @@ export async function POST(req: NextRequest) {
       err instanceof DuplicateDepositTxError ||
       (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002")
     ) {
-      return withV1Cors(
+      return withFirstPartyCors(
         NextResponse.json({ error: "This transaction has already been credited." }, { status: 409 }),
         origin
       );
     }
     console.error("[api/pools/donate] error:", redactRpcError(err));
-    return withV1Cors(
+    return withFirstPartyCors(
       NextResponse.json({ error: "Failed to record verified donation." }, { status: 500 }),
       origin
     );

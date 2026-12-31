@@ -35,7 +35,7 @@ export function applyEdgeCacheHeaders<T extends Response>(
   const hasAuth = Boolean(req.headers.get("authorization")?.trim());
   const branchesOnAuth = opts?.branchesOnAuth ?? true;
 
-  if (hasAuth) {
+  if (hasAuth && branchesOnAuth) {
     withV1Cors(res, req.headers.get("origin"));
     res.headers.set("Cache-Control", "private, no-store");
     const existingVary = res.headers.get("vary") ?? "";

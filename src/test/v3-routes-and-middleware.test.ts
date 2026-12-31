@@ -93,8 +93,8 @@ describe("v3 audit fixes — CSP middleware & v1 API routes", () => {
     const prodMap = parseDirectives(prodCsp);
     const scriptSrc = prodMap.get("script-src") ?? "";
     expect(scriptSrc).not.toContain("https://panoramaprotocol.com");
-    expect(scriptSrc).toContain("https://fairtradedata.org/sdk/ftdp-snippet.js");
-    expect(scriptSrc.split(/\s+/)).not.toContain("https://fairtradedata.org");
+    expect(scriptSrc).not.toContain("'unsafe-eval'");
+    expect(scriptSrc).not.toContain("https://fairtradedata.org");
     expect(scriptSrc).toContain("https://maps.gstatic.com");
     expect(scriptSrc).toContain("https://js.stripe.com");
     expect(scriptSrc).toContain("https://*.privy.io");
@@ -212,7 +212,7 @@ describe("v3 audit fixes — CSP middleware & v1 API routes", () => {
     });
     const resOk = await getCommentRoute(reqOk, { params: Promise.resolve({ commentId: "cmt-123" }) });
     expect(resOk.status).toBe(200);
-    expect(resOk.headers.get("Access-Control-Allow-Origin")).toBe("https://topnews.network");
+    expect(resOk.headers.get("Access-Control-Allow-Origin")).toBe("*");
     const body = (await resOk.json()) as Record<string, unknown>;
     expect(body.id).toBe("cmt-123");
     expect(body.cid).toBe("bafycid123");

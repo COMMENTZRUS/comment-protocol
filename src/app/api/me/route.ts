@@ -18,6 +18,7 @@ import {
 } from "@/lib/badges";
 import { getGitcoinPassportConfig } from "@/lib/poh/gitcoin-passport";
 import {
+  hasActiveWorldIdVerification,
   HUMAN_VERIFICATION_COMMENT_THRESHOLD,
   type HumanVerificationProvider,
   type HumanVerificationStatus,
@@ -138,7 +139,7 @@ async function buildMePayload(user: MeUserRecord, opts?: { bypassCache?: boolean
   const totalComments = badgeCatalog.totalComments;
   const humanityVerified = badgeCatalog.humanityVerified;
   const gitcoinVerified = badgeCatalog.gitcoinVerified;
-  const worldIdVerified = Boolean(user.worldIdNullifier);
+  const worldIdVerified = hasActiveWorldIdVerification(user);
   const verified = humanityVerified || gitcoinVerified || worldIdVerified;
   const enforceWhenUnconfigured =
     (process.env.HUMANITY_ENFORCE_WHEN_UNCONFIGURED || "")
@@ -156,7 +157,9 @@ async function buildMePayload(user: MeUserRecord, opts?: { bypassCache?: boolean
         ? "humanity"
         : gitcoinVerified
           ? "gitcoin"
-          : null;
+          : worldIdVerified
+            ? "worldid"
+            : null;
 
   const humanVerification: HumanVerificationStatus = {
     threshold: HUMAN_VERIFICATION_COMMENT_THRESHOLD,
@@ -183,6 +186,7 @@ async function buildMePayload(user: MeUserRecord, opts?: { bypassCache?: boolean
       : null,
     gitcoinConfigured: badgeCatalog.gitcoinConfigured,
     gitcoinThreshold: getGitcoinPassportConfig().minScore,
+    worldIdVerified,
   };
 
   return {
@@ -211,6 +215,7 @@ async function buildMePayload(user: MeUserRecord, opts?: { bypassCache?: boolean
     gitcoinVerified: badgeCatalog.gitcoinVerified,
     gitcoinScore: badgeCatalog.gitcoinScore,
     gitcoinVerifiedAt: badgeCatalog.gitcoinVerifiedAt,
+    worldIdVerified,
     og69Verified: badgeCatalog.og69Verified,
     twitterConnected: badgeCatalog.twitterConnected,
     twitterUsername: badgeCatalog.twitterUsername,

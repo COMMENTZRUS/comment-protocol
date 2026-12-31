@@ -5,6 +5,11 @@ import {
   type UserBadgesResponse,
 } from "@/lib/badges";
 import { prisma } from "@/lib/prisma";
+import {
+  EXCLUDE_HEADLINE_MIRROR_WHERE,
+  isPrivateTopNewsBoardTarget,
+  PRIVATE_TOPNEWS_BOARDS,
+} from "@/lib/protocol/category";
 import { isValidUsername, normalizeUsername } from "@/lib/username";
 
 export type UserCommentHistoryItem = {
@@ -129,6 +134,62 @@ export type UserPublicProfile = {
   comments: UserCommentHistoryItem[];
 };
 
+type ProtocolCommentHistoryRow = {
+  id: string;
+  body: string;
+  createdAt: Date;
+  score: number;
+  parentId: string | null;
+  appId: string;
+  targetType: string;
+  targetId: string;
+  categoryTag: string | null;
+};
+
+function isPrivateCategoryTag(tag: string | null | undefined): boolean {
+  if (!tag) return false;
+  const slug = tag.trim().toLowerCase().replace(/[^a-z0-9-]+/g, "-");
+  return PRIVATE_TOPNEWS_BOARDS.has(slug);
+}
+
+function protocolThreadMeta(
+  row: ProtocolCommentHistoryRow,
+): { threadTitle: string; threadUrl: string } | null {
+  if (isPrivateTopNewsBoardTarget(row.targetId) || isPrivateCategoryTag(row.categoryTag)) {
+    return null;
+  }
+  const trimmed = (row.targetId ?? "").trim();
+  if (trimmed && !/[\x00-\x1f\x7f\\]/.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+        if (host === "topnews.network") {
+          const rewrittenPath = parsed.pathname.replace(/\/headline\/([^/?#]+)/i, "/item/$1");
+          const safeUrl = `https://topnews.network${rewrittenPath}${parsed.search}#c-${encodeURIComponent(row.id)}`;
+          return {
+            threadTitle: row.categoryTag
+              ? `On TopNews (${row.categoryTag})`
+              : `On TopNews: ${rewrittenPath}`,
+            threadUrl: safeUrl,
+          };
+        }
+        return {
+          threadTitle: `On page: ${host}${parsed.pathname === "/" ? "" : parsed.pathname}`,
+          threadUrl: `/thread/${encodeURIComponent(host)}?url=${encodeURIComponent(trimmed)}#c-${encodeURIComponent(row.id)}`,
+        };
+      }
+    } catch {
+      // Non-URL targetId falls through below
+    }
+  }
+  const fallbackLabel = row.categoryTag?.trim() || trimmed || row.appId;
+  return {
+    threadTitle: `On ${fallbackLabel}`,
+    threadUrl: `/api/v1/comment/${encodeURIComponent(row.id)}`,
+  };
+}
+
 /**
  * Returns public profile + comment history for users with a registered username.
  * Username must already be normalized + valid per `isValidUsername`.
@@ -147,12 +208,18 @@ export async function getUserPublicProfile(
       about: true,
       karma: true,
       reputationMicroUsdc: true,
+      walletAddress: true,
+      ethWalletAddress: true,
       createdAt: true,
     },
   });
   if (!user || !user.username) return null;
 
-  const [rows, badgeCatalog] = await Promise.all([
+  const userWallets = [user.walletAddress, user.ethWalletAddress].filter(
+    (w): w is string => Boolean(w && w.trim()),
+  );
+
+  const [rows, protocolRows, badgeCatalog] = await Promise.all([
     prisma.comment.findMany({
       where: { userId: user.id },
       select: {
@@ -180,13 +247,45 @@ export async function getUserPublicProfile(
       orderBy: { createdAt: "desc" },
       take: 500,
     }),
+    typeof prisma.protocolComment?.findMany === "function"
+      ? prisma.protocolComment.findMany({
+          where: {
+            hidden: false,
+            authorDeletedAt: null,
+            ...EXCLUDE_HEADLINE_MIRROR_WHERE,
+            ...(userWallets.length > 0
+              ? {
+                  OR: [
+                    { userId: user.id },
+                    { userId: null, authorWallet: { in: userWallets } },
+                  ],
+                }
+              : { userId: user.id }),
+          },
+          select: {
+            id: true,
+            body: true,
+            createdAt: true,
+            score: true,
+            parentId: true,
+            appId: true,
+            targetType: true,
+            targetId: true,
+            categoryTag: true,
+          },
+          orderBy: { createdAt: "desc" },
+          take: 500,
+        })
+      : Promise.resolve([] as ProtocolCommentHistoryRow[]),
     computeUserBadges(user.id, { includePrivy: true }),
   ]);
 
+  const seenIds = new Set<string>();
   const comments: UserCommentHistoryItem[] = [];
   for (const row of rows) {
     const meta = threadMeta(row);
-    if (!meta) continue;
+    if (!meta || seenIds.has(row.id)) continue;
+    seenIds.add(row.id);
     comments.push({
       id: row.id,
       body: row.body,
@@ -196,6 +295,26 @@ export async function getUserPublicProfile(
       threadTitle: meta.threadTitle,
       threadUrl: meta.threadUrl,
     });
+  }
+
+  for (const row of protocolRows ?? []) {
+    const meta = protocolThreadMeta(row);
+    if (!meta || seenIds.has(row.id)) continue;
+    seenIds.add(row.id);
+    comments.push({
+      id: row.id,
+      body: row.body,
+      createdAt: row.createdAt.toISOString(),
+      score: row.score,
+      parentId: row.parentId,
+      threadTitle: meta.threadTitle,
+      threadUrl: meta.threadUrl,
+    });
+  }
+
+  comments.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+  if (comments.length > 500) {
+    comments.length = 500;
   }
 
   return {

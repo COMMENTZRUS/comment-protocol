@@ -1291,11 +1291,49 @@ export async function distributePoolForEpoch(
       // H-V4-21: Decode on-chain PrizePoolState (last_drip_ts + 82_800 <= now, owner, daily_bps)
       // AND reserve vault balance BEFORE committing `pending_sync` so TooSoonToDrip / owner drift
       // never locks user earnings in `sync_failed`.
-      const onChain = await fetchOnChainPrizePoolState(
+      let onChain = await fetchOnChainPrizePoolState(
         pool.topicType,
         pool.topicKey,
         operator
       );
+      // H-5: Lazily initialize on-chain Multi-Splitter PDA if a direct PDA deposit pre-funded
+      // `reserve_vault` before `initialize_pool` ran (Anchor uses `init_if_needed` on the ATA).
+      if (onChain && !onChain.exists && onChain.reserveVaultBalance > BigInt(0)) {
+        try {
+          const initRes = await initializeSolanaMultiSplitterPool({
+            topicType: pool.topicType,
+            topicKey: pool.topicKey,
+            dailyBps: pool.dailyDistributionBps,
+            operator,
+          });
+          if (initRes) {
+            if (
+              initRes.splitterPda !== pool.solanaSplitterPda ||
+              initRes.reserveAuthorityPda !== pool.solanaReserveAddress
+            ) {
+              await prisma.prizePool
+                .update({
+                  where: { id: pool.id },
+                  data: {
+                    solanaSplitterPda: initRes.splitterPda,
+                    solanaReserveAddress: initRes.reserveAuthorityPda,
+                  },
+                })
+                .catch(() => {});
+            }
+            onChain = await fetchOnChainPrizePoolState(
+              pool.topicType,
+              pool.topicKey,
+              operator
+            );
+          }
+        } catch (initErr) {
+          console.warn(
+            `[prize-pools] lazy Solana splitter init failed for ${pool.topicType}:${pool.topicKey} (${epochDate}):`,
+            redactRpcError(initErr)
+          );
+        }
+      }
       if (onChain && onChain.exists && onChain.poolState) {
         const nowSec = BigInt(Math.floor(Date.now() / 1000));
         const cooldownReady =
@@ -2623,7 +2661,7 @@ export async function reconcilePendingWithdrawals(limit = 50): Promise<{
   };
 }
 
-function loadSolanaOperatorKeypair(): Keypair | null {
+export function loadSolanaOperatorKeypair(): Keypair | null {
   const raw =
     process.env.PRIZE_POOL_SOLANA_OPERATOR_KEYPAIR?.trim() ||
     process.env.COMMITTER_KEYPAIR?.trim();

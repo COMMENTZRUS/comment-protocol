@@ -19,7 +19,7 @@ import {
  */
 export const HUMAN_VERIFICATION_COMMENT_THRESHOLD = 100;
 
-export type HumanVerificationProvider = "humanity" | "gitcoin" | "both" | null;
+export type HumanVerificationProvider = "humanity" | "gitcoin" | "worldid" | "both" | null;
 
 export interface HumanVerificationStatus {
   threshold: number;
@@ -39,6 +39,7 @@ export interface HumanVerificationStatus {
   gitcoinExpiresAt: string | null;
   gitcoinConfigured: boolean;
   gitcoinThreshold: number;
+  worldIdVerified?: boolean;
 }
 
 export function hasActiveWorldIdVerification(
@@ -166,7 +167,9 @@ export async function getHumanVerificationStatus(
         ? "humanity"
         : gitcoinVerified
           ? "gitcoin"
-          : null;
+          : worldIdVerified
+            ? "worldid"
+            : null;
 
   return {
     threshold: HUMAN_VERIFICATION_COMMENT_THRESHOLD,
@@ -198,6 +201,7 @@ export async function getHumanVerificationStatus(
       : null,
     gitcoinConfigured,
     gitcoinThreshold: gitcoinCfg.minScore,
+    worldIdVerified,
   };
 }
 

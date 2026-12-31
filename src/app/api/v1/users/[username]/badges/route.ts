@@ -72,5 +72,6 @@ export async function GET(
     res,
     req,
     "public, s-maxage=30, stale-while-revalidate=60",
+    { branchesOnAuth: false },
   );
 }

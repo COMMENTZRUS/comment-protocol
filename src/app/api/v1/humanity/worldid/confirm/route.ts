@@ -5,7 +5,7 @@ import {
   getAuthedPrivyUser,
   isExtensionBearerRejected,
 } from "@/lib/auth-user";
-import { invalidateUserBadgeCache } from "@/lib/badges";
+import { invalidateUserBadgeCacheAsync } from "@/lib/badges";
 import { verifyPrivyUserOwnsSolanaWallet } from "@/lib/privy";
 import {
   firstPartyCorsHeaders,
@@ -206,7 +206,7 @@ export async function POST(req: NextRequest) {
           origin,
         );
       }
-      invalidateUserBadgeCache(user.id);
+      await invalidateUserBadgeCacheAsync(user.id);
     } catch (err) {
       if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
         return withFirstPartyCors(

@@ -29,6 +29,7 @@ export function verifyL2SyncBearer(authorization: string | null): boolean {
   const dedicatedSecrets = [
     process.env.L2_RANKING_SYNC_SECRET?.trim(),
     process.env.L2_SYNC_SECRET?.trim(),
+    process.env.TOPNEWS_L2_SYNC_SECRET?.trim(),
   ].filter((s): s is string => Boolean(s && s.length >= MIN_L2_SYNC_SECRET_LENGTH));
 
   const acceptedSecrets =

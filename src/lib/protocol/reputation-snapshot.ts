@@ -9,6 +9,7 @@ import { prisma } from "@/lib/prisma";
 import { getRedis } from "@/lib/redis";
 import { hasActiveGitcoinVerification } from "@/lib/poh/gitcoin-passport";
 import { hasActiveHumanityVerification } from "@/lib/poh/humanity-protocol";
+import { hasActiveWorldIdVerification } from "@/lib/poh/human-verification";
 import { getUtcEpochDate } from "@/lib/prize-pools/config";
 import {
   getPrivySolanaServerWallet,
@@ -1244,6 +1245,7 @@ type SnapshotSourceUser = {
   humanityExpiresAt: Date | null;
   gitcoinVerified: boolean;
   gitcoinExpiresAt: Date | null;
+  worldIdNullifier: string | null;
   og69Verified: boolean;
 };
 
@@ -1277,6 +1279,7 @@ async function loadCommentProtocolUsersPaginated(): Promise<SnapshotSourceUser[]
         humanityExpiresAt: true,
         gitcoinVerified: true,
         gitcoinExpiresAt: true,
+        worldIdNullifier: true,
         og69Verified: true,
       },
     });
@@ -2155,7 +2158,10 @@ export async function createAndAnchorReputationSnapshot(
       const tnKarma = tnEntry?.karma ?? BigInt(0);
       const karma = clampI64(cpKarma + cpProtocolRep + tnKarma);
 
-      const cpHumanity = hasActiveHumanityVerification(cpUser);
+      // H-7: Treat World ID (`worldIdNullifier`) as PoH-verified in both `pohEligible`
+      // and on-chain v1 snapshot flags (`FLAG_HUMANITY_VERIFIED | FLAG_POH_ELIGIBLE`).
+      const cpWorldId = hasActiveWorldIdVerification(cpUser);
+      const cpHumanity = hasActiveHumanityVerification(cpUser) || cpWorldId;
       const cpGitcoin = hasActiveGitcoinVerification(cpUser);
       const cpOg69 = Boolean(cpUser?.og69Verified);
 

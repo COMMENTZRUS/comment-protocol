@@ -3,13 +3,12 @@
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { Connection, PublicKey, Transaction } from "@solana/web3.js";
-import {
-  createAssociatedTokenAccountIdempotentInstruction,
-  createTransferInstruction,
-  getAssociatedTokenAddressSync,
-} from "@solana/spl-token";
 import { useAppAuth } from "@/components/app-auth-context";
 import type { PayoutChain, PrizePoolTopicType } from "@/lib/prize-pools/config";
+import {
+  addSolanaPoolDonationLegsToTx,
+  computeSolanaPoolDonationLegs,
+} from "@/lib/prize-pools/solana-donation-legs";
 import {
   CANONICAL_ETH_USDC_CONTRACT,
   CANONICAL_SOLANA_USDC_MINT,
@@ -35,6 +34,8 @@ type PoolSnapshot = {
   label: string;
   dailyDistributionBps: number;
   topN: number;
+  poolShareBps?: number;
+  protocolFeeBps?: number;
   solanaBalanceMicroUsdc: string;
   ethBalanceMicroUsdc: string;
   totalBalanceMicroUsdc: string;
@@ -46,6 +47,8 @@ type PoolSnapshot = {
   solanaSplitterPda: string | null;
   solanaDepositOwner: string;
   solanaDepositAta: string;
+  solanaReserveAddress?: string;
+  solanaRevenueAddress?: string;
   solanaUsdcMint: string;
   ethSplitterAddress: string | null;
   ethDepositAddress: string | null;
@@ -240,21 +243,21 @@ export function PrizePoolPanel({
         }
         const connection = new Connection(getBrowserSolanaRpcUrl(), "confirmed");
         const mintPk = new PublicKey(CANONICAL_SOLANA_USDC_MINT);
-        const destOwnerPk = new PublicKey(data.pool.solanaDepositOwner);
+        const donationLegs = computeSolanaPoolDonationLegs({
+          topicType: data.pool.topicType || topicType,
+          totalMicroUsdc: micro,
+          solanaDepositOwner: data.pool.solanaDepositOwner,
+          solanaRevenueAddress: data.pool.solanaRevenueAddress,
+          poolShareBps: data.pool.poolShareBps,
+        });
         const injectedSol = getInjectedSolanaProvider();
 
         const buildDonationTx = async (payerPk: PublicKey) => {
-          const fromAta = getAssociatedTokenAddressSync(mintPk, payerPk, false);
-          const toAta = getAssociatedTokenAddressSync(mintPk, destOwnerPk, true);
-          const tx = new Transaction().add(
-            createAssociatedTokenAccountIdempotentInstruction(
-              payerPk,
-              toAta,
-              destOwnerPk,
-              mintPk
-            ),
-            createTransferInstruction(fromAta, toAta, payerPk, micro)
-          );
+          const tx = addSolanaPoolDonationLegsToTx(new Transaction(), {
+            payerPk,
+            mintPk,
+            legs: donationLegs,
+          });
           const { blockhash } = await connection.getLatestBlockhash("confirmed");
           tx.recentBlockhash = blockhash;
           tx.feePayer = payerPk;
@@ -664,8 +667,15 @@ export function PrizePoolPanel({
                 <>
                   Solana USDC Reserve Address:{" "}
                   <code className="break-all rounded bg-white px-1 py-0.5 font-mono text-zinc-900">
-                    {pool.solanaDepositOwner}
+                    {topicType === "board"
+                      ? pool.solanaReserveAddress || pool.solanaDepositOwner
+                      : pool.solanaDepositOwner}
                   </code>
+                  {topicType === "board" && (
+                    <span className="ml-1.5 font-normal text-zinc-500">
+                      (96.5% pool / 3.5% protocol fee)
+                    </span>
+                  )}
                 </>
               ) : pool.ethDepositAddress ? (
                 <>

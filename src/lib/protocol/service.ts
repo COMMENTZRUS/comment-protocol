@@ -156,6 +156,8 @@ export type ProtocolCommentTreeNode = {
 
   merkleProof: string[] | null;
 
+  treeSize: number | null;
+
   arweaveTxId: string | null;
 
   source: string;
@@ -246,7 +248,7 @@ type CommentRow = {
 
   agentDid: string | null;
 
-  protocolBatch?: { arweaveTxId: string | null } | null;
+  protocolBatch?: { arweaveTxId: string | null; leafCount?: number | null } | null;
 
   user: {
     privyDid?: string | null;
@@ -401,6 +403,7 @@ function rowToNodeSync(
     leafHash: row.leafHash ?? null,
     merkleRoot: row.merkleRoot ?? null,
     merkleProof,
+    treeSize: row.protocolBatch?.leafCount ?? null,
     arweaveTxId: row.arweaveTxId ?? row.protocolBatch?.arweaveTxId ?? null,
     source: row.source ?? "api",
     forceIncludeTxSig: row.forceIncludeTxSig ?? null,
@@ -463,7 +466,9 @@ function isVerifiedPublicCidSafe(cid: string): boolean {
   return true;
 }
 
-async function resolveSignedCreatedAtByCid(rows: CommentRow[]): Promise<Map<string, string>> {
+async function resolveSignedCreatedAtByCid(
+  rows: Array<{ cid: string; signedCreatedAt?: string | null }>,
+): Promise<Map<string, string>> {
   const out = new Map<string, string>();
   const cids = Array.from(
     new Set(
@@ -565,7 +570,7 @@ const COMMENT_NODE_SELECT = {
       ethWalletAddress: true,
     },
   },
-  protocolBatch: { select: { arweaveTxId: true } },
+  protocolBatch: { select: { arweaveTxId: true, leafCount: true } },
 } as const;
 
 function schedulePostIngestWork(fn: () => Promise<unknown>, label: string): void {
@@ -1656,6 +1661,7 @@ export async function getRecentComments(input: {
       protocolBatch: {
         select: {
           arweaveTxId: true,
+          leafCount: true,
         },
       },
       user: {
@@ -1669,9 +1675,23 @@ export async function getRecentComments(input: {
     },
   });
 
-  const rowIds = rows.map((r) => r.id);
-  const [authorMap, replyRows, badgeMap] = await Promise.all([
-    resolveAuthorDisplaysBatch(rows),
+  // M-29: Pre-sort and slice `rows` for `sort === "reputation"` BEFORE running batch
+  // author/reply/badge/signedCreatedAt hydration so we never hydrate 1,000 rows for a 30-row page.
+  const slicedRows =
+    sort === "reputation"
+      ? [...rows]
+          .sort(
+            (a, b) =>
+              (b.user?.protocolReputationScore ?? 0) - (a.user?.protocolReputationScore ?? 0) ||
+              b.score - a.score ||
+              b.createdAt.getTime() - a.createdAt.getTime(),
+          )
+          .slice(offset, offset + limit)
+      : rows;
+
+  const rowIds = slicedRows.map((r) => r.id);
+  const [authorMap, replyRows, badgeMap, signedCreatedAtByCid] = await Promise.all([
+    resolveAuthorDisplaysBatch(slicedRows),
     rowIds.length > 0
       ? prisma.protocolComment.findMany({
           where: { parentId: { in: rowIds }, hidden: false },
@@ -1679,9 +1699,10 @@ export async function getRecentComments(input: {
         })
       : Promise.resolve([]),
     computeAuthorBadgeSummariesBatch(
-      rows.map((r) => ({ userId: r.userId, walletAddress: r.authorWallet })),
+      slicedRows.map((r) => ({ userId: r.userId, walletAddress: r.authorWallet })),
       { includePrivy: false },
     ),
+    resolveSignedCreatedAtByCid(slicedRows),
   ]);
 
   const repliesByParent = new Map<string, string[]>();
@@ -1692,7 +1713,7 @@ export async function getRecentComments(input: {
     repliesByParent.set(r.parentId, list);
   }
 
-  const mapped = rows.map((row) => {
+  return slicedRows.map((row) => {
     const authorOwnerWallet =
       row.user?.walletAddress ??
       row.user?.ethWalletAddress ??
@@ -1709,9 +1730,15 @@ export async function getRecentComments(input: {
       authorUsername,
       authorOwnerWallet,
     );
+    const authorBadges = badgeSummary?.badges ?? [];
+    const authorStreakDays = badgeSummary?.streakDays ?? 0;
+    const authorHumanityVerified = badgeSummary?.humanityVerified ?? false;
+    const authorGitcoinVerified = badgeSummary?.gitcoinVerified ?? false;
+    const authorOg69Verified = badgeSummary?.og69Verified ?? false;
+    const authorReputationUsdc = badgeSummary?.reputationUsdc ?? 0;
     const baseTier = row.user?.humanityTier ?? 0;
     const humanityTier =
-      badgeSummary?.humanityVerified || badgeSummary?.gitcoinVerified
+      authorHumanityVerified || authorGitcoinVerified
         ? Math.max(baseTier, HUMANITY_TIER_VERIFIED_HUMAN)
         : baseTier;
     const merkleProof = Array.isArray(row.merkleProof)
@@ -1737,42 +1764,38 @@ export async function getRecentComments(input: {
       signature: row.signature,
       nonce: row.nonce,
       client: row.client,
-      signedCreatedAt: row.signedCreatedAt ?? row.createdAt.toISOString(),
+      signedCreatedAt:
+        row.signedCreatedAt ?? signedCreatedAtByCid.get(row.cid) ?? row.createdAt.toISOString(),
       contentAddressed: isContentAddressedCommentId(row.id),
       commitmentStatus: row.commitmentStatus,
       verifiedOnChain: row.commitmentStatus === "committed",
       humanityTier,
       authorReputation: row.user?.protocolReputationScore ?? 0,
-      authorBadges: badgeSummary?.badges ?? [],
-      authorStreakDays: badgeSummary?.streakDays ?? 0,
-      authorHumanityVerified: badgeSummary?.humanityVerified ?? false,
-      authorGitcoinVerified: badgeSummary?.gitcoinVerified ?? false,
-      authorOg69Verified: badgeSummary?.og69Verified ?? false,
-      authorReputationUsdc: badgeSummary?.reputationUsdc ?? 0,
+      authorBadges,
+      authorStreakDays,
+      authorHumanityVerified,
+      authorGitcoinVerified,
+      authorOg69Verified,
+      authorReputationUsdc,
+      badges: authorBadges,
+      streakDays: authorStreakDays,
+      humanityVerified: authorHumanityVerified,
+      gitcoinVerified: authorGitcoinVerified,
+      og69Verified: authorOg69Verified,
+      reputationUsdc: authorReputationUsdc,
       onChainBatchId: row.onChainBatchId?.toString() ?? null,
       commitTxSignature: row.commitTxSignature ?? null,
       leafIndex: row.leafIndex ?? null,
       leafHash: row.leafHash ?? null,
       merkleRoot: row.merkleRoot ?? null,
       merkleProof,
+      treeSize: row.protocolBatch?.leafCount ?? null,
       arweaveTxId,
       arweaveUrl: arweaveTxId ? `https://arweave.net/${arweaveTxId}` : null,
       source: row.source ?? "api",
       forceIncludeTxSig: row.forceIncludeTxSig ?? null,
     };
   });
-
-  if (sort === "reputation") {
-    mapped.sort(
-      (a, b) =>
-        (b.authorReputation ?? 0) - (a.authorReputation ?? 0) ||
-        b.points - a.points ||
-        new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
-    );
-    return mapped.slice(offset, offset + limit);
-  }
-
-  return mapped;
 }
 
 export function safeThreadUrl(targetId: string): string {

@@ -53,13 +53,9 @@ function allowedOrigins(): string[] {
 }
 
 function isAllowedExtensionOrigin(origin: string): boolean {
-  // Firefox assigns a unique random UUID per user install, so allow valid moz-extension:// UUIDs
-  // on public protocol routes (sensitive financial/account/admin routes use firstPartyCorsHeaders).
-  if (MOZ_EXTENSION_ORIGIN_RE.test(origin)) {
-    return true;
-  }
-
-  if (!CHROME_EXTENSION_ORIGIN_RE.test(origin)) {
+  const isChromeExt = CHROME_EXTENSION_ORIGIN_RE.test(origin);
+  const isMozExt = MOZ_EXTENSION_ORIGIN_RE.test(origin);
+  if (!isChromeExt && !isMozExt) {
     return false;
   }
 
@@ -75,11 +71,16 @@ function isAllowedExtensionOrigin(origin: string): boolean {
     return pinned.includes(origin);
   }
 
-  if (process.env.NODE_ENV === "production" && !warnedUnpinnedChromeExtensions) {
-    warnedUnpinnedChromeExtensions = true;
-    console.warn(
-      "[cors] EXTENSION_ALLOWED_ORIGINS is not configured in production; set pinned chrome-extension://<id> origins to restrict extension CORS."
-    );
+  // H-21: Fail closed in production when EXTENSION_ALLOWED_ORIGINS is unset — never allow
+  // unpinned chrome-extension:// or moz-extension:// origins in Access-Control-Allow-Origin.
+  if (process.env.NODE_ENV === "production") {
+    if (!warnedUnpinnedChromeExtensions) {
+      warnedUnpinnedChromeExtensions = true;
+      console.warn(
+        "[cors] EXTENSION_ALLOWED_ORIGINS is not configured in production; rejecting unpinned browser extension CORS origins."
+      );
+    }
+    return false;
   }
   return true;
 }

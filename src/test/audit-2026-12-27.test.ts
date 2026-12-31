@@ -110,6 +110,7 @@ const mocks = vi.hoisted(() => ({
   jsonRpcPost: vi.fn(),
   computeUserBadges: vi.fn(),
   invalidateUserBadgeCache: vi.fn(),
+  invalidateUserBadgeCacheAsync: vi.fn(async () => {}),
   completeHumanityVerification: vi.fn(),
   verifyGitcoinPassportForUser: vi.fn(),
   getHumanVerificationStatus: vi.fn(),
@@ -164,6 +165,7 @@ vi.mock("@/lib/badges", () => ({
   computeUserBadges: mocks.computeUserBadges,
   computeAuthorBadgeSummariesBatch: vi.fn(async () => new Map()),
   invalidateUserBadgeCache: mocks.invalidateUserBadgeCache,
+  invalidateUserBadgeCacheAsync: mocks.invalidateUserBadgeCacheAsync,
   microUsdcToUsdc: (micro: bigint | null | undefined) => Number(micro ?? BigInt(0)) / 1_000_000,
   toEarnedEmojiBadges: vi.fn(() => []),
 }));
@@ -963,9 +965,9 @@ describe("Dec 27 2026 Audit Remediation (comment-protocol)", () => {
         }),
       );
       expect(resHum.status).toBe(200);
-      expect(mocks.invalidateUserBadgeCache).toHaveBeenCalledWith("u_poh");
+      expect(mocks.invalidateUserBadgeCacheAsync).toHaveBeenCalledWith("u_poh");
 
-      mocks.invalidateUserBadgeCache.mockClear();
+      mocks.invalidateUserBadgeCacheAsync.mockClear();
       mocks.verifyGitcoinPassportForUser.mockResolvedValueOnce({
         score: 25,
         threshold: 20,
@@ -981,7 +983,7 @@ describe("Dec 27 2026 Audit Remediation (comment-protocol)", () => {
         }),
       );
       expect(resGit.status).toBe(200);
-      expect(mocks.invalidateUserBadgeCache).toHaveBeenCalledWith("u_poh");
+      expect(mocks.invalidateUserBadgeCacheAsync).toHaveBeenCalledWith("u_poh");
     });
   });
 });

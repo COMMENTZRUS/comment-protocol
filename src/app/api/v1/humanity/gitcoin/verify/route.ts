@@ -4,7 +4,7 @@ import {
   getAuthedPrivyUser,
   isExtensionBearerRejected,
 } from "@/lib/auth-user";
-import { invalidateUserBadgeCache } from "@/lib/badges";
+import { invalidateUserBadgeCacheAsync } from "@/lib/badges";
 import {
   GitcoinPassportError,
   verifyGitcoinPassportForUser,
@@ -75,7 +75,7 @@ export async function POST(req: NextRequest) {
     }
 
     const result = await verifyGitcoinPassportForUser(user.id, address);
-    invalidateUserBadgeCache(user.id);
+    await invalidateUserBadgeCacheAsync(user.id);
     const humanVerification = await getHumanVerificationStatus(user.id);
     return withFirstPartyCors(
       NextResponse.json({

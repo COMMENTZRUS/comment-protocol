@@ -170,6 +170,7 @@ describe("Proof of Humanity parity (Humanity Protocol + Gitcoin Passport + 100-c
       gitcoinExpiresAt: null,
       gitcoinConfigured: true,
       gitcoinThreshold: 20,
+      worldIdVerified: false,
     });
 
     // Unverified with 100 comments -> required=true, eligibleForPrizePools=false
