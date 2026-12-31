@@ -44,11 +44,13 @@ jobs:
         run: npm audit --omit=dev --audit-level=critical
       - name: Audit high (blocking with scoped upstream transitive allowlist)
         # L-13: Fail on any unallowlisted high/critical production vulnerability; only explicitly
-        # allow the tracked upstream @privy-io/react-auth -> @reown/appkit -> zod@3.x advisory.
+        # allow tracked upstream transitive advisories:
+        # - GHSA-mrhx-c7xc-m3w5: @privy-io/react-auth -> @reown/appkit -> zod@3.x
+        # - GHSA-3gc7-fjrx-p6mg: @solana/spl-token -> bigint-buffer
         run: |
           node -e '
             const { spawnSync } = require("node:child_process");
-            const ALLOWLIST = new Set(["GHSA-mrhx-c7xc-m3w5"]);
+            const ALLOWLIST = new Set(["GHSA-mrhx-c7xc-m3w5", "GHSA-3gc7-fjrx-p6mg"]);
             const res = spawnSync("npm", ["audit", "--omit=dev", "--audit-level=high", "--json"], {
               encoding: "utf8",
               shell: process.platform === "win32",
